@@ -22,6 +22,8 @@ sudo apt install libxml2 libssl3t64 libcurl4t64 libonig5 libicu74 libpq5 libzip4
 ```
 Check `ldd ./phrunner` and `system-libraries.txt`. The first build is experimental; availability depends on a successful CI run. No Windows-native/macOS binaries yet.
 
+Verified experimental binary: [successful run 47151194545 — Linux artifact](https://github.com/StefanoV1989/Phrunner/actions/runs/47151194545/artifacts/15749066276). Uncached minimal ping: 26,297 req/s median at 25 concurrent connections, four PHP threads. See [status](docs/STATUS.md) for scope and limitations.
+
 ## Build from source (developers only)
 
 Ubuntu 24.04:

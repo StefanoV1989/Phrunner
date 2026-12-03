@@ -71,6 +71,34 @@ jobs:
           curl -fsS http://127.0.0.1:8080/version | tee benchmark-results/php-version.json
           python3 benchmarks/run.py
           cat benchmark-results/phrunner-report.md >> "$GITHUB_STEP_SUMMARY"
+      - name: Install comparison HTTP server
+        run: |
+          sudo apt-get install -y nginx
+          command -v composer
+      - name: Restore comparison PHP SDK
+        id: nts-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: .build/php-nts
+          key: php-nts-fpm-ubuntu24-${{ hashFiles('scripts/build-benchmark-php.sh') }}
+      - name: Build equivalent NTS PHP for FPM and Workerman
+        run: bash scripts/build-benchmark-php.sh
+      - name: Save comparison PHP SDK
+        if: steps.nts-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: .build/php-nts
+          key: php-nts-fpm-ubuntu24-${{ hashFiles('scripts/build-benchmark-php.sh') }}
+      - name: Install Workerman benchmark dependency
+        run: |
+          mkdir -p benchmark-results/comparison
+          .build/php-nts/bin/php -c php.ini "$(command -v composer)" --working-dir=benchmarks/workerman install --no-interaction --no-progress --prefer-dist --no-dev
+          cp benchmarks/workerman/composer.lock benchmark-results/comparison/workerman-composer.lock
+          nginx -v 2> benchmark-results/comparison/nginx-version.txt
+      - name: Compare PHrunner, PHP-FPM and Workerman on the same runner
+        run: |
+          python3 benchmarks/compare.py
+          cat benchmark-results/comparison/comparison.md >> "$GITHUB_STEP_SUMMARY"
       - name: Upload benchmark logs and report
         if: always()
         uses: actions/upload-artifact@v4

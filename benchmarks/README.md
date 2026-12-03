@@ -7,3 +7,13 @@ Next: equivalent FPM and Workerman fixtures, same PHP version and number of exec
 Run: `python3 benchmarks/run.py --url http://127.0.0.1:8080/ping`.
 
 Queue regression (run 47103531145): at c=25 the old 16-slot queue returned 25,039 non-success responses, so that measurement is invalid. Default admission now permits max(128, PHP threads*4) total buffered/executing requests, with intentional 503 only above the configured limit. Warmup and measured samples must both be error-free. No threshold is relaxed. The /slow test exercises concurrency 100 before benchmark.
+
+## Paired public benchmark
+`python3 benchmarks/compare.py` (CI installs Nginx and the Workerman dependency and builds PHP NTS first).
+
+- Same Ubuntu runner, PHP 8.5.13, four execution slots, OPcache enabled, JIT disabled, identical PHP dispatch logic and body.
+- ZTS embedded PHrunner versus normal NTS FPM/Workerman; FPM also has one Nginx HTTP worker. These are real architecture differences.
+- Ping at c=1,10,25,50,100; 172/5000-route catalog and three middleware at c=25; 4 measured rounds each. The synthetic catalog is intentionally generated per request in isolated modes and once per worker in Workerman. It is an associative array, not a Radix router, and is not a framework benchmark.
+- Server processes are run serially to avoid competition. Output includes raw wrk samples, median rates and latency, end-of-sample aggregate RSS (shared pages may be counted repeatedly), CPU cores consumed, and resolved Workerman dependency lock file.
+- Composer resolves the 5.1-compatible Workerman release at first run; lock archived with results. Commit the verified lock for reproducibility in the next step. No private Ariel source or numbers used.
+- A separate realistic Laravel comparison and DB benchmark remain planned; no claim of parity based solely on ping.
