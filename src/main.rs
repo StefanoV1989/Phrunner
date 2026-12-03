@@ -1,6 +1,6 @@
 use axum::{body::{Body, to_bytes}, extract::{Request, State, ConnectInfo}, http::{header, HeaderName, HeaderValue, Method, Response, StatusCode}, Router};
 use std::{ffi::{CString, c_char, c_int}, net::SocketAddr, path::{Path, PathBuf}, sync::Arc, time::Duration};
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, Semaphore, OwnedSemaphorePermit};
 const MAX_REQUEST: usize = 8 * 1024 * 1024;
 type Reply = Response<Body>;
 #[repr(C)]
@@ -29,8 +29,10 @@ struct Job {
     method: String, uri: String, query: String, content_type: String, cookie: String,
     authorization: String, body: Vec<u8>, vars: Vec<(String, String)>,
     reply: oneshot::Sender<Reply>,
+    // Hold admission until the job completes or is discarded, even if HTTP times out.
+    _admission: OwnedSemaphorePermit,
 }
-struct App { tx: crossbeam_channel::Sender<Job>, public: PathBuf, script: PathBuf, local: SocketAddr }
+struct App { tx: crossbeam_channel::Sender<Job>, admission: Arc<Semaphore>, public: PathBuf, script: PathBuf, local: SocketAddr }
 fn plain(status: StatusCode, msg: &'static str) -> Reply {
     Response::builder().status(status).header(header::CONTENT_TYPE,"text/plain; charset=utf-8")
         .body(Body::from(msg)).unwrap()
@@ -130,13 +132,17 @@ async fn handle(State(app):State<Arc<App>>,ConnectInfo(peer):ConnectInfo<SocketA
         if matches!(name.as_str(),"host"|"cookie"|"authorization"|"content-type"|"content-length"|"proxy"){continue}
         if let Ok(v)=val.to_str(){vars.push((format!("HTTP_{}",name.as_str().to_ascii_uppercase().replace('-',"_")),v.to_owned()));}
     }
+    // Bound queued and executing requests before buffering their bodies.
+    let permit=match app.admission.clone().try_acquire_owned(){
+        Ok(p)=>p, Err(_)=>return plain(StatusCode::SERVICE_UNAVAILABLE,"PHP admission limit reached")
+    };
     let body=match tokio::time::timeout(Duration::from_secs(15),to_bytes(req.into_body(),MAX_REQUEST)).await{
         Ok(Ok(b))=>b.to_vec(),Ok(Err(_))=>return plain(StatusCode::PAYLOAD_TOO_LARGE,"Request too large"),
         Err(_)=>return plain(StatusCode::REQUEST_TIMEOUT,"Request body timeout")
     };
     vars.push(("CONTENT_LENGTH".into(),body.len().to_string()));
     let (tx,rx)=oneshot::channel();
-    if app.tx.try_send(Job{method:method.clone(),uri,query,content_type,cookie,authorization,body,vars,reply:tx}).is_err(){
+    if app.tx.try_send(Job{method:method.clone(),uri,query,content_type,cookie,authorization,body,vars,reply:tx,_admission:permit}).is_err(){
         return plain(StatusCode::SERVICE_UNAVAILABLE,"PHP queue full");
     }
     match tokio::time::timeout(Duration::from_secs(60),rx).await{
@@ -148,7 +154,7 @@ async fn handle(State(app):State<Arc<App>>,ConnectInfo(peer):ConnectInfo<SocketA
 fn main()->Result<(),Box<dyn std::error::Error>>{
     let args:Vec<String>=std::env::args().collect();
     if args.iter().any(|x|x=="--help"||x=="-h"){
-        println!("Usage: phrunner [application directory] [port] [PHP threads]\nDefault: applications/demo 8080 available CPU threads");return Ok(())
+        println!("Usage: phrunner [application directory] [port] [PHP threads] [max in-flight PHP requests]\nDefault: applications/demo 8080 available CPU threads, max(128, threads*4) in-flight");return Ok(())
     }
     let home=std::env::current_dir()?;
     let root=std::fs::canonicalize(args.get(1).map(String::as_str).unwrap_or("applications/demo"))?;
@@ -166,7 +172,10 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
     std::env::set_current_dir(&root)?;
     // PHP module startup must precede worker and Tokio thread creation.
     if unsafe{pr_init(ini_c.as_ptr(),binary_c.as_ptr())}!=0{return Err("PHP module startup failed".into())}
-    let (tx,rx)=crossbeam_channel::bounded::<Job>(threads*4);
+    let inflight:usize=args.get(4).map(|v|v.parse()).transpose()?.unwrap_or_else(||128.max(threads*4));
+    if inflight<threads || inflight>4096{return Err("in-flight PHP requests must be >= PHP threads and <=4096".into())}
+    let (tx,rx)=crossbeam_channel::bounded::<Job>(inflight);
+    let admission=Arc::new(Semaphore::new(inflight));
     let mut workers=Vec::new();
     for i in 0..threads{
         let rx=rx.clone();let script=script_c.clone();
@@ -178,11 +187,11 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
     }
     drop(rx);
     let local=SocketAddr::from(([127,0,0,1],port));
-    let app=Arc::new(App{tx:tx.clone(),public,script,local});
+    let app=Arc::new(App{tx:tx.clone(),admission,public,script,local});
     let rt=tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
     let result=rt.block_on(async move{
         let listener=tokio::net::TcpListener::bind(local).await?;
-        println!("PHrunner listening on http://{local} ({threads} PHP ZTS threads)");
+        println!("PHrunner listening on http://{local} ({threads} PHP ZTS threads, {inflight} max in-flight PHP requests)");
         axum::serve(listener,Router::new().fallback(handle).with_state(app).into_make_service_with_connect_info::<SocketAddr>())
             .with_graceful_shutdown(async {let _=tokio::signal::ctrl_c().await;}).await
     });

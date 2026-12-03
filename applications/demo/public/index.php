@@ -9,6 +9,10 @@ if ($path === '/ping') {
     static $counter = 0;
     $counter++;
     echo json_encode(['counter' => $counter, 'token' => $_GET['token'] ?? null, 'cookie' => $_COOKIE['test'] ?? null]);
+} elseif ($path === '/slow') {
+    // Exercise the bounded dispatch queue without an external database.
+    usleep(5000);
+    echo '{"ok":true}';
 } elseif ($path === '/echo') {
     echo json_encode(['method' => $_SERVER['REQUEST_METHOD'], 'query' => $_GET, 'body' => file_get_contents('php://input'), 'post' => $_POST, 'cookie' => $_COOKIE['test'] ?? null, 'authorization' => $_SERVER['HTTP_AUTHORIZATION'] ?? null]);
 } elseif ($path === '/headers') {

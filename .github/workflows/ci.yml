@@ -33,6 +33,14 @@ jobs:
         with:
           path: .build
           key: php-embed-zts-ubuntu24-${{ hashFiles('scripts/build-php.sh') }}
+      - name: Restore Rust build cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: rust-ubuntu24-${{ hashFiles('Cargo.toml', 'build.rs', 'scripts/build-php.sh') }}
       - name: Build Rust release binary and package
         run: |
           rustup toolchain install stable --profile minimal

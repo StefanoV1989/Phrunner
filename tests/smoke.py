@@ -32,6 +32,9 @@ with tempfile.TemporaryDirectory() as d:
             assert b=={'counter':1,'token':token,'cookie':token},b
         with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
             list(ex.map(isolate,range(200)))
+        # Regression: 100 simultaneous client calls, beyond the old 16-slot queue.
+        with concurrent.futures.ThreadPoolExecutor(max_workers=100) as ex:
+            assert all(b == {'ok':True} for b in ex.map(lambda _:req('/slow')[2],range(200)))
         for path in ['/.env','/vendor/autoload.php','/%2e%2e/private.txt','/../private.txt','/evil.php']:
             try: req(path); raise AssertionError('expected 404: '+path)
             except urllib.error.HTTPError as e: assert e.code==404,(path,e.code)

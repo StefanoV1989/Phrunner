@@ -5,3 +5,5 @@ First baseline: uncached PHP front-controller /ping, 4 PHP ZTS threads, 4 rounds
 Next: equivalent FPM and Workerman fixtures, same PHP version and number of execution slots; compare real Laravel application, 172/5000 route catalog, middleware, ORM and transactions; add CPU/RSS and request isolation checks. See ROADMAP.md. Do not directly compare this first minimal ping to private historical Ariel measurements.
 
 Run: `python3 benchmarks/run.py --url http://127.0.0.1:8080/ping`.
+
+Queue regression (run 47103531145): at c=25 the old 16-slot queue returned 25,039 non-success responses, so that measurement is invalid. Default admission now permits max(128, PHP threads*4) total buffered/executing requests, with intentional 503 only above the configured limit. Warmup and measured samples must both be error-free. No threshold is relaxed. The /slow test exercises concurrency 100 before benchmark.

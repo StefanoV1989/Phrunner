@@ -4,7 +4,7 @@ Experimental PHP application server written in Rust + Tokio, with embedded PHP 8
 
 ## Try it (Linux x86_64, Ubuntu 24.04 or compatible; Windows via WSL2)
 
-1. Open [Actions](https://github.com/StefanoV1989/Phrunner/actions), select a **successful** build, download artifact `phrunner-linux-x86_64`, unzip it and extract the included tar.gz.
+1. Open [Actions](https://github.com/StefanoV1989/Phrunner/actions), select a build whose **Validate HTTP and concurrent request isolation** and package upload steps succeeded, download artifact `phrunner-linux-x86_64`, unzip it and extract the included tar.gz.
 2. In the extracted `phrunner-linux-x86_64` folder, place your PHP app in `applications/myapp/`. Its entry point must be `public/index.php`. Install its Composer dependencies normally first.
 3. From that folder run:
 
@@ -14,7 +14,7 @@ chmod +x phrunner
 # For your own app: ./phrunner applications/myapp 8080 4
 ```
 
-Open http://127.0.0.1:8080/ or http://127.0.0.1:8080/ping in your browser. Postman: GET /ping, GET /version, POST /echo with JSON, GET /headers. Change PHP files and send another request, no Rust restart needed if OPcache timestamp checks pass. Ctrl+C stops the server.
+Open http://127.0.0.1:8080/ or http://127.0.0.1:8080/ping in your browser. Postman: GET /ping, GET /version, POST /echo with JSON, GET /headers. Change PHP files and send another request, no Rust restart needed if OPcache timestamp checks pass. Ctrl+C stops the server. Optional fourth argument sets max in-flight PHP requests, e.g. `./phrunner applications/demo 8080 4 128`. The default permits at least 128 in-flight requests, bounded before body buffering; overload returns 503. Large concurrent bodies still consume memory, so tune the limit for your server.
 
 The package links Zend Engine statically; OS libraries are still dynamic. If needed on Ubuntu 24.04, install runtime dependencies:
 ```bash
