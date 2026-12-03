@@ -1,0 +1,165 @@
+#include "bridge.h"
+#include <php.h>
+#include <SAPI.h>
+#include <php_main.h>
+#include <php_variables.h>
+#include <sapi/embed/php_embed.h>
+#include <Zend/zend_signal.h>
+#include <TSRM/TSRM.h>
+#include <stdlib.h>
+#include <stdio.h>
+#include <string.h>
+#include <signal.h>
+
+#ifndef ZTS
+#error PHrunner requires PHP ZTS
+#endif
+
+#define MAX_BODY (16u * 1024u * 1024u)
+#define MAX_HEADERS (64u * 1024u)
+typedef struct {
+    const pr_request *request;
+    pr_response *response;
+    size_t offset;
+} pr_context;
+
+static pr_context *ctx(void) { return (pr_context *) SG(server_context); }
+static int append(uint8_t **data, size_t *len, size_t *cap, const void *src, size_t n, size_t limit) {
+    if (n > limit - *len) return 0;
+    if (*len + n > *cap) {
+        size_t next = *cap ? *cap : 4096;
+        while (next < *len+n) next *= 2;
+        uint8_t *p = realloc(*data, next);
+        if (!p) return 0;
+        *data=p; *cap=next;
+    }
+    if (n) memcpy(*data+*len, src, n);
+    *len += n;
+    return 1;
+}
+static size_t pr_write(const char *buf, size_t len) {
+    pr_context *c=ctx();
+    if (!c) return len;
+    pr_response *r=c->response;
+    if (!append(&r->body,&r->body_len,&r->body_cap,buf,len,MAX_BODY)) r->failed=1;
+    return len;
+}
+static void pr_flush(void *unused) { (void)unused; }
+static size_t pr_read_post(char *buf, size_t max) {
+    pr_context *c=ctx();
+    if (!c) return 0;
+    size_t remain=c->request->body_len-c->offset;
+    if (max>remain) max=remain;
+    if (max) memcpy(buf,c->request->body+c->offset,max);
+    c->offset+=max;
+    return max;
+}
+static char *pr_cookies(void) {
+    pr_context *c=ctx();
+    return c ? (char *)c->request->cookie : NULL;
+}
+static void pr_variables(zval *arr) {
+    pr_context *c=ctx();
+    php_import_environment_variables(arr);
+    if (!c) return;
+    for (size_t i=0; i<c->request->vars_len; i++) {
+        const pr_var *v=&c->request->vars[i];
+        php_register_variable_safe(v->name,v->value,strlen(v->value),arr);
+    }
+}
+static int pr_headers(sapi_headers_struct *headers) {
+    pr_context *c=ctx();
+    if (!c) return SAPI_HEADER_SENT_SUCCESSFULLY;
+    pr_response *r=c->response;
+    r->status=headers->http_response_code;
+    zend_llist_position pos;
+    sapi_header_struct *h;
+    for (h=zend_llist_get_first_ex(&headers->headers,&pos); h; h=zend_llist_get_next_ex(&headers->headers,&pos)) {
+        if (!append(&r->headers,&r->headers_len,&r->headers_cap,h->header,h->header_len,MAX_HEADERS) ||
+            !append(&r->headers,&r->headers_len,&r->headers_cap,"\n",1,MAX_HEADERS)) r->failed=1;
+    }
+    return SAPI_HEADER_SENT_SUCCESSFULLY;
+}
+static void pr_log(const char *message, int type) {
+    (void)type;
+    fprintf(stderr,"PHP: %s\n",message);
+}
+int pr_init(const char *ini, const char *binary) {
+    signal(SIGPIPE,SIG_IGN);
+    php_tsrm_startup();
+    zend_signal_startup();
+    php_embed_module.name="phrunner";
+    php_embed_module.pretty_name="PHrunner embedded PHP";
+    php_embed_module.ub_write=pr_write;
+    php_embed_module.flush=pr_flush;
+    php_embed_module.read_post=pr_read_post;
+    php_embed_module.read_cookies=pr_cookies;
+    php_embed_module.register_server_variables=pr_variables;
+    php_embed_module.send_headers=pr_headers;
+    php_embed_module.log_message=pr_log;
+    php_embed_module.php_ini_path_override=(char *)ini;
+    php_embed_module.executable_location=(char *)binary;
+    php_embed_module.php_ini_ignore_cwd=1;
+    sapi_startup(&php_embed_module);
+    return php_embed_module.startup(&php_embed_module)==SUCCESS ? 0 : -1;
+}
+void pr_shutdown(void) {
+    php_module_shutdown();
+    sapi_shutdown();
+    tsrm_shutdown();
+}
+void pr_thread_init(void) { (void)ts_resource(0); }
+void pr_thread_shutdown(void) { ts_free_thread(); }
+int pr_execute(const pr_request *req, pr_response *res) {
+    pr_context context={req,res,0};
+    volatile int started=0, failed=0;
+    memset(res,0,sizeof(*res)); res->status=200;
+    SG(server_context)=&context;
+    SG(options)|=SAPI_OPTION_NO_CHDIR;
+    SG(request_info).request_method=req->method;
+    SG(request_info).request_uri=(char *)req->uri;
+    SG(request_info).query_string=(char *)req->query;
+    SG(request_info).path_translated=(char *)req->script;
+    SG(request_info).content_type=req->content_type;
+    SG(request_info).content_length=(zend_long)req->body_len;
+    SG(request_info).proto_num=1001;
+    SG(request_info).no_headers=0;
+    SG(request_info).headers_only=0;
+    SG(request_info).argc=0; SG(request_info).argv=NULL;
+    SG(sapi_headers).http_response_code=200;
+    zend_first_try {
+        if (req->authorization && req->authorization[0]) php_handle_auth_data(req->authorization);
+        if (php_request_startup()==SUCCESS) {
+            started=1;
+            zend_file_handle file;
+            zend_stream_init_filename(&file,req->script);
+            if (php_execute_script(&file)==FAILURE && EG(exit_status)!=0) failed=1;
+            zend_destroy_file_handle(&file);
+        } else { failed=1; }
+    } zend_catch { if (!started || EG(exit_status)!=0) failed=1; } zend_end_try();
+    if (!started) {
+        /* A failed startup may leave a partially initialized Zend context.
+           Do not reuse it. Supervisor must restart the process. */
+        fprintf(stderr,"PHrunner: PHP request startup failed\n");
+        abort();
+    }
+    zend_first_try {
+        php_request_shutdown(NULL);
+    } zend_catch {
+        fprintf(stderr,"PHrunner: PHP request shutdown failed\n");
+        abort();
+    } zend_end_try();
+    SG(server_context)=NULL;
+    SG(request_info).request_method=NULL;
+    SG(request_info).request_uri=NULL;
+    SG(request_info).query_string=NULL;
+    SG(request_info).path_translated=NULL;
+    SG(request_info).content_type=NULL;
+    SG(request_info).cookie_data=NULL;
+    if (failed && res->status<400) res->status=500;
+    return res->failed ? -1 : 0;
+}
+void pr_free(pr_response *res) {
+    free(res->body); free(res->headers);
+    memset(res,0,sizeof(*res));
+}

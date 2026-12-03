@@ -1,0 +1,194 @@
+use axum::{body::{Body, to_bytes}, extract::{Request, State, ConnectInfo}, http::{header, HeaderName, HeaderValue, Method, Response, StatusCode}, Router};
+use std::{ffi::{CString, c_char, c_int}, net::SocketAddr, path::{Path, PathBuf}, sync::Arc, time::Duration};
+use tokio::sync::oneshot;
+const MAX_REQUEST: usize = 8 * 1024 * 1024;
+type Reply = Response<Body>;
+#[repr(C)]
+struct Var { name: *const c_char, value: *const c_char }
+#[repr(C)]
+struct NativeRequest {
+    method: *const c_char, uri: *const c_char, query: *const c_char, script: *const c_char,
+    content_type: *const c_char, cookie: *const c_char, authorization: *const c_char,
+    body: *const u8, body_len: usize, vars: *const Var, vars_len: usize,
+}
+#[repr(C)]
+#[derive(Default)]
+struct NativeResponse {
+    body: *mut u8, headers: *mut u8, body_len: usize, body_cap: usize,
+    headers_len: usize, headers_cap: usize, status: c_int, failed: c_int,
+}
+extern "C" {
+    fn pr_init(ini: *const c_char, binary: *const c_char) -> c_int;
+    fn pr_shutdown();
+    fn pr_thread_init();
+    fn pr_thread_shutdown();
+    fn pr_execute(req: *const NativeRequest, res: *mut NativeResponse) -> c_int;
+    fn pr_free(res: *mut NativeResponse);
+}
+struct Job {
+    method: String, uri: String, query: String, content_type: String, cookie: String,
+    authorization: String, body: Vec<u8>, vars: Vec<(String, String)>,
+    reply: oneshot::Sender<Reply>,
+}
+struct App { tx: crossbeam_channel::Sender<Job>, public: PathBuf, script: PathBuf, local: SocketAddr }
+fn plain(status: StatusCode, msg: &'static str) -> Reply {
+    Response::builder().status(status).header(header::CONTENT_TYPE,"text/plain; charset=utf-8")
+        .body(Body::from(msg)).unwrap()
+}
+fn c(s: &str) -> CString { CString::new(s).unwrap_or_default() }
+fn copy_bytes(p:*mut u8,n:usize)->Vec<u8>{
+    if p.is_null() || n==0 { Vec::new() } else { unsafe { std::slice::from_raw_parts(p,n).to_vec() } }
+}
+fn execute(job:&Job, script:&CString)->Reply {
+    let method=c(&job.method); let uri=c(&job.uri); let query=c(&job.query);
+    let content=c(&job.content_type); let cookie=c(&job.cookie); let auth=c(&job.authorization);
+    let strings: Vec<_> = job.vars.iter().map(|(k,v)|(c(k),c(v))).collect();
+    let vars:Vec<_>=strings.iter().map(|(k,v)|Var{name:k.as_ptr(),value:v.as_ptr()}).collect();
+    let req=NativeRequest{method:method.as_ptr(),uri:uri.as_ptr(),query:query.as_ptr(),script:script.as_ptr(),
+        content_type:content.as_ptr(),cookie:cookie.as_ptr(),authorization:auth.as_ptr(),
+        body:job.body.as_ptr(),body_len:job.body.len(),vars:vars.as_ptr(),vars_len:vars.len()};
+    let mut out=NativeResponse::default();
+    let rc=unsafe { pr_execute(&req,&mut out) };
+    let status=StatusCode::from_u16(out.status as u16).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    let body=copy_bytes(out.body,out.body_len);
+    let headers=copy_bytes(out.headers,out.headers_len);
+    unsafe {pr_free(&mut out)};
+    if rc!=0 {return plain(StatusCode::INTERNAL_SERVER_ERROR,"PHP response exceeded limit");}
+    let mut res=Response::new(Body::from(body));
+    *res.status_mut()=status;
+    for line in headers.split(|b|*b==b'\n') {
+        let Some(colon)=line.iter().position(|b|*b==b':') else {continue};
+        let Ok(name)=HeaderName::from_bytes(&line[..colon]) else {continue};
+        if matches!(name.as_str(),"connection"|"content-length"|"transfer-encoding"|"keep-alive"|"upgrade"|"trailer"|"te"|"proxy-connection") {continue}
+        let mut val=&line[colon+1..];
+        while val.first().is_some_and(|b|*b==b' '||*b==b'\t'){val=&val[1..]}
+        if let Ok(value)=HeaderValue::from_bytes(val){res.headers_mut().append(name,value);}
+    }
+    if !res.headers().contains_key(header::CONTENT_TYPE){
+        res.headers_mut().insert(header::CONTENT_TYPE,HeaderValue::from_static("text/html; charset=UTF-8"));
+    }
+    res
+}
+fn value(req:&Request,name:&str)->String {
+    req.headers().get(name).and_then(|h|h.to_str().ok()).unwrap_or("").to_owned()
+}
+fn safe_path(path:&str)->bool{
+    !path.contains('%') && !path.contains('\\') && !path.contains('\0') &&
+    path.split('/').all(|s| !s.starts_with('.') && !s.eq_ignore_ascii_case("vendor"))
+}
+fn mime(p:&Path)->Option<&'static str>{
+    match p.extension()?.to_str()?.to_ascii_lowercase().as_str(){
+        "css"=>Some("text/css"),"js"=>Some("text/javascript"),"png"=>Some("image/png"),
+        "jpg"|"jpeg"=>Some("image/jpeg"),"gif"=>Some("image/gif"),"webp"=>Some("image/webp"),
+        "ico"=>Some("image/x-icon"),"woff"=>Some("font/woff"),"woff2"=>Some("font/woff2"),
+        _=>None
+    }
+}
+async fn handle(State(app):State<Arc<App>>,ConnectInfo(peer):ConnectInfo<SocketAddr>,req:Request)->Reply{
+    let path=req.uri().path();
+    if !safe_path(path) {return plain(StatusCode::NOT_FOUND,"Not found");}
+    if req.method()==Method::GET || req.method()==Method::HEAD {
+        let candidate=app.public.join(path.trim_start_matches('/'));
+        if let Some(kind)=mime(&candidate) {
+            if let Ok(real)=tokio::fs::canonicalize(&candidate).await {
+                if real.starts_with(&app.public) && mime(&real)==Some(kind) {
+                    if let Ok(meta)=tokio::fs::metadata(&real).await{
+                        if meta.is_file() && meta.len()<=16*1024*1024{
+                            if let Ok(data)=tokio::fs::read(real).await{
+                                return Response::builder().header(header::CONTENT_TYPE,kind)
+                                    .header(header::X_CONTENT_TYPE_OPTIONS,"nosniff")
+                                    .body(Body::from(if req.method()==Method::HEAD{Vec::new()}else{data})).unwrap()
+                            }
+                        }
+                    }
+                }
+            }
+            return plain(StatusCode::NOT_FOUND,"Not found");
+        }
+    }
+    if path.to_ascii_lowercase().contains(".php") && path!="/index.php" {
+        return plain(StatusCode::NOT_FOUND,"Not found");
+    }
+    let method=req.method().to_string();
+    let uri=req.uri().path_and_query().map(|v|v.as_str()).unwrap_or("/").to_owned();
+    let query=req.uri().query().unwrap_or("").to_owned();
+    let content_type=value(&req,"content-type"); let authorization=value(&req,"authorization");
+    let cookie=req.headers().get_all(header::COOKIE).iter().filter_map(|v|v.to_str().ok()).collect::<Vec<_>>().join("; ");
+    let host=value(&req,"host");
+    let protocol=format!("{:?}",req.version());
+    let mut vars=vec![
+        ("REQUEST_METHOD".into(),method.clone()),("REQUEST_URI".into(),uri.clone()),("QUERY_STRING".into(),query.clone()),
+        ("SCRIPT_FILENAME".into(),app.script.to_string_lossy().into_owned()),("SCRIPT_NAME".into(),"/index.php".into()),
+        ("PHP_SELF".into(),"/index.php".into()),("DOCUMENT_ROOT".into(),app.public.to_string_lossy().into_owned()),
+        ("SERVER_PROTOCOL".into(),protocol),("SERVER_SOFTWARE".into(),"PHrunner/0.1".into()),
+        ("SERVER_NAME".into(),app.local.ip().to_string()),("SERVER_PORT".into(),app.local.port().to_string()),
+        ("REMOTE_ADDR".into(),peer.ip().to_string()),("REMOTE_PORT".into(),peer.port().to_string()),
+        ("REQUEST_SCHEME".into(),"http".into()),("HTTP_HOST".into(),host),("CONTENT_TYPE".into(),content_type.clone()),
+        ("HTTP_COOKIE".into(),cookie.clone()),("HTTP_AUTHORIZATION".into(),authorization.clone()),
+    ];
+    for (name,val) in req.headers(){
+        if matches!(name.as_str(),"host"|"cookie"|"authorization"|"content-type"|"content-length"|"proxy"){continue}
+        if let Ok(v)=val.to_str(){vars.push((format!("HTTP_{}",name.as_str().to_ascii_uppercase().replace('-',"_")),v.to_owned()));}
+    }
+    let body=match tokio::time::timeout(Duration::from_secs(15),to_bytes(req.into_body(),MAX_REQUEST)).await{
+        Ok(Ok(b))=>b.to_vec(),Ok(Err(_))=>return plain(StatusCode::PAYLOAD_TOO_LARGE,"Request too large"),
+        Err(_)=>return plain(StatusCode::REQUEST_TIMEOUT,"Request body timeout")
+    };
+    vars.push(("CONTENT_LENGTH".into(),body.len().to_string()));
+    let (tx,rx)=oneshot::channel();
+    if app.tx.try_send(Job{method:method.clone(),uri,query,content_type,cookie,authorization,body,vars,reply:tx}).is_err(){
+        return plain(StatusCode::SERVICE_UNAVAILABLE,"PHP queue full");
+    }
+    match tokio::time::timeout(Duration::from_secs(60),rx).await{
+        Ok(Ok(mut r))=>{if method=="HEAD"{*r.body_mut()=Body::empty();}r},
+        Ok(Err(_))=>plain(StatusCode::INTERNAL_SERVER_ERROR,"PHP worker stopped"),
+        Err(_)=>plain(StatusCode::GATEWAY_TIMEOUT,"PHP request timed out"),
+    }
+}
+fn main()->Result<(),Box<dyn std::error::Error>>{
+    let args:Vec<String>=std::env::args().collect();
+    if args.iter().any(|x|x=="--help"||x=="-h"){
+        println!("Usage: phrunner [application directory] [port] [PHP threads]\nDefault: applications/demo 8080 available CPU threads");return Ok(())
+    }
+    let home=std::env::current_dir()?;
+    let root=std::fs::canonicalize(args.get(1).map(String::as_str).unwrap_or("applications/demo"))?;
+    let port:u16=args.get(2).map(|v|v.parse()).transpose()?.unwrap_or(8080);
+    let threads:usize=args.get(3).map(|v|v.parse()).transpose()?.unwrap_or_else(||std::thread::available_parallelism().map(|v|v.get()).unwrap_or(4));
+    if !(1..=128).contains(&threads){return Err("PHP threads must be 1..128".into())}
+    let public=std::fs::canonicalize(root.join("public"))?;
+    let script=std::fs::canonicalize(public.join("index.php"))?;
+    if !public.starts_with(&root)||!script.starts_with(&public)||!script.is_file(){return Err("invalid public/index.php".into())}
+    let ini=std::fs::canonicalize(home.join("php.ini"))?;
+    let ini_c=c(ini.to_str().ok_or("non-UTF8 ini path")?);
+    let binary_c=c(std::env::current_exe()?.to_str().ok_or("non-UTF8 binary path")?);
+    let script_c=c(script.to_str().ok_or("non-UTF8 script path")?);
+    std::env::set_var("PHP_INI_SCAN_DIR","");
+    std::env::set_current_dir(&root)?;
+    // PHP module startup must precede worker and Tokio thread creation.
+    if unsafe{pr_init(ini_c.as_ptr(),binary_c.as_ptr())}!=0{return Err("PHP module startup failed".into())}
+    let (tx,rx)=crossbeam_channel::bounded::<Job>(threads*4);
+    let mut workers=Vec::new();
+    for i in 0..threads{
+        let rx=rx.clone();let script=script_c.clone();
+        workers.push(std::thread::Builder::new().name(format!("php-{i}")).spawn(move||{
+            unsafe{pr_thread_init()};
+            while let Ok(job)=rx.recv(){if !job.reply.is_closed(){let r=execute(&job,&script);let _=job.reply.send(r);}}
+            unsafe{pr_thread_shutdown()};
+        })?);
+    }
+    drop(rx);
+    let local=SocketAddr::from(([127,0,0,1],port));
+    let app=Arc::new(App{tx:tx.clone(),public,script,local});
+    let rt=tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
+    let result=rt.block_on(async move{
+        let listener=tokio::net::TcpListener::bind(local).await?;
+        println!("PHrunner listening on http://{local} ({threads} PHP ZTS threads)");
+        axum::serve(listener,Router::new().fallback(handle).with_state(app).into_make_service_with_connect_info::<SocketAddr>())
+            .with_graceful_shutdown(async {let _=tokio::signal::ctrl_c().await;}).await
+    });
+    drop(rt);drop(tx);
+    for w in workers { let _=w.join(); }
+    unsafe{pr_shutdown()};
+    result?;
+    Ok(())
+}

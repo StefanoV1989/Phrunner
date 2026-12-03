@@ -1,0 +1,37 @@
+# PHrunner
+
+Experimental PHP application server written in Rust + Tokio, with embedded PHP 8.5 ZTS. No PHP-FPM, no external PHP process. PHP is reinitialized per request. App and Composer dependencies stay on disk.
+
+## Try it (Linux x86_64, Ubuntu 24.04 or compatible; Windows via WSL2)
+
+1. Open [Actions](https://github.com/StefanoV1989/Phrunner/actions), select a **successful** build, download artifact `phrunner-linux-x86_64`, unzip it and extract the included tar.gz.
+2. In the extracted `phrunner-linux-x86_64` folder, place your PHP app in `applications/myapp/`. Its entry point must be `public/index.php`. Install its Composer dependencies normally first.
+3. From that folder run:
+
+```bash
+chmod +x phrunner
+./phrunner applications/demo 8080 4
+# For your own app: ./phrunner applications/myapp 8080 4
+```
+
+Open http://127.0.0.1:8080/ or http://127.0.0.1:8080/ping in your browser. Postman: GET /ping, GET /version, POST /echo with JSON, GET /headers. Change PHP files and send another request, no Rust restart needed if OPcache timestamp checks pass. Ctrl+C stops the server.
+
+The package links Zend Engine statically; OS libraries are still dynamic. If needed on Ubuntu 24.04, install runtime dependencies:
+```bash
+sudo apt install libxml2 libssl3t64 libcurl4t64 libonig5 libicu74 libpq5 libzip4t64 libgd3 libjpeg-turbo8 libfreetype6 libsodium23 libsqlite3-0 zlib1g libstdc++6
+```
+Check `ldd ./phrunner` and `system-libraries.txt`. The first build is experimental; availability depends on a successful CI run. No Windows-native/macOS binaries yet.
+
+## Build from source (developers only)
+
+Ubuntu 24.04:
+```bash
+sudo apt install build-essential pkg-config autoconf bison re2c curl xz-utils libxml2-dev libssl-dev libcurl4-openssl-dev libonig-dev libicu-dev libpq-dev libzip-dev libjpeg-dev libpng-dev libfreetype6-dev libsodium-dev libsqlite3-dev zlib1g-dev
+bash scripts/build.sh
+```
+Requires Rust/Cargo and internet access. PHP source release checksum pinned in scripts/build-php.sh.
+
+## Status
+
+First experimental milestone, not production-ready. Loopback only. One application per instance, front controller, limited static assets, buffered body/response, no TLS, no external service pooling yet, no automatic Composer installation, no support promise for arbitrary apps/extensions. Extra trusted ABI-matched extensions can be configured in php.ini; directory loading and compatibility matrix are later stages. Do not expose to the Internet or host untrusted PHP code. See [ROADMAP.md](ROADMAP.md) and [benchmarks](benchmarks/README.md). Native bootstrap data cache and PDO bridge are deliberately deferred until baseline profiling.
+

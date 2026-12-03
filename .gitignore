@@ -1,0 +1,1 @@
+/target/\n/.build/\n/dist/\n/benchmark-results/\n*.log\napplications/*/.env\napplications/*/vendor/\n/extensions/*.so\n

@@ -1,0 +1,72 @@
+name: Build, smoke test and benchmark PHrunner
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: phrunner-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  linux-x86_64:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config autoconf bison re2c curl xz-utils libxml2-dev libssl-dev libcurl4-openssl-dev libonig-dev libicu-dev libpq-dev libzip-dev libjpeg-dev libpng-dev libfreetype6-dev libsodium-dev libsqlite3-dev zlib1g-dev wrk
+      - name: Restore PHP SDK
+        id: php-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: .build
+          key: php-embed-zts-ubuntu24-${{ hashFiles('scripts/build-php.sh') }}
+      - name: Build pinned PHP ZTS static embed SDK
+        run: bash scripts/build-php.sh
+      - name: Save PHP SDK even if later tests fail
+        if: steps.php-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: .build
+          key: php-embed-zts-ubuntu24-${{ hashFiles('scripts/build-php.sh') }}
+      - name: Build Rust release binary and package
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup override set stable
+          bash scripts/build.sh
+      - name: Validate HTTP and concurrent request isolation
+        run: python3 tests/smoke.py
+      - name: Upload compiled Linux test package
+        uses: actions/upload-artifact@v4
+        with:
+          name: phrunner-linux-x86_64
+          path: |
+            dist/phrunner-linux-x86_64.tar.gz
+            dist/phrunner-linux-x86_64.tar.gz.sha256
+          if-no-files-found: error
+      - name: Benchmark uncached PHP ping
+        run: |
+          mkdir -p benchmark-results
+          (lscpu; free -h; rustc --version; .build/php/bin/php -v) > benchmark-results/environment.txt
+          ./target/release/phrunner applications/demo 8080 4 > benchmark-results/server.log 2>&1 &
+          pid=$!
+          trap 'kill -INT "$pid" 2>/dev/null || true' EXIT
+          for i in {1..40}; do
+            if curl -fsS http://127.0.0.1:8080/ping | grep -q '{"ok":true}'; then break; fi
+            if ! kill -0 "$pid" 2>/dev/null; then cat benchmark-results/server.log; exit 1; fi
+            sleep 0.25
+          done
+          curl -fsS http://127.0.0.1:8080/version | tee benchmark-results/php-version.json
+          python3 benchmarks/run.py
+          cat benchmark-results/phrunner-report.md >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload benchmark logs and report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: benchmark-results
+          path: benchmark-results/
+          if-no-files-found: warn

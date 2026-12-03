@@ -1,0 +1,25 @@
+#ifndef PHRUNNER_BRIDGE_H
+#define PHRUNNER_BRIDGE_H
+#include <stddef.h>
+#include <stdint.h>
+
+typedef struct { const char *name, *value; } pr_var;
+typedef struct {
+    const char *method, *uri, *query, *script, *content_type, *cookie, *authorization;
+    const uint8_t *body;
+    size_t body_len;
+    const pr_var *vars;
+    size_t vars_len;
+} pr_request;
+typedef struct {
+    uint8_t *body, *headers;
+    size_t body_len, body_cap, headers_len, headers_cap;
+    int status, failed;
+} pr_response;
+int pr_init(const char *ini, const char *binary);
+void pr_shutdown(void);
+void pr_thread_init(void);
+void pr_thread_shutdown(void);
+int pr_execute(const pr_request *request, pr_response *response);
+void pr_free(pr_response *response);
+#endif
