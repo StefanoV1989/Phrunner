@@ -25,7 +25,7 @@ If you believe in this mission, **please star this repository on GitHub**. Stars
 
 ## Current development status
 
-The embedded HTTP runtime, request isolation, hot file updates, per-instance TOML, MySQL pool, external wire proxy and first opt-in in-process mysqlnd VIO integration have passed CI. The native benchmark reused four physical MySQL connections for 1,210,429 sessions with zero discards and confirmed graceful drain. At concurrency 25, it reached 9,358 user lookups/s, 5,567 joined searches/s and 1,855 transactional CRUD requests/s using ordinary nonpersistent PDO. Earlier controls were measured on different runners, not a controlled speedup claim. See [STATUS.md](docs/STATUS.md) and [ROADMAP.md](ROADMAP.md) for evidence and release blockers.
+The embedded HTTP runtime, request isolation, hot file updates, per-instance TOML, MySQL pool, external wire proxy and opt-in in-process mysqlnd VIO integration have passed CI. The optimized native benchmark reused four physical MySQL connections for 1,250,927 sessions with zero discards and confirmed graceful drain. At concurrency 25, it reached 9,751 user lookups/s, 5,922 joined searches/s and 1,874 transactional CRUD requests/s using ordinary nonpersistent PDO. Earlier controls were measured on different runners, not a controlled speedup claim. See [STATUS.md](docs/STATUS.md) and [ROADMAP.md](ROADMAP.md) for evidence and release blockers.
 
 Verified minimal uncached HTTP ping: 60,247 req/s median at concurrency 25 on one four-thread GitHub runner ([run 47242912722](https://github.com/StefanoV1989/Phrunner/actions/runs/47242912722)). This is not an application CRUD benchmark or a claim of superiority over Laravel Rust.
 
@@ -50,7 +50,7 @@ sudo apt install libxml2 libssl3t64 libcurl4t64 libonig5 libicu74 libpq5 libzip4
 ```
 Check `ldd ./phrunner` and `system-libraries.txt`. The first build is experimental; availability depends on a successful CI run. No Windows-native/macOS binaries yet.
 
-Latest experimental binary: [fully successful run 47276692891 — Linux artifact](https://github.com/StefanoV1989/Phrunner/actions/runs/47276692891/artifacts/15813432403). Still experimental, not production-ready. [Raw benchmark results](https://github.com/StefanoV1989/Phrunner/actions/runs/47276692891/artifacts/15813644268).
+Latest experimental binary: [fully successful run 47281676314 — Linux artifact](https://github.com/StefanoV1989/Phrunner/actions/runs/47281676314/artifacts/15816227627). Still experimental, not production-ready. [Raw benchmark results](https://github.com/StefanoV1989/Phrunner/actions/runs/47281676314/artifacts/15815937740).
 
 ## Configure an application (CI validated)
 Edit the shipped `phrunner.toml` or create a separate file outside the app:

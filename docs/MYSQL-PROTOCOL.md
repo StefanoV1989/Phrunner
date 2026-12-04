@@ -41,3 +41,6 @@ Run 47276692891 passed native actual HTTP PDO compatibility and 800 concurrent i
 
 ### Native I/O iteration (pending CI)
 Physical backend BufReader retains read-ahead across lease/reset; packet scratch is session-local, bounded by existing max packet and shrunk after large commands. Immediate duplex poll avoids Tokio runtime entry only when ready; pending/partial I/O uses timed fallback. No protocol/auth/reset changes, no cross-session scratch sharing, synthetic handshake still present. Separate sampled phase/FFI profile; tests include unbuffered 256 KiB native binary prepared query followed by another query. Pending validation.
+
+### Verified native I/O profile
+Run 47281676314 passed full native throughput and separate short sampled profile. 1250927 reused sessions, four physical connections, zero discards, confirmed drain. 89.9% of sampled FFI reads immediately ready. Reset+schema+charset restore averages 168.645 us across 290 sampled sessions; auth+reply 69.165 us. Prioritize measuring actual post-reset MySQL state and eliminating only proven redundant restore operations; mandatory acknowledged reset remains. Do not sum overlapping FFI/session timing or infer exact HTTP throughput improvements. See STATUS.md. No handshake bypass yet.
