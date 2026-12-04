@@ -25,7 +25,7 @@ If you believe in this mission, **please star this repository on GitHub**. Stars
 
 ## Current development status
 
-The embedded HTTP runtime, request isolation smoke tests, hot file updates, per-instance TOML configuration, native MySQL pool integration tests and first experimental raw-wire PDO proxy tests have passed CI. The proxy relays SQL without rewriting it and reused four physical MySQL connections for 536,336 sessions in the first benchmark. It is currently slower than direct and persistent PDO on the same runner; performance optimization and production security/compatibility remain open. See [STATUS.md](docs/STATUS.md) for verified measurements, limitations and next steps, and [ROADMAP.md](ROADMAP.md) for production acceptance criteria.
+The embedded HTTP runtime, request isolation, hot file updates, per-instance TOML, MySQL pool, external wire proxy and first opt-in in-process mysqlnd VIO integration have passed CI. The native benchmark reused four physical MySQL connections for 1,210,429 sessions with zero discards and confirmed graceful drain. At concurrency 25, it reached 9,358 user lookups/s, 5,567 joined searches/s and 1,855 transactional CRUD requests/s using ordinary nonpersistent PDO. Earlier controls were measured on different runners, not a controlled speedup claim. See [STATUS.md](docs/STATUS.md) and [ROADMAP.md](ROADMAP.md) for evidence and release blockers.
 
 Verified minimal uncached HTTP ping: 60,247 req/s median at concurrency 25 on one four-thread GitHub runner ([run 47242912722](https://github.com/StefanoV1989/Phrunner/actions/runs/47242912722)). This is not an application CRUD benchmark or a claim of superiority over Laravel Rust.
 
@@ -50,7 +50,7 @@ sudo apt install libxml2 libssl3t64 libcurl4t64 libonig5 libicu74 libpq5 libzip4
 ```
 Check `ldd ./phrunner` and `system-libraries.txt`. The first build is experimental; availability depends on a successful CI run. No Windows-native/macOS binaries yet.
 
-Latest experimental binary: [fully successful run 47268048246 — Linux artifact](https://github.com/StefanoV1989/Phrunner/actions/runs/47268048246/artifacts/15809789631). Still experimental, not production-ready. [Raw benchmark results](https://github.com/StefanoV1989/Phrunner/actions/runs/47268048246/artifacts/15810077763).
+Latest experimental binary: [fully successful run 47276692891 — Linux artifact](https://github.com/StefanoV1989/Phrunner/actions/runs/47276692891/artifacts/15813432403). Still experimental, not production-ready. [Raw benchmark results](https://github.com/StefanoV1989/Phrunner/actions/runs/47276692891/artifacts/15813644268).
 
 ## Configure an application (CI validated)
 Edit the shipped `phrunner.toml` or create a separate file outside the app:
@@ -90,5 +90,5 @@ First experimental milestone, not production-ready. Loopback only. One applicati
 ## Own MySQL benchmark (experimental)
 See [benchmark instructions](benchmarks/README.md) for the disposable PDO/MySQL fixture and `python3 benchmarks/mysql.py`. Direct and persistent PDO baselines do not use the Rust pool. The new experimental proxy mode is gated by real PDO protocol tests; see protocol design for limitations. PostgreSQL compatibility is planned after the MySQL experiment. See [protocol design](docs/MYSQL-PROTOCOL.md). Optional process supervision (including Workerman's own independent listener) is deferred until after core.
 
-### Experimental native mysqlnd integration (under development)
-The next milestone uses mysqlnd's native VIO plugin hooks to route ordinary nonpersistent PDO connections to PHrunner's Rust pool inside the same process without a local proxy network socket. This is opt-in and under CI validation; the logical handshake still occurs in memory, and production transport/security are incomplete. No application source changes intended. See [protocol design](docs/MYSQL-PROTOCOL.md) and [status](docs/STATUS.md).
+### Experimental native mysqlnd integration (initial CI verified)
+The next milestone uses mysqlnd's native VIO plugin hooks to route ordinary nonpersistent PDO connections to PHrunner's Rust pool inside the same process without a local proxy network socket. This is opt-in and has passed initial CI tests; the logical handshake still occurs in memory, and production transport/security are incomplete. No application source changes intended. See [protocol design](docs/MYSQL-PROTOCOL.md) and [status](docs/STATUS.md).

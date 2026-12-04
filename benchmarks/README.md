@@ -55,3 +55,6 @@ Default push CI now runs proxy-only performance benchmark (same workload and par
 
 
 Default iterative CI now benchmarks the native mysqlnd VIO prototype only after its actual HTTP integration tests. Same /user, /search, /crud workload, 4 PHP workers, 4 backend sockets, 1/10/25/50/100 concurrency. No external proxy process; combined resources are in the runtime process. Full comparison manual option retains all previous modes. Historical controls cannot establish a same-machine speedup.
+
+
+**First verified native benchmark:** [47276692891](https://github.com/StefanoV1989/Phrunner/actions/runs/47276692891), c25 native user/search/CRUD 9357.74/5567.27/1855.13 RPS, four physical sockets, 1210429 reused sessions, clean shutdown. All 60 measured samples passed. Historical controls are from a different runner; no causal speedup claim. Full numbers and resources in docs/STATUS.md. Native opt-in restrictions remain.
