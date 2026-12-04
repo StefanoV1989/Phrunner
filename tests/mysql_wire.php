@@ -28,4 +28,21 @@ $b->exec('SAVEPOINT sp');$b->exec("UPDATE phrunner_wire_test SET payload='wrong'
 $st=$b->prepare('WITH items AS (SELECT id,payload FROM phrunner_wire_test) SELECT payload FROM items WHERE id=?');$st->execute([2]);check($st->fetchColumn()==="binary\0data",'binary native prepare/CTE mismatch');$st=null;
 try {$b->exec("INSERT INTO phrunner_wire_test VALUES (2,'duplicate')");throw new RuntimeException('duplicate key accepted');}catch(PDOException $e){check($e->getCode()==='23000','SQLSTATE lost');}
 $b->exec('DROP TABLE phrunner_wire_test');$b=null;
+// State can leak even if no explicit transaction was ever begun.
+$c=connect();
+$baseline=$c->query('SELECT DATABASE(), @@character_set_client, @@character_set_connection, @@character_set_results, @@collation_connection, @@autocommit, @@sql_mode, @@time_zone')->fetch(PDO::FETCH_NUM);
+$c->exec("SET @phrunner_no_tx_secret='not-in-a-transaction'");
+$c->exec('CREATE TEMPORARY TABLE phrunner_no_tx_temp (id INT)');
+$c->exec("SET time_zone='+03:00'");
+$c->exec("SET sql_mode=''");
+$c->exec("SET NAMES latin1");
+$c->exec('SET autocommit=0');
+$c=null;
+$d=connect();
+check((int)$d->query('SELECT CONNECTION_ID()')->fetchColumn()===$id,'physical connection not reused after state mutation');
+check($d->query('SELECT @phrunner_no_tx_secret')->fetchColumn()===null,'nontransactional session variable leaked');
+check($d->query('SELECT DATABASE(), @@character_set_client, @@character_set_connection, @@character_set_results, @@collation_connection, @@autocommit, @@sql_mode, @@time_zone')->fetch(PDO::FETCH_NUM)===$baseline,'session defaults leaked');
+try {$d->query('SELECT * FROM phrunner_no_tx_temp');throw new RuntimeException('nontransactional temporary table leaked');}catch(PDOException $e){check($e->getCode()==='42S02','unexpected missing table SQLSTATE');}
+$d=null;
+echo "MYSQL_WIRE_NONTRANSACTIONAL_RESET_OK\n";
 echo "MYSQL_WIRE_PDO_OK reuse rollback reset native-prepare binary CTE SQLSTATE savepoint auth\n";

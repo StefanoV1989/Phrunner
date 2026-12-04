@@ -49,3 +49,6 @@ Experimental third mode: CI starts the separate same-binary `phrunner mysql-prox
 
 
 **First verified three-way result:** [47268048246](https://github.com/StefanoV1989/Phrunner/actions/runs/47268048246) succeeded. Proxy c25 user 3940.78, search 2480.26, CRUD 1120.47 RPS versus direct 4552.23/3506.07/1199.15 and persistent 10485.92/6272.03/1462.58. Proxy CPU/RSS includes both PHP and proxy process; no DB RSS/CPU. Full table in docs/STATUS.md. Next profile and optimize without weakening reset/security. No external framework comparison.
+
+
+Default push CI now runs proxy-only performance benchmark (same workload and parameters), native/HTTP/PDO safety checks, and a separate sampled c25 profiling run. For a matched comparison, use Actions > Run workflow > full_comparison=true. Historical controls are not same-machine comparisons with new runs. Profile results under mysql/profile, uninstrumented throughput under mysql/proxy. Do not compare instrumented throughput to controls. Always seed directly before proxy startup.

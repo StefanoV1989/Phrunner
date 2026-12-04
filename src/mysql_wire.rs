@@ -4,7 +4,7 @@
 //! the session and destroys its backend socket rather than guessing framing.
 use sha2::{Digest,Sha256};
 use subtle::ConstantTimeEq;
-use std::{io,net::SocketAddr,sync::{Arc,Mutex,atomic::{AtomicU32,AtomicU64,Ordering}},time::Duration};
+use std::{io,net::SocketAddr,sync::{Arc,Mutex,atomic::{AtomicU32,AtomicU64,Ordering}},time::{Duration,Instant}};
 use tokio::{io::{AsyncReadExt,AsyncWriteExt},net::{TcpListener,TcpStream},sync::Semaphore,task::JoinSet,time::timeout};
 
 type Result<T>=io::Result<T>;
@@ -139,23 +139,42 @@ async fn backend_ok(s:&mut TcpStream,command:&[u8])->Result<()>{
     let mut seq=0;send(s,&mut seq,command).await?;let p=read(s,&mut seq).await?;
     let st=ok_status(p.body())?;if st&MORE!=0{return Err(invalid())}Ok(())
 }
-async fn restore(s:&mut TcpStream,db:&[u8])->Result<()>{
+async fn restore(s:&mut TcpStream,db:&[u8],profile:Option<&Profile>)->Result<()>{
     // Reset is acknowledged before reuse. Restore database and collation
     // explicitly: clients may have used USE, SET NAMES or SET session vars.
-    backend_ok(s,&[0x1f]).await?;
-    let mut init=vec![2];init.extend(db);backend_ok(s,&init).await?;
-    backend_ok(s,b"\x03SET NAMES utf8mb4 COLLATE utf8mb4_general_ci").await
+    let m=profile.map(|p|&p.phases[3]);let t=mark(m);
+    backend_ok(s,&[0x1f]).await?;finish(m,t);
+    let m=profile.map(|p|&p.phases[4]);let t=mark(m);
+    let mut init=vec![2];init.extend(db);backend_ok(s,&init).await?;finish(m,t);
+    let m=profile.map(|p|&p.phases[5]);let t=mark(m);
+    backend_ok(s,b"\x03SET NAMES utf8mb4 COLLATE utf8mb4_general_ci").await?;finish(m,t);Ok(())
 }
-struct Pool{settings:Arc<Settings>,idle:Mutex<Vec<TcpStream>>,slots:Arc<Semaphore>,created:AtomicU64,reused:AtomicU64,reset:AtomicU64,discarded:AtomicU64}
+// Sample only one in 256 frontend sessions; disabled in the throughput run.
+// Counters contain no SQL, packet contents, credentials or user identifiers.
+const PHASES:[&str;7]=["auth","checkout","session","reset","restore_db","restore_charset","auth_reply"];
+struct Meter{count:AtomicU64,ns:AtomicU64}
+impl Meter{
+    fn new()->Self{Self{count:0.into(),ns:0.into()}}
+    fn add(&self,elapsed:Duration){self.count.fetch_add(1,Ordering::Relaxed);self.ns.fetch_add(elapsed.as_nanos().min(u64::MAX as u128) as u64,Ordering::Relaxed);}
+    fn report(&self,name:&str){let n=self.count.load(Ordering::Relaxed);if n>0{println!("MYSQL_PROXY_PROFILE phase={} count={} total_ms={:.3} mean_us={:.3}",name,n,self.ns.load(Ordering::Relaxed) as f64/1e6,self.ns.load(Ordering::Relaxed) as f64/n as f64/1e3);}}
+}
+struct Profile{enabled:bool,phases:[Meter;7],commands:[Meter;32]}
+impl Profile{
+    fn new()->Self{Self{enabled:std::env::var("PHRUNNER_PROXY_PROFILE").as_deref()==Ok("1"),phases:std::array::from_fn(|_|Meter::new()),commands:std::array::from_fn(|_|Meter::new())}}
+    fn report(&self){if self.enabled{for (i,n) in PHASES.iter().enumerate(){self.phases[i].report(n)}for (i,m) in self.commands.iter().enumerate(){m.report(&format!("cmd_{i:02x}"));}}}
+}
+fn mark(p:Option<&Meter>)->Option<Instant>{p.map(|_|Instant::now())}
+fn finish(p:Option<&Meter>,start:Option<Instant>){if let (Some(m),Some(t))=(p,start){m.add(t.elapsed())}}
+struct Pool{profile:Profile,settings:Arc<Settings>,idle:Mutex<Vec<TcpStream>>,slots:Arc<Semaphore>,created:AtomicU64,reused:AtomicU64,reset:AtomicU64,discarded:AtomicU64}
 impl Pool{
-    fn new(settings:Arc<Settings>)->Self{Self{slots:Arc::new(Semaphore::new(settings.max)),settings,idle:Mutex::new(Vec::new()),created:0.into(),reused:0.into(),reset:0.into(),discarded:0.into()}}
+    fn new(settings:Arc<Settings>)->Self{Self{profile:Profile::new(),slots:Arc::new(Semaphore::new(settings.max)),settings,idle:Mutex::new(Vec::new()),created:0.into(),reused:0.into(),reset:0.into(),discarded:0.into()}}
     async fn checkout(&self)->Result<TcpStream>{
         let idle=self.idle.lock().map_err(|_|invalid())?.pop();
         if let Some(s)=idle{self.reused.fetch_add(1,Ordering::Relaxed);return Ok(s)}
         let s=backend_connect(&self.settings).await?;self.created.fetch_add(1,Ordering::Relaxed);Ok(s)
     }
-    async fn recycle(&self,mut s:TcpStream){
-        if matches!(timeout(Duration::from_secs(5),restore(&mut s,&self.settings.db)).await,Ok(Ok(()))){
+    async fn recycle(&self,mut s:TcpStream,profile:Option<&Profile>){
+        if matches!(timeout(Duration::from_secs(5),restore(&mut s,&self.settings.db,profile)).await,Ok(Ok(()))){
             if let Ok(mut idle)=self.idle.lock(){idle.push(s);self.reset.fetch_add(1,Ordering::Relaxed);return}
         }
         self.discarded.fetch_add(1,Ordering::Relaxed);
@@ -198,7 +217,7 @@ async fn response(back:&mut TcpStream,front:&mut TcpStream,seq:&mut u8,cmd:u8)->
         if cmd==0x17{return Err(invalid())}
     }
 }
-async fn session(front:&mut TcpStream,back:&mut TcpStream)->Result<()>{
+async fn session(front:&mut TcpStream,back:&mut TcpStream,profile:Option<&Profile>)->Result<()>{
     loop{
         let mut seq=0;
         let p=timeout(Duration::from_secs(60),read(front,&mut seq)).await.map_err(|_|timed_out())??;
@@ -211,15 +230,19 @@ async fn session(front:&mut TcpStream,back:&mut TcpStream)->Result<()>{
             0x1b if b==[0x1b,1,0]=>{}, // multi-statements OFF only
             _=>return Err(invalid())
         }
+        let m=profile.and_then(|p|p.commands.get(cmd as usize));let t=mark(m);
         timeout(Duration::from_secs(30),async{
             back.write_all(&p.0).await?;
             if cmd!=0x19&&cmd!=0x18{response(back,front,&mut seq,cmd).await?}
             Ok::<(),io::Error>(())
         }).await.map_err(|_|timed_out())??;
+        finish(m,t);
     }
 }
 async fn client(mut front:TcpStream,pool:Arc<Pool>,id:u32)->Result<()>{
     front.set_nodelay(true)?;
+    let profile=if pool.profile.enabled&&id%256==0{Some(&pool.profile)}else{None};
+    let m=profile.map(|p|&p.phases[0]);let t=mark(m);
     let nonce=challenge()?;let mut seq=0;
     let auth=timeout(Duration::from_secs(5),async{
         send(&mut front,&mut seq,&greeting(id,&nonce)).await?;
@@ -234,18 +257,24 @@ async fn client(mut front:TcpStream,pool:Arc<Pool>,id:u32)->Result<()>{
         }
         let _=send(&mut front,&mut seq,error_packet()).await;return Err(auth_error())
     }
+    finish(m,t);
+    let m=profile.map(|p|&p.phases[1]);let t=mark(m);
     let slot=timeout(Duration::from_secs(5),pool.slots.clone().acquire_owned()).await.map_err(|_|timed_out())?.map_err(|_|invalid())?;
     let mut back=timeout(Duration::from_secs(5),pool.checkout()).await.map_err(|_|timed_out())??;
+    finish(m,t);
     // The lease stays exclusive until a confirmed reset or socket destruction.
     let result=async{
+        let m=profile.map(|p|&p.phases[6]);let t=mark(m);
         send(&mut front,&mut seq,&[1,3]).await?;
         send(&mut front,&mut seq,generic_ok()).await?;
-        session(&mut front,&mut back).await
+        finish(m,t);
+        let m=profile.map(|p|&p.phases[2]);let t=mark(m);
+        let result=session(&mut front,&mut back,profile).await;finish(m,t);result
     }.await;
     // Close the frontend before potentially blocking reset; no response is
     // expected for COM_QUIT. Keep the physical permit until reset completes.
     drop(front);
-    if result.is_ok(){pool.recycle(back).await}else{drop(back);pool.discarded.fetch_add(1,Ordering::Relaxed);}
+    if result.is_ok(){pool.recycle(back,profile).await}else{drop(back);pool.discarded.fetch_add(1,Ordering::Relaxed);}
     drop(slot);result
 }
 pub async fn run_from_env()->Result<()>{
@@ -255,7 +284,7 @@ pub async fn run_from_env()->Result<()>{
     // backend protocol/authentication is incompatible.
     let mut initial=Vec::new();
     for _ in 0..settings.max{initial.push(timeout(Duration::from_secs(5),pool.checkout()).await.map_err(|_|timed_out())??)}
-    for s in initial{pool.recycle(s).await}
+    for s in initial{pool.recycle(s,None).await}
     if pool.idle.lock().map_err(|_|invalid())?.len()!=settings.max{return Err(invalid())}
     let listener=TcpListener::bind(settings.listen).await?;
     println!("MYSQL_PROXY_READY {} pool={}",settings.listen,settings.max);
@@ -275,6 +304,7 @@ pub async fn run_from_env()->Result<()>{
         }
     }
     tasks.abort_all();while tasks.join_next().await.is_some(){}
+    pool.profile.report();
     println!("MYSQL_PROXY_STATS created={} reused={} reset={} discarded={}",pool.created.load(Ordering::Relaxed),pool.reused.load(Ordering::Relaxed),pool.reset.load(Ordering::Relaxed),pool.discarded.load(Ordering::Relaxed));
     Ok(())
 }

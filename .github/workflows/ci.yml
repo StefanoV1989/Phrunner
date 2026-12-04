@@ -4,6 +4,11 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+    inputs:
+      full_comparison:
+        description: 'Repeat direct/persistent PDO and HTTP ping controls (same runner)'
+        type: boolean
+        default: false
 permissions:
   contents: read
 concurrency:
@@ -85,10 +90,13 @@ jobs:
             dist/phrunner-linux-x86_64.tar.gz
             dist/phrunner-linux-x86_64.tar.gz.sha256
           if-no-files-found: error
-      - name: Benchmark uncached PHP ping
+      - name: Record benchmark environment
         run: |
           mkdir -p benchmark-results
           (lscpu; free -h; rustc --version; .build/php/bin/php -v) > benchmark-results/environment.txt
+      - name: Benchmark uncached PHP ping
+        if: ${{ inputs.full_comparison == true }}
+        run: |
           ./target/release/phrunner applications/demo 8080 4 > benchmark-results/server.log 2>&1 &
           pid=$!
           trap 'kill -INT "$pid" 2>/dev/null || true' EXIT
@@ -102,6 +110,7 @@ jobs:
           cat benchmark-results/phrunner-report.md >> "$GITHUB_STEP_SUMMARY"
       - name: Benchmark PHrunner own MySQL CRUD (PDO persistent control)
         id: persistent
+        if: ${{ inputs.full_comparison == true }}
         env:
           PHRUNNER_BENCH_DSN: mysql:host=127.0.0.1;port=13306;dbname=phrunner_ci;charset=utf8mb4
           PHRUNNER_BENCH_USER: phrunner_ci
@@ -110,7 +119,7 @@ jobs:
           python3 benchmarks/mysql.py --seed --mode persistent --concurrency 1,10,25,50,100
           cat benchmark-results/mysql/persistent/report.md >> "$GITHUB_STEP_SUMMARY"
       - name: Benchmark PHrunner own MySQL CRUD (direct PDO baseline)
-        if: ${{ !cancelled() && (steps.persistent.outcome == 'success' || steps.persistent.outcome == 'failure') }}
+        if: ${{ !cancelled() && inputs.full_comparison == true && (steps.persistent.outcome == 'success' || steps.persistent.outcome == 'failure') }}
         id: direct
         env:
           PHRUNNER_BENCH_DSN: mysql:host=127.0.0.1;port=13306;dbname=phrunner_ci;charset=utf8mb4
@@ -127,15 +136,16 @@ jobs:
           PHRUNNER_PROXY_UPSTREAM: 127.0.0.1:13306
           PHRUNNER_PROXY_USER: phrunner_ci
           PHRUNNER_PROXY_DB: phrunner_ci
-          PHRUNNER_PROXY_PASSWORD: phrunner-ci-test-only
+          PHRUNNER_PROXY_PASSWORD: phrunner-ci-frontend-only
           PHRUNNER_PROXY_UPSTREAM_PASSWORD: phrunner-ci-test-only
           PHRUNNER_BENCH_DSN: mysql:host=127.0.0.1;port=13307;dbname=phrunner_ci;charset=utf8mb4
           PHRUNNER_BENCH_USER: phrunner_ci
-          PHRUNNER_BENCH_PASSWORD: phrunner-ci-test-only
+          PHRUNNER_BENCH_PASSWORD: phrunner-ci-frontend-only
         run: |
           mkdir -p benchmark-results/mysql/proxy
-          # Previous direct tests authenticated the same disposable MySQL
-          # account and warmed caching_sha2_password's backend cache.
+          # Seed directly even when controls are skipped. Authenticate the
+          # upstream account using the real driver before fast-auth proxy startup.
+          env PHRUNNER_BENCH_DSN='mysql:host=127.0.0.1;port=13306;dbname=phrunner_ci;charset=utf8mb4' PHRUNNER_BENCH_PASSWORD="$PHRUNNER_PROXY_UPSTREAM_PASSWORD" PHRUNNER_BENCH_SEED=disposable-only .build/php/bin/php -c php.ini applications/mysql-benchmark/seed.php
           pid=""
           stop_proxy() {
             if [ -n "$pid" ]; then kill -INT "$pid" 2>/dev/null || true; wait "$pid" || true; fi
@@ -143,7 +153,7 @@ jobs:
           }
           trap stop_proxy EXIT
           start_proxy() {
-            PHRUNNER_PROXY_MAX="$1" ./target/release/phrunner mysql-proxy > "$2" 2>&1 &
+            PHRUNNER_PROXY_MAX="$1" PHRUNNER_PROXY_PROFILE="${3:-0}" ./target/release/phrunner mysql-proxy > "$2" 2>&1 &
             pid=$!
             for i in {1..100}; do
               if grep -q MYSQL_PROXY_READY "$2"; then return 0; fi
@@ -155,6 +165,7 @@ jobs:
           start_proxy 1 benchmark-results/mysql/proxy/compatibility.log
           set -o pipefail
           .build/php/bin/php -c php.ini tests/mysql_wire.php 2>&1 | tee benchmark-results/mysql/proxy/pdo-test.log
+          grep -q '^MYSQL_WIRE_NONTRANSACTIONAL_RESET_OK' benchmark-results/mysql/proxy/pdo-test.log
           grep -q '^MYSQL_WIRE_PDO_OK ' benchmark-results/mysql/proxy/pdo-test.log
           stop_proxy
           cat benchmark-results/mysql/proxy/compatibility.log
@@ -164,6 +175,14 @@ jobs:
           stop_proxy
           cat benchmark-results/mysql/proxy/proxy-server.log
           cat benchmark-results/mysql/proxy/report.md >> "$GITHUB_STEP_SUMMARY"
+          # Independent sampled instrumentation run; never mix with the
+          # uninstrumented throughput measurements above.
+          mkdir -p benchmark-results/mysql/profile
+          start_proxy 4 benchmark-results/mysql/profile/proxy-server.log 1
+          python3 benchmarks/mysql.py --mode proxy --db-port 13307 --proxy-pid "$pid" --concurrency 25 --output benchmark-results/mysql/profile
+          stop_proxy
+          cat benchmark-results/mysql/profile/proxy-server.log
+          grep '^MYSQL_PROXY_PROFILE ' benchmark-results/mysql/profile/proxy-server.log >> "$GITHUB_STEP_SUMMARY"
       - name: Collect database and socket diagnostics
         if: always()
         run: |
