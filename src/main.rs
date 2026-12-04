@@ -30,6 +30,8 @@ extern "C" {
     fn pr_thread_shutdown();
     fn pr_execute(req: *const NativeRequest, res: *mut NativeResponse) -> c_int;
     fn pr_free(res: *mut NativeResponse);
+    fn pr_persistent_execute(req:*const NativeRequest,res:*mut NativeResponse,bootstrap:*const c_char,generation:u64)->c_int;
+    fn pr_persistent_shutdown();
 }
 struct Job {
     method: String, uri: String, query: String, content_type: String, cookie: String,
@@ -49,7 +51,7 @@ fn c(s: &str) -> CString { CString::new(s).unwrap_or_default() }
 fn copy_bytes(p:*mut u8,n:usize)->Vec<u8>{
     if p.is_null() || n==0 { Vec::new() } else { unsafe { std::slice::from_raw_parts(p,n).to_vec() } }
 }
-fn execute(job:&Job, stream:&mut streaming::State, profile:Option<&mut sapi_profile::Profile>)->Reply {
+fn execute(job:&Job, stream:&mut streaming::State, profile:Option<&mut sapi_profile::Profile>, persistent:Option<&Persistent>)->Reply {
     let start=profile.as_ref().map(|_|Instant::now());
     let method=c(&job.method); let uri=c(&job.uri); let query=c(&job.query);
     let content=c(&job.content_type); let cookie=c(&job.cookie); let auth=c(&job.authorization);
@@ -60,7 +62,10 @@ fn execute(job:&Job, stream:&mut streaming::State, profile:Option<&mut sapi_prof
         body:job.body.as_ptr(),body_len:job.body.len(),vars:vars.as_ptr(),vars_len:vars.len(),profile:i32::from(profile.is_some()),proto_num:job.proto_num,stream:(stream as *mut streaming::State).cast()};
     let mut out=NativeResponse::default();
     let entered=profile.as_ref().map(|_|Instant::now());
-    let rc=unsafe { pr_execute(&req,&mut out) };
+    let rc=if let Some(p)=persistent {
+        let generation=match p.generation(){Ok(g)=>g,Err(_)=>return plain(StatusCode::SERVICE_UNAVAILABLE,"Persistent generation unavailable")};
+        unsafe {pr_persistent_execute(&req,&mut out,p.bootstrap.as_ptr(),generation)}
+    }else{unsafe{pr_execute(&req,&mut out)}};
     let returned=profile.as_ref().map(|_|Instant::now());
     let timings=[out.startup_ns,out.execute_ns,out.shutdown_ns];
     let status=StatusCode::from_u16(out.status as u16).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
@@ -253,6 +258,19 @@ async fn handle(State(app):State<Arc<App>>,ConnectInfo(peer):ConnectInfo<SocketA
         Err(_)=>plain(StatusCode::GATEWAY_TIMEOUT,"PHP request timed out"),
     }
 }
+// Experimental opt-in application callback, confined to the private root.
+struct Persistent{bootstrap:CString,marker:PathBuf}
+impl Persistent {
+    fn generation(&self)->std::io::Result<u64>{
+        use std::os::unix::fs::MetadataExt;
+        use std::hash::{Hash,Hasher};
+        let m=std::fs::symlink_metadata(&self.marker)?;
+        if !m.is_file(){return Err(std::io::Error::other("invalid generation marker"))}
+        let mut h=std::collections::hash_map::DefaultHasher::new();
+        (m.ino(),m.mtime(),m.mtime_nsec(),m.len()).hash(&mut h);
+        Ok(h.finish())
+    }
+}
 fn main()->Result<(),Box<dyn std::error::Error>>{
     let args:Vec<String>=std::env::args().collect();
     if args.get(1).map(String::as_str)==Some("mysql-proxy") {
@@ -270,6 +288,16 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
         (name.clone(),Arc::new(Script{name, native:c(&filename), filename}))
     }).collect();
     let default_script=scripts.get("/index.php").cloned();
+    let persistent=if let Some(path)=std::env::var_os("PHRUNNER_EXPERIMENTAL_PERSISTENT_BOOTSTRAP") {
+        if scripts.len()!=1 || default_script.is_none(){return Err("persistent prototype requires one index.php entrypoint".into())}
+        let path=std::fs::canonicalize(root.join(path))?;
+        if !path.is_file() || !path.starts_with(&root) || path.starts_with(&public) || path.extension().and_then(|x|x.to_str())!=Some("php"){return Err("persistent bootstrap must be a private PHP file".into())}
+        let marker=root.join(".phrunner-generation");
+        let p=Persistent{bootstrap:c(path.to_str().ok_or("invalid bootstrap path")?),marker};
+        p.generation()?;
+        println!("PHRUNNER_PERSISTENT_EXPERIMENTAL explicit adapter, recycle=10000");
+        Some(Arc::new(p))
+    }else{None};
     let php_enabled=ini.is_some();
     let threads=if php_enabled{threads}else{0};
     let ini_c=ini.as_ref().map(|p|p.to_str().ok_or("non-UTF8 ini path").map(c)).transpose()?;
@@ -293,7 +321,7 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
     let profile=std::env::var("PHRUNNER_SAPI_PROFILE").as_deref()==Ok("1");
     let mut workers=Vec::new();
     for i in 0..threads{
-        let rx=rx.clone();let runtime=rt.handle().clone();
+        let rx=rx.clone();let runtime=rt.handle().clone();let persistent=persistent.clone();
         workers.push(std::thread::Builder::new().name(format!("php-{i}")).spawn(move||{
             unsafe{pr_thread_init()};
             let mut stats=sapi_profile::Profile::default();
@@ -304,11 +332,11 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
                     let sampled=profile&&requests%256==0;
                     requests=requests.wrapping_add(1);
                     let mut stream=streaming::State::new(reply,job._admission.clone(),runtime.clone());
-                    let r=execute(&job,&mut stream,if sampled{Some(&mut stats)}else{None});
+                    let r=execute(&job,&mut stream,if sampled{Some(&mut stats)}else{None},persistent.as_deref());
                     if let Some(reply)=stream.reply.take(){let _=reply.send(r);}
                 }
             }
-            unsafe{pr_thread_shutdown()};
+            unsafe{if persistent.is_some(){pr_persistent_shutdown();}pr_thread_shutdown()};
             if profile{stats.report(i,requests);}
         })?);
     }

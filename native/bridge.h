@@ -25,4 +25,6 @@ void pr_thread_init(void);
 void pr_thread_shutdown(void);
 int pr_execute(const pr_request *request, pr_response *response);
 void pr_free(pr_response *response);
+int pr_persistent_execute(const pr_request *request,pr_response *response,const char *bootstrap,uint64_t generation);
+void pr_persistent_shutdown(void);
 #endif
