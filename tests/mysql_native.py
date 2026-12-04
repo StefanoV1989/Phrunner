@@ -39,6 +39,7 @@ def run(threads,fn,stop_signal):
                 print(f'MYSQL_NATIVE_PROCESS_SIGNAL {signal.Signals(-proc.returncode).name}',flush=True)
             print(path.read_text(errors='replace'),flush=True)
     assert proc.returncode==0, f'PHrunner exited with status {proc.returncode}'
+    assert 'PHrunner graceful shutdown requested' in path.read_text(), 'shutdown event not observed'
     m=re.search(r'MYSQL_NATIVE_STATS created=(\d+) reused=(\d+) reset=(\d+) discarded=(\d+) drained=true',path.read_text())
     assert m and int(m[1])==threads and int(m[2])>0 and int(m[4])==0, 'native reuse/reset proof missing'
 def isolation(get):

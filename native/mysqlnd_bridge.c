@@ -1,4 +1,3 @@
-#define _GNU_SOURCE
 #include <php.h>
 #include <main/php_streams.h>
 #include <ext/mysqlnd/mysqlnd.h>

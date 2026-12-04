@@ -66,3 +66,8 @@ with (out/'server.log').open('wb') as log:
         from collections import Counter
         diagnostics=Counter(line.strip() for line in (out/'server.log').read_text(errors='replace').splitlines() if 'PHRUNNER_DB_ERROR ' in line)
         for line,count in diagnostics.most_common(20): print(f'{count} x {line}',flush=True)
+    if server.returncode!=0: raise RuntimeError(f'PHrunner failed graceful shutdown: {server.returncode}')
+    if a.mode=='native':
+        import re
+        stats=re.search(r'MYSQL_NATIVE_STATS created=(\d+) reused=(\d+) reset=(\d+) discarded=(\d+) drained=true',(out/'server.log').read_text(errors='replace'))
+        if not stats or int(stats[2])==0: raise RuntimeError('Native benchmark missing verified pool reuse and drain')

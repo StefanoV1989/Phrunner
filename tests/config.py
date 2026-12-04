@@ -42,8 +42,10 @@ with tempfile.TemporaryDirectory() as d:
             assert subprocess.run([str(BIN),'--config',str(invalid)],cwd='/tmp',timeout=5,capture_output=True).returncode!=0
         print('PASS: independent roots, relative config paths, two ports, private paths, unsafe/invalid config rejected')
     finally:
-        for p in children:
-            if p.poll() is None:p.send_signal(signal.SIGINT)
+        for p,sig in zip(children,(signal.SIGINT,signal.SIGTERM)):
+            if p.poll() is None:p.send_signal(sig)
         for p in children:
             try:p.wait(timeout=10)
             except subprocess.TimeoutExpired:p.kill();p.wait()
+    assert all(p.returncode==0 for p in children), [p.returncode for p in children]
+    print('PASS: independent instance graceful SIGINT/SIGTERM shutdown')
