@@ -2,7 +2,7 @@
 //! Never run with a production schema or account.
 use mysql_async::prelude::Queryable;
 use phrunner::mysql::{ConnectionManager,PoolConfig,PoolError};
-use std::{collections::HashSet,time::{Duration,Instant}};
+use std::{collections::HashSet,future::{Future,poll_fn},task::Poll,time::{Duration,Instant}};
 
 #[tokio::test(flavor="multi_thread",worker_threads=4)]
 #[ignore = "requires disposable MySQL test database and PHRUNNER_TEST_MYSQL_URL"]
@@ -59,23 +59,33 @@ async fn mysql_pool_lifecycle() {
     let cfg=PoolConfig{min:1,max:1,acquire_timeout:Duration::from_secs(5),..PoolConfig::default()};
     let bounded=ConnectionManager::new(&url,cfg).unwrap();
     let held=bounded.acquire().await.unwrap();
-    let mut waiters=Vec::new();
+    // Drive each checkout to Pending on the same task while the sole
+    // physical connection is held. This removes timing/scheduling races.
+    let mut waiters=Vec::with_capacity(64);
     for _ in 0..64 {
-        let p=bounded.clone();
-        waiters.push(tokio::spawn(async move { p.acquire().await }));
+        let mut waiter=Box::pin(bounded.acquire());
+        poll_fn(|cx| {
+            assert!(matches!(waiter.as_mut().poll(cx),Poll::Pending),
+                "checkout must wait while the sole connection is leased");
+            Poll::Ready(())
+        }).await;
+        waiters.push(waiter);
     }
-    // Wait until all 64 spawned acquisitions have actually entered the queue.
-    // Probe until the queue is full; no fixed scheduling assumption.
-    let mut full=false;
-    for _ in 0..100 {
-        match tokio::time::timeout(Duration::from_millis(10),bounded.acquire()).await {
-            Ok(Err(PoolError::Overloaded))=>{full=true;break;},
-            Err(_)=>tokio::task::yield_now().await,
-            _=>panic!("unexpected admission outcome"),
-        }
-    }
-    assert!(full,"waiting queue did not reach bounded admission");
-    for t in waiters { t.abort(); let _=t.await; }
+    // Every future now owns an admission permit; the 65th must fail
+    // immediately, not wait for a connection or silently bypass the cap.
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_millis(100),bounded.acquire()).await,
+        Ok(Err(PoolError::Overloaded))
+    ),"65th checkout did not reject at bounded admission");
+    // Cancelling all pending futures must return their permits.
+    drop(waiters);
+    let mut probe=Box::pin(bounded.acquire());
+    poll_fn(|cx| {
+        assert!(matches!(probe.as_mut().poll(cx),Poll::Pending),
+            "cancelled waiters did not release admission");
+        Poll::Ready(())
+    }).await;
+    drop(probe);
     drop(held);
     let mut next=bounded.acquire().await.unwrap();
     assert_eq!(next.connection().query_first::<u64,_>("SELECT 1").await.unwrap(),Some(1));
@@ -94,8 +104,8 @@ async fn mysql_pool_lifecycle() {
             for round in 0..250u64 {
                 let mut lease=pool.acquire().await.unwrap();
                 let c=lease.connection();
-                let result:(u64,u64)=c.exec_first("SELECT CONNECTION_ID(), CAST(? AS UNSIGNED)",(client*100+round,)).await.unwrap().unwrap();
-                assert_eq!(result.1,client*100+round);
+                let result:(u64,u64)=c.exec_first("SELECT CONNECTION_ID(), CAST(? AS UNSIGNED)",(client*250+round,)).await.unwrap().unwrap();
+                assert_eq!(result.1,client*250+round);
                 ids.insert(result.0);
                 drop(lease);
             }
