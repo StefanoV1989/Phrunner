@@ -23,7 +23,10 @@ typedef struct {
 } pr_backend_meta;
 extern int pr_mysql_native_direct_enabled(void);
 extern void *pr_mysql_native_open_authenticated(const uint8_t *,size_t,const uint8_t *,size_t,const uint8_t *,size_t,pr_backend_meta *,int *);
-static MYSQLND_CLASS_METHODS_TYPE(mysqlnd_conn_data) original_conn;
+/* Unlike VIO, mysqlnd_conn_data_set_methods retains the pointer, not a
+   copy. Both tables must outlive all mysqlnd objects and PHP workers. */
+static MYSQLND_CLASS_METHODS_TYPE(mysqlnd_conn_data) *original_conn;
+static MYSQLND_CLASS_METHODS_TYPE(mysqlnd_conn_data) native_conn;
 static int direct_installed;
 
 static MYSQLND_CLASS_METHODS_TYPE(mysqlnd_vio) original;
@@ -103,7 +106,7 @@ static enum_func_status native_handshake(MYSQLND_CONN_DATA *conn,
     const unsigned int flags)
 {
     if(!pr_mysql_native_matches((const uint8_t *)scheme->s,scheme->l))
-        return original_conn.connect_handshake(conn,scheme,username,password,database,flags);
+        return original_conn->connect_handshake(conn,scheme,username,password,database,flags);
     MYSQLND_VIO *vio=conn->vio;
     const MYSQLND_CHARSET *charset=mysqlnd_find_charset_nr(45);
     if(conn->options->charset_name)
@@ -164,13 +167,13 @@ void pr_mysqlnd_install(void) {
     mysqlnd_vio_set_methods(&methods);
     installed=1;
     if(pr_mysql_native_direct_enabled()){
-        original_conn=*mysqlnd_conn_data_get_methods();
-        MYSQLND_CLASS_METHODS_TYPE(mysqlnd_conn_data) cm=original_conn;
-        cm.connect_handshake=native_handshake;
-        mysqlnd_conn_data_set_methods(&cm);direct_installed=1;
+        original_conn=mysqlnd_conn_data_get_methods();
+        native_conn=*original_conn;
+        native_conn.connect_handshake=native_handshake;
+        mysqlnd_conn_data_set_methods(&native_conn);direct_installed=1;
     }
 }
 void pr_mysqlnd_uninstall(void) {
-    if(direct_installed){mysqlnd_conn_data_set_methods(&original_conn);direct_installed=0;}
+    if(direct_installed){mysqlnd_conn_data_set_methods(original_conn);direct_installed=0;}
     if(installed){mysqlnd_vio_set_methods(&original);installed=0;}
 }

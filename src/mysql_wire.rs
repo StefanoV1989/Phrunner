@@ -52,7 +52,7 @@ fn challenge()->Result<[u8;20]>{
 // Retain read-ahead bytes on the physical lease, including through reset.
 #[derive(Clone,Copy)]
 #[repr(C)]
-struct BackendMeta {
+pub struct BackendMeta {
     thread_id:u32,
     status:u16,
     version:[u8;128],

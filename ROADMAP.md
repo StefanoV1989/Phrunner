@@ -33,3 +33,5 @@ Make conventional PHP deployment attractive by combining native HTTP/concurrency
 Record each completed step with commit, CI link, measured data and known failures here or in docs/STATUS.md. Never report a build or benchmark successful unless logs establish it. Prefer Actions artifacts/releases to committing binaries. Public Actions standard runners are normally free within GitHub policy; not unlimited abuse or larger runners. Keep public CI independent of private Ariel.
 
 Handshake bypass checkpoint: run 47284528446 failed link due to missing mysqlnd_connection.h macros. Correct header and strict C implicit-declaration flag added; validation pending, no performance claim.
+
+Handshake bypass retry: run 47286075963 built successfully but SIGSEGV in mysqlnd connection factory. Upstream conn_data setter retains pointer (VIO setter copies); fixed dangling stack table by process-lifetime static method table and exact original pointer restoration. Pending CI, no test bypass.
