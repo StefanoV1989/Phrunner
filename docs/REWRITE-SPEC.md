@@ -38,3 +38,6 @@ Version grammar and reference every supported directive, condition, flag, variab
 
 ## Shared path policy prerequisite (pending CI)
 The new routing.rs normalizer will be shared by PHrunnerFile before and after rewrite. Decode percent encoding once, preserve raw REQUEST_URI, reject ambiguous separators, dot/hidden/vendor/config paths, repeated slashes and unauthorized PHP-like paths. Static opens use pinned public directory/openat2 with no symlink following. File/Directory conditions and rewritten targets must use a consistent confined policy; do not reintroduce check-then-open races or bypass admin denies. No PHrunnerFile parser implemented yet.
+
+## Static mode integration (planned)
+Use same PHrunnerFile grammar/path policy in explicit static-only mode; no PHP fallback or execution, optional explicit SPA index.html rewrite, ordinary missing files 404. Tenant rules cannot enable code execution, native Rust/WASM, arbitrary upstreams or bypass admin file boundaries. See STATIC-SITES.md.
