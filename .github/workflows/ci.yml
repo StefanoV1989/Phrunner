@@ -119,6 +119,49 @@ jobs:
         run: |
           python3 benchmarks/mysql.py --seed --mode direct --concurrency 1,10,25,50,100
           cat benchmark-results/mysql/direct/report.md >> "$GITHUB_STEP_SUMMARY"
+      - name: Validate experimental transparent MySQL wire proxy and benchmark
+        if: ${{ success() }}
+        env:
+          PHRUNNER_EXPERIMENTAL_MYSQL_PROXY: "1"
+          PHRUNNER_PROXY_LISTEN: 127.0.0.1:13307
+          PHRUNNER_PROXY_UPSTREAM: 127.0.0.1:13306
+          PHRUNNER_PROXY_USER: phrunner_ci
+          PHRUNNER_PROXY_DB: phrunner_ci
+          PHRUNNER_PROXY_PASSWORD: phrunner-ci-test-only
+          PHRUNNER_PROXY_UPSTREAM_PASSWORD: phrunner-ci-test-only
+          PHRUNNER_BENCH_DSN: mysql:host=127.0.0.1;port=13307;dbname=phrunner_ci;charset=utf8mb4
+          PHRUNNER_BENCH_USER: phrunner_ci
+          PHRUNNER_BENCH_PASSWORD: phrunner-ci-test-only
+        run: |
+          mkdir -p benchmark-results/mysql/proxy
+          # Previous direct tests authenticated the same disposable MySQL
+          # account and warmed caching_sha2_password's backend cache.
+          pid=""
+          stop_proxy() {
+            if [ -n "$pid" ]; then kill -INT "$pid" 2>/dev/null || true; wait "$pid" || true; fi
+            pid=""
+          }
+          trap stop_proxy EXIT
+          start_proxy() {
+            PHRUNNER_PROXY_MAX="$1" ./target/release/phrunner mysql-proxy > "$2" 2>&1 &
+            pid=$!
+            for i in {1..100}; do
+              if grep -q MYSQL_PROXY_READY "$2"; then return 0; fi
+              if ! kill -0 "$pid" 2>/dev/null; then cat "$2"; return 1; fi
+              sleep 0.2
+            done
+            cat "$2"; return 1
+          }
+          start_proxy 1 benchmark-results/mysql/proxy/compatibility.log
+          .build/php/bin/php -c php.ini tests/mysql_wire.php | tee benchmark-results/mysql/proxy/pdo-test.log
+          stop_proxy
+          cat benchmark-results/mysql/proxy/compatibility.log
+          start_proxy 4 benchmark-results/mysql/proxy/proxy-server.log
+          # Same existing tables, same HTTP fixture, PDO nonpersistent.
+          python3 benchmarks/mysql.py --mode proxy --db-port 13307 --proxy-pid "$pid" --concurrency 1,10,25,50,100
+          stop_proxy
+          cat benchmark-results/mysql/proxy/proxy-server.log
+          cat benchmark-results/mysql/proxy/report.md >> "$GITHUB_STEP_SUMMARY"
       - name: Collect database and socket diagnostics
         if: always()
         run: |

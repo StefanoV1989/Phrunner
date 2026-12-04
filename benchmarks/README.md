@@ -43,3 +43,6 @@ Run 47260178632 completed all persistent PDO samples; direct failed with HY000/2
 
 
 **Verified baseline:** [47263130651](https://github.com/StefanoV1989/Phrunner/actions/runs/47263130651) completed direct and persistent PDO, all endpoints/concurrencies, zero errors under harness checks. See latest docs/STATUS.md table and raw artifact. Host network loopback removed the observed failure; exact earlier cause remains unproven. No PHP proxy benchmark yet. Next run should measure all three modes on the same machine once transparent protocol integration is verified.
+
+
+Experimental third mode: CI starts the separate same-binary `phrunner mysql-proxy` process, tests real PDO with one physical connection, then runs `benchmarks/mysql.py --mode proxy --db-port 13307 --proxy-pid PID` with the unchanged fixture and four pooled connections. Combined PHP + proxy CPU/RSS measured. Direct and persistent controls still run on same runner. No SQL rewrite, no response cache; explicit protocol restrictions in docs/MYSQL-PROTOCOL.md. Results pending.

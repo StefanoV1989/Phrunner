@@ -1,0 +1,282 @@
+//! Experimental MySQL 8.4 wire-level session pool. No SQL rewriting.
+//! Deliberately restricted to trusted local test deployments. Not a general
+//! MySQL server or production security boundary. Unsupported protocol closes
+//! the session and destroys its backend socket rather than guessing framing.
+use sha2::{Digest,Sha256};
+use subtle::ConstantTimeEq;
+use std::{io,net::SocketAddr,sync::{Arc,Mutex,atomic::{AtomicU32,AtomicU64,Ordering}},time::Duration};
+use tokio::{io::{AsyncReadExt,AsyncWriteExt},net::{TcpListener,TcpStream},sync::Semaphore,task::JoinSet,time::timeout};
+
+type Result<T>=io::Result<T>;
+const MAX_PACKET:usize=8*1024*1024;
+const MAX_COLUMNS:u64=4096;
+const LONG_PASSWORD:u32=1;
+const LONG_FLAG:u32=4;
+const WITH_DB:u32=8;
+const PROTOCOL_41:u32=0x200;
+const TRANSACTIONS:u32=0x2000;
+const SECURE:u32=0x8000;
+const MULTI_RESULTS:u32=0x20000;
+const PS_MULTI_RESULTS:u32=0x40000;
+const PLUGIN_AUTH:u32=0x80000;
+const AUTH_LENENC:u32=0x200000;
+const BASE:u32=LONG_PASSWORD|LONG_FLAG|WITH_DB|PROTOCOL_41|TRANSACTIONS|SECURE|MULTI_RESULTS|PS_MULTI_RESULTS|PLUGIN_AUTH;
+const FRONT:u32=BASE|AUTH_LENENC;
+const REQUIRED:u32=PROTOCOL_41|SECURE|PLUGIN_AUTH|MULTI_RESULTS|PS_MULTI_RESULTS;
+const PLUGIN:&[u8]=b"caching_sha2_password";
+const MORE:u16=8;
+fn invalid()->io::Error{io::Error::new(io::ErrorKind::InvalidData,"unsupported or invalid MySQL protocol")}
+fn config_error()->io::Error{io::Error::new(io::ErrorKind::InvalidInput,"invalid experimental MySQL proxy configuration")}
+fn timed_out()->io::Error{io::Error::new(io::ErrorKind::TimedOut,"MySQL proxy operation timed out")}
+fn auth_error()->io::Error{io::Error::new(io::ErrorKind::PermissionDenied,"MySQL proxy authentication failed")}
+fn take<'a>(b:&mut &'a[u8],n:usize)->Result<&'a[u8]>{if b.len()<n{return Err(invalid())}let(v,rest)=b.split_at(n);*b=rest;Ok(v)}
+fn nul<'a>(b:&mut &'a[u8])->Result<&'a[u8]>{let n=b.iter().position(|x|*x==0).ok_or_else(invalid)?;let v=take(b,n+1)?;Ok(&v[..n])}
+fn u16le(b:&[u8])->Result<u16>{Ok(u16::from_le_bytes(b.get(..2).ok_or_else(invalid)?.try_into().unwrap()))}
+fn u32le(b:&[u8])->Result<u32>{Ok(u32::from_le_bytes(b.get(..4).ok_or_else(invalid)?.try_into().unwrap()))}
+fn lenenc(b:&mut &[u8])->Result<u64>{
+    let n=take(b,1)?[0];let size=match n{0..=250=>return Ok(n as u64),252=>2,253=>3,254=>8,_=>return Err(invalid())};
+    let mut v=[0u8;8];v[..size].copy_from_slice(take(b,size)?);Ok(u64::from_le_bytes(v))
+}
+fn scramble(password:&[u8],nonce:&[u8])->[u8;32]{
+    let a=Sha256::digest(password);let b=Sha256::digest(a);
+    let mut h=Sha256::new();h.update(b);h.update(nonce);let c=h.finalize();
+    let mut out=[0u8;32];for i in 0..32{out[i]=a[i]^c[i]}out
+}
+fn challenge()->Result<[u8;20]>{
+    let mut n=[0;20];getrandom::getrandom(&mut n).map_err(|_|io::Error::other("random generator unavailable"))?;
+    for x in &mut n{while *x==0{getrandom::getrandom(std::slice::from_mut(x)).map_err(|_|io::Error::other("random generator unavailable"))?;}}
+    Ok(n)
+}
+struct Packet(Vec<u8>);
+impl Packet{fn body(&self)->&[u8]{&self.0[4..]}}
+async fn read(s:&mut TcpStream,seq:&mut u8)->Result<Packet>{
+    let mut h=[0u8;4];s.read_exact(&mut h).await?;
+    let n=h[0]as usize|((h[1]as usize)<<8)|((h[2]as usize)<<16);
+    if n==0||n>MAX_PACKET||h[3]!=*seq{return Err(invalid())}
+    *seq=seq.wrapping_add(1);
+    let mut b=vec![0;4+n];b[..4].copy_from_slice(&h);s.read_exact(&mut b[4..]).await?;Ok(Packet(b))
+}
+async fn send(s:&mut TcpStream,seq:&mut u8,b:&[u8])->Result<()>{
+    let n=b.len();if n==0||n>MAX_PACKET{return Err(invalid())}
+    let mut p=Vec::with_capacity(n+4);p.extend([n as u8,(n>>8)as u8,(n>>16)as u8,*seq]);p.extend_from_slice(b);
+    *seq=seq.wrapping_add(1);s.write_all(&p).await
+}
+async fn relay(back:&mut TcpStream,front:&mut TcpStream,seq:&mut u8)->Result<Packet>{
+    let p=read(back,seq).await?;
+    // LOCAL INFILE is never negotiated. Never ask a client to read a file.
+    // Only the initial result packet is checked by response(), as 0xfb
+    // is also a legitimate NULL marker in a text row.
+    front.write_all(&p.0).await?;Ok(p)
+}
+fn ok_status(p:&[u8])->Result<u16>{if p.first()!=Some(&0){return Err(invalid())}let mut b=&p[1..];lenenc(&mut b)?;lenenc(&mut b)?;u16le(take(&mut b,2)?)}
+fn eof_status(p:&[u8])->Result<u16>{if p.len()!=5||p[0]!=0xfe{return Err(invalid())}u16le(&p[3..])}
+fn error_packet()->&'static[u8]{b"\xff\x15\x04#28000Access denied"}
+fn generic_ok()->&'static[u8]{b"\x00\x00\x00\x02\x00\x00\x00"}
+fn greeting(id:u32,nonce:&[u8;20])->Vec<u8>{
+    let mut b=vec![10];b.extend_from_slice(b"8.4.0-PHrunner-experimental\0");b.extend(id.to_le_bytes());b.extend(&nonce[..8]);b.push(0);
+    b.extend((FRONT as u16).to_le_bytes());b.push(45);b.extend(2u16.to_le_bytes());b.extend(((FRONT>>16)as u16).to_le_bytes());
+    b.push(21);b.extend([0;10]);b.extend(&nonce[8..]);b.push(0);b.extend(PLUGIN);b.push(0);b
+}
+struct Settings{listen:SocketAddr,upstream:SocketAddr,user:Vec<u8>,db:Vec<u8>,password:Vec<u8>,upstream_password:Vec<u8>,max:usize}
+impl Settings{
+    fn from_env()->Result<Self>{
+        if std::env::var("PHRUNNER_EXPERIMENTAL_MYSQL_PROXY").as_deref()!=Ok("1"){return Err(config_error())}
+        fn var(k:&str)->Result<String>{std::env::var(k).map_err(|_|config_error())}
+        let listen:SocketAddr=var("PHRUNNER_PROXY_LISTEN")?.parse().map_err(|_|config_error())?;
+        let upstream:SocketAddr=var("PHRUNNER_PROXY_UPSTREAM")?.parse().map_err(|_|config_error())?;
+        let user=var("PHRUNNER_PROXY_USER")?.into_bytes();let db=var("PHRUNNER_PROXY_DB")?.into_bytes();
+        let password=var("PHRUNNER_PROXY_PASSWORD")?.into_bytes();let upstream_password=var("PHRUNNER_PROXY_UPSTREAM_PASSWORD")?.into_bytes();
+        let max:usize=var("PHRUNNER_PROXY_MAX")?.parse().map_err(|_|config_error())?;
+        if !listen.ip().is_loopback()||!upstream.ip().is_loopback()||listen.port()==0||upstream.port()==0||listen==upstream||
+            !(1..=64).contains(&max)||user.is_empty()||user.len()>64||db.is_empty()||db.len()>64||
+            user.contains(&0)||db.contains(&0)||password.is_empty()||password.len()>1024||upstream_password.is_empty()||upstream_password.len()>1024{return Err(config_error())}
+        Ok(Self{listen,upstream,user,db,password,upstream_password,max})
+    }
+}
+fn verify_front(p:&[u8],s:&Settings,nonce:&[u8;20])->Result<()>{
+    let mut b=p;let flags=u32le(take(&mut b,4)?)?;
+    if flags&REQUIRED!=REQUIRED{return Err(invalid())}
+    // Only the explicitly supported utf8mb4 collation is negotiated.
+    take(&mut b,4)?;if take(&mut b,1)?[0]!=45{return Err(invalid())}take(&mut b,23)?;
+    let user=nul(&mut b)?;
+    let n=if flags&AUTH_LENENC!=0{lenenc(&mut b)?}else{take(&mut b,1)?[0]as u64};
+    if n!=32{return Err(auth_error())}
+    let proof=take(&mut b,32)?;
+    let db=if flags&WITH_DB!=0{nul(&mut b)?}else{&[][..]};
+    let plugin=nul(&mut b)?;
+    // mysqlnd may include connection attributes even if not advertised;
+    // ignore neither capabilities affecting framing nor trailing payloads.
+    if !b.is_empty(){return Err(invalid())}
+    if user!=s.user.as_slice()||db!=s.db.as_slice()||plugin!=PLUGIN||!bool::from(proof.ct_eq(&scramble(&s.password,nonce))){return Err(auth_error())}
+    Ok(())
+}
+async fn backend_connect(s:&Settings)->Result<TcpStream>{
+    let mut back=TcpStream::connect(s.upstream).await?;back.set_nodelay(true)?;
+    let mut seq=0;let p=read(&mut back,&mut seq).await?;let mut b=p.body();
+    if take(&mut b,1)?[0]!=10{return Err(invalid())}
+    nul(&mut b)?;take(&mut b,4)?;let first=take(&mut b,8)?;take(&mut b,1)?;
+    let low=u16le(take(&mut b,2)?)? as u32;take(&mut b,3)?;let high=u16le(take(&mut b,2)?)? as u32;
+    let flags=low|(high<<16);if flags&BASE!=BASE{return Err(invalid())}
+    if take(&mut b,1)?[0]!=21{return Err(invalid())}take(&mut b,10)?;
+    let tail=take(&mut b,13)?;if tail[12]!=0{return Err(invalid())}
+    let plugin=if b.last()==Some(&0){&b[..b.len()-1]}else{b};
+    if plugin!=PLUGIN{return Err(invalid())}
+    let mut nonce=[0;20];nonce[..8].copy_from_slice(first);nonce[8..].copy_from_slice(&tail[..12]);
+    let mut reply=Vec::new();reply.extend(BASE.to_le_bytes());reply.extend((MAX_PACKET as u32).to_le_bytes());
+    reply.push(45);reply.extend([0;23]);reply.extend(&s.user);reply.push(0);reply.push(32);reply.extend(scramble(&s.upstream_password,&nonce));reply.extend(&s.db);reply.push(0);reply.extend(PLUGIN);reply.push(0);
+    send(&mut back,&mut seq,&reply).await?;
+    let p=read(&mut back,&mut seq).await?;
+    // Only fast authentication on an already authenticated MySQL account.
+    // Cold cache requires a trusted native client to prime it; never request
+    // an unverified RSA key or transmit plaintext passwords on TCP.
+    if p.body()!=[1,3]{return Err(auth_error())}
+    let p=read(&mut back,&mut seq).await?;ok_status(p.body())?;
+    Ok(back)
+}
+async fn backend_ok(s:&mut TcpStream,command:&[u8])->Result<()>{
+    let mut seq=0;send(s,&mut seq,command).await?;let p=read(s,&mut seq).await?;
+    let st=ok_status(p.body())?;if st&MORE!=0{return Err(invalid())}Ok(())
+}
+async fn restore(s:&mut TcpStream,db:&[u8])->Result<()>{
+    // Reset is acknowledged before reuse. Restore database and collation
+    // explicitly: clients may have used USE, SET NAMES or SET session vars.
+    backend_ok(s,&[0x1f]).await?;
+    let mut init=vec![2];init.extend(db);backend_ok(s,&init).await?;
+    backend_ok(s,b"\x03SET NAMES utf8mb4 COLLATE utf8mb4_general_ci").await
+}
+struct Pool{settings:Arc<Settings>,idle:Mutex<Vec<TcpStream>>,slots:Arc<Semaphore>,created:AtomicU64,reused:AtomicU64,reset:AtomicU64,discarded:AtomicU64}
+impl Pool{
+    fn new(settings:Arc<Settings>)->Self{Self{slots:Arc::new(Semaphore::new(settings.max)),settings,idle:Mutex::new(Vec::new()),created:0.into(),reused:0.into(),reset:0.into(),discarded:0.into()}}
+    async fn checkout(&self)->Result<TcpStream>{
+        let idle=self.idle.lock().map_err(|_|invalid())?.pop();
+        if let Some(s)=idle{self.reused.fetch_add(1,Ordering::Relaxed);return Ok(s)}
+        let s=backend_connect(&self.settings).await?;self.created.fetch_add(1,Ordering::Relaxed);Ok(s)
+    }
+    async fn recycle(&self,mut s:TcpStream){
+        if matches!(timeout(Duration::from_secs(5),restore(&mut s,&self.settings.db)).await,Ok(Ok(()))){
+            if let Ok(mut idle)=self.idle.lock(){idle.push(s);self.reset.fetch_add(1,Ordering::Relaxed);return}
+        }
+        self.discarded.fetch_add(1,Ordering::Relaxed);
+    }
+}
+async fn metadata(back:&mut TcpStream,front:&mut TcpStream,seq:&mut u8,n:u64)->Result<()>{
+    if n>MAX_COLUMNS{return Err(invalid())}
+    for _ in 0..n{let p=relay(back,front,seq).await?;if p.body()[0]==0xff{return Err(invalid())}}
+    if n>0{let p=relay(back,front,seq).await?;eof_status(p.body())?;}
+    Ok(())
+}
+async fn response(back:&mut TcpStream,front:&mut TcpStream,seq:&mut u8,cmd:u8)->Result<()>{
+    if cmd==0x16{
+        let p=relay(back,front,seq).await?;let b=p.body();
+        if b[0]==0xff{return Ok(())}if b.len()!=12||b[0]!=0{return Err(invalid())}
+        let cols=u16le(&b[5..])? as u64;let params=u16le(&b[7..])? as u64;
+        metadata(back,front,seq,params).await?;metadata(back,front,seq,cols).await?;return Ok(())
+    }
+    loop{
+        let p=read(back,seq).await?;let b=p.body();
+        if b[0]==0xfb{return Err(invalid())} // refuse local infile before forwarding
+        front.write_all(&p.0).await?;
+        let status=match b[0]{
+            0xff=>return Ok(()),
+            0=>ok_status(b)?,
+            0xfe if b.len()==5=>eof_status(b)?, // COM_SET_OPTION
+            _=>{
+                if cmd!=3&&cmd!=0x17{return Err(invalid())}
+                let mut count=b;let n=lenenc(&mut count)?;if n==0||!count.is_empty(){return Err(invalid())}
+                metadata(back,front,seq,n).await?;
+                loop{
+                    let row=relay(back,front,seq).await?;let b=row.body();
+                    if b[0]==0xff{return Ok(())}
+                    if b[0]==0xfe&&b.len()<9{break eof_status(b)?}
+                }
+            }
+        };
+        if status&MORE==0{return Ok(())}
+    }
+}
+async fn session(front:&mut TcpStream,back:&mut TcpStream)->Result<()>{
+    loop{
+        let mut seq=0;
+        let p=timeout(Duration::from_secs(60),read(front,&mut seq)).await.map_err(|_|timed_out())??;
+        let b=p.body();let cmd=b[0];
+        if cmd==1{if b.len()!=1{return Err(invalid())}return Ok(())}
+        // Allow commands with known response framing. No query text parsing.
+        match cmd{
+            2|3|0x0e|0x16|0x19|0x1a|0x1f|0x18=>{},
+            0x17 if b.len()>=10&&b[5]==0=>{}, // no server-side cursors
+            0x1b if b==[0x1b,1,0]=>{}, // multi-statements OFF only
+            _=>return Err(invalid())
+        }
+        timeout(Duration::from_secs(30),async{
+            back.write_all(&p.0).await?;
+            if cmd!=0x19&&cmd!=0x18{response(back,front,&mut seq,cmd).await?}
+            Ok::<(),io::Error>(())
+        }).await.map_err(|_|timed_out())??;
+    }
+}
+async fn client(mut front:TcpStream,pool:Arc<Pool>,id:u32)->Result<()>{
+    front.set_nodelay(true)?;
+    let nonce=challenge()?;let mut seq=0;
+    let auth=timeout(Duration::from_secs(5),async{
+        send(&mut front,&mut seq,&greeting(id,&nonce)).await?;
+        let p=read(&mut front,&mut seq).await?;verify_front(p.body(),&pool.settings,&nonce)
+    }).await.map_err(|_|timed_out())?;
+    if auth.is_err(){let _=send(&mut front,&mut seq,error_packet()).await;return Err(auth_error())}
+    let slot=timeout(Duration::from_secs(5),pool.slots.clone().acquire_owned()).await.map_err(|_|timed_out())?.map_err(|_|invalid())?;
+    let mut back=timeout(Duration::from_secs(5),pool.checkout()).await.map_err(|_|timed_out())??;
+    // The lease stays exclusive until a confirmed reset or socket destruction.
+    let result=async{
+        send(&mut front,&mut seq,&[1,3]).await?;
+        send(&mut front,&mut seq,generic_ok()).await?;
+        session(&mut front,&mut back).await
+    }.await;
+    // Close the frontend before potentially blocking reset; no response is
+    // expected for COM_QUIT. Keep the physical permit until reset completes.
+    drop(front);
+    if result.is_ok(){pool.recycle(back).await}else{drop(back);pool.discarded.fetch_add(1,Ordering::Relaxed);}
+    drop(slot);result
+}
+pub async fn run_from_env()->Result<()>{
+    let settings=Arc::new(Settings::from_env()?);
+    let pool=Arc::new(Pool::new(settings.clone()));
+    // Probe every physical slot before accepting clients; fail closed if
+    // backend protocol/authentication is incompatible.
+    let mut initial=Vec::new();
+    for _ in 0..settings.max{initial.push(timeout(Duration::from_secs(5),pool.checkout()).await.map_err(|_|timed_out())??)}
+    for s in initial{pool.recycle(s).await}
+    if pool.idle.lock().map_err(|_|invalid())?.len()!=settings.max{return Err(invalid())}
+    let listener=TcpListener::bind(settings.listen).await?;
+    println!("MYSQL_PROXY_READY {} pool={}",settings.listen,settings.max);
+    let clients=Arc::new(Semaphore::new(128));let ids=AtomicU32::new(1);let mut tasks=JoinSet::new();
+    let stop=tokio::signal::ctrl_c();tokio::pin!(stop);
+    loop{
+        tokio::select!{
+            _=&mut stop=>break,
+            Some(_)=tasks.join_next(),if !tasks.is_empty()=>{},
+            accepted=listener.accept()=>{
+                let (stream,_)=accepted?;
+                if let Ok(permit)=clients.clone().try_acquire_owned(){
+                    let pool=pool.clone();let id=ids.fetch_add(1,Ordering::Relaxed);
+                    tasks.spawn(async move{let _permit=permit;let _=client(stream,pool,id).await;});
+                }
+            }
+        }
+    }
+    tasks.abort_all();while tasks.join_next().await.is_some(){}
+    println!("MYSQL_PROXY_STATS created={} reused={} reset={} discarded={}",pool.created.load(Ordering::Relaxed),pool.reused.load(Ordering::Relaxed),pool.reset.load(Ordering::Relaxed),pool.discarded.load(Ordering::Relaxed));
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    #[test]fn framing_bounds(){
+        assert!(lenenc(&mut &[252,1][..]).is_err());
+        assert!(lenenc(&mut &[251][..]).is_err());
+        assert_eq!(lenenc(&mut &[253,1,2,0][..]).unwrap(),513);
+        assert_eq!(ok_status(generic_ok()).unwrap(),2);
+        assert_eq!(eof_status(&[254,0,0,8,0]).unwrap(),8);
+        assert!(eof_status(&[254,0]).is_err());
+    }
+    #[test]fn proof_changes_with_nonce(){assert_ne!(scramble(b"test",&[1;20]),scramble(b"test",&[2;20]));}
+}

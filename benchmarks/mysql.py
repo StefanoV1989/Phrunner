@@ -9,6 +9,7 @@ p.add_argument('--binary',type=pathlib.Path,default=ROOT/'target/release/phrunne
 p.add_argument('--php',type=pathlib.Path,default=ROOT/'.build/php/bin/php')
 p.add_argument('--mode',choices=('direct','persistent','proxy'),default='direct')
 p.add_argument('--seed',action='store_true',help='recreate only phrunner_bench_* disposable tables')
+p.add_argument('--proxy-pid',type=int,help='include separate proxy process CPU/RSS in totals')
 p.add_argument('--db-port',type=int,default=13306,help='DB port for TCP diagnostic counters')
 p.add_argument('--port',type=int,default=18083)
 p.add_argument('--threads',type=int,default=4)
@@ -40,6 +41,7 @@ with (out/'server.log').open('wb') as log:
         rows=['| Case | Concurrency | Median RPS | p95 ms | p99 ms | CPU cores | RSS MiB |','|---|---:|---:|---:|---:|---:|---:|']
         for name,method in [('user','GET'),('search','GET'),('crud','POST')]:
             args=[sys.executable,str(ROOT/'benchmarks/run.py'),'--url',base+'/'+name,'--label',name,'--output',str(out),'--concurrency',a.concurrency,'--pid',str(server.pid),'--method',method,'--db-port',str(a.db_port)]
+            if a.proxy_pid:args+=['--pid',str(a.proxy_pid)]
             if name!='crud':args+=['--expected-file',str(out/f'{name}-expected.json')]
             subprocess.run(args,check=True,env=env,cwd=ROOT)
             samples=json.loads((out/f'{name}-samples.json').read_text())

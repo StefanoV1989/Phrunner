@@ -154,6 +154,10 @@ async fn handle(State(app):State<Arc<App>>,ConnectInfo(peer):ConnectInfo<SocketA
 }
 fn main()->Result<(),Box<dyn std::error::Error>>{
     let args:Vec<String>=std::env::args().collect();
+    if args.get(1).map(String::as_str)==Some("mysql-proxy") {
+        if args.len()!=2 {return Err("mysql-proxy accepts configuration via environment only".into())}
+        return Ok(tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?.block_on(phrunner::mysql_wire::run_from_env())?);
+    }
     if args.iter().any(|x|x=="--help"||x=="-h"){
         println!("Usage: phrunner --config PATH\n       phrunner [application directory] [port] [PHP threads] [max in-flight PHP requests]\nDefault: applications/demo 8080 available CPU threads, max(128, threads*4) in-flight");return Ok(())
     }

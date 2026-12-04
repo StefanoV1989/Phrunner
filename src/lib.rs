@@ -1,2 +1,3 @@
-//! PHrunner internal native services. Experimental: no PDO listener is exposed yet.
+//! PHrunner internal native services. Experimental, not production ready.
 pub mod mysql;
+pub mod mysql_wire;
