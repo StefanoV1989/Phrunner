@@ -7,6 +7,7 @@ import http.client
 import json
 import pathlib
 import shutil
+import socket
 import signal
 import subprocess
 import tempfile
@@ -47,6 +48,19 @@ with tempfile.TemporaryDirectory() as temp:
     (app/'sessions').mkdir(mode=0o700)
     (app/'uploads').mkdir(mode=0o700)
     (app/'public'/'asset.css').write_bytes(b'body{}')
+    (app/'public'/'hello world.css').write_bytes(b'encoded')
+    (app/'public'/'日本.css').write_bytes(b'utf8')
+    (app/'public'/'secret.php.css').write_bytes(b'protected')
+    (app/'public'/'vendor').mkdir()
+    (app/'public'/'vendor'/'private.css').write_bytes(b'protected')
+    (app/'outside.css').write_bytes(b'protected')
+    (app/'public'/'escape.css').symlink_to(app/'outside.css')
+    (app/'public'/'alias.css').symlink_to(app/'public'/'vendor'/'private.css')
+    (app/'public'/'ordinary-link.css').symlink_to(app/'public'/'asset.css')
+    (app/'public'/'big.css').touch()
+    with (app/'public'/'big.css').open('r+b') as big:big.truncate(16*1024*1024+1)
+    import os
+    os.mkfifo(app/'public'/'fifo.css')
     with (OUT/'server.log').open('wb') as log:
         proc=subprocess.Popen([str(ROOT/'target/release/phrunner'),str(app),'18089','4','128'],
                               cwd=ROOT,stdout=log,stderr=subprocess.STDOUT)
@@ -113,7 +127,38 @@ with tempfile.TemporaryDirectory() as temp:
                 res=conn.getresponse();assert res.status==200
                 b=json.loads(res.read());assert base64.b64decode(b['body'])==b'abcdef' and b['length']=='6'
             finally:conn.close()
+            # Canonical path policy shared by future rewrite routing; original URI stays encoded.
+            assert request('GET','/hello%20world.css')[2]==b'encoded'
+            assert request('GET','/%E6%97%A5%E6%9C%AC.css')[2]==b'utf8'
+            assert request('GET','/%69ndex.php')[0]==200
+            for path in ['/../outside.css','/%2e%2e/outside.css','/%252e%252e/outside.css',
+                         '/a%2fb.css','/a%5cb.css','/a%00b.css','/a%ff.css','/a%25b.css',
+                         '/a//b.css','//other/path','/secret.php.css','/secret%2ephp.css',
+                         '/vendor/private.css','/%76endor/private.css','/escape.css','/alias.css',
+                         '/ordinary-link.css','/big.css','/fifo.css','/PHrunnerFile','/PHrunnerFile.errors.log']:
+                assert request('GET',path)[0]==404,path
+            # Oversize and truncated uploads must never reach PHP.
+            assert data('GET','/body-guard-check')[1]=={'dispatched':False}
+            conn=http.client.HTTPConnection('127.0.0.1',18089,timeout=15)
+            try:
+                conn.putrequest('POST','/body-guard')
+                conn.putheader('Content-Length',str(8*1024*1024+1))
+                conn.putheader('Content-Type','application/octet-stream')
+                conn.endheaders()
+                res=conn.getresponse()
+                assert res.status==413,res.status
+                res.read()
+            finally:conn.close()
+            with socket.create_connection(('127.0.0.1',18089),timeout=5) as sock:
+                sock.sendall(b'POST /body-guard HTTP/1.1\r\nHost: fixture.example\r\nContent-Type: multipart/form-data; boundary=abc\r\nContent-Length: 65536\r\n\r\n--abc\r\n')
+                sock.shutdown(socket.SHUT_WR)
+                # EOF or an HTTP error is acceptable; dispatch is not.
+                while sock.recv(4096):pass
+            assert data('GET','/body-guard-check')[1]=={'dispatched':False}
+            assert request('GET','/response-limit')[0]==500
+            assert data('GET','/')[1]=={'ok':True}
             assert proc.poll() is None
+            print('PHRUNNER_SAPI_PATH_LIMITS_OK normalized utf8 protected paths no symlinks bounded static upload and response limits',flush=True)
             print('PHRUNNER_SAPI_COMPAT_OK headers auth metadata binary multipart cleanup sessions methods chunked status isolation',flush=True)
         finally:
             if proc.poll() is None:proc.send_signal(signal.SIGINT)

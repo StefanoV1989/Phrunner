@@ -69,6 +69,13 @@ switch($path){
         http_response_code(304);echo 'must not be sent';break;
     case '/redirect':
         header('Location: /meta',true,303);break;
+    case '/body-guard':
+        file_put_contents(dirname(__DIR__).'/body-dispatched','yes');
+        result(['ok'=>true]);break;
+    case '/body-guard-check':
+        result(['dispatched'=>file_exists(dirname(__DIR__).'/body-dispatched')]);break;
+    case '/response-limit':
+        for($i=0;$i<17;$i++){echo str_repeat('x',1024*1024);}break;
     case '/fatal':
         throw new RuntimeException('fixture fatal');
     case '/exit':

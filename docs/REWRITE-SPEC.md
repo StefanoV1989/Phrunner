@@ -35,3 +35,6 @@ Exact proposed name PHrunnerFile.errors.log in the private application root, cre
 
 ## Reference documentation
 Version grammar and reference every supported directive, condition, flag, variable, capture, precedence, argument, default, error, conflict and security limit. Include executable standalone/hosting examples, migration guide from common Apache/Nginx/Caddy rules, and regression tests. Do not advertise until implemented and verified.
+
+## Shared path policy prerequisite (pending CI)
+The new routing.rs normalizer will be shared by PHrunnerFile before and after rewrite. Decode percent encoding once, preserve raw REQUEST_URI, reject ambiguous separators, dot/hidden/vendor/config paths, repeated slashes and unauthorized PHP-like paths. Static opens use pinned public directory/openat2 with no symlink following. File/Directory conditions and rewritten targets must use a consistent confined policy; do not reintroduce check-then-open races or bypass admin denies. No PHrunnerFile parser implemented yet.

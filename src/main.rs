@@ -1,6 +1,7 @@
 mod shutdown;
 mod config;
 mod sapi_profile;
+mod routing;
 use axum::{body::{Body, Bytes, to_bytes}, extract::{Request, State, ConnectInfo}, http::{header, HeaderName, HeaderValue, Method, Response, StatusCode}, Router};
 use std::{ffi::{CString, c_char, c_int}, net::SocketAddr, path::{Path, PathBuf}, sync::Arc, time::{Duration,Instant}};
 use tokio::sync::{oneshot, Semaphore, OwnedSemaphorePermit};
@@ -37,7 +38,7 @@ struct Job {
     // Hold admission until the job completes or is discarded, even if HTTP times out.
     _admission: OwnedSemaphorePermit,
 }
-struct App { tx: crossbeam_channel::Sender<Job>, admission: Arc<Semaphore>, public: PathBuf, script: PathBuf, local: SocketAddr, profile:bool }
+struct App { tx: crossbeam_channel::Sender<Job>, admission: Arc<Semaphore>, public: PathBuf, public_fd: Arc<std::fs::File>, script: PathBuf, local: SocketAddr, profile:bool }
 fn plain(status: StatusCode, msg: &'static str) -> Reply {
     Response::builder().status(status).header(header::CONTENT_TYPE,"text/plain; charset=utf-8")
         .body(Body::from(msg)).unwrap()
@@ -110,43 +111,29 @@ fn protocol(version:axum::http::Version)->(&'static str,c_int){
 fn value(req:&Request,name:&str)->String {
     req.headers().get(name).and_then(|h|h.to_str().ok()).unwrap_or("").to_owned()
 }
-fn safe_path(path:&str)->bool{
-    !path.contains('%') && !path.contains('\\') && !path.contains('\0') &&
-    path.split('/').all(|s| !s.starts_with('.') && !s.eq_ignore_ascii_case("vendor"))
-}
-fn mime(p:&Path)->Option<&'static str>{
-    match p.extension()?.to_str()?.to_ascii_lowercase().as_str(){
-        "css"=>Some("text/css"),"js"=>Some("text/javascript"),"png"=>Some("image/png"),
-        "jpg"|"jpeg"=>Some("image/jpeg"),"gif"=>Some("image/gif"),"webp"=>Some("image/webp"),
-        "ico"=>Some("image/x-icon"),"woff"=>Some("font/woff"),"woff2"=>Some("font/woff2"),
-        _=>None
-    }
-}
 async fn handle(State(app):State<Arc<App>>,ConnectInfo(peer):ConnectInfo<SocketAddr>,req:Request)->Reply{
-    let path=req.uri().path();
-    if !safe_path(path) {return plain(StatusCode::NOT_FOUND,"Not found");}
+    let Some(path)=routing::normalize(req.uri().path()) else {return plain(StatusCode::NOT_FOUND,"Not found");};
     if req.method()==Method::GET || req.method()==Method::HEAD {
-        let candidate=app.public.join(path.trim_start_matches('/'));
-        if let Some(kind)=mime(&candidate) {
-            if let Ok(real)=tokio::fs::canonicalize(&candidate).await {
-                if real.starts_with(&app.public) && mime(&real)==Some(kind) {
-                    if let Ok(meta)=tokio::fs::metadata(&real).await{
-                        if meta.is_file() && meta.len()<=16*1024*1024{
-                            if let Ok(data)=tokio::fs::read(real).await{
-                                return Response::builder().header(header::CONTENT_TYPE,kind)
-                                    .header(header::X_CONTENT_TYPE_OPTIONS,"nosniff")
-                                    .header(header::CONTENT_LENGTH,data.len().to_string())
-                                    .body(Body::from(if req.method()==Method::HEAD{Vec::new()}else{data})).unwrap()
-                            }
-                        }
-                    }
-                }
+        if let Some(kind)=routing::mime(Path::new(path.as_ref())) {
+            let permit=match app.admission.clone().try_acquire_owned(){
+                Ok(p)=>p,Err(_)=>return plain(StatusCode::SERVICE_UNAVAILABLE,"Request admission limit reached")
+            };
+            let root=app.public_fd.clone();
+            let path=path.into_owned();
+            let head=req.method()==Method::HEAD;
+            // Keep the admission permit until filesystem work completes, including cancellation.
+            let result=tokio::task::spawn_blocking(move||{
+                let _permit=permit;
+                routing::read_static(&root,&path,head)
+            }).await;
+            if let Ok(Ok((len,data)))=result{
+                return Response::builder().header(header::CONTENT_TYPE,kind)
+                    .header(header::X_CONTENT_TYPE_OPTIONS,"nosniff")
+                    .header(header::CONTENT_LENGTH,len.to_string())
+                    .body(Body::from(data)).unwrap()
             }
             return plain(StatusCode::NOT_FOUND,"Not found");
         }
-    }
-    if path.to_ascii_lowercase().contains(".php") && path!="/index.php" {
-        return plain(StatusCode::NOT_FOUND,"Not found");
     }
     let method=req.method().to_string();
     let uri=req.uri().path_and_query().map(|v|v.as_str()).unwrap_or("/").to_owned();
@@ -190,6 +177,9 @@ async fn handle(State(app):State<Arc<App>>,ConnectInfo(peer):ConnectInfo<SocketA
     let permit=match app.admission.clone().try_acquire_owned(){
         Ok(p)=>p, Err(_)=>return plain(StatusCode::SERVICE_UNAVAILABLE,"PHP admission limit reached")
     };
+    if req.headers().get(header::CONTENT_LENGTH).and_then(|v|v.to_str().ok()).and_then(|v|v.parse::<u64>().ok()).is_some_and(|n|n>MAX_REQUEST as u64){
+        return plain(StatusCode::PAYLOAD_TOO_LARGE,"Request too large");
+    }
     let body=match tokio::time::timeout(Duration::from_secs(15),to_bytes(req.into_body(),MAX_REQUEST)).await{
         Ok(Ok(b))=>b,Ok(Err(_))=>return plain(StatusCode::PAYLOAD_TOO_LARGE,"Request too large"),
         Err(_)=>return plain(StatusCode::REQUEST_TIMEOUT,"Request body timeout")
@@ -224,6 +214,8 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
         println!("Usage: phrunner --config PATH\n       phrunner [application directory] [port] [PHP threads] [max in-flight PHP requests]\nDefault: applications/demo 8080 available CPU threads, max(128, threads*4) in-flight");return Ok(())
     }
     let config::Config{listen:local,threads,inflight,root,public,script,ini}=config::load(&args[1..])?;
+    let public_fd=Arc::new(std::fs::File::open(&public)?);
+    if !public_fd.metadata()?.is_dir(){return Err("public root must be directory".into())}
     let ini_c=c(ini.to_str().ok_or("non-UTF8 ini path")?);
     let binary_c=c(std::env::current_exe()?.to_str().ok_or("non-UTF8 binary path")?);
     let script_c=c(script.to_str().ok_or("non-UTF8 script path")?);
@@ -262,7 +254,7 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
         })?);
     }
     drop(rx);
-    let app=Arc::new(App{tx:tx.clone(),admission,public,script,local,profile});
+    let app=Arc::new(App{tx:tx.clone(),admission,public_fd,public,script,local,profile});
     let result=rt.block_on(async move{
         let shutdown_fd=tokio::io::unix::AsyncFd::new(shutdown_fd)?;
         let listener=tokio::net::TcpListener::bind(local).await?;

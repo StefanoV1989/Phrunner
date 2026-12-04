@@ -1,0 +1,80 @@
+//! Shared path policy for standalone routing and future PHrunnerFile.
+use std::{borrow::Cow,ffi::CString,fs::File,io::{self,Read},os::fd::{AsRawFd,FromRawFd},path::Path};
+pub const MAX_STATIC:usize=16*1024*1024;
+const MAX_PATH:usize=8192;
+
+fn hex(b:u8)->Option<u8>{
+    match b{b'0'..=b'9'=>Some(b-b'0'),b'a'..=b'f'=>Some(b-b'a'+10),b'A'..=b'F'=>Some(b-b'A'+10),_=>None}
+}
+// Decode once. Preserve original encoded URI separately for PHP.
+// Reject ambiguous separators, double encoding and protected segments.
+pub fn normalize(raw:&str)->Option<Cow<'_,str>>{
+    if raw.len()>MAX_PATH || !raw.starts_with('/') {return None}
+    let decoded=if raw.contains('%'){
+        let bytes=raw.as_bytes();let mut out=Vec::with_capacity(bytes.len());let mut i=0;
+        while i<bytes.len(){
+            let b=bytes[i];
+            if b==b'%'{
+                let value=(hex(*bytes.get(i+1)?)?<<4)|hex(*bytes.get(i+2)?)?;
+                if matches!(value,b'/'|b'\\'|b'%'|b'?'|b'#') {return None}
+                out.push(value);i+=3;
+            }else{out.push(b);i+=1;}
+        }
+        Cow::Owned(String::from_utf8(out).ok()?)
+    }else{Cow::Borrowed(raw)};
+    if decoded.contains("//") || decoded.bytes().any(|b|b<32||b==127||matches!(b,b'\\'|b'%'|b'?'|b'#')) {return None}
+    for segment in decoded.split('/'){
+        if segment.starts_with('.') || segment.eq_ignore_ascii_case("vendor") ||
+            segment.eq_ignore_ascii_case("PHrunnerFile") ||
+            segment.eq_ignore_ascii_case("PHrunnerFile.errors.log") ||
+            segment.eq_ignore_ascii_case("composer.json") ||
+            segment.eq_ignore_ascii_case("composer.lock") {return None}
+    }
+    if decoded.as_ref()!="/index.php" && decoded.split('/').any(|s|s.to_ascii_lowercase().contains(".php")) {return None}
+    Some(decoded)
+}
+pub fn mime(p:&Path)->Option<&'static str>{
+    match p.extension()?.to_str()?.to_ascii_lowercase().as_str(){
+        "css"=>Some("text/css"),"js"=>Some("text/javascript"),"png"=>Some("image/png"),
+        "jpg"|"jpeg"=>Some("image/jpeg"),"gif"=>Some("image/gif"),"webp"=>Some("image/webp"),
+        "ico"=>Some("image/x-icon"),"woff"=>Some("font/woff"),"woff2"=>Some("font/woff2"),
+        _=>None
+    }
+}
+#[repr(C)]
+struct OpenHow{flags:u64,mode:u64,resolve:u64}
+// Linux openat2 atomically enforces the pinned public root boundary.
+// No symlink following (including in-root symlinks); fail closed on ENOSYS.
+pub fn read_static(root:&File,path:&str,head:bool)->io::Result<(u64,Vec<u8>)>{
+    let relative=path.strip_prefix('/').ok_or_else(||io::Error::from(io::ErrorKind::InvalidInput))?;
+    let name=CString::new(relative).map_err(|_|io::Error::from(io::ErrorKind::InvalidInput))?;
+    const RESOLVE_NO_MAGICLINKS:u64=0x02;
+    const RESOLVE_NO_SYMLINKS:u64=0x04;
+    const RESOLVE_BENEATH:u64=0x08;
+    let how=OpenHow{
+        flags:(libc::O_RDONLY|libc::O_CLOEXEC|libc::O_NONBLOCK) as u64,mode:0,
+        resolve:RESOLVE_BENEATH|RESOLVE_NO_SYMLINKS|RESOLVE_NO_MAGICLINKS,
+    };
+    let fd=unsafe{libc::syscall(libc::SYS_openat2,root.as_raw_fd(),name.as_ptr(),&how,std::mem::size_of::<OpenHow>())};
+    if fd<0{return Err(io::Error::last_os_error())}
+    let file=unsafe{File::from_raw_fd(fd as i32)};
+    let meta=file.metadata()?;
+    if !meta.is_file()||meta.len()>MAX_STATIC as u64{return Err(io::Error::from(io::ErrorKind::InvalidData))}
+    if head{return Ok((meta.len(),Vec::new()))}
+    let mut data=Vec::with_capacity(meta.len() as usize);
+    file.take(MAX_STATIC as u64+1).read_to_end(&mut data)?;
+    if data.len()>MAX_STATIC{return Err(io::Error::from(io::ErrorKind::InvalidData))}
+    Ok((data.len() as u64,data))
+}
+#[cfg(test)]
+mod tests{
+    use super::*;
+    #[test]fn canonical_path_policy(){
+        for path in ["/../x","/%2e%2e/x","/%252e%252e/x","/a%2fb","/a%5cb","/a%00b","/a%0ab","/a%ff","/a%","//host/x","/x//y","/a%23b","/a%3fb","/.env","/%76endor/x","/PHrunnerFile","/phrunnerfile.ERRORS.LOG","/x.php.css","/INDEX.PHP","/x.php/path","/composer.lock"]{
+            assert!(normalize(path).is_none(),"{path}");
+        }
+        for (raw,expected) in [("/","/"),("/index.php","/index.php"),("/%69ndex.php","/index.php"),("/hello%20world","/hello world"),("/%E6%97%A5%E6%9C%AC.css","/日本.css"),("/a+b","/a+b"),("/a/","/a/")]{
+            assert_eq!(normalize(raw).unwrap(),expected);
+        }
+    }
+}
