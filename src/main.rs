@@ -167,7 +167,10 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
     let script_c=c(script.to_str().ok_or("non-UTF8 script path")?);
     std::env::set_var("PHP_INI_SCAN_DIR","");
     std::env::set_current_dir(&root)?;
-    // PHP module startup must precede worker and Tokio thread creation.
+    // Native MySQL transport owns only Rust sockets/tasks. Initialize it before
+    // installing mysqlnd hooks; PHP worker threads are still created later.
+    phrunner::mysql_wire::start_native_from_env()?;
+    // PHP module startup must precede PHP worker creation.
     if unsafe{pr_init(ini_c.as_ptr(),binary_c.as_ptr())}!=0{return Err("PHP module startup failed".into())}
     let (tx,rx)=crossbeam_channel::bounded::<Job>(inflight);
     let admission=Arc::new(Semaphore::new(inflight));
@@ -192,6 +195,7 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
     drop(rt);drop(tx);
     for w in workers { let _=w.join(); }
     unsafe{pr_shutdown()};
+    phrunner::mysql_wire::stop_native();
     result?;
     Ok(())
 }

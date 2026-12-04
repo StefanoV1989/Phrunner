@@ -1,0 +1,57 @@
+<?php
+declare(strict_types=1);
+header('Content-Type: application/json');
+function db(?string $password=null, array $options=[]):PDO {
+    return new PDO(getenv('PHRUNNER_BENCH_DSN'),getenv('PHRUNNER_BENCH_USER'),$password??getenv('PHRUNNER_BENCH_PASSWORD'),
+        $options+[PDO::ATTR_ERRMODE=>PDO::ERRMODE_EXCEPTION,PDO::ATTR_EMULATE_PREPARES=>false,PDO::ATTR_PERSISTENT=>false]);
+}
+function check(bool $ok,string $message):void {if(!$ok)throw new RuntimeException($message);}
+try {
+    $path=parse_url($_SERVER['REQUEST_URI'],PHP_URL_PATH);
+    if($path==='/bad-password'){
+        try{db('incorrect-password');throw new RuntimeException('incorrect password accepted');}
+        catch(PDOException $e){check((int)($e->errorInfo[1]??0)===1045,'expected access denied');}
+        echo '{"ok":true}';return;
+    }
+    if($path==='/persistent-refused'){
+        try{db(null,[PDO::ATTR_PERSISTENT=>true]);throw new RuntimeException('persistent PDO accepted');}
+        catch(PDOException $e){}
+        echo '{"ok":true}';return;
+    }
+    $p=db();
+    check($p->getAttribute(PDO::ATTR_PERSISTENT)===false,'PDO was made persistent');
+    $id=(int)$p->query('SELECT CONNECTION_ID()')->fetchColumn();
+    $q='SELECT DATABASE(),@@character_set_client,@@character_set_connection,@@character_set_results,@@collation_connection,@@autocommit,@@sql_mode,@@time_zone';
+    if($path==='/mutate'){
+        $baseline=$p->query($q)->fetch(PDO::FETCH_NUM);
+        $p->exec('DROP TABLE IF EXISTS phrunner_native_test');
+        $p->exec('CREATE TABLE phrunner_native_test (id INT PRIMARY KEY, payload VARBINARY(64)) ENGINE=InnoDB');
+        $p->exec("SET @phrunner_native_secret='must disappear'");
+        $p->exec('CREATE TEMPORARY TABLE phrunner_native_temp(id INT)');
+        $p->exec("SET time_zone='+03:00'");
+        $p->beginTransaction();
+        $st=$p->prepare('INSERT INTO phrunner_native_test VALUES (?,?)');
+        $st->execute([1,"binary\0value"]);
+        echo json_encode(['id'=>$id,'baseline'=>$baseline]);return;
+    }
+    if($path==='/verify'){
+        check($p->query('SELECT @phrunner_native_secret')->fetchColumn()===null,'variable leaked');
+        check((int)$p->query('SELECT COUNT(*) FROM phrunner_native_test')->fetchColumn()===0,'transaction leaked');
+        try{$p->query('SELECT * FROM phrunner_native_temp');throw new RuntimeException('temp table leaked');}
+        catch(PDOException $e){check($e->getCode()==='42S02','wrong SQLSTATE');}
+        $st=$p->prepare('WITH x AS (SELECT CAST(? AS BINARY) AS b) SELECT b FROM x');
+        $st->execute(["binary\0value"]);check($st->fetchColumn()==="binary\0value",'native prepare mismatch');
+        $st=null;$p->exec('DROP TABLE phrunner_native_test');
+        echo json_encode(['id'=>$id,'baseline'=>$p->query($q)->fetch(PDO::FETCH_NUM)]);return;
+    }
+    if($path==='/stress'){
+        check($p->query('SELECT @phrunner_native_token')->fetchColumn()===null,'prior request token leaked');
+        $token=(string)($_GET['token']??'');
+        $st=$p->prepare('SET @phrunner_native_token = ?');$st->execute([$token]);$st=null;
+        check($p->query('SELECT @phrunner_native_token')->fetchColumn()===$token,'wrong request token');
+        echo json_encode(['id'=>$id,'token'=>$token]);return;
+    }
+    http_response_code(404);echo '{}';
+} catch(Throwable $e){
+    http_response_code(500);error_log('MYSQL_NATIVE_TEST_FAIL '.get_class($e).' code='.$e->getCode());echo '{"ok":false}';
+}

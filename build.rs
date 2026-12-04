@@ -7,10 +7,11 @@ fn config(binary: &PathBuf, flag: &str) -> String {
 fn main() {
     println!("cargo:rerun-if-changed=native/bridge.c");
     println!("cargo:rerun-if-changed=native/bridge.h");
+    println!("cargo:rerun-if-changed=native/mysqlnd_bridge.c");
     println!("cargo:rerun-if-env-changed=PHP_CONFIG");
     let cfg = PathBuf::from(env::var("PHP_CONFIG").expect("set PHP_CONFIG to the ZTS embed php-config"));
     let mut builder = cc::Build::new();
-    builder.file("native/bridge.c").flag("-std=gnu11");
+    builder.file("native/bridge.c").file("native/mysqlnd_bridge.c").define("_GNU_SOURCE",None).flag("-std=gnu11");
     for flag in config(&cfg, "--includes").split_whitespace() {
         if let Some(dir) = flag.strip_prefix("-I") { builder.include(dir); }
         else { builder.flag(flag); }

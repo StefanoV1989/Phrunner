@@ -52,3 +52,6 @@ Experimental third mode: CI starts the separate same-binary `phrunner mysql-prox
 
 
 Default push CI now runs proxy-only performance benchmark (same workload and parameters), native/HTTP/PDO safety checks, and a separate sampled c25 profiling run. For a matched comparison, use Actions > Run workflow > full_comparison=true. Historical controls are not same-machine comparisons with new runs. Profile results under mysql/profile, uninstrumented throughput under mysql/proxy. Do not compare instrumented throughput to controls. Always seed directly before proxy startup.
+
+
+Default iterative CI now benchmarks the native mysqlnd VIO prototype only after its actual HTTP integration tests. Same /user, /search, /crud workload, 4 PHP workers, 4 backend sockets, 1/10/25/50/100 concurrency. No external proxy process; combined resources are in the runtime process. Full comparison manual option retains all previous modes. Historical controls cannot establish a same-machine speedup.

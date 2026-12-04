@@ -84,6 +84,8 @@ static void pr_log(const char *message, int type) {
     (void)type;
     fprintf(stderr,"PHP: %s\n",message);
 }
+extern void pr_mysqlnd_install(void);
+extern void pr_mysqlnd_uninstall(void);
 int pr_init(const char *ini, const char *binary) {
     signal(SIGPIPE,SIG_IGN);
     php_tsrm_startup();
@@ -101,9 +103,12 @@ int pr_init(const char *ini, const char *binary) {
     php_embed_module.executable_location=(char *)binary;
     php_embed_module.php_ini_ignore_cwd=1;
     sapi_startup(&php_embed_module);
-    return php_embed_module.startup(&php_embed_module)==SUCCESS ? 0 : -1;
+    if (php_embed_module.startup(&php_embed_module)!=SUCCESS) return -1;
+    pr_mysqlnd_install();
+    return 0;
 }
 void pr_shutdown(void) {
+    pr_mysqlnd_uninstall();
     php_module_shutdown();
     sapi_shutdown();
     tsrm_shutdown();
@@ -133,7 +138,7 @@ int pr_execute(const pr_request *req, pr_response *res) {
             started=1;
             zend_file_handle file;
             zend_stream_init_filename(&file,req->script);
-            if (php_execute_script(&file)==FAILURE && EG(exit_status)!=0) failed=1;
+            if (!php_execute_script(&file) && EG(exit_status)!=0) failed=1;
             zend_destroy_file_handle(&file);
         } else { failed=1; }
     } zend_catch { if (!started || EG(exit_status)!=0) failed=1; } zend_end_try();

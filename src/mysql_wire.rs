@@ -5,7 +5,7 @@
 use sha2::{Digest,Sha256};
 use subtle::ConstantTimeEq;
 use std::{io,net::SocketAddr,sync::{Arc,Mutex,atomic::{AtomicU32,AtomicU64,Ordering}},time::{Duration,Instant}};
-use tokio::{io::{AsyncReadExt,AsyncWriteExt},net::{TcpListener,TcpStream},sync::Semaphore,task::JoinSet,time::timeout};
+use tokio::{io::{AsyncRead,AsyncWrite,AsyncReadExt,AsyncWriteExt},net::{TcpListener,TcpStream},sync::Semaphore,task::JoinSet,time::timeout};
 
 type Result<T>=io::Result<T>;
 const MAX_PACKET:usize=8*1024*1024;
@@ -51,19 +51,19 @@ fn challenge()->Result<[u8;20]>{
 }
 struct Packet(Vec<u8>);
 impl Packet{fn body(&self)->&[u8]{&self.0[4..]}}
-async fn read(s:&mut TcpStream,seq:&mut u8)->Result<Packet>{
+async fn read(s:&mut (impl AsyncRead+Unpin),seq:&mut u8)->Result<Packet>{
     let mut h=[0u8;4];s.read_exact(&mut h).await?;
     let n=h[0]as usize|((h[1]as usize)<<8)|((h[2]as usize)<<16);
     if n==0||n>MAX_PACKET||h[3]!=*seq{return Err(invalid())}
     *seq=seq.wrapping_add(1);
     let mut b=vec![0;4+n];b[..4].copy_from_slice(&h);s.read_exact(&mut b[4..]).await?;Ok(Packet(b))
 }
-async fn send(s:&mut TcpStream,seq:&mut u8,b:&[u8])->Result<()>{
+async fn send(s:&mut (impl AsyncWrite+Unpin),seq:&mut u8,b:&[u8])->Result<()>{
     let n=b.len();if n==0||n>MAX_PACKET{return Err(invalid())}
     let mut p=Vec::with_capacity(n+4);p.extend([n as u8,(n>>8)as u8,(n>>16)as u8,*seq]);p.extend_from_slice(b);
     *seq=seq.wrapping_add(1);s.write_all(&p).await
 }
-async fn relay(back:&mut TcpStream,front:&mut TcpStream,seq:&mut u8)->Result<Packet>{
+async fn relay(back:&mut TcpStream,front:&mut (impl AsyncWrite+Unpin),seq:&mut u8)->Result<Packet>{
     let p=read(back,seq).await?;
     // LOCAL INFILE is never negotiated. Never ask a client to read a file.
     // Only the initial result packet is checked by response(), as 0xfb
@@ -81,15 +81,15 @@ fn greeting(id:u32,nonce:&[u8;20])->Vec<u8>{
 }
 struct Settings{listen:SocketAddr,upstream:SocketAddr,user:Vec<u8>,db:Vec<u8>,password:Vec<u8>,upstream_password:Vec<u8>,max:usize}
 impl Settings{
-    fn from_env()->Result<Self>{
-        if std::env::var("PHRUNNER_EXPERIMENTAL_MYSQL_PROXY").as_deref()!=Ok("1"){return Err(config_error())}
+    fn from_env(native:bool)->Result<Self>{
+        if !native && std::env::var("PHRUNNER_EXPERIMENTAL_MYSQL_PROXY").as_deref()!=Ok("1"){return Err(config_error())}
         fn var(k:&str)->Result<String>{std::env::var(k).map_err(|_|config_error())}
-        let listen:SocketAddr=var("PHRUNNER_PROXY_LISTEN")?.parse().map_err(|_|config_error())?;
+        let listen:SocketAddr=var(if native {"PHRUNNER_PROXY_UPSTREAM"} else {"PHRUNNER_PROXY_LISTEN"})?.parse().map_err(|_|config_error())?;
         let upstream:SocketAddr=var("PHRUNNER_PROXY_UPSTREAM")?.parse().map_err(|_|config_error())?;
         let user=var("PHRUNNER_PROXY_USER")?.into_bytes();let db=var("PHRUNNER_PROXY_DB")?.into_bytes();
         let password=var("PHRUNNER_PROXY_PASSWORD")?.into_bytes();let upstream_password=var("PHRUNNER_PROXY_UPSTREAM_PASSWORD")?.into_bytes();
         let max:usize=var("PHRUNNER_PROXY_MAX")?.parse().map_err(|_|config_error())?;
-        if !listen.ip().is_loopback()||!upstream.ip().is_loopback()||listen.port()==0||upstream.port()==0||listen==upstream||
+        if !listen.ip().is_loopback()||!upstream.ip().is_loopback()||listen.port()==0||upstream.port()==0||(!native&&listen==upstream)||
             !(1..=64).contains(&max)||user.is_empty()||user.len()>64||db.is_empty()||db.len()>64||
             user.contains(&0)||db.contains(&0)||password.is_empty()||password.len()>1024||upstream_password.is_empty()||upstream_password.len()>1024{return Err(config_error())}
         Ok(Self{listen,upstream,user,db,password,upstream_password,max})
@@ -180,13 +180,13 @@ impl Pool{
         self.discarded.fetch_add(1,Ordering::Relaxed);
     }
 }
-async fn metadata(back:&mut TcpStream,front:&mut TcpStream,seq:&mut u8,n:u64)->Result<()>{
+async fn metadata(back:&mut TcpStream,front:&mut (impl AsyncWrite+Unpin),seq:&mut u8,n:u64)->Result<()>{
     if n>MAX_COLUMNS{return Err(invalid())}
     for _ in 0..n{let p=relay(back,front,seq).await?;if p.body()[0]==0xff{return Err(invalid())}}
     if n>0{let p=relay(back,front,seq).await?;eof_status(p.body())?;}
     Ok(())
 }
-async fn response(back:&mut TcpStream,front:&mut TcpStream,seq:&mut u8,cmd:u8)->Result<()>{
+async fn response(back:&mut TcpStream,front:&mut (impl AsyncWrite+Unpin),seq:&mut u8,cmd:u8)->Result<()>{
     if cmd==0x16{
         let p=relay(back,front,seq).await?;let b=p.body();
         if b[0]==0xff{return Ok(())}if b.len()!=12||b[0]!=0{return Err(invalid())}
@@ -217,7 +217,7 @@ async fn response(back:&mut TcpStream,front:&mut TcpStream,seq:&mut u8,cmd:u8)->
         if cmd==0x17{return Err(invalid())}
     }
 }
-async fn session(front:&mut TcpStream,back:&mut TcpStream,profile:Option<&Profile>)->Result<()>{
+async fn session(front:&mut (impl AsyncRead+AsyncWrite+Unpin),back:&mut TcpStream,profile:Option<&Profile>)->Result<()>{
     loop{
         let mut seq=0;
         let p=timeout(Duration::from_secs(60),read(front,&mut seq)).await.map_err(|_|timed_out())??;
@@ -239,8 +239,7 @@ async fn session(front:&mut TcpStream,back:&mut TcpStream,profile:Option<&Profil
         finish(m,t);
     }
 }
-async fn client(mut front:TcpStream,pool:Arc<Pool>,id:u32)->Result<()>{
-    front.set_nodelay(true)?;
+async fn client(mut front:impl AsyncRead+AsyncWrite+Unpin,pool:Arc<Pool>,id:u32)->Result<()>{
     let profile=if pool.profile.enabled&&id%256==0{Some(&pool.profile)}else{None};
     let m=profile.map(|p|&p.phases[0]);let t=mark(m);
     let nonce=challenge()?;let mut seq=0;
@@ -278,7 +277,7 @@ async fn client(mut front:TcpStream,pool:Arc<Pool>,id:u32)->Result<()>{
     drop(slot);result
 }
 pub async fn run_from_env()->Result<()>{
-    let settings=Arc::new(Settings::from_env()?);
+    let settings=Arc::new(Settings::from_env(false)?);
     let pool=Arc::new(Pool::new(settings.clone()));
     // Probe every physical slot before accepting clients; fail closed if
     // backend protocol/authentication is incompatible.
@@ -296,6 +295,7 @@ pub async fn run_from_env()->Result<()>{
             Some(_)=tasks.join_next(),if !tasks.is_empty()=>{},
             accepted=listener.accept()=>{
                 let (stream,_)=accepted?;
+                if stream.set_nodelay(true).is_err(){continue}
                 if let Ok(permit)=clients.clone().try_acquire_owned(){
                     let pool=pool.clone();let id=ids.fetch_add(1,Ordering::Relaxed);
                     tasks.spawn(async move{let _permit=permit;let _=client(stream,pool,id).await;});
@@ -307,6 +307,124 @@ pub async fn run_from_env()->Result<()>{
     pool.profile.report();
     println!("MYSQL_PROXY_STATS created={} reused={} reset={} discarded={}",pool.created.load(Ordering::Relaxed),pool.reused.load(Ordering::Relaxed),pool.reset.load(Ordering::Relaxed),pool.discarded.load(Ordering::Relaxed));
     Ok(())
+}
+
+// In-process mysqlnd VIO experiment. PHP owns only a request-local stream
+// handle. Rust owns every backend socket; no Zend pointer is sent to an actor.
+// The existing restricted wire state machine remains the authority for
+// authentication, result framing, COM_QUIT and confirmed reset.
+// There is NO local TCP/Unix listener; the logical handshake still occurs
+// over a bounded in-memory duplex channel. A later experiment may remove
+// that handshake using verified mysqlnd connection-state initialization.
+struct NativeService {
+    runtime:tokio::runtime::Runtime,
+    pool:Arc<Pool>,
+    admission:Arc<Semaphore>,
+    ids:AtomicU32,
+    scheme:Vec<u8>,
+}
+static NATIVE:Mutex<Option<NativeService>>=Mutex::new(None);
+struct NativeStream {
+    io:tokio::io::DuplexStream,
+    runtime:tokio::runtime::Handle,
+    failed:bool,
+}
+pub fn start_native_from_env()->Result<()> {
+    if std::env::var("PHRUNNER_NATIVE_MYSQL").as_deref()!=Ok("1"){return Ok(())}
+    let settings=Arc::new(Settings::from_env(true)?);
+    // Exact endpoint interception, no credential remapping in this prototype.
+    if !bool::from(settings.password.as_slice().ct_eq(settings.upstream_password.as_slice())) {
+        return Err(config_error());
+    }
+    let scheme=format!("tcp://{}",settings.upstream).into_bytes();
+    let runtime=tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
+    let pool=Arc::new(Pool::new(settings.clone()));
+    runtime.block_on(async{
+        let mut initial=Vec::new();
+        for _ in 0..settings.max {
+            initial.push(timeout(Duration::from_secs(5),pool.checkout()).await.map_err(|_|timed_out())??);
+        }
+        for s in initial{pool.recycle(s,None).await;}
+        if pool.idle.lock().map_err(|_|invalid())?.len()!=settings.max{return Err(invalid())}
+        Ok::<(),io::Error>(())
+    })?;
+    let mut guard=NATIVE.lock().map_err(|_|invalid())?;
+    if guard.is_some(){return Err(config_error())}
+    *guard=Some(NativeService{runtime,pool,admission:Arc::new(Semaphore::new(128)),ids:AtomicU32::new(1),scheme});
+    println!("MYSQL_NATIVE_READY pool={}",settings.max);
+    Ok(())
+}
+pub fn stop_native(){
+    let service=NATIVE.lock().ok().and_then(|mut s|s.take());
+    if let Some(s)=service {
+        // Called only after all PHP workers and module shutdown complete.
+        // Wait for final acknowledged resets, then destroy all sockets.
+        let drained=matches!(s.runtime.block_on(async{timeout(Duration::from_secs(10),s.admission.clone().acquire_many_owned(128)).await}),Ok(Ok(_)));
+        s.pool.profile.report();
+        println!("MYSQL_NATIVE_STATS created={} reused={} reset={} discarded={} drained={}",
+            s.pool.created.load(Ordering::Relaxed),s.pool.reused.load(Ordering::Relaxed),
+            s.pool.reset.load(Ordering::Relaxed),s.pool.discarded.load(Ordering::Relaxed),drained);
+        s.runtime.shutdown_timeout(Duration::from_secs(5));
+    }
+}
+// All these entry points are called synchronously on the owning PHP OS
+// thread. Panics must never unwind into C. Opaque handles are not shared.
+#[no_mangle]
+pub extern "C" fn pr_mysql_native_enabled()->i32 {
+    NATIVE.lock().map(|s|i32::from(s.is_some())).unwrap_or(0)
+}
+#[no_mangle]
+pub unsafe extern "C" fn pr_mysql_native_matches(p:*const u8,n:usize)->i32 {
+    if p.is_null()||n>1024{return 0}
+    std::panic::catch_unwind(||{
+        let bytes=unsafe{std::slice::from_raw_parts(p,n)};
+        NATIVE.lock().ok().and_then(|s|s.as_ref().map(|v|i32::from(v.scheme.as_slice()==bytes))).unwrap_or(0)
+    }).unwrap_or(0)
+}
+#[no_mangle]
+pub extern "C" fn pr_mysql_native_open()->*mut std::ffi::c_void {
+    std::panic::catch_unwind(||{
+        let guard=NATIVE.lock().ok()?;
+        let s=guard.as_ref()?;
+        let permit=s.admission.clone().try_acquire_owned().ok()?;
+        let (local,remote)=tokio::io::duplex(64*1024);
+        let pool=s.pool.clone();let id=s.ids.fetch_add(1,Ordering::Relaxed);
+        s.runtime.spawn(async move{let _permit=permit;let _=client(remote,pool,id).await;});
+        let stream=NativeStream{io:local,runtime:s.runtime.handle().clone(),failed:false};
+        Some(Box::into_raw(Box::new(stream)).cast::<std::ffi::c_void>())
+    }).ok().flatten().unwrap_or(std::ptr::null_mut())
+}
+#[no_mangle]
+pub unsafe extern "C" fn pr_mysql_native_read(handle:*mut std::ffi::c_void,buf:*mut u8,n:usize)->isize{
+    if n==0{return 0} if handle.is_null()||buf.is_null()||n>MAX_PACKET+4{return -1}
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(||{
+        let s=unsafe{&mut *handle.cast::<NativeStream>()};
+        if s.failed{return -1}
+        let bytes=unsafe{std::slice::from_raw_parts_mut(buf,n)};
+        let rt=s.runtime.clone();
+        match rt.block_on(async{timeout(Duration::from_secs(35),s.io.read(bytes)).await}){
+            Ok(Ok(k))=>k as isize,
+            _=>{s.failed=true;-1}
+        }
+    })).unwrap_or(-1)
+}
+#[no_mangle]
+pub unsafe extern "C" fn pr_mysql_native_write(handle:*mut std::ffi::c_void,buf:*const u8,n:usize)->isize{
+    if n==0{return 0} if handle.is_null()||buf.is_null()||n>MAX_PACKET+4{return -1}
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(||{
+        let s=unsafe{&mut *handle.cast::<NativeStream>()};
+        if s.failed{return -1}
+        let bytes=unsafe{std::slice::from_raw_parts(buf,n)};
+        let rt=s.runtime.clone();
+        match rt.block_on(async{timeout(Duration::from_secs(35),s.io.write_all(bytes)).await}){
+            Ok(Ok(()))=>n as isize,
+            _=>{s.failed=true;-1}
+        }
+    })).unwrap_or(-1)
+}
+#[no_mangle]
+pub unsafe extern "C" fn pr_mysql_native_close(handle:*mut std::ffi::c_void){
+    if !handle.is_null(){let _=std::panic::catch_unwind(||{drop(unsafe{Box::from_raw(handle.cast::<NativeStream>())});});}
 }
 
 #[cfg(test)]

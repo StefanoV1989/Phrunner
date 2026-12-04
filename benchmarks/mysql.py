@@ -8,7 +8,7 @@ p=argparse.ArgumentParser()
 p.add_argument('--binary',type=pathlib.Path,default=ROOT/'target/release/phrunner')
 p.add_argument('--php',type=pathlib.Path,default=ROOT/'.build/php/bin/php')
 p.add_argument('--output',type=pathlib.Path,help='separate report directory for profiling')
-p.add_argument('--mode',choices=('direct','persistent','proxy'),default='direct')
+p.add_argument('--mode',choices=('direct','persistent','proxy','native'),default='direct')
 p.add_argument('--seed',action='store_true',help='recreate only phrunner_bench_* disposable tables')
 p.add_argument('--proxy-pid',type=int,help='include separate proxy process CPU/RSS in totals')
 p.add_argument('--db-port',type=int,default=13306,help='DB port for TCP diagnostic counters')
@@ -21,7 +21,7 @@ for key in ('PHRUNNER_BENCH_DSN','PHRUNNER_BENCH_USER','PHRUNNER_BENCH_PASSWORD'
     if key not in env: p.error(f'{key} required; use a disposable database')
 # Never inherit proxy upstream credentials into the PHP worker environment.
 for k in list(env):
-    if k.startswith('PHRUNNER_PROXY_') or k=='PHRUNNER_EXPERIMENTAL_MYSQL_PROXY': env.pop(k)
+    if a.mode!='native' and (k.startswith('PHRUNNER_PROXY_') or k in ('PHRUNNER_EXPERIMENTAL_MYSQL_PROXY','PHRUNNER_NATIVE_MYSQL')): env.pop(k)
 app=ROOT/'applications/mysql-benchmark'
 out=a.output.resolve() if a.output else ROOT/'benchmark-results'/'mysql'/a.mode
 out.mkdir(parents=True,exist_ok=True)

@@ -89,3 +89,6 @@ First experimental milestone, not production-ready. Loopback only. One applicati
 
 ## Own MySQL benchmark (experimental)
 See [benchmark instructions](benchmarks/README.md) for the disposable PDO/MySQL fixture and `python3 benchmarks/mysql.py`. Direct and persistent PDO baselines do not use the Rust pool. The new experimental proxy mode is gated by real PDO protocol tests; see protocol design for limitations. PostgreSQL compatibility is planned after the MySQL experiment. See [protocol design](docs/MYSQL-PROTOCOL.md). Optional process supervision (including Workerman's own independent listener) is deferred until after core.
+
+### Experimental native mysqlnd integration (under development)
+The next milestone uses mysqlnd's native VIO plugin hooks to route ordinary nonpersistent PDO connections to PHrunner's Rust pool inside the same process without a local proxy network socket. This is opt-in and under CI validation; the logical handshake still occurs in memory, and production transport/security are incomplete. No application source changes intended. See [protocol design](docs/MYSQL-PROTOCOL.md) and [status](docs/STATUS.md).

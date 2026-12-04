@@ -169,6 +169,7 @@ jobs:
           grep -q '^MYSQL_WIRE_PDO_OK ' benchmark-results/mysql/proxy/pdo-test.log
           stop_proxy
           cat benchmark-results/mysql/proxy/compatibility.log
+          if [[ "${{ inputs.full_comparison }}" != 'true' ]]; then exit 0; fi
           start_proxy 4 benchmark-results/mysql/proxy/proxy-server.log
           # Same existing tables, same HTTP fixture, PDO nonpersistent.
           python3 benchmarks/mysql.py --mode proxy --db-port 13307 --proxy-pid "$pid" --concurrency 1,10,25,50,100
@@ -183,6 +184,26 @@ jobs:
           stop_proxy
           cat benchmark-results/mysql/profile/proxy-server.log
           grep '^MYSQL_PROXY_PROFILE ' benchmark-results/mysql/profile/proxy-server.log >> "$GITHUB_STEP_SUMMARY"
+      - name: Validate native mysqlnd transport and benchmark
+        env:
+          PHRUNNER_NATIVE_MYSQL: "1"
+          PHRUNNER_PROXY_UPSTREAM: 127.0.0.1:13306
+          PHRUNNER_PROXY_USER: phrunner_ci
+          PHRUNNER_PROXY_DB: phrunner_ci
+          PHRUNNER_PROXY_PASSWORD: phrunner-ci-test-only
+          PHRUNNER_PROXY_UPSTREAM_PASSWORD: phrunner-ci-test-only
+          PHRUNNER_PROXY_MAX: "4"
+          PHRUNNER_BENCH_DSN: mysql:host=127.0.0.1;port=13306;dbname=phrunner_ci;charset=utf8mb4
+          PHRUNNER_BENCH_USER: phrunner_ci
+          PHRUNNER_BENCH_PASSWORD: phrunner-ci-test-only
+        run: |
+          set -o pipefail
+          mkdir -p benchmark-results/mysql/native
+          python3 tests/mysql_native.py | tee benchmark-results/mysql/native/compatibility.log
+          grep -q '^MYSQL_NATIVE_PDO_OK' benchmark-results/mysql/native/compatibility.log
+          python3 benchmarks/mysql.py --mode native --concurrency 1,10,25,50,100
+          grep '^MYSQL_NATIVE_STATS ' benchmark-results/mysql/native/server.log
+          cat benchmark-results/mysql/native/report.md >> "$GITHUB_STEP_SUMMARY"
       - name: Collect database and socket diagnostics
         if: always()
         run: |
