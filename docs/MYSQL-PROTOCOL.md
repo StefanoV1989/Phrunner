@@ -26,3 +26,6 @@ CI tests real PDO wrong password, physical reuse, session variable/temp table/ro
 
 ### mysqlnd compatibility correction
 PHP 8.5 default MYSQLND_CAPABILITIES does not include CLIENT_PS_MULTI_RESULTS. Do not require or advertise it, including upstream; ordinary text multi-results remain supported provisionally. Unexpected prepared multi-results close and discard. Correct password verification unchanged. Regression verifies mysqlnd-style capability flags, wrong proof and all truncated handshake prefixes. CI must stop on any PDO test failure even through tee. Pending validation. No broad compatibility claim.
+
+## First verified wire benchmark
+Run 47268048246 passed initial real PDO compatibility and all three benchmark modes. Four upstream sockets, 536336 reused sessions, 536340 resets including initialization, zero discards in timed experiment. Restricted protocol and auth remain experimental. Current proxy underperforms both controls at c25. Profile per-packet I/O, allocations, frontend handshake and reset/restore round trips before optimizing. Never skip mandatory reset; verify baseline schema and collation after arbitrary state changes. Expand malformed packet and session isolation tests and production transport/auth support before release. See latest docs/STATUS.md.

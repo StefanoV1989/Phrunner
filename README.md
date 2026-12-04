@@ -25,7 +25,7 @@ If you believe in this mission, **please star this repository on GitHub**. Stars
 
 ## Current development status
 
-The embedded HTTP runtime, request isolation smoke tests, hot file updates, and per-instance TOML configuration have passed CI. The native MySQL pool foundation has passed integration tests; a separate experimental raw-wire PDO proxy prototype is now in development and awaiting CI validation. Both direct and persistent PDO benchmarks now pass in the same host-loopback MySQL environment. At concurrency 25, the persistent PDO control reached 6,939 user lookups/s, 5,169 joined searches/s and 1,295 transactional CRUD requests/s. These figures do not use the Rust pool. See [STATUS.md](docs/STATUS.md) for evidence, results and the next steps, and [ROADMAP.md](ROADMAP.md) for the production acceptance criteria.
+The embedded HTTP runtime, request isolation smoke tests, hot file updates, per-instance TOML configuration, native MySQL pool integration tests and first experimental raw-wire PDO proxy tests have passed CI. The proxy relays SQL without rewriting it and reused four physical MySQL connections for 536,336 sessions in the first benchmark. It is currently slower than direct and persistent PDO on the same runner; performance optimization and production security/compatibility remain open. See [STATUS.md](docs/STATUS.md) for verified measurements, limitations and next steps, and [ROADMAP.md](ROADMAP.md) for production acceptance criteria.
 
 Verified minimal uncached HTTP ping: 60,247 req/s median at concurrency 25 on one four-thread GitHub runner ([run 47242912722](https://github.com/StefanoV1989/Phrunner/actions/runs/47242912722)). This is not an application CRUD benchmark or a claim of superiority over Laravel Rust.
 
@@ -50,7 +50,7 @@ sudo apt install libxml2 libssl3t64 libcurl4t64 libonig5 libicu74 libpq5 libzip4
 ```
 Check `ldd ./phrunner` and `system-libraries.txt`. The first build is experimental; availability depends on a successful CI run. No Windows-native/macOS binaries yet.
 
-Latest experimental binary: [fully successful run 47263130651 — Linux artifact](https://github.com/StefanoV1989/Phrunner/actions/runs/47263130651/artifacts/15807327888). Still experimental, not production-ready. [Raw benchmark results](https://github.com/StefanoV1989/Phrunner/actions/runs/47263130651/artifacts/15808122179).
+Latest experimental binary: [fully successful run 47268048246 — Linux artifact](https://github.com/StefanoV1989/Phrunner/actions/runs/47268048246/artifacts/15809789631). Still experimental, not production-ready. [Raw benchmark results](https://github.com/StefanoV1989/Phrunner/actions/runs/47268048246/artifacts/15810077763).
 
 ## Configure an application (CI validated)
 Edit the shipped `phrunner.toml` or create a separate file outside the app:
@@ -84,7 +84,7 @@ Requires Rust/Cargo and internet access. PHP source release checksum pinned in s
 
 ## Status
 
-First experimental milestone, not production-ready. Loopback only. One application per instance, front controller, limited static assets, buffered body/response, no TLS, native MySQL pool foundation verified in integration tests, experimental separate raw-wire proxy awaiting validation, no automatic Composer installation, no support promise for arbitrary apps/extensions. Extra trusted ABI-matched extensions can be configured in php.ini; directory loading and compatibility matrix are later stages. Do not expose to the Internet or host untrusted PHP code. MySQL first; PostgreSQL follows the initial performance experiment. No application code modifications required in the planned standard mode. See [ROADMAP.md](ROADMAP.md) and [benchmarks](benchmarks/README.md). Native bootstrap data cache and PDO bridge are deliberately deferred until baseline profiling.
+First experimental milestone, not production-ready. Loopback only. One application per instance, front controller, limited static assets, buffered body/response, no TLS, native MySQL pool foundation verified in integration tests, experimental separate raw-wire proxy passed initial PDO tests, with restricted protocol and slower performance than baseline, no automatic Composer installation, no support promise for arbitrary apps/extensions. Extra trusted ABI-matched extensions can be configured in php.ini; directory loading and compatibility matrix are later stages. Do not expose to the Internet or host untrusted PHP code. MySQL first; PostgreSQL follows the initial performance experiment. No application code modifications required in the planned standard mode. See [ROADMAP.md](ROADMAP.md) and [benchmarks](benchmarks/README.md). Native bootstrap data cache and PDO bridge are deliberately deferred until baseline profiling.
 
 
 ## Own MySQL benchmark (experimental)

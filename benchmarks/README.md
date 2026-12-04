@@ -46,3 +46,6 @@ Run 47260178632 completed all persistent PDO samples; direct failed with HY000/2
 
 
 Experimental third mode: CI starts the separate same-binary `phrunner mysql-proxy` process, tests real PDO with one physical connection, then runs `benchmarks/mysql.py --mode proxy --db-port 13307 --proxy-pid PID` with the unchanged fixture and four pooled connections. Combined PHP + proxy CPU/RSS measured. Direct and persistent controls still run on same runner. No SQL rewrite, no response cache; explicit protocol restrictions in docs/MYSQL-PROTOCOL.md. Results pending.
+
+
+**First verified three-way result:** [47268048246](https://github.com/StefanoV1989/Phrunner/actions/runs/47268048246) succeeded. Proxy c25 user 3940.78, search 2480.26, CRUD 1120.47 RPS versus direct 4552.23/3506.07/1199.15 and persistent 10485.92/6272.03/1462.58. Proxy CPU/RSS includes both PHP and proxy process; no DB RSS/CPU. Full table in docs/STATUS.md. Next profile and optimize without weakening reset/security. No external framework comparison.
