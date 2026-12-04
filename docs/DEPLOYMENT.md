@@ -16,3 +16,6 @@ Do NOT host unrelated customer PHP in the same Zend process/UID: request reset a
 
 ## Expanded standalone hosting plan
 See [HOSTING-ROADMAP.md](HOSTING-ROADMAP.md) for the proposed standalone/edge service, multi-site config, restricted Apache rewrite compatibility and atomic hot reload, reverse proxy and production gates. These are planned, not supported by the current binary. No panel required; existing proxy setups remain optional.
+
+## Native-first and optional Docker distribution (planned)
+See [DOCKER-ROADMAP.md](DOCKER-ROADMAP.md). Native Linux packages and systemd remain primary. Optional maintained OCI images for local development and production after appropriate gates, same embedded runtime, explicit container listener and networking, non-root, volumes, graceful shutdown, tested amd64 then arm64, Docker Hub release automation. Do not publish or expose current experimental binary. MySQL Compose service name is an actual DNS endpoint; PHrunner aliases are adapter-local and independent. Current loopback-only gates must be addressed before native pool works across containers.

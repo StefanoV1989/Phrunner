@@ -289,3 +289,6 @@ Add real HTTP fixture for repeated request/response headers, normalized CGI head
 
 ## Multi-database design decision — 2026-12-04
 Documentation-only architecture checkpoint while SAPI Action 47325177985 is running. Adopt instance-scoped multiple aliases, independent MySQL/PostgreSQL pools, normal PHP networking for non-matches, per-site secret/config isolation and explicit aggregate connection limits. See [DATABASE-REGISTRY.md](DATABASE-REGISTRY.md) and ROADMAP.md. No implementation or test claim; [skip ci] on this docs-only commit to avoid cancelling the in-flight SAPI gate. Next code commit must run CI normally.
+
+## Native-first/Docker distribution decision — 2026-12-04
+User requests primary native Linux distribution plus maintained optional Docker Hub image for local development/production after gates. See DOCKER-ROADMAP.md. MySQL first, PostgreSQL later as separate optimized driver. SAPI Action 47325177985 completed success on 49ebfde (code unchanged by documentation commits); detailed SAPI results to be recorded at next code checkpoint. Documentation-only commit, no Docker image, account, workflow publication or runtime change.

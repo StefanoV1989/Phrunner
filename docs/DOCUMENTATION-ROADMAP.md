@@ -12,3 +12,5 @@ Required sections before production:
 - Hot deployment/reload, atomic releases and OPcache, process manager, logs/metrics, failure handling, load and security tests.
 - Benchmark reproduction, environment, lifecycle comparisons and limitations; no private Ariel data.
 - Security guide, threat model, known limitations, reporting, release gates and compatibility matrix. Never tell users to expose experimental builds.
+
+- Optional Docker guide: tested versioned images, local Compose quick start, bind mounts and hot reload, public root, matching PHP CLI/Composer and extensions, non-root permissions, secret injection, real service DNS vs virtual database aliases, health/readiness, network exposure, resource caps, image digests/architecture and upgrade/rollback. Native install remains first-class. See DOCKER-ROADMAP.md.
