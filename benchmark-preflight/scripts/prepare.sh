@@ -7,9 +7,15 @@ python3 -m py_compile scripts/compare.py
 bash -n scripts/get-phrunner.sh
 bash scripts/get-phrunner.sh
 unset GH_TOKEN
+docker build -t bench-native -f docker/native.Dockerfile .
+# Resolve ALL relocations, not just DT_NEEDED library filenames. Fail before
+# Composer/Rust builds if the pinned executable cannot load in this image.
+docker run --rm -v "$PWD/phrunner-bin:/opt/phrunner:ro" bench-native ldd -r /opt/phrunner/phrunner > results/phrunner-ldd.txt 2>&1
+! grep -Ei 'not found|undefined symbol|version .* not found' results/phrunner-ldd.txt
+docker run --rm -e LD_BIND_NOW=1 -v "$PWD/phrunner-bin:/opt/phrunner:ro" bench-native /opt/phrunner/phrunner --help | tee results/phrunner-loader.txt
+docker run --rm bench-native dpkg-query -W libpq5 libssl3t64 libc6 | tee results/native-libraries.txt
 docker build -t bench-fpm -f docker/fpm.Dockerfile .
 docker build -t bench-franken -f docker/franken.Dockerfile .
-docker build -t bench-native -f docker/native.Dockerfile .
 docker pull mysql:8.4.13
 for image in bench-fpm bench-franken bench-native mysql:8.4.13; do
   docker image inspect "$image" --format '{{.Id}} {{json .RepoDigests}}'
@@ -56,8 +62,6 @@ cp -r docker results/runtime-config
 docker run --rm bench-fpm php -v > results/php-fpm-version.txt
 docker run --rm bench-franken php -v > results/franken-php-version.txt
 docker run --rm bench-franken frankenphp version > results/franken-version.txt
-docker run --rm -v "$PWD/phrunner-bin:/opt/phrunner:ro" bench-native ldd /opt/phrunner/phrunner > results/phrunner-ldd.txt
-! grep -q 'not found' results/phrunner-ldd.txt
 # Rust upstream pinned; checkout performed by workflow before this script.
 cp rust/app.rs rust/benchmark.rs laravel-rust/src/
 cp rust/database.rs laravel-rust/src/config/database.rs
@@ -75,8 +79,8 @@ rustup toolchain install 1.99.0 --profile minimal
 cp laravel-rust/Cargo.lock results/Cargo.lock
 git -C laravel-rust rev-parse HEAD > results/rust-source.txt
 sha256sum laravel-rust/target/release/laravel-rust-skeleton > results/rust-sha256.txt
-docker run --rm -v "$PWD/laravel-rust:/app:ro" bench-native ldd /app/target/release/laravel-rust-skeleton > results/rust-ldd.txt
-! grep -q 'not found' results/rust-ldd.txt
+docker run --rm -v "$PWD/laravel-rust:/app:ro" bench-native ldd -r /app/target/release/laravel-rust-skeleton > results/rust-ldd.txt 2>&1
+! grep -Ei 'not found|undefined symbol|version .* not found' results/rust-ldd.txt
 # The disposable DB lives in a fixed separate CPU set on host loopback.
 docker run -d --name bench-db --network host --cpuset-cpus=2 --memory=2g -e MYSQL_ROOT_PASSWORD=bench-root-only -e MYSQL_DATABASE=bench -e MYSQL_USER=bench -e MYSQL_PASSWORD=bench-ci-only mysql:8.4.13 --bind-address=127.0.0.1 --port=13306 --max-connections=128 --character-set-server=utf8mb4 --collation-server=utf8mb4_general_ci --mysqlx=OFF
 ready=0
