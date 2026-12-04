@@ -22,7 +22,10 @@ typedef struct {
     const pr_request *request;
     pr_response *response;
     size_t offset;
+    int allow_stream, streaming;
 } pr_context;
+extern int pr_stream_start(void *, int, const uint8_t *, size_t);
+extern int pr_stream_write(void *, const uint8_t *, size_t);
 
 static pr_context *ctx(void) { return (pr_context *) SG(server_context); }
 static int append(uint8_t **data, size_t *len, size_t *cap, const void *src, size_t n, size_t limit) {
@@ -42,10 +45,27 @@ static size_t pr_write(const char *buf, size_t len) {
     pr_context *c=ctx();
     if (!c) return len;
     pr_response *r=c->response;
-    if (!append(&r->body,&r->body_len,&r->body_cap,buf,len,MAX_BODY)) r->failed=1;
+    if (r->failed) return len;
+    if (c->streaming) {
+        if (!pr_stream_write(c->request->stream,(const uint8_t *)buf,len)) r->failed=1;
+    } else if (!append(&r->body,&r->body_len,&r->body_cap,buf,len,MAX_BODY)) r->failed=1;
     return len;
 }
-static void pr_flush(void *unused) { (void)unused; }
+static void pr_flush(void *unused) {
+    (void)unused;
+    pr_context *c=ctx();
+    if (!c || !c->allow_stream || c->streaming || c->response->failed || !c->request->stream) return;
+    int status=SG(sapi_headers).http_response_code;
+    if (!strcmp(c->request->method,"HEAD") || status<200 || status==204 || status==205 || status==304) return;
+    /* PHP's normal output buffering is still authoritative; only bytes
+       already delivered to ub_write are available here. */
+    if (sapi_send_headers()==FAILURE || c->response->failed) {c->response->failed=1;return;}
+    pr_response *r=c->response;
+    if (!pr_stream_start(c->request->stream,r->status,r->headers,r->headers_len)) {r->failed=1;return;}
+    c->streaming=1;
+    if (r->body_len && !pr_stream_write(c->request->stream,r->body,r->body_len)) r->failed=1;
+    free(r->body);r->body=NULL;r->body_len=0;r->body_cap=0;
+}
 static size_t pr_read_post(char *buf, size_t max) {
     pr_context *c=ctx();
     if (!c) return 0;
@@ -136,7 +156,7 @@ static uint64_t pr_elapsed(uint64_t start,uint64_t end) {
     return start && end>=start ? end-start : 0;
 }
 int pr_execute(const pr_request *req, pr_response *res) {
-    pr_context context={req,res,0};
+    pr_context context={req,res,0,0,0};
     volatile int started=0, failed=0;
     memset(res,0,sizeof(*res)); res->status=200;
     SG(server_context)=&context;
@@ -160,10 +180,13 @@ int pr_execute(const pr_request *req, pr_response *res) {
             if(req->profile){execute_begin=pr_now_ns();res->startup_ns=pr_elapsed(startup_begin,execute_begin);}
             zend_file_handle file;
             zend_stream_init_filename(&file,req->script);
+            context.allow_stream=1;
             if (!php_execute_script(&file) && EG(exit_status)!=0) failed=1;
+            context.allow_stream=0;
             zend_destroy_file_handle(&file);
         } else { failed=1; }
     } zend_catch { if (!started || EG(exit_status)!=0) failed=1; } zend_end_try();
+    context.allow_stream=0;
     if (!started) {
         /* A failed startup may leave a partially initialized Zend context.
            Do not reuse it. Supervisor must restart the process. */
@@ -186,6 +209,7 @@ int pr_execute(const pr_request *req, pr_response *res) {
     SG(request_info).path_translated=NULL;
     SG(request_info).content_type=NULL;
     SG(request_info).cookie_data=NULL;
+    if (failed && context.streaming) res->failed=1;
     if (failed && res->status<400) res->status=500;
     return res->failed ? -1 : 0;
 }

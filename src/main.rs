@@ -2,6 +2,7 @@ mod shutdown;
 mod config;
 mod sapi_profile;
 mod routing;
+mod streaming;
 use axum::{body::{Body, Bytes, to_bytes}, extract::{Request, State, ConnectInfo}, http::{header, HeaderName, HeaderValue, Method, Response, StatusCode}, Router};
 use std::{collections::HashMap, ffi::{CString, c_char, c_int}, net::SocketAddr, path::{Path, PathBuf}, sync::Arc, time::{Duration,Instant}};
 use tokio::sync::{oneshot, Semaphore, OwnedSemaphorePermit};
@@ -13,7 +14,7 @@ struct Var { name: *const c_char, value: *const c_char }
 struct NativeRequest {
     method: *const c_char, uri: *const c_char, query: *const c_char, script: *const c_char,
     content_type: *const c_char, cookie: *const c_char, authorization: *const c_char,
-    body: *const u8, body_len: usize, vars: *const Var, vars_len: usize, profile:c_int, proto_num:c_int,
+    body: *const u8, body_len: usize, vars: *const Var, vars_len: usize, profile:c_int, proto_num:c_int, stream:*mut std::ffi::c_void,
 }
 #[repr(C)]
 #[derive(Default)]
@@ -34,9 +35,9 @@ struct Job {
     method: String, uri: String, query: String, content_type: String, cookie: String,
     authorization: String, body: Bytes, vars: Vec<(String, String)>, proto_num:c_int, script:Arc<Script>,
     queued_at:Option<Instant>,
-    reply: oneshot::Sender<Reply>,
+    reply: Option<oneshot::Sender<Reply>>,
     // Hold admission until the job completes or is discarded, even if HTTP times out.
-    _admission: OwnedSemaphorePermit,
+    _admission: Arc<OwnedSemaphorePermit>,
 }
 struct Script { name:String, filename:String, native:CString }
 struct App { tx: crossbeam_channel::Sender<Job>, admission: Arc<Semaphore>, public: PathBuf, public_fd: Arc<std::fs::File>, scripts:HashMap<String,Arc<Script>>, default_script:Option<Arc<Script>>, forward_authorization:bool, local: SocketAddr, profile:bool }
@@ -48,7 +49,7 @@ fn c(s: &str) -> CString { CString::new(s).unwrap_or_default() }
 fn copy_bytes(p:*mut u8,n:usize)->Vec<u8>{
     if p.is_null() || n==0 { Vec::new() } else { unsafe { std::slice::from_raw_parts(p,n).to_vec() } }
 }
-fn execute(job:&Job, profile:Option<&mut sapi_profile::Profile>)->Reply {
+fn execute(job:&Job, stream:&mut streaming::State, profile:Option<&mut sapi_profile::Profile>)->Reply {
     let start=profile.as_ref().map(|_|Instant::now());
     let method=c(&job.method); let uri=c(&job.uri); let query=c(&job.query);
     let content=c(&job.content_type); let cookie=c(&job.cookie); let auth=c(&job.authorization);
@@ -56,7 +57,7 @@ fn execute(job:&Job, profile:Option<&mut sapi_profile::Profile>)->Reply {
     let vars:Vec<_>=strings.iter().map(|(k,v)|Var{name:k.as_ptr(),value:v.as_ptr()}).collect();
     let req=NativeRequest{method:method.as_ptr(),uri:uri.as_ptr(),query:query.as_ptr(),script:job.script.native.as_ptr(),
         content_type:content.as_ptr(),cookie:cookie.as_ptr(),authorization:auth.as_ptr(),
-        body:job.body.as_ptr(),body_len:job.body.len(),vars:vars.as_ptr(),vars_len:vars.len(),profile:i32::from(profile.is_some()),proto_num:job.proto_num};
+        body:job.body.as_ptr(),body_len:job.body.len(),vars:vars.as_ptr(),vars_len:vars.len(),profile:i32::from(profile.is_some()),proto_num:job.proto_num,stream:(stream as *mut streaming::State).cast()};
     let mut out=NativeResponse::default();
     let entered=profile.as_ref().map(|_|Instant::now());
     let rc=unsafe { pr_execute(&req,&mut out) };
@@ -66,9 +67,20 @@ fn execute(job:&Job, profile:Option<&mut sapi_profile::Profile>)->Reply {
     let body=copy_bytes(out.body,out.body_len);
     let headers=copy_bytes(out.headers,out.headers_len);
     unsafe {pr_free(&mut out)};
+    if stream.committed(){stream.finish(rc!=0);}
     if rc!=0 {if let Some(p)=profile{p.failed+=1;}return plain(StatusCode::INTERNAL_SERVER_ERROR,"PHP response exceeded limit");}
     let body_len=body.len();
-    let mut res=Response::new(Body::from(body));
+    let mut res=response_headers(status,&headers,Body::from(body));
+    if job.method=="HEAD" && !status.is_informational() && status!=StatusCode::NO_CONTENT && status!=StatusCode::NOT_MODIFIED {
+        if let Ok(v)=HeaderValue::from_bytes(body_len.to_string().as_bytes()){res.headers_mut().insert(header::CONTENT_LENGTH,v);}
+    }
+    if let (Some(p),Some(start),Some(entered),Some(returned),Some(queued))=(profile,start,entered,returned,job.queued_at){
+        p.record([sapi_profile::ns(start.saturating_duration_since(queued)),sapi_profile::ns(entered.duration_since(start)),timings[0],timings[1],timings[2],sapi_profile::ns(returned.duration_since(entered)),sapi_profile::ns(returned.elapsed())],job.body.len());
+    }
+    res
+}
+fn response_headers(status:StatusCode,headers:&[u8],body:Body)->Reply{
+    let mut res=Response::new(body);
     *res.status_mut()=status;
     for line in headers.split(|b|*b==b'\n') {
         let Some(colon)=line.iter().position(|b|*b==b':') else {continue};
@@ -81,14 +93,8 @@ fn execute(job:&Job, profile:Option<&mut sapi_profile::Profile>)->Reply {
     // Connection-nominated response fields must never escape the origin hop.
     for name in connection_tokens(res.headers()){res.headers_mut().remove(name);}
     res.headers_mut().remove(header::CONNECTION);
-    if job.method=="HEAD" && !status.is_informational() && status!=StatusCode::NO_CONTENT && status!=StatusCode::NOT_MODIFIED {
-        if let Ok(v)=HeaderValue::from_bytes(body_len.to_string().as_bytes()){res.headers_mut().insert(header::CONTENT_LENGTH,v);}
-    }
     if !res.headers().contains_key(header::CONTENT_TYPE){
         res.headers_mut().insert(header::CONTENT_TYPE,HeaderValue::from_static("text/html; charset=UTF-8"));
-    }
-    if let (Some(p),Some(start),Some(entered),Some(returned),Some(queued))=(profile,start,entered,returned,job.queued_at){
-        p.record([sapi_profile::ns(start.saturating_duration_since(queued)),sapi_profile::ns(entered.duration_since(start)),timings[0],timings[1],timings[2],sapi_profile::ns(returned.duration_since(entered)),sapi_profile::ns(returned.elapsed())],job.body.len());
     }
     res
 }
@@ -229,7 +235,7 @@ async fn handle(State(app):State<Arc<App>>,ConnectInfo(peer):ConnectInfo<SocketA
     };
     vars.push(("CONTENT_LENGTH".into(),body.len().to_string()));
     let (tx,rx)=oneshot::channel();
-    if app.tx.try_send(Job{method:method.clone(),uri,query,content_type,cookie,authorization,body,vars,proto_num,script,queued_at:app.profile.then(Instant::now),reply:tx,_admission:permit}).is_err(){
+    if app.tx.try_send(Job{method:method.clone(),uri,query,content_type,cookie,authorization,body,vars,proto_num,script,queued_at:app.profile.then(Instant::now),reply:Some(tx),_admission:Arc::new(permit)}).is_err(){
         return plain(StatusCode::SERVICE_UNAVAILABLE,"PHP queue full");
     }
     match tokio::time::timeout(Duration::from_secs(60),rx).await{
@@ -287,17 +293,19 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
     let profile=std::env::var("PHRUNNER_SAPI_PROFILE").as_deref()==Ok("1");
     let mut workers=Vec::new();
     for i in 0..threads{
-        let rx=rx.clone();
+        let rx=rx.clone();let runtime=rt.handle().clone();
         workers.push(std::thread::Builder::new().name(format!("php-{i}")).spawn(move||{
             unsafe{pr_thread_init()};
             let mut stats=sapi_profile::Profile::default();
             let mut requests=0u64;
-            while let Ok(job)=rx.recv(){
-                if !job.reply.is_closed(){
+            while let Ok(mut job)=rx.recv(){
+                if let Some(reply)=job.reply.take(){
+                    if reply.is_closed(){continue}
                     let sampled=profile&&requests%256==0;
                     requests=requests.wrapping_add(1);
-                    let r=execute(&job,if sampled{Some(&mut stats)}else{None});
-                    let _=job.reply.send(r);
+                    let mut stream=streaming::State::new(reply,job._admission.clone(),runtime.clone());
+                    let r=execute(&job,&mut stream,if sampled{Some(&mut stats)}else{None});
+                    if let Some(reply)=stream.reply.take(){let _=reply.send(r);}
                 }
             }
             unsafe{pr_thread_shutdown()};

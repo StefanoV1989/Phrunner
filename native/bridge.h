@@ -11,6 +11,7 @@ typedef struct {
     const pr_var *vars;
     size_t vars_len;
     int profile, proto_num;
+    void *stream;
 } pr_request;
 typedef struct {
     uint8_t *body, *headers;

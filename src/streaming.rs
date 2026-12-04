@@ -1,0 +1,81 @@
+//! Explicit PHP flush streaming. Only the executing PHP worker owns StreamState.
+// FFI borrows it synchronously, never across a spawned task or a Zend bailout.
+use super::{Reply, response_headers};
+use axum::{body::{Body,Bytes},http::StatusCode};
+use std::{ffi::c_void,io,panic::{catch_unwind,AssertUnwindSafe},sync::{Arc,atomic::{AtomicBool,Ordering}},time::{Duration,Instant}};
+use tokio::{runtime::Handle,sync::{mpsc,oneshot,OwnedSemaphorePermit}};
+
+const CHUNK:usize=64*1024;
+const QUEUE:usize=8;
+const MAX_TOTAL:usize=256*1024*1024;
+const SEND_TIMEOUT:Duration=Duration::from_secs(5);
+const IDLE_TIMEOUT:Duration=Duration::from_secs(60);
+const MAX_DURATION:Duration=Duration::from_secs(120);
+
+pub struct State{
+    pub reply:Option<oneshot::Sender<Reply>>,
+    sender:Option<mpsc::Sender<Bytes>>,
+    failed:Option<Arc<AtomicBool>>,
+    admission:Arc<OwnedSemaphorePermit>,
+    runtime:Handle,
+    started:Option<Instant>,
+    bytes:usize,
+}
+impl State{
+    pub fn new(reply:oneshot::Sender<Reply>,admission:Arc<OwnedSemaphorePermit>,runtime:Handle)->Self{
+        Self{reply:Some(reply),sender:None,failed:None,admission,runtime,started:None,bytes:0}
+    }
+    pub fn committed(&self)->bool{self.started.is_some()}
+    pub fn finish(&mut self,failed:bool){
+        if failed{if let Some(flag)=&self.failed{flag.store(true,Ordering::Release)}}
+        self.sender.take();
+    }
+    fn start(&mut self,status:i32,headers:&[u8])->bool{
+        let Some(reply)=self.reply.take() else{return false};
+        let code=StatusCode::from_u16(status as u16).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+        let (tx,rx)=mpsc::channel::<Bytes>(QUEUE);
+        let failed=Arc::new(AtomicBool::new(false));
+        let body=futures_util::stream::unfold((rx,self.admission.clone(),failed.clone(),false),|(mut rx,permit,flag,done)|async move{
+            if done{return None}
+            match tokio::time::timeout(IDLE_TIMEOUT,rx.recv()).await{
+                Ok(Some(b))=>Some((Ok::<_,io::Error>(b),(rx,permit,flag,false))),
+                Ok(None) if !flag.load(Ordering::Acquire)=>None,
+                _=>Some((Err(io::Error::other("PHP stream interrupted")),(rx,permit,flag,true))),
+            }
+        });
+        let response=response_headers(code,headers,Body::from_stream(body));
+        if reply.send(response).is_err(){return false}
+        self.started=Some(Instant::now());self.sender=Some(tx);self.failed=Some(failed);
+        true
+    }
+    fn write(&mut self,bytes:&[u8])->bool{
+        let Some(started)=self.started else{return false};
+        let Some(tx)=self.sender.as_ref() else{return false};
+        if self.bytes.checked_add(bytes.len()).is_none_or(|n|n>MAX_TOTAL)||started.elapsed()>MAX_DURATION{return false}
+        for chunk in bytes.chunks(CHUNK){
+            let b=Bytes::copy_from_slice(chunk);
+            let remaining=MAX_DURATION.saturating_sub(started.elapsed());
+            if remaining.is_zero(){return false}
+            let result=self.runtime.block_on(async{tokio::time::timeout(SEND_TIMEOUT.min(remaining),tx.send(b)).await});
+            if !matches!(result,Ok(Ok(()))){return false}
+        }
+        self.bytes+=bytes.len();
+        true
+    }
+}
+fn slice<'a>(p:*const u8,len:usize)->&'a [u8]{
+    if len==0{&[]}else{unsafe{std::slice::from_raw_parts(p,len)}}
+}
+// C guarantees pointer validity for this synchronous call. No unwinding through C.
+#[no_mangle]
+pub extern "C" fn pr_stream_start(state:*mut c_void,status:i32,headers:*const u8,len:usize)->i32{
+    if state.is_null()||len>64*1024|| (len!=0&&headers.is_null()){return 0}
+    let state=unsafe{&mut *state.cast::<State>()};
+    i32::from(catch_unwind(AssertUnwindSafe(||state.start(status,slice(headers,len)))).unwrap_or(false))
+}
+#[no_mangle]
+pub extern "C" fn pr_stream_write(state:*mut c_void,data:*const u8,len:usize)->i32{
+    if state.is_null()||(len!=0&&data.is_null()){return 0}
+    let state=unsafe{&mut *state.cast::<State>()};
+    i32::from(catch_unwind(AssertUnwindSafe(||state.write(slice(data,len)))).unwrap_or(false))
+}
