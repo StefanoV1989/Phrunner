@@ -4,6 +4,7 @@
 #include <ext/mysqlnd/mysqlnd_ext_plugin.h>
 #include <ext/mysqlnd/mysqlnd_structs.h>
 #include <ext/mysqlnd/mysqlnd_priv.h>
+#include <ext/mysqlnd/mysqlnd_connection.h>
 #include <ext/mysqlnd/mysqlnd_charset.h>
 #include <ext/mysqlnd/mysqlnd_alloc.h>
 #include <stdint.h>
