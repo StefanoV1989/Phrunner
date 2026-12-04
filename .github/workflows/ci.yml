@@ -188,6 +188,7 @@ jobs:
         env:
           PHRUNNER_NATIVE_MYSQL: "1"
           PHRUNNER_NATIVE_BATCH_RESET: "1"
+          PHRUNNER_NATIVE_PHYSICAL: "1"
           PHRUNNER_PROXY_UPSTREAM: 127.0.0.1:13306
           PHRUNNER_PROXY_USER: phrunner_ci
           PHRUNNER_PROXY_DB: phrunner_ci
@@ -231,6 +232,7 @@ jobs:
           python3 benchmarks/mysql.py --mode native --concurrency 1,10,25,50,100
           grep '^MYSQL_NATIVE_DIRECT_AUTH authenticated=[1-9][0-9]*' benchmark-results/mysql/native/server.log
           grep '^MYSQL_NATIVE_ACQUISITION ' benchmark-results/mysql/native/server.log
+          grep '^MYSQL_NATIVE_PHYSICAL leases=[1-9][0-9]*' benchmark-results/mysql/native/server.log
           grep '^MYSQL_NATIVE_STATS ' benchmark-results/mysql/native/server.log
           cat benchmark-results/mysql/native/report.md >> "$GITHUB_STEP_SUMMARY"
           # Short independent sampled profile, never include these in the throughput medians.
@@ -238,9 +240,9 @@ jobs:
           grep '^MYSQL_PROXY_PROFILE ' benchmark-results/mysql/native-profile/server.log | tee -a "$GITHUB_STEP_SUMMARY"
           grep '^MYSQL_NATIVE_PROFILE_BYTES ' benchmark-results/mysql/native-profile/server.log | tee -a "$GITHUB_STEP_SUMMARY"
           grep '^PHRUNNER_SAPI_PROFILE ' benchmark-results/mysql/native-profile/server.log | tee -a "$GITHUB_STEP_SUMMARY"
-          # Short same-run sequential reset control (native only, not a full comparison).
-          PHRUNNER_NATIVE_BATCH_RESET=0 python3 benchmarks/mysql.py --mode native --concurrency 25 --rounds 1 --output benchmark-results/mysql/native-sequential-reset
-          cat benchmark-results/mysql/native-sequential-reset/report.md >> "$GITHUB_STEP_SUMMARY"
+          # Short same-run actor control, identical batch reset and no instrumentation.
+          PHRUNNER_NATIVE_PHYSICAL=0 python3 benchmarks/mysql.py --mode native --concurrency 25 --rounds 2 --output benchmark-results/mysql/native-actor-control
+          cat benchmark-results/mysql/native-actor-control/report.md >> "$GITHUB_STEP_SUMMARY"
       - name: Profile PHP lifecycle (independent diagnostic samples)
         run: |
           python3 benchmarks/sapi_profile.py

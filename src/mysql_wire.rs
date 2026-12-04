@@ -7,6 +7,8 @@ use subtle::ConstantTimeEq;
 use std::{io,net::SocketAddr,sync::{Arc,Mutex,atomic::{AtomicU32,AtomicU64,Ordering}},time::{Duration,Instant}};
 use tokio::{io::{AsyncRead,AsyncWrite,AsyncReadExt,AsyncWriteExt,BufReader,ReadBuf},net::{TcpListener,TcpStream},sync::{Semaphore,OwnedSemaphorePermit},task::JoinSet,time::timeout};
 
+#[path="mysql_direct.rs"]
+mod direct;
 type Result<T>=io::Result<T>;
 const MAX_PACKET:usize=8*1024*1024;
 const MAX_COLUMNS:u64=4096;
@@ -237,12 +239,12 @@ impl Profile{
 }
 fn mark(p:Option<&Meter>)->Option<Instant>{p.map(|_|Instant::now())}
 fn finish(p:Option<&Meter>,start:Option<Instant>){if let (Some(m),Some(t))=(p,start){m.add(t.elapsed())}}
-struct Pool{profile:Profile,settings:Arc<Settings>,idle:Mutex<Vec<Backend>>,slots:Arc<Semaphore>,created:AtomicU64,reused:AtomicU64,reset:AtomicU64,discarded:AtomicU64,direct_auth:AtomicU64,batch_frames:Option<Vec<u8>>,batch_resets:AtomicU64,ready_leases:AtomicU64,slow_leases:AtomicU64}
+struct Pool{profile:Profile,settings:Arc<Settings>,idle:Mutex<Vec<Backend>>,slots:Arc<Semaphore>,created:AtomicU64,reused:AtomicU64,reset:AtomicU64,discarded:AtomicU64,direct_auth:AtomicU64,batch_frames:Option<Vec<u8>>,batch_resets:AtomicU64,ready_leases:AtomicU64,slow_leases:AtomicU64,physical_leases:AtomicU64}
 impl Pool{
     fn new(settings:Arc<Settings>)->Self{Self::with_batch(settings,false)}
     fn with_batch(settings:Arc<Settings>,batch:bool)->Self{
         let batch_frames=batch.then(||maintenance_frames(&settings.db));
-        Self{profile:Profile::new(),slots:Arc::new(Semaphore::new(settings.max)),settings,idle:Mutex::new(Vec::new()),created:0.into(),reused:0.into(),reset:0.into(),discarded:0.into(),direct_auth:0.into(),batch_frames,batch_resets:0.into(),ready_leases:0.into(),slow_leases:0.into()}
+        Self{profile:Profile::new(),slots:Arc::new(Semaphore::new(settings.max)),settings,idle:Mutex::new(Vec::new()),created:0.into(),reused:0.into(),reset:0.into(),discarded:0.into(),direct_auth:0.into(),batch_frames,batch_resets:0.into(),ready_leases:0.into(),slow_leases:0.into(),physical_leases:0.into()}
     }
     fn take_idle(&self)->Result<Option<Backend>>{
         let idle=self.idle.lock().map_err(|_|invalid())?.pop();
@@ -445,10 +447,12 @@ struct NativeService {
     ids:AtomicU32,
     scheme:Vec<u8>,
     direct_handshake:bool,
+    physical:bool,
 }
 static NATIVE:Mutex<Option<NativeService>>=Mutex::new(None);
+enum NativeIo { Duplex(tokio::io::DuplexStream), Physical(direct::Lease) }
 struct NativeStream {
-    io:tokio::io::DuplexStream,
+    io:NativeIo,
     runtime:tokio::runtime::Handle,
     failed:bool,
     profile:Option<Arc<Pool>>,
@@ -463,6 +467,9 @@ pub fn start_native_from_env()->Result<()> {
     let scheme=format!("tcp://{}",settings.upstream).into_bytes();
     let runtime=tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
     let batch=std::env::var("PHRUNNER_NATIVE_BATCH_RESET").as_deref()==Ok("1");
+    let physical=std::env::var("PHRUNNER_NATIVE_PHYSICAL").as_deref()==Ok("1");
+    let direct_handshake=std::env::var("PHRUNNER_NATIVE_LEGACY_HANDSHAKE").as_deref()!=Ok("1");
+    if physical&&!direct_handshake{return Err(config_error())}
     let pool=Arc::new(Pool::with_batch(settings.clone(),batch));
     runtime.block_on(async{
         let mut initial=Vec::new();
@@ -475,8 +482,8 @@ pub fn start_native_from_env()->Result<()> {
     })?;
     let mut guard=NATIVE.lock().map_err(|_|invalid())?;
     if guard.is_some(){return Err(config_error())}
-    *guard=Some(NativeService{runtime,pool,admission:Arc::new(Semaphore::new(128)),ids:AtomicU32::new(1),scheme,direct_handshake:std::env::var("PHRUNNER_NATIVE_LEGACY_HANDSHAKE").as_deref()!=Ok("1")});
-    println!("MYSQL_NATIVE_READY pool={} batch_reset={}",settings.max,batch);
+    *guard=Some(NativeService{runtime,pool,admission:Arc::new(Semaphore::new(128)),ids:AtomicU32::new(1),scheme,direct_handshake,physical});
+    println!("MYSQL_NATIVE_READY pool={} batch_reset={} physical={}",settings.max,batch,physical);
     Ok(())
 }
 pub fn stop_native(){
@@ -487,6 +494,7 @@ pub fn stop_native(){
         let drained=matches!(s.runtime.block_on(async{timeout(Duration::from_secs(10),s.admission.clone().acquire_many_owned(128)).await}),Ok(Ok(_)));
         s.pool.profile.report();
         println!("MYSQL_NATIVE_DIRECT_AUTH authenticated={}",s.pool.direct_auth.load(Ordering::Relaxed));
+        println!("MYSQL_NATIVE_PHYSICAL leases={}",s.pool.physical_leases.load(Ordering::Relaxed));
         println!("MYSQL_NATIVE_ACQUISITION ready={} slow={} batch_resets={}",s.pool.ready_leases.load(Ordering::Relaxed),s.pool.slow_leases.load(Ordering::Relaxed),s.pool.batch_resets.load(Ordering::Relaxed));
         println!("MYSQL_NATIVE_STATS created={} reused={} reset={} discarded={} drained={}",
             s.pool.created.load(Ordering::Relaxed),s.pool.reused.load(Ordering::Relaxed),
@@ -518,7 +526,7 @@ pub extern "C" fn pr_mysql_native_open()->*mut std::ffi::c_void {
         let pool=s.pool.clone();let id=s.ids.fetch_add(1,Ordering::Relaxed);
         let profile=if pool.profile.enabled&&id%256==0{Some(pool.clone())}else{None};
         s.runtime.spawn(async move{let _permit=permit;let _=client(remote,pool,id).await;});
-        let stream=NativeStream{io:local,runtime:s.runtime.handle().clone(),failed:false,profile};
+        let stream=NativeStream{io:NativeIo::Duplex(local),runtime:s.runtime.handle().clone(),failed:false,profile};
         Some(Box::into_raw(Box::new(stream)).cast::<std::ffi::c_void>())
     }).ok().flatten().unwrap_or(std::ptr::null_mut())
 }
@@ -542,12 +550,12 @@ pub unsafe extern "C" fn pr_mysql_native_open_authenticated(
         unsafe{*error=1045};return std::ptr::null_mut()
     }
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(||{
-        let (pool,rt,permit,id)={
+        let (pool,rt,permit,id,physical)={
             let guard=NATIVE.lock().ok()?;
             let s=guard.as_ref()?;
             if !s.direct_handshake{return None}
             let permit=s.admission.clone().try_acquire_owned().ok()?;
-            (s.pool.clone(),s.runtime.handle().clone(),permit,s.ids.fetch_add(1,Ordering::Relaxed))
+            (s.pool.clone(),s.runtime.handle().clone(),permit,s.ids.fetch_add(1,Ordering::Relaxed),s.physical)
         };
         let sampled=pool.profile.enabled&&id%256==0;
         let start=if sampled{Some(Instant::now())}else{None};
@@ -576,9 +584,15 @@ pub unsafe extern "C" fn pr_mysql_native_open_authenticated(
         };
         finish(if sampled{Some(&pool.profile.phases[1])}else{None},start);
         unsafe{*meta=back.meta};
-        let (local,mut remote)=tokio::io::duplex(64*1024);
         let profile=if sampled{Some(pool.clone())}else{None};
         pool.direct_auth.fetch_add(1,Ordering::Relaxed);
+        if physical{
+            pool.physical_leases.fetch_add(1,Ordering::Relaxed);
+            let lease=direct::Lease::new(back,pool,slot,permit,sampled);
+            unsafe{*error=0};
+            return Some(Box::into_raw(Box::new(NativeStream{io:NativeIo::Physical(lease),runtime:rt,failed:false,profile})).cast::<std::ffi::c_void>())
+        }
+        let (local,mut remote)=tokio::io::duplex(64*1024);
         rt.spawn(async move{
             let _permit=permit;
             let profile=if sampled{Some(&pool.profile)}else{None};
@@ -590,7 +604,7 @@ pub unsafe extern "C" fn pr_mysql_native_open_authenticated(
             drop(slot);
         });
         unsafe{*error=0};
-        let stream=NativeStream{io:local,runtime:rt,failed:false,profile};
+        let stream=NativeStream{io:NativeIo::Duplex(local),runtime:rt,failed:false,profile};
         Some(Box::into_raw(Box::new(stream)).cast::<std::ffi::c_void>())
     })).ok().flatten().unwrap_or(std::ptr::null_mut())
 }
@@ -627,14 +641,16 @@ pub unsafe extern "C" fn pr_mysql_native_read(handle:*mut std::ffi::c_void,buf:*
         if s.failed{return -1}
         let bytes=unsafe{std::slice::from_raw_parts_mut(buf,n)};
         let start=s.profile.as_ref().map(|_|Instant::now());
-        let (result,index)=match probe_read(&mut s.io,bytes){
+        let (result,index)=match &mut s.io{
+            NativeIo::Physical(lease)=>lease.read(&s.runtime,bytes),
+            NativeIo::Duplex(io)=>match probe_read(io,bytes){
             std::task::Poll::Ready(v)=>(v,0),
             std::task::Poll::Pending=>{
                 let rt=s.runtime.clone();
-                let v=rt.block_on(async{timeout(Duration::from_secs(35),s.io.read(bytes)).await}).map_err(|_|timed_out()).and_then(|v|v);
+                let v=rt.block_on(async{timeout(Duration::from_secs(35),io.read(bytes)).await}).map_err(|_|timed_out()).and_then(|v|v);
                 (v,1)
             }
-        };
+        }};
         match result{
             Ok(k)=>{ffi_measure(s,start,index,k);k as isize},
             Err(_)=>{s.failed=true;-1}
@@ -649,14 +665,21 @@ pub unsafe extern "C" fn pr_mysql_native_write(handle:*mut std::ffi::c_void,buf:
         if s.failed{return -1}
         let bytes=unsafe{std::slice::from_raw_parts(buf,n)};
         let start=s.profile.as_ref().map(|_|Instant::now());
-        let sent=match probe_write(&mut s.io,bytes){
+        if let NativeIo::Physical(lease)=&mut s.io{
+            return match lease.write(&s.runtime,bytes){
+                Ok(waited)=>{ffi_measure(s,start,if waited{3}else{2},n);n as isize},
+                Err(_)=>{s.failed=true;-1}
+            }
+        }
+        let NativeIo::Duplex(io)=&mut s.io else{unreachable!()};
+        let sent=match probe_write(io,bytes){
             std::task::Poll::Ready(Ok(k))=>k,
             std::task::Poll::Ready(Err(_))=>{s.failed=true;return -1},
             std::task::Poll::Pending=>0,
         };
         if sent==n{ffi_measure(s,start,2,n);return n as isize}
         let rt=s.runtime.clone();
-        match rt.block_on(async{timeout(Duration::from_secs(35),s.io.write_all(&bytes[sent..])).await}){
+        match rt.block_on(async{timeout(Duration::from_secs(35),io.write_all(&bytes[sent..])).await}){
             Ok(Ok(()))=>{ffi_measure(s,start,3,n);n as isize},
             _=>{s.failed=true;-1}
         }
@@ -664,7 +687,10 @@ pub unsafe extern "C" fn pr_mysql_native_write(handle:*mut std::ffi::c_void,buf:
 }
 #[no_mangle]
 pub unsafe extern "C" fn pr_mysql_native_close(handle:*mut std::ffi::c_void){
-    if !handle.is_null(){let _=std::panic::catch_unwind(||{drop(unsafe{Box::from_raw(handle.cast::<NativeStream>())});});}
+    if !handle.is_null(){let _=std::panic::catch_unwind(||{
+        let NativeStream{io,runtime,failed,..}=*unsafe{Box::from_raw(handle.cast::<NativeStream>())};
+        if let NativeIo::Physical(lease)=io{lease.close(&runtime,failed);}
+    });}
 }
 
 #[cfg(test)]
