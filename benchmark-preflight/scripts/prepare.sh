@@ -71,6 +71,9 @@ runoctane() { docker run --rm --network host --user "$(id -u):$(id -g)" -e HOME=
 runoctane sh -ec 'command -v frankenphp; frankenphp version; php artisan optimize:clear; php artisan package:discover; php artisan octane:install --server=frankenphp --no-interaction; test -f public/frankenphp-worker.php; test ! -e frankenphp; php artisan config:cache; php artisan route:cache; php artisan octane:start --help' > results/octane-setup.txt 2>&1 || { cat results/octane-setup.txt; exit 1; }
 chmod -R a+rwX app-octane/storage app-octane/bootstrap/cache
 cp app-octane/composer.lock results/octane-composer.lock
+# Exactly the same Octane app and dependencies for both persistent servers.
+cp php/phrunner.php app-octane/bootstrap/phrunner.php
+printf 'initial\n' > app-octane/.phrunner-generation
 python3 - <<'PYLOCK'
 import json
 from pathlib import Path

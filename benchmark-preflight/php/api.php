@@ -26,6 +26,23 @@ Route::post('/crud', static function () {
     });
     return response()->json(['ok'=>true]);
 });
-for($i=0;$i<4994;$i++){
+// Synthetic diagnostic only; timed routes and controller/model logic unchanged.
+Route::match(['GET','POST'],'/__phrunner_probe', static function (\Illuminate\Http\Request $request) {
+    $probe = DB::selectOne('SELECT @phrunner_probe AS value');
+    $result = [
+        'authorization'=>$request->bearerToken(),
+        'query'=>$request->query('secret'),
+        'body'=>$request->getContent(),
+        'probe'=>$probe->value,
+        'transaction'=>DB::transactionLevel(),
+    ];
+    if ($request->query('dirty') === '1') {
+        DB::statement("SET @phrunner_probe = 'private-canary'");
+        DB::beginTransaction();
+        DB::insert('INSERT INTO bench_writes (id,value) VALUES (?,1)',[9223372036854775806]);
+    }
+    return response()->json($result);
+});
+for($i=0;$i<4993;$i++){
     Route::get('/fixture-'.$i,static fn()=>response()->json(['ok'=>true]));
 }

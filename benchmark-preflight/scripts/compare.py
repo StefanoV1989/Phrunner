@@ -11,8 +11,8 @@ VALIDATION_ONLY=os.environ.get('BENCH_VALIDATE_ONLY')=='1'
 # Exact same two logical CPUs on public and private runners. DB, app and
 # load generator share them, rather than assuming four dedicated CPUs.
 CPU_SET='0,1,2,3'
-RUNTIMES=('fpm','franken','octane','rust','phrunner')
-ORDER=((0,1,2,3,4),(4,3,2,1,0))
+RUNTIMES=('fpm','franken','octane','rust','phrunner','phrunner-persistent')
+ORDER=(tuple(range(len(RUNTIMES))),tuple(reversed(range(len(RUNTIMES)))))
 EXPECTED={'ping':b'{"ok":true}','route':b'999999','middleware':b'{"ok":true}','user':b'{"ok":true,"id":1}','search':b'{"ok":true,"count":25}','crud':b'{"ok":true}'}
 METHOD={s:('POST' if s=='crud' else 'GET') for s in EXPECTED}
 rows=[]
@@ -32,8 +32,11 @@ def start(runtime,native=True,profile=False):
         args=mount+['bench-'+runtime]
     elif runtime=='octane':
         args=['-v',str(ROOT/'app-octane')+':/app','-w','/app','bench-franken','php','artisan','octane:start','--server=frankenphp','--host=127.0.0.1','--port=18080','--admin-port=2019','--workers=8','--max-requests=1000000','--log-level=warn','--no-interaction']
-    elif runtime=='phrunner':
+    elif runtime in ('phrunner','phrunner-persistent'):
         env={'PHRUNNER_NATIVE_MYSQL':'1','PHRUNNER_NATIVE_BATCH_RESET':'1','PHRUNNER_PROXY_UPSTREAM':'127.0.0.1:13306','PHRUNNER_PROXY_USER':'bench','PHRUNNER_PROXY_DB':'bench','PHRUNNER_PROXY_PASSWORD':'bench-ci-only','PHRUNNER_PROXY_UPSTREAM_PASSWORD':'bench-ci-only','PHRUNNER_PROXY_MAX':'8'}
+        if runtime=='phrunner-persistent':
+            mount=['-v',str(ROOT/'app-octane')+':/app']
+            env['PHRUNNER_EXPERIMENTAL_PERSISTENT_BOOTSTRAP']='bootstrap/phrunner.php'
         if not native:env={}
         if profile:env['PHRUNNER_SAPI_PROFILE']='1'
         args=mount+['-v',str(ROOT/'phrunner-bin')+':/opt/phrunner:ro','-v',str(ROOT/'docker/phrunner.toml')+':/etc/phrunner.toml:ro']+sum((['-e',f'{k}={v}'] for k,v in env.items()),[])+['bench-native','/opt/phrunner/phrunner','--config','/etc/phrunner.toml']
@@ -102,7 +105,27 @@ def run_arm(runtime,label,fn):
         sp.run(['docker','logs','--tail','100','bench-app'],check=False)
         raise
     finally:stop(runtime+'-'+label+('-failed' if failed else ''))
+def persistent_isolation():
+    seen=set(); reused=False
+    def probe(dirty=False):
+        path='/__phrunner_probe'+('?dirty=1&secret=private-canary' if dirty else '')
+        req=urllib.request.Request('http://127.0.0.1:18080'+path, data=b'private-body' if dirty else None, headers={'Authorization':'Bearer private-token','Content-Type':'application/octet-stream'} if dirty else {})
+        with urllib.request.urlopen(req,timeout=10) as r:
+            assert r.status==200
+            boot=r.headers.get('X-PHrunner-Boot'); assert boot
+            return boot,json.loads(r.read())
+    for _ in range(24):
+        boot,data=probe(True)
+        assert data==dict(authorization='private-token',query='private-canary',body='private-body',probe=None,transaction=0),data
+        assert_db()
+        clean_boot,data=probe()
+        assert data==dict(authorization=None,query=None,body='',probe=None,transaction=0),data
+        reused |= boot==clean_boot or clean_boot in seen
+        seen.update((boot,clean_boot))
+    assert reused,'no persistent worker reuse observed'
+    print('LARAVEL_PHRUNNER_ISOLATION_OK auth query body SQL session and rollback',flush=True)
 def preflight():
+    if runtime=='phrunner-persistent':persistent_isolation()
     for s in EXPECTED:
         validate(s)
     before,_,_,t0=cgroup_snapshot()
@@ -143,14 +166,14 @@ if __name__=='__main__':
         # Exercise CSV, report construction and aggregation without publishing
         # comparative values in public logs or artifacts.
         print('ALL_TIMED_PATH_SAMPLES_OK',len(rows),flush=True)
-    report=['# Matched Laravel runtime benchmark','',f'Mode: {MODE}; two opposite-order rounds; medians. All endpoint/body checks passed. CPU % is Docker cumulative CPU delta / monotonic wall time between snapshots; memory is raw cgroup usage at end (includes cache); peak optional if exposed by Docker. App, DB and generator share four logical CPUs; four wrk threads at C25. PHP arms use immutable OPcache (timestamp checks disabled), Octane is a distinct persistent application arm. PHrunner classic uses the verified persistent-capable candidate 13a8793c, with TCP_NODELAY fixed; application persistence is not enabled in this Laravel arm. PHP patch and dependency versions in artifacts.','',
+    report=['# Matched Laravel runtime benchmark','',f'Mode: {MODE}; two opposite-order rounds; medians. All endpoint/body checks passed. CPU % is Docker cumulative CPU delta / monotonic wall time between snapshots; memory is raw cgroup usage at end (includes cache); peak optional if exposed by Docker. App, DB and generator share four logical CPUs; four wrk threads at C25. PHP arms use immutable OPcache (timestamp checks disabled), Octane is a distinct persistent application arm. PHrunner classic and persistent use the same verified candidate 13a8793c, with TCP_NODELAY fixed. The persistent arm shares Octane application files and dependency lock with FrankenPHP Octane, uses upstream Octane lifecycle and releases PDO leases per request; Octane baseline retains its default PDO behavior. Unsupported multipart/cookies/streaming are not production-ready. PHP patch and dependency versions in artifacts.','',
             '| Endpoint | C | Runtime | RPS | p95 ms | p99 ms | CPU % | RAM MiB | PHrunner/Rust |','|---|---:|---|---:|---:|---:|---:|---:|---:|']
     for s,c in cases:
         grouped={rt:[r for r in rows if (r['scenario'],r['concurrency'],r['runtime'])==(s,c,rt)] for rt in RUNTIMES}
         assert all(len(g)==len(ORDER) for g in grouped.values())
         def med(rt,key):return statistics.median(r[key] for r in grouped[rt])
         for rt in RUNTIMES:
-            ratio=f"{med('phrunner','rps')/med('rust','rps'):.3f}x" if rt=='phrunner' else '—'
+            ratio=f"{med(rt,'rps')/med('rust','rps'):.3f}x" if rt.startswith('phrunner') else '—'
             report.append(f"| {s} | {c} | {rt} | {med(rt,'rps'):.2f} | {med(rt,'p95_ms'):.3f} | {med(rt,'p99_ms'):.3f} | {med(rt,'cpu_pct'):.1f} | {med(rt,'memory_mib'):.1f} | {ratio} |")
     text='\n'.join(report)+'\n'
     (OUT/'report.md').write_text(text)
