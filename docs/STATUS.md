@@ -301,3 +301,6 @@ Shared routing.rs normalizes UTF-8 percent encoding once, rejects malformed/doub
 
 ## Static-only scope decision — 2026-12-04
 Document first-class static site mode and safe file serving, no arbitrary server-side Rust/WASM execution; browser WASM as static bytes, native services via separate reverse proxy. See STATIC-SITES.md. Documentation only, [skip ci] to preserve currently running path gate 47328879961. Implement separate checkpoint after green; no new runtime/test claim.
+
+## Unified request dispatch correction — 2026-12-04
+User clarified: no mandatory static application mode. Serve existing public HTML/CSS/JS/assets via Rust, execute approved public PHP scripts including nested /api/index.php (query/rewrite), no mandatory root index.php. Pure static sites must not initialize Zend/PHP workers/pools; mixed static requests never use PHP lifecycle, lazy module init subject to safety review. See STATIC-SITES.md and ROADMAP.md; documentation-only, preserve in-flight Action 47328879961 with [skip ci]. Current executable still root-index-only until new code checkpoint passes.
