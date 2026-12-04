@@ -292,10 +292,18 @@ static int persistent_boot(const char *path,uint64_t generation) {
 }
 int pr_persistent_execute(const pr_request *req,pr_response *res,const char *bootstrap,uint64_t generation) {
     memset(res,0,sizeof(*res));res->status=500;
-    if (persistent_started && (persistent_generation!=generation || persistent_count>=10000))
+    if (persistent_started && (persistent_generation!=generation || persistent_count>=10000)) {
+        uint64_t begin=req->profile?pr_now_ns():0;
         pr_persistent_shutdown();
-    if (!persistent_started && !persistent_boot(bootstrap,generation)) return -1;
+        if(req->profile)res->shutdown_ns=pr_elapsed(begin,pr_now_ns());
+    }
+    if (!persistent_started) {
+        uint64_t begin=req->profile?pr_now_ns():0;
+        if(!persistent_boot(bootstrap,generation)) return -1;
+        if(req->profile)res->startup_ns=pr_elapsed(begin,pr_now_ns());
+    }
     ++persistent_count;
+    uint64_t execute_begin=req->profile?pr_now_ns():0;
     /* The adapter owns superglobals and scoped application state. It must
        return an explicit status/header/body tuple, not send SAPI output. */
     pr_context context={req,res,0,0,0};
@@ -347,6 +355,7 @@ int pr_persistent_execute(const pr_request *req,pr_response *res,const char *boo
         if (!SG(headers_sent)) sapi_header_op(SAPI_HEADER_DELETE_ALL,NULL);
     } zend_catch { fprintf(stderr,"PHrunner: persistent callback bailout; refusing reuse\n"); abort(); } zend_end_try();
     SG(server_context)=NULL;
+    if(req->profile)res->execute_ns=pr_elapsed(execute_begin,pr_now_ns());
     if(!good) {
         pr_persistent_shutdown();
         res->failed=1;

@@ -51,22 +51,47 @@ fn c(s: &str) -> CString { CString::new(s).unwrap_or_default() }
 fn copy_bytes(p:*mut u8,n:usize)->Vec<u8>{
     if p.is_null() || n==0 { Vec::new() } else { unsafe { std::slice::from_raw_parts(p,n).to_vec() } }
 }
-fn execute(job:&Job, stream:&mut streaming::State, profile:Option<&mut sapi_profile::Profile>, persistent:Option<&Persistent>)->Reply {
+// Request-scoped C strings share a worker-owned arena. Reserve the entire
+// capacity before taking any pointer; the native call only borrows it.
+#[derive(Default)]
+struct MarshalScratch {
+    bytes:Vec<u8>,
+    vars:Vec<Var>,
+}
+fn push_c(bytes:&mut Vec<u8>, s:&str)->*const c_char{
+    let offset=bytes.len();
+    assert!(bytes.capacity()-offset>s.len(),"marshal arena reservation");
+    // Match CString::new(...).unwrap_or_default() for embedded NUL.
+    if !s.as_bytes().contains(&0){bytes.extend_from_slice(s.as_bytes());}
+    bytes.push(0);
+    bytes.as_ptr().wrapping_add(offset).cast()
+}
+fn execute(job:&Job, stream:&mut streaming::State, profile:Option<&mut sapi_profile::Profile>, persistent:Option<&Persistent>, scratch:&mut MarshalScratch)->Reply {
     let start=profile.as_ref().map(|_|Instant::now());
-    let method=c(&job.method); let uri=c(&job.uri); let query=c(&job.query);
-    let content=c(&job.content_type); let cookie=c(&job.cookie); let auth=c(&job.authorization);
-    let strings: Vec<_> = job.vars.iter().map(|(k,v)|(c(k),c(v))).collect();
-    let vars:Vec<_>=strings.iter().map(|(k,v)|Var{name:k.as_ptr(),value:v.as_ptr()}).collect();
-    let req=NativeRequest{method:method.as_ptr(),uri:uri.as_ptr(),query:query.as_ptr(),script:job.script.native.as_ptr(),
-        content_type:content.as_ptr(),cookie:cookie.as_ptr(),authorization:auth.as_ptr(),
-        body:job.body.as_ptr(),body_len:job.body.len(),vars:vars.as_ptr(),vars_len:vars.len(),profile:i32::from(profile.is_some()),proto_num:job.proto_num,stream:(stream as *mut streaming::State).cast()};
+    let fields=[&job.method,&job.uri,&job.query,&job.content_type,&job.cookie,&job.authorization];
+    let size=fields.iter().map(|s|s.len()+1).sum::<usize>()+
+        job.vars.iter().map(|(k,v)|k.len()+v.len()+2).sum::<usize>();
+    scratch.bytes.clear();
+    scratch.vars.clear();
+    scratch.bytes.reserve(size);
+    scratch.vars.reserve(job.vars.len());
+    let [method,uri,query,content,cookie,auth]=fields.map(|s|push_c(&mut scratch.bytes,s));
+    for (k,v) in &job.vars {
+        scratch.vars.push(Var{name:push_c(&mut scratch.bytes,k),value:push_c(&mut scratch.bytes,v)});
+    }
+    let req=NativeRequest{method,uri,query,script:job.script.native.as_ptr(),
+        content_type:content,cookie,authorization:auth,
+        body:job.body.as_ptr(),body_len:job.body.len(),vars:scratch.vars.as_ptr(),vars_len:scratch.vars.len(),profile:i32::from(profile.is_some()),proto_num:job.proto_num,stream:(stream as *mut streaming::State).cast()};
     let mut out=NativeResponse::default();
     let entered=profile.as_ref().map(|_|Instant::now());
     let rc=if let Some(p)=persistent {
-        let generation=match p.generation(){Ok(g)=>g,Err(_)=>return plain(StatusCode::SERVICE_UNAVAILABLE,"Persistent generation unavailable")};
+        let generation=match p.generation(){Ok(g)=>g,Err(_)=>{scratch.bytes.fill(0);return plain(StatusCode::SERVICE_UNAVAILABLE,"Persistent generation unavailable")}};
         unsafe {pr_persistent_execute(&req,&mut out,p.bootstrap.as_ptr(),generation)}
     }else{unsafe{pr_execute(&req,&mut out)}};
     let returned=profile.as_ref().map(|_|Instant::now());
+    // No request credentials remain in the live reusable arena after FFI.
+    scratch.bytes.fill(0);
+    scratch.vars.clear();
     let timings=[out.startup_ns,out.execute_ns,out.shutdown_ns];
     let status=StatusCode::from_u16(out.status as u16).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     let body=copy_bytes(out.body,out.body_len);
@@ -325,6 +350,7 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
         workers.push(std::thread::Builder::new().name(format!("php-{i}")).spawn(move||{
             unsafe{pr_thread_init()};
             let mut stats=sapi_profile::Profile::default();
+            let mut scratch=MarshalScratch::default();
             let mut requests=0u64;
             while let Ok(mut job)=rx.recv(){
                 if let Some(reply)=job.reply.take(){
@@ -332,7 +358,7 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
                     let sampled=profile&&requests%256==0;
                     requests=requests.wrapping_add(1);
                     let mut stream=streaming::State::new(reply,job._admission.clone(),runtime.clone());
-                    let r=execute(&job,&mut stream,if sampled{Some(&mut stats)}else{None},persistent.as_deref());
+                    let r=execute(&job,&mut stream,if sampled{Some(&mut stats)}else{None},persistent.as_deref(),&mut scratch);
                     if let Some(reply)=stream.reply.take(){let _=reply.send(r);}
                 }
             }
@@ -365,4 +391,23 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
     if php_enabled{unsafe{pr_shutdown()};phrunner::mysql_wire::stop_native();}
     result?;
     Ok(())
+}
+
+#[cfg(test)]
+mod marshal_tests {
+    use super::*;
+    #[test]
+    fn reserved_arena_keeps_previous_pointers_and_nul_contract() {
+        let mut bytes=Vec::with_capacity(128);
+        let a=push_c(&mut bytes,"Authorization");
+        let b=push_c(&mut bytes,"Bearer sample");
+        let c=push_c(&mut bytes,"bad\0value");
+        let d=push_c(&mut bytes,"");
+        unsafe {
+            assert_eq!(std::ffi::CStr::from_ptr(a).to_bytes(),b"Authorization");
+            assert_eq!(std::ffi::CStr::from_ptr(b).to_bytes(),b"Bearer sample");
+            assert_eq!(std::ffi::CStr::from_ptr(c).to_bytes(),b"");
+            assert_eq!(std::ffi::CStr::from_ptr(d).to_bytes(),b"");
+        }
+    }
 }

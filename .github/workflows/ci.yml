@@ -1,7 +1,7 @@
 name: Build, smoke test and benchmark PHrunner
 on:
   push:
-    branches: [main, ci/http-nodelay, ci/persistent-bootstrap]
+    branches: [main, ci/http-nodelay, ci/persistent-bootstrap, ci/persistent-hotpath]
   pull_request:
   workflow_dispatch:
     inputs:
@@ -91,6 +91,8 @@ jobs:
           grep -q '^PHRUNNER_UNIFIED_DISPATCH_OK' benchmark-results/sapi-compat/unified.log
           python3 -u tests/streaming.py | tee benchmark-results/sapi-compat/stream.log
           python3 -u tests/persistent.py | tee benchmark-results/sapi-compat/persistent.log
+          grep -q '^PHRUNNER_PERSISTENT_OK' benchmark-results/sapi-compat/persistent.log
+          PHP_CONFIG="$PWD/.build/php/bin/php-config" cargo test --release --bin phrunner marshal_tests::reserved_arena_keeps_previous_pointers_and_nul_contract
           grep -q '^PHRUNNER_STREAM_OK' benchmark-results/sapi-compat/stream.log
           PHP_CONFIG="$PWD/.build/php/bin/php-config" cargo test --release --bin phrunner routing::tests::canonical_path_policy
       - name: Upload compiled Linux test package
