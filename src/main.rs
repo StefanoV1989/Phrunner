@@ -167,6 +167,16 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
     let script_c=c(script.to_str().ok_or("non-UTF8 script path")?);
     std::env::set_var("PHP_INI_SCAN_DIR","");
     std::env::set_current_dir(&root)?;
+    // Register process-level shutdown handlers BEFORE Zend captures the
+    // original sigactions in zend_signal_startup(). Zend may reinstall its
+    // deferring handler at every request; it must forward to Tokio instead
+    // of restoring SIG_DFL and terminating the process.
+    let rt=tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
+    let (mut interrupt,mut terminate)={
+        let _entered=rt.enter();
+        use tokio::signal::unix::{signal,SignalKind};
+        (signal(SignalKind::interrupt())?,signal(SignalKind::terminate())?)
+    };
     // Native MySQL transport owns only Rust sockets/tasks. Initialize it before
     // installing mysqlnd hooks; PHP worker threads are still created later.
     phrunner::mysql_wire::start_native_from_env()?;
@@ -185,12 +195,17 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
     }
     drop(rx);
     let app=Arc::new(App{tx:tx.clone(),admission,public,script,local});
-    let rt=tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
     let result=rt.block_on(async move{
         let listener=tokio::net::TcpListener::bind(local).await?;
         println!("PHrunner listening on http://{local} ({threads} PHP ZTS threads, {inflight} max in-flight PHP requests)");
         axum::serve(listener,Router::new().fallback(handle).with_state(app).into_make_service_with_connect_info::<SocketAddr>())
-            .with_graceful_shutdown(async {let _=tokio::signal::ctrl_c().await;}).await
+            .with_graceful_shutdown(async move {
+                tokio::select! {
+                    _=interrupt.recv()=>{},
+                    _=terminate.recv()=>{},
+                }
+                println!("PHrunner graceful shutdown requested");
+            }).await
     });
     drop(rt);drop(tx);
     for w in workers { let _=w.join(); }

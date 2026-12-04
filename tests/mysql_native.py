@@ -4,7 +4,7 @@ import concurrent.futures,json,os,pathlib,re,signal,subprocess,time,urllib.reque
 ROOT=pathlib.Path(__file__).resolve().parents[1]
 OUT=ROOT/'benchmark-results'/'mysql'/'native'
 OUT.mkdir(parents=True,exist_ok=True)
-def run(threads,fn):
+def run(threads,fn,stop_signal):
     env=dict(os.environ,PHRUNNER_PROXY_MAX=str(threads),PHRUNNER_NATIVE_MYSQL='1')
     path=OUT/f'compat-{threads}.log'
     with path.open('wb') as log:
@@ -29,7 +29,9 @@ def run(threads,fn):
                 return result
             fn(get)
         finally:
-            if proc.poll() is None:proc.send_signal(signal.SIGINT)
+            if proc.poll() is None:
+                print(f'MYSQL_NATIVE_STOP_REQUEST {stop_signal.name}',flush=True)
+                proc.send_signal(stop_signal)
             try:proc.wait(timeout=30)
             except subprocess.TimeoutExpired:proc.kill();proc.wait()
             print(f'MYSQL_NATIVE_PROCESS_EXIT pid={proc.pid} returncode={proc.returncode}',flush=True)
@@ -49,6 +51,6 @@ def stress(get):
         results=list(ex.map(lambda i:get('/stress?token='+str(i)),range(800)))
     assert all(v['token']==str(i) for i,v in enumerate(results))
     assert len({v['id'] for v in results})<=4
-run(1,isolation)
-run(4,stress)
+run(1,isolation,signal.SIGINT)
+run(4,stress,signal.SIGTERM)
 print('MYSQL_NATIVE_PDO_OK normal PDO, actual HTTP request isolation, auth, physical reuse, 800 concurrent requests')

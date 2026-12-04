@@ -49,3 +49,5 @@ with tempfile.TemporaryDirectory() as d:
         p.send_signal(2)
         try:p.wait(timeout=10)
         except subprocess.TimeoutExpired:p.kill();p.wait()
+    assert p.returncode==0, f'HTTP runtime failed graceful SIGINT shutdown: {p.returncode}'
+    print('PASS: HTTP runtime graceful SIGINT shutdown')
