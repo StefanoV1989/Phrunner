@@ -95,4 +95,4 @@ The opt-in native mode uses mysqlnd VIO and connect_handshake hooks to route ord
 
 
 ## Documentation development
-[Hosting roadmap](docs/HOSTING-ROADMAP.md), [PHrunner Routes language draft](docs/REWRITE-SPEC.md) and [documentation release requirements](docs/DOCUMENTATION-ROADMAP.md) describe planned features, not current configuration support. Uppercase routing directives and Apache-inspired flags are a proposed independent syntax. Full configuration/CLI/language reference and tested deployment examples are required before stable release.
+[Hosting roadmap](docs/HOSTING-ROADMAP.md), [PHrunnerFile language draft](docs/REWRITE-SPEC.md) and [documentation release requirements](docs/DOCUMENTATION-ROADMAP.md) describe planned features, not current configuration support. PHrunnerFile is the proposed automatically discovered per-application routing file (no dot or extension), with Title-case directives, uppercase Apache-inspired bracket flags and conditional blocks. Tenant-editable rules are separate from administrator-controlled server/hosting configuration. Full configuration/CLI/language reference and tested deployment examples are required before stable release.

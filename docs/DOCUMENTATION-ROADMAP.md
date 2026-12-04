@@ -7,7 +7,7 @@ Required sections before production:
 - CLI reference: every command/flag, arguments, defaults, exit statuses and examples; configuration validation and reload.
 - Configuration reference: every TOML key, type, default, valid range, scope, required/optional, conflicts, examples, secret handling, restart/reload impact. Global and per-site settings.
 - Three modes: standalone PHP/static, hosting multi-domain isolated users, reverse proxy (including non-PHP). TLS/ACME, IP/ports, DNS, vhosts, trusted forwarded headers, Unix sockets, permissions, resource limits.
-- PHrunner Routes language: formal grammar, all supported directives/conditions/flags/captures/variables, matching and query semantics, ordering, examples, hot reload, invalid configurations, migration from Apache/Nginx/Caddy. Current draft REWRITE-SPEC.md is not working syntax yet.
+- PHrunnerFile language: formal grammar, all supported directives/conditions/flags/captures/variables, matching and query semantics, ordering, examples, automatic per-app discovery, tenant ownership vs admin policy, hot reload, invalid configurations, migration from Apache/Nginx/Caddy. Current draft REWRITE-SPEC.md is not working syntax yet.
 - Database configuration: PDO unchanged, supported MySQL versions/options, pool sizing, reset/auth/credentials/TLS, PostgreSQL when verified, troubleshooting and safe fallback policy.
 - Hot deployment/reload, atomic releases and OPcache, process manager, logs/metrics, failure handling, load and security tests.
 - Benchmark reproduction, environment, lifecycle comparisons and limitations; no private Ariel data.
