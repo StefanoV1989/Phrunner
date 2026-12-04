@@ -48,11 +48,11 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y wrk unzip
           bash scripts/prepare.sh
-      - name: Diagnose PHP bootstrap, OPcache and native database transport
+      - name: Diagnose final response flush and persistent HTTP behavior
         run: |
           php -l php/probe.php
-          python3 -m py_compile scripts/diagnose.py scripts/compare.py
-          python3 -u scripts/diagnose.py
+          python3 -m py_compile scripts/diagnose-flush.py scripts/compare.py
+          python3 -u scripts/diagnose-flush.py
       - name: Preserve dependency versions and diagnostics only
         if: always()
         uses: actions/upload-artifact@v4
@@ -65,7 +65,7 @@ jobs:
             benchmark-preflight/results/*sha256.txt
             benchmark-preflight/results/*ldd.txt
             benchmark-preflight/results/*server.log
-            benchmark-preflight/results/diagnostic.json
+            benchmark-preflight/results/flush-diagnostic.json
           if-no-files-found: warn
       - name: Clean up
         if: always()

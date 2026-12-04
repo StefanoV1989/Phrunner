@@ -2,13 +2,13 @@
 // Disposable loopback diagnostic only.
 $path=parse_url($_SERVER['REQUEST_URI'],PHP_URL_PATH);
 header('Content-Type: application/json');
-if ($path==='/__raw') {echo '{"ok":true}';return;}
+if ($path==='/__raw' || $path==='/__raw_flush') {echo '{"ok":true}';if ($path==='/__raw_flush') flush();return;}
 if ($path==='/__pdo') {
     $pdo=new PDO('mysql:host=127.0.0.1;port=13306;dbname=bench;charset=utf8mb4','bench','bench-ci-only',[
         PDO::ATTR_ERRMODE=>PDO::ERRMODE_EXCEPTION,
         PDO::ATTR_EMULATE_PREPARES=>false,
         PDO::ATTR_PERSISTENT=>false,
-        PDO::MYSQL_ATTR_INIT_COMMAND=>'SET NAMES utf8mb4 COLLATE utf8mb4_general_ci'
+        Pdo\Mysql::ATTR_INIT_COMMAND=>'SET NAMES utf8mb4 COLLATE utf8mb4_general_ci'
     ]);
     $q=$pdo->prepare('SELECT id FROM users WHERE id=?');
     $q->execute([1]);
@@ -29,7 +29,7 @@ if ($path==='/__opcache') {
         'autoload_cached'=>function_exists('opcache_is_script_cached')&&opcache_is_script_cached(__DIR__.'/vendor/autoload.php')
     ],JSON_THROW_ON_ERROR);return;
 }
-if ($path==='/__phases') {
+if (in_array($path,['/__phases','/__buffered','/__flushed'],true)) {
     $_SERVER['REQUEST_URI']='/ping';
     $_SERVER['QUERY_STRING']='';
     define('LARAVEL_START',microtime(true));
@@ -43,6 +43,11 @@ if ($path==='/__phases') {
     $request=Illuminate\Http\Request::capture();
     $response=$kernel->handle($request);
     $e=hrtime(true);
+    if ($path!=='/__phases') {
+        $response->send($path==='/__flushed');
+        $kernel->terminate($request,$response);
+        return;
+    }
     $kernel->terminate($request,$response);
     $f=hrtime(true);
     if ($response->getStatusCode()!==200||$response->getContent()!=='{"ok":true}') {http_response_code(500);return;}
