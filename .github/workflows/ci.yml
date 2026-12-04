@@ -153,7 +153,9 @@ jobs:
             cat "$2"; return 1
           }
           start_proxy 1 benchmark-results/mysql/proxy/compatibility.log
-          .build/php/bin/php -c php.ini tests/mysql_wire.php | tee benchmark-results/mysql/proxy/pdo-test.log
+          set -o pipefail
+          .build/php/bin/php -c php.ini tests/mysql_wire.php 2>&1 | tee benchmark-results/mysql/proxy/pdo-test.log
+          grep -q '^MYSQL_WIRE_PDO_OK ' benchmark-results/mysql/proxy/pdo-test.log
           stop_proxy
           cat benchmark-results/mysql/proxy/compatibility.log
           start_proxy 4 benchmark-results/mysql/proxy/proxy-server.log

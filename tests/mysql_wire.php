@@ -6,7 +6,7 @@ function connect(?string $password=null): PDO {
     ]);
 }
 function check(bool $condition,string $message): void {if (!$condition) throw new RuntimeException($message);}
-try {connect('wrong-password');throw new RuntimeException('wrong credentials accepted');} catch(PDOException $e) {}
+try {connect('wrong-password');throw new RuntimeException('wrong credentials accepted');} catch(PDOException $e) {check((int)($e->errorInfo[1] ?? 0)===1045,'wrong password must produce access denied');}
 $a=connect();
 $id=(int)$a->query('SELECT CONNECTION_ID()')->fetchColumn();
 $a->exec('DROP TABLE IF EXISTS phrunner_wire_test');

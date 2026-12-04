@@ -17,12 +17,14 @@ const PROTOCOL_41:u32=0x200;
 const TRANSACTIONS:u32=0x2000;
 const SECURE:u32=0x8000;
 const MULTI_RESULTS:u32=0x20000;
-const PS_MULTI_RESULTS:u32=0x40000;
 const PLUGIN_AUTH:u32=0x80000;
 const AUTH_LENENC:u32=0x200000;
-const BASE:u32=LONG_PASSWORD|LONG_FLAG|WITH_DB|PROTOCOL_41|TRANSACTIONS|SECURE|MULTI_RESULTS|PS_MULTI_RESULTS|PLUGIN_AUTH;
+const BASE:u32=LONG_PASSWORD|LONG_FLAG|WITH_DB|PROTOCOL_41|TRANSACTIONS|SECURE|MULTI_RESULTS|PLUGIN_AUTH;
 const FRONT:u32=BASE|AUTH_LENENC;
-const REQUIRED:u32=PROTOCOL_41|SECURE|PLUGIN_AUTH|MULTI_RESULTS|PS_MULTI_RESULTS;
+// PHP mysqlnd's default capabilities omit CLIENT_PS_MULTI_RESULTS.
+// Do not advertise or require that optional capability. Both legs use
+// legacy EOF framing and support ordinary text multi-results.
+const REQUIRED:u32=PROTOCOL_41|SECURE|PLUGIN_AUTH|MULTI_RESULTS;
 const PLUGIN:&[u8]=b"caching_sha2_password";
 const MORE:u16=8;
 fn invalid()->io::Error{io::Error::new(io::ErrorKind::InvalidData,"unsupported or invalid MySQL protocol")}
@@ -192,6 +194,8 @@ async fn response(back:&mut TcpStream,front:&mut TcpStream,seq:&mut u8,cmd:u8)->
             }
         };
         if status&MORE==0{return Ok(())}
+        // Prepared multi-results are not negotiated in this milestone.
+        if cmd==0x17{return Err(invalid())}
     }
 }
 async fn session(front:&mut TcpStream,back:&mut TcpStream)->Result<()>{
@@ -221,7 +225,15 @@ async fn client(mut front:TcpStream,pool:Arc<Pool>,id:u32)->Result<()>{
         send(&mut front,&mut seq,&greeting(id,&nonce)).await?;
         let p=read(&mut front,&mut seq).await?;verify_front(p.body(),&pool.settings,&nonce)
     }).await.map_err(|_|timed_out())?;
-    if auth.is_err(){let _=send(&mut front,&mut seq,error_packet()).await;return Err(auth_error())}
+    if let Err(e)=auth{
+        // Bounded, non-sensitive diagnostics. No credential, proof, user,
+        // schema, nonce or client packet contents are ever logged.
+        static REJECT_LOGS:AtomicU32=AtomicU32::new(0);
+        if REJECT_LOGS.fetch_add(1,Ordering::Relaxed)<8 {
+            eprintln!("MYSQL_PROXY_AUTH_REJECT kind={:?}",e.kind());
+        }
+        let _=send(&mut front,&mut seq,error_packet()).await;return Err(auth_error())
+    }
     let slot=timeout(Duration::from_secs(5),pool.slots.clone().acquire_owned()).await.map_err(|_|timed_out())?.map_err(|_|invalid())?;
     let mut back=timeout(Duration::from_secs(5),pool.checkout()).await.map_err(|_|timed_out())??;
     // The lease stays exclusive until a confirmed reset or socket destruction.
@@ -277,6 +289,28 @@ mod tests{
         assert_eq!(ok_status(generic_ok()).unwrap(),2);
         assert_eq!(eof_status(&[254,0,0,8,0]).unwrap(),8);
         assert!(eof_status(&[254,0]).is_err());
+    }
+    #[test]fn mysqlnd_handshake_without_optional_prepared_multi_results(){
+        let settings=Settings{
+            listen:"127.0.0.1:13307".parse().unwrap(),
+            upstream:"127.0.0.1:13306".parse().unwrap(),
+            user:b"test_user".to_vec(),db:b"test_db".to_vec(),
+            password:b"test-password".to_vec(),upstream_password:b"upstream-test".to_vec(),max:1,
+        };
+        let nonce=[7u8;20];
+        // PHP 8.5 MYSQLND_CAPABILITIES plus CONNECT_WITH_DB. LOCAL_FILES
+        // is a client preference only; the server never advertises it.
+        let flags=LONG_PASSWORD|LONG_FLAG|TRANSACTIONS|PROTOCOL_41|SECURE|MULTI_RESULTS|PLUGIN_AUTH|WITH_DB|128;
+        let mut packet=Vec::new();
+        packet.extend(flags.to_le_bytes());packet.extend((MAX_PACKET as u32).to_le_bytes());
+        packet.push(45);packet.extend([0;23]);packet.extend(&settings.user);packet.push(0);
+        packet.push(32);packet.extend(scramble(&settings.password,&nonce));
+        packet.extend(&settings.db);packet.push(0);packet.extend(PLUGIN);packet.push(0);
+        assert!(verify_front(&packet,&settings,&nonce).is_ok());
+        let mut bad=packet.clone();bad[32+settings.user.len()+2]^=1;
+        assert!(verify_front(&bad,&settings,&nonce).is_err());
+        for n in 0..packet.len(){assert!(verify_front(&packet[..n],&settings,&nonce).is_err());}
+        assert!(verify_front(&packet,&settings,&[8;20]).is_err());
     }
     #[test]fn proof_changes_with_nonce(){assert_ne!(scramble(b"test",&[1;20]),scramble(b"test",&[2;20]));}
 }
