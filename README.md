@@ -25,7 +25,7 @@ If you believe in this mission, **please star this repository on GitHub**. Stars
 
 ## Current development status
 
-The embedded HTTP runtime, request isolation smoke tests, hot file updates, and per-instance TOML configuration have passed CI. The native MySQL pool foundation has passed integration tests; it is **not yet connected to PDO**. The direct PDO benchmark has an unresolved error under connection churn. See [STATUS.md](docs/STATUS.md) for evidence, results and the next steps, and [ROADMAP.md](ROADMAP.md) for the production acceptance criteria.
+The embedded HTTP runtime, request isolation smoke tests, hot file updates, and per-instance TOML configuration have passed CI. The native MySQL pool foundation has passed integration tests; it is **not yet connected to PDO**. Both direct and persistent PDO benchmarks now pass in the same host-loopback MySQL environment. At concurrency 25, the persistent PDO control reached 6,939 user lookups/s, 5,169 joined searches/s and 1,295 transactional CRUD requests/s. These figures do not use the Rust pool. See [STATUS.md](docs/STATUS.md) for evidence, results and the next steps, and [ROADMAP.md](ROADMAP.md) for the production acceptance criteria.
 
 Verified minimal uncached HTTP ping: 60,247 req/s median at concurrency 25 on one four-thread GitHub runner ([run 47242912722](https://github.com/StefanoV1989/Phrunner/actions/runs/47242912722)). This is not an application CRUD benchmark or a claim of superiority over Laravel Rust.
 
@@ -50,7 +50,7 @@ sudo apt install libxml2 libssl3t64 libcurl4t64 libonig5 libicu74 libpq5 libzip4
 ```
 Check `ldd ./phrunner` and `system-libraries.txt`. The first build is experimental; availability depends on a successful CI run. No Windows-native/macOS binaries yet.
 
-Latest experimental binary: [run 47242912722 — Linux artifact](https://github.com/StefanoV1989/Phrunner/actions/runs/47242912722/artifacts/15792336710). Build and HTTP/config tests passed; overall CI failed in direct PDO benchmarking. See [status](docs/STATUS.md) for limitations.
+Latest experimental binary: [fully successful run 47263130651 — Linux artifact](https://github.com/StefanoV1989/Phrunner/actions/runs/47263130651/artifacts/15807327888). Still experimental, not production-ready. [Raw benchmark results](https://github.com/StefanoV1989/Phrunner/actions/runs/47263130651/artifacts/15808122179).
 
 ## Configure an application (CI validated)
 Edit the shipped `phrunner.toml` or create a separate file outside the app:

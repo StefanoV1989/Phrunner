@@ -71,3 +71,20 @@ Direct PDO /user c1 median 951.275, c10 median 729.315, c25 first two samples 71
 
 ## Next CI change
 Replace GitHub Docker service port publishing with disposable MySQL 8.4 container using Linux host network, bound strictly to 127.0.0.1:13306, X plugin disabled, authenticated readiness probe, cleanup and server logs. Same endpoint/fixture/worker settings for both PDO modes and native tests. Eliminates Docker port mapping NAT/userland proxy as a variable; no runtime behavior or security check changed, no kernel tuning, no retries, no ignored errors. Record tcp_tw_reuse and socket stats. If it fails again, examine full MySQL logs and connection churn and reproduce with a minimal standalone PHP CLI connect/disconnect test before changing runtime. Compare only within same runner/environment. Public standard Linux runner has 4 vCPU/16GB, private 2 vCPU/8GB; final private matched comparison remains required. New run pending validation.
+
+## Latest verified GREEN checkpoint — 2026-12-04
+[Run 47263130651](https://github.com/StefanoV1989/Phrunner/actions/runs/47263130651), commit 164e6e1, job 144807250394: ALL steps passed. [Linux binary](https://github.com/StefanoV1989/Phrunner/actions/runs/47263130651/artifacts/15807327888), [raw results](https://github.com/StefanoV1989/Phrunner/actions/runs/47263130651/artifacts/15808122179). Replacing Docker port publishing with host-network loopback MySQL resolved the observed failure in this run; exact former root cause not conclusively isolated. 601998 total MySQL Connections, zero Aborted_connects, Max_used_connections=8, Connection_errors_max_connections=0. Both PDO modes completed all 60 measured rounds per mode and warmups, with zero HTTP/socket errors as checked by harness; final residual CRUD row count zero. No runtime changes or kernel tuning. 
+
+Native pool: 8000 sessions, 4 physical connections, 0.613 s, 13053.36 sessions/s; 3200 concurrent state isolation sessions passed. Saturation/cancellation regression passed. These are native Rust microtests, not PHP RPS.
+
+| C | Ping RPS | Direct user | Direct search | Direct CRUD | Persistent user | Persistent search | Persistent CRUD |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 6501.08 | 1548.09 | 1310.32 | 540.65 | 2379.91 | 1894.55 | 627.80 |
+| 10 | 23351.72 | 3977.37 | 3258.36 | 1102.83 | 6912.43 | 5170.58 | 1292.47 |
+| 25 | 25896.98 | 3968.06 | 3270.48 | 1092.80 | 6938.70 | 5168.88 | 1295.30 |
+| 50 | 25946.53 | 3969.28 | 3257.91 | 1084.78 | 6919.99 | 5203.73 | 1285.82 |
+| 100 | 25920.85 | 3961.82 | 3254.11 | 1079.46 | 6990.43 | 5168.43 | 1304.28 |
+
+At c25 persistent vs direct +74.9% user, +58.0% search, +18.5% CRUD. p99 ms direct/persistent: user 7.306/4.219; search 8.794/5.753; CRUD 31.026/26.976. PHP RSS 37–45 MiB, excludes DB. Same runner and workload; execution order not randomized. No Rust pool in either PHP mode. Public runner hardware varies substantially; do not compare these numbers directly to historical private benchmarks.
+
+**Next task:** implement authenticated, loopback/Unix-socket transparent MySQL protocol session proxy, preserving raw SQL and native prepares, capability negotiation, packet sequencing, full session affinity, confirmed reset and discard on failure. Audit mysql_async limitations before choosing transport; its native pool does not expose raw packet relay. No SQL rewriting, no cross-user pools or automatic write replay. Add actual mysqlnd/PDO protocol compatibility, adversarial and concurrency tests before exposing listener, then compare same-runner direct/persistent/proxy baselines. Persistent PDO is a performance control, not a security-equivalent replacement for mandatory reset. Fix recorded C warnings and harden SAPI before production. Do not reopen resolved benchmark infrastructure unless failures recur. Keep public/private runner distinction and no private Ariel data in public repo.
