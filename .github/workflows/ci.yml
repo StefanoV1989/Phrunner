@@ -228,6 +228,7 @@ jobs:
           ulimit -c 0
           grep -q '^MYSQL_NATIVE_PDO_OK' benchmark-results/mysql/native/compatibility.log
           python3 benchmarks/mysql.py --mode native --concurrency 1,10,25,50,100
+          grep '^MYSQL_NATIVE_DIRECT_AUTH authenticated=[1-9][0-9]*' benchmark-results/mysql/native/server.log
           grep '^MYSQL_NATIVE_STATS ' benchmark-results/mysql/native/server.log
           cat benchmark-results/mysql/native/report.md >> "$GITHUB_STEP_SUMMARY"
           # Short independent sampled profile, never include these in the throughput medians.

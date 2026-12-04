@@ -42,11 +42,16 @@ def run(threads,fn,stop_signal):
     assert 'PHrunner graceful shutdown requested' in path.read_text(), 'shutdown event not observed'
     m=re.search(r'MYSQL_NATIVE_STATS created=(\d+) reused=(\d+) reset=(\d+) discarded=(\d+) drained=true',path.read_text())
     assert m and int(m[1])==threads and int(m[2])>0 and int(m[4])==0, 'native reuse/reset proof missing'
+    auth=re.search(r'MYSQL_NATIVE_DIRECT_AUTH authenticated=(\d+)',path.read_text())
+    assert auth and int(auth[1])==int(m[2]), 'native handshake bypass not exercised for every reused session'
 def isolation(get):
     assert get('/bad-password')=={'ok':True}
+    assert get('/bad-user')=={'ok':True}
+    assert get('/bad-schema')=={'ok':True}
     assert get('/persistent-refused')=={'ok':True}
     a=get('/mutate');b=get('/verify')
     assert a==b,'connection ID or session defaults changed'
+    assert get('/metadata')=={'id':a['id'],'ok':True}
     large=get('/large');assert large=={'ok':True,'id':a['id'],'bytes':262144},large
 def stress(get):
     with concurrent.futures.ThreadPoolExecutor(max_workers=32) as ex:

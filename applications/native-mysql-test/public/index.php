@@ -13,6 +13,17 @@ try {
         catch(PDOException $e){check((int)($e->errorInfo[1]??0)===1045,'expected access denied');}
         echo '{"ok":true}';return;
     }
+    if($path==='/bad-user'){
+        try{new PDO(getenv('PHRUNNER_BENCH_DSN'),'incorrect-user',getenv('PHRUNNER_BENCH_PASSWORD'));throw new RuntimeException('wrong user accepted');}
+        catch(PDOException $e){check((int)($e->errorInfo[1]??0)===1045,'expected access denied');}
+        echo '{"ok":true}';return;
+    }
+    if($path==='/bad-schema'){
+        $dsn=preg_replace('/dbname=[^;]*/','dbname=incorrect_schema',getenv('PHRUNNER_BENCH_DSN'));
+        try{new PDO($dsn,getenv('PHRUNNER_BENCH_USER'),getenv('PHRUNNER_BENCH_PASSWORD'));throw new RuntimeException('wrong schema accepted');}
+        catch(PDOException $e){check((int)($e->errorInfo[1]??0)===1045,'expected access denied');}
+        echo '{"ok":true}';return;
+    }
     if($path==='/persistent-refused'){
         try{db(null,[PDO::ATTR_PERSISTENT=>true]);throw new RuntimeException('persistent PDO accepted');}
         catch(PDOException $e){}
@@ -22,6 +33,11 @@ try {
     check($p->getAttribute(PDO::ATTR_PERSISTENT)===false,'PDO was made persistent');
     $id=(int)$p->query('SELECT CONNECTION_ID()')->fetchColumn();
     $q='SELECT DATABASE(),@@character_set_client,@@character_set_connection,@@character_set_results,@@collation_connection,@@autocommit,@@sql_mode,@@time_zone';
+    if($path==='/metadata'){
+        check(str_starts_with($p->getAttribute(PDO::ATTR_SERVER_VERSION),'8.4.'),'unexpected MySQL server version');
+        check($p->getAttribute(PDO::ATTR_SERVER_VERSION)===$p->query('SELECT VERSION()')->fetchColumn(),'server metadata mismatch');
+        echo json_encode(['id'=>$id,'ok'=>true]);return;
+    }
     if($path==='/mutate'){
         $baseline=$p->query($q)->fetch(PDO::FETCH_NUM);
         $p->exec('DROP TABLE IF EXISTS phrunner_native_test');
@@ -29,9 +45,13 @@ try {
         $p->exec("SET @phrunner_native_secret='must disappear'");
         $p->exec('CREATE TEMPORARY TABLE phrunner_native_temp(id INT)');
         $p->exec("SET time_zone='+03:00'");
+        $p->exec("SET NAMES latin1");
+        $p->exec("USE information_schema");
+        $p->exec("USE phrunner_ci");
         $p->beginTransaction();
         $st=$p->prepare('INSERT INTO phrunner_native_test VALUES (?,?)');
-        $st->execute([1,"binary\0value"]);
+        $st->execute([1,"binary\0value"]);$st=null;
+        $p->exec("USE information_schema");
         echo json_encode(['id'=>$id,'baseline'=>$baseline]);return;
     }
     if($path==='/verify'){

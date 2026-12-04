@@ -50,7 +50,30 @@ fn challenge()->Result<[u8;20]>{
     Ok(n)
 }
 // Retain read-ahead bytes on the physical lease, including through reset.
-type Backend=BufReader<TcpStream>;
+#[derive(Clone,Copy)]
+#[repr(C)]
+struct BackendMeta {
+    thread_id:u32,
+    status:u16,
+    version:[u8;128],
+}
+struct Backend{io:BufReader<TcpStream>,meta:BackendMeta}
+impl AsyncRead for Backend{
+    fn poll_read(mut self:std::pin::Pin<&mut Self>,cx:&mut std::task::Context<'_>,buf:&mut ReadBuf<'_>)->std::task::Poll<Result<()>>{
+        std::pin::Pin::new(&mut self.io).poll_read(cx,buf)
+    }
+}
+impl AsyncWrite for Backend{
+    fn poll_write(mut self:std::pin::Pin<&mut Self>,cx:&mut std::task::Context<'_>,buf:&[u8])->std::task::Poll<Result<usize>>{
+        std::pin::Pin::new(&mut self.io).poll_write(cx,buf)
+    }
+    fn poll_flush(mut self:std::pin::Pin<&mut Self>,cx:&mut std::task::Context<'_>)->std::task::Poll<Result<()>>{
+        std::pin::Pin::new(&mut self.io).poll_flush(cx)
+    }
+    fn poll_shutdown(mut self:std::pin::Pin<&mut Self>,cx:&mut std::task::Context<'_>)->std::task::Poll<Result<()>>{
+        std::pin::Pin::new(&mut self.io).poll_shutdown(cx)
+    }
+}
 struct Packet(Vec<u8>);
 impl Packet{fn body(&self)->&[u8]{&self.0[4..]}}
 async fn read_into(s:&mut (impl AsyncRead+Unpin),seq:&mut u8,p:&mut Packet)->Result<()>{
@@ -122,7 +145,11 @@ async fn backend_connect(s:&Settings)->Result<Backend>{
     let mut back=BufReader::with_capacity(16*1024,tcp);
     let mut seq=0;let p=read(&mut back,&mut seq).await?;let mut b=p.body();
     if take(&mut b,1)?[0]!=10{return Err(invalid())}
-    nul(&mut b)?;take(&mut b,4)?;let first=take(&mut b,8)?;take(&mut b,1)?;
+    let version=nul(&mut b)?;
+    if version.is_empty()||version.len()>=128||!version.iter().all(|x|x.is_ascii_graphic()){return Err(invalid())}
+    let mut meta=BackendMeta{thread_id:u32le(take(&mut b,4)?)?,status:0,version:[0;128]};
+    meta.version[..version.len()].copy_from_slice(version);
+    let first=take(&mut b,8)?;take(&mut b,1)?;
     let low=u16le(take(&mut b,2)?)? as u32;take(&mut b,3)?;let high=u16le(take(&mut b,2)?)? as u32;
     let flags=low|(high<<16);if flags&BASE!=BASE{return Err(invalid())}
     if take(&mut b,1)?[0]!=21{return Err(invalid())}take(&mut b,10)?;
@@ -138,22 +165,29 @@ async fn backend_connect(s:&Settings)->Result<Backend>{
     // Cold cache requires a trusted native client to prime it; never request
     // an unverified RSA key or transmit plaintext passwords on TCP.
     if p.body()!=[1,3]{return Err(auth_error())}
-    let p=read(&mut back,&mut seq).await?;ok_status(p.body())?;
-    Ok(back)
+    let p=read(&mut back,&mut seq).await?;meta.status=ok_status(p.body())?;
+    Ok(Backend{io:back,meta})
 }
-async fn backend_ok(s:&mut Backend,command:&[u8])->Result<()>{
-    let mut seq=0;send(s,&mut seq,command).await?;let p=read(s,&mut seq).await?;
-    let st=ok_status(p.body())?;if st&MORE!=0{return Err(invalid())}Ok(())
+async fn backend_ok(s:&mut Backend,command:&[u8],scratch:&mut Packet)->Result<()>{
+    let mut seq=0;
+    // Small fixed maintenance commands: use the same scratch for send and reply.
+    let n=command.len();if n==0||n>MAX_PACKET{return Err(invalid())}
+    scratch.0.clear();scratch.0.extend([n as u8,(n>>8)as u8,(n>>16)as u8,seq]);
+    scratch.0.extend_from_slice(command);s.write_all(&scratch.0).await?;seq=1;
+    read_into(s,&mut seq,scratch).await?;
+    let st=ok_status(scratch.body())?;if st&MORE!=0{return Err(invalid())}
+    s.meta.status=st;Ok(())
 }
 async fn restore(s:&mut Backend,db:&[u8],profile:Option<&Profile>)->Result<()>{
     // Reset is acknowledged before reuse. Restore database and collation
     // explicitly: clients may have used USE, SET NAMES or SET session vars.
     let m=profile.map(|p|&p.phases[3]);let t=mark(m);
-    backend_ok(s,&[0x1f]).await?;finish(m,t);
+    let mut scratch=Packet(Vec::with_capacity(256));
+    backend_ok(s,&[0x1f],&mut scratch).await?;finish(m,t);
     let m=profile.map(|p|&p.phases[4]);let t=mark(m);
-    let mut init=vec![2];init.extend(db);backend_ok(s,&init).await?;finish(m,t);
+    let mut init=vec![2];init.extend(db);backend_ok(s,&init,&mut scratch).await?;finish(m,t);
     let m=profile.map(|p|&p.phases[5]);let t=mark(m);
-    backend_ok(s,b"\x03SET NAMES utf8mb4 COLLATE utf8mb4_general_ci").await?;finish(m,t);Ok(())
+    backend_ok(s,b"\x03SET NAMES utf8mb4 COLLATE utf8mb4_general_ci",&mut scratch).await?;finish(m,t);Ok(())
 }
 // Sample only one in 256 frontend sessions; disabled in the throughput run.
 // Counters contain no SQL, packet contents, credentials or user identifiers.
@@ -174,9 +208,9 @@ impl Profile{
 }
 fn mark(p:Option<&Meter>)->Option<Instant>{p.map(|_|Instant::now())}
 fn finish(p:Option<&Meter>,start:Option<Instant>){if let (Some(m),Some(t))=(p,start){m.add(t.elapsed())}}
-struct Pool{profile:Profile,settings:Arc<Settings>,idle:Mutex<Vec<Backend>>,slots:Arc<Semaphore>,created:AtomicU64,reused:AtomicU64,reset:AtomicU64,discarded:AtomicU64}
+struct Pool{profile:Profile,settings:Arc<Settings>,idle:Mutex<Vec<Backend>>,slots:Arc<Semaphore>,created:AtomicU64,reused:AtomicU64,reset:AtomicU64,discarded:AtomicU64,direct_auth:AtomicU64}
 impl Pool{
-    fn new(settings:Arc<Settings>)->Self{Self{profile:Profile::new(),slots:Arc::new(Semaphore::new(settings.max)),settings,idle:Mutex::new(Vec::new()),created:0.into(),reused:0.into(),reset:0.into(),discarded:0.into()}}
+    fn new(settings:Arc<Settings>)->Self{Self{profile:Profile::new(),slots:Arc::new(Semaphore::new(settings.max)),settings,idle:Mutex::new(Vec::new()),created:0.into(),reused:0.into(),reset:0.into(),discarded:0.into(),direct_auth:0.into()}}
     async fn checkout(&self)->Result<Backend>{
         let idle=self.idle.lock().map_err(|_|invalid())?.pop();
         if let Some(s)=idle{self.reused.fetch_add(1,Ordering::Relaxed);return Ok(s)}
@@ -335,6 +369,7 @@ struct NativeService {
     admission:Arc<Semaphore>,
     ids:AtomicU32,
     scheme:Vec<u8>,
+    direct_handshake:bool,
 }
 static NATIVE:Mutex<Option<NativeService>>=Mutex::new(None);
 struct NativeStream {
@@ -364,7 +399,7 @@ pub fn start_native_from_env()->Result<()> {
     })?;
     let mut guard=NATIVE.lock().map_err(|_|invalid())?;
     if guard.is_some(){return Err(config_error())}
-    *guard=Some(NativeService{runtime,pool,admission:Arc::new(Semaphore::new(128)),ids:AtomicU32::new(1),scheme});
+    *guard=Some(NativeService{runtime,pool,admission:Arc::new(Semaphore::new(128)),ids:AtomicU32::new(1),scheme,direct_handshake:std::env::var("PHRUNNER_NATIVE_LEGACY_HANDSHAKE").as_deref()!=Ok("1")});
     println!("MYSQL_NATIVE_READY pool={}",settings.max);
     Ok(())
 }
@@ -375,6 +410,7 @@ pub fn stop_native(){
         // Wait for final acknowledged resets, then destroy all sockets.
         let drained=matches!(s.runtime.block_on(async{timeout(Duration::from_secs(10),s.admission.clone().acquire_many_owned(128)).await}),Ok(Ok(_)));
         s.pool.profile.report();
+        println!("MYSQL_NATIVE_DIRECT_AUTH authenticated={}",s.pool.direct_auth.load(Ordering::Relaxed));
         println!("MYSQL_NATIVE_STATS created={} reused={} reset={} discarded={} drained={}",
             s.pool.created.load(Ordering::Relaxed),s.pool.reused.load(Ordering::Relaxed),
             s.pool.reset.load(Ordering::Relaxed),s.pool.discarded.load(Ordering::Relaxed),drained);
@@ -409,6 +445,73 @@ pub extern "C" fn pr_mysql_native_open()->*mut std::ffi::c_void {
         Some(Box::into_raw(Box::new(stream)).cast::<std::ffi::c_void>())
     }).ok().flatten().unwrap_or(std::ptr::null_mut())
 }
+
+// Fast native path: validate the application's actual credentials, then
+// obtain an exclusive already-authenticated physical lease. No synthetic
+// greeting, challenge or auth-reply packets are generated. Only owned
+// scalar metadata crosses FFI, no PHP allocations or pointers enter tasks.
+#[no_mangle]
+pub extern "C" fn pr_mysql_native_direct_enabled()->i32{
+    NATIVE.lock().ok().and_then(|s|s.as_ref().map(|v|i32::from(v.direct_handshake))).unwrap_or(0)
+}
+#[no_mangle]
+pub unsafe extern "C" fn pr_mysql_native_open_authenticated(
+    user:*const u8,user_len:usize,password:*const u8,password_len:usize,
+    db:*const u8,db_len:usize,meta:*mut BackendMeta,error:*mut i32,
+)->*mut std::ffi::c_void{
+    if error.is_null()||meta.is_null(){return std::ptr::null_mut()}
+    unsafe{*error=2002};
+    if user.is_null()||password.is_null()||db.is_null()||user_len>64||password_len>1024||db_len>64{
+        unsafe{*error=1045};return std::ptr::null_mut()
+    }
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(||{
+        let (pool,rt,permit,id)={
+            let guard=NATIVE.lock().ok()?;
+            let s=guard.as_ref()?;
+            if !s.direct_handshake{return None}
+            let permit=s.admission.clone().try_acquire_owned().ok()?;
+            (s.pool.clone(),s.runtime.handle().clone(),permit,s.ids.fetch_add(1,Ordering::Relaxed))
+        };
+        let sampled=pool.profile.enabled&&id%256==0;
+        let start=if sampled{Some(Instant::now())}else{None};
+        let u=unsafe{std::slice::from_raw_parts(user,user_len)};
+        let p=unsafe{std::slice::from_raw_parts(password,password_len)};
+        let d=unsafe{std::slice::from_raw_parts(db,db_len)};
+        // Compare all three fields; do not fall back to direct TCP for
+        // a matching endpoint on authentication or pool failure.
+        let valid=pool.settings.user.as_slice().ct_eq(u)&pool.settings.password.as_slice().ct_eq(p)&pool.settings.db.as_slice().ct_eq(d);
+        if !bool::from(valid){unsafe{*error=1045};return None}
+        finish(if sampled{Some(&pool.profile.phases[0])}else{None},start);
+        let start=if sampled{Some(Instant::now())}else{None};
+        let lease=rt.block_on(async{
+            timeout(Duration::from_secs(5),async{
+                let slot=pool.slots.clone().acquire_owned().await.map_err(|_|invalid())?;
+                let back=pool.checkout().await?;
+                Ok::<_,io::Error>((slot,back))
+            }).await.map_err(|_|timed_out())?
+        }).ok()?;
+        let (slot,mut back)=lease;
+        finish(if sampled{Some(&pool.profile.phases[1])}else{None},start);
+        unsafe{*meta=back.meta};
+        let (local,mut remote)=tokio::io::duplex(64*1024);
+        let profile=if sampled{Some(pool.clone())}else{None};
+        pool.direct_auth.fetch_add(1,Ordering::Relaxed);
+        rt.spawn(async move{
+            let _permit=permit;
+            let profile=if sampled{Some(&pool.profile)}else{None};
+            let m=profile.map(|p|&p.phases[2]);let t=mark(m);
+            let result=session(&mut remote,&mut back,profile).await;
+            finish(m,t);
+            drop(remote);
+            if result.is_ok(){pool.recycle(back,profile).await}else{drop(back);pool.discarded.fetch_add(1,Ordering::Relaxed);}
+            drop(slot);
+        });
+        unsafe{*error=0};
+        let stream=NativeStream{io:local,runtime:rt,failed:false,profile};
+        Some(Box::into_raw(Box::new(stream)).cast::<std::ffi::c_void>())
+    })).ok().flatten().unwrap_or(std::ptr::null_mut())
+}
+
 // A duplex stream can complete a read/write immediately. Avoid entering
 // Tokio and allocating/registering a timer in that case. Pending registers
 // a no-op waker only for this probe; block_on immediately re-polls with

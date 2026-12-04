@@ -64,3 +64,6 @@ Native optimization iteration: full native benchmark retains original four round
 
 
 **Verified optimized native result:** [47281676314](https://github.com/StefanoV1989/Phrunner/actions/runs/47281676314) passed all 60 samples, compatibility and independent sampled profile. Native c25 user/search/CRUD 9750.89/5922.15/1873.67 RPS, 1250927 reused sessions, four physical sockets, zero discards. Profile and resource figures in STATUS.md. Earlier runs are not same-machine controls. Next verify reset/restore behavior before optimizing, preserve mandatory reset.
+
+
+Next native iteration replaces logical handshake with direct credential validation/lease acquisition; compatibility gate proves MYSQL_NATIVE_DIRECT_AUTH equals reused sessions in tests. Same benchmark and separate short profile, no repeated other controls. Legacy diagnostic mode uses PHRUNNER_NATIVE_LEGACY_HANDSHAKE=1; not measured by default. Pending CI.

@@ -4,6 +4,8 @@
 #include <ext/mysqlnd/mysqlnd_ext_plugin.h>
 #include <ext/mysqlnd/mysqlnd_structs.h>
 #include <ext/mysqlnd/mysqlnd_priv.h>
+#include <ext/mysqlnd/mysqlnd_charset.h>
+#include <ext/mysqlnd/mysqlnd_alloc.h>
 #include <stdint.h>
 #include <sys/types.h>
 
@@ -13,6 +15,15 @@ extern void *pr_mysql_native_open(void);
 extern ssize_t pr_mysql_native_read(void *,uint8_t *,size_t);
 extern ssize_t pr_mysql_native_write(void *,const uint8_t *,size_t);
 extern void pr_mysql_native_close(void *);
+typedef struct {
+    uint32_t thread_id;
+    uint16_t status;
+    unsigned char version[128];
+} pr_backend_meta;
+extern int pr_mysql_native_direct_enabled(void);
+extern void *pr_mysql_native_open_authenticated(const uint8_t *,size_t,const uint8_t *,size_t,const uint8_t *,size_t,pr_backend_meta *,int *);
+static MYSQLND_CLASS_METHODS_TYPE(mysqlnd_conn_data) original_conn;
+static int direct_installed;
 
 static MYSQLND_CLASS_METHODS_TYPE(mysqlnd_vio) original;
 static int installed;
@@ -35,6 +46,21 @@ static const php_stream_ops native_ops={
     native_write,native_read,native_close,native_flush,
     "PHrunner native MySQL",NULL,NULL,NULL,NULL
 };
+static php_stream *native_stream(void *h){
+    php_stream *s=php_stream_alloc(&native_ops,h,NULL,"r+");
+    if(!s){pr_mysql_native_close(h);return NULL;}
+    /* Same resource-list ownership transfer used by mysqlnd's normal
+       nonpersistent stream path: VIO owns it until close_stream. */
+    if(s->res){
+        dtor_func_t old=EG(regular_list).pDestructor;
+        EG(regular_list).pDestructor=NULL;
+        zend_hash_index_del(&EG(regular_list),s->res->handle);
+        EG(regular_list).pDestructor=old;
+        efree(s->res);s->res=NULL;
+    }
+    s->flags|=PHP_STREAM_FLAG_NO_SEEK|PHP_STREAM_FLAG_NO_BUFFER|PHP_STREAM_FLAG_SUPPRESS_ERRORS;
+    return s;
+}
 static php_stream *native_open(MYSQLND_VIO * const vio,const MYSQLND_CSTRING scheme,
     const bool persistent,MYSQLND_STATS * const stats,MYSQLND_ERROR_INFO * const err)
 {
@@ -50,19 +76,7 @@ static php_stream *native_open(MYSQLND_VIO * const vio,const MYSQLND_CSTRING sch
     }
     void *h=pr_mysql_native_open();
     if(!h){SET_CLIENT_ERROR(err,CR_CONNECTION_ERROR,UNKNOWN_SQLSTATE,"Native MySQL admission failed");return NULL;}
-    php_stream *s=php_stream_alloc(&native_ops,h,NULL,"r+");
-    if(!s){pr_mysql_native_close(h);return NULL;}
-    /* Same resource-list ownership transfer used by mysqlnd's normal
-       nonpersistent stream path: VIO owns it until close_stream. */
-    if(s->res){
-        dtor_func_t old=EG(regular_list).pDestructor;
-        EG(regular_list).pDestructor=NULL;
-        zend_hash_index_del(&EG(regular_list),s->res->handle);
-        EG(regular_list).pDestructor=old;
-        efree(s->res);s->res=NULL;
-    }
-    s->flags|=PHP_STREAM_FLAG_NO_SEEK|PHP_STREAM_FLAG_NO_BUFFER|PHP_STREAM_FLAG_SUPPRESS_ERRORS;
-    return s;
+    return native_stream(h);
 }
 static void native_post_connect(MYSQLND_VIO * const vio,const MYSQLND_CSTRING scheme,
     MYSQLND_STATS * const stats,MYSQLND_ERROR_INFO * const err)
@@ -78,6 +92,67 @@ static enum_func_status native_enable_ssl(MYSQLND_VIO * const vio) {
     if(s && s->ops==&native_ops)return FAIL;
     return original.enable_ssl(vio);
 }
+/* The PHP 8.5 connect_handshake hook initializes only request-local
+   mysqlnd fields normally populated by the greeting/authentication path.
+   The stock outer connect() still owns scheme/host info, state transition,
+   init commands, statistics and error cleanup. */
+static enum_func_status native_handshake(MYSQLND_CONN_DATA *conn,
+    const MYSQLND_CSTRING * const scheme,const MYSQLND_CSTRING * const username,
+    const MYSQLND_CSTRING * const password,const MYSQLND_CSTRING * const database,
+    const unsigned int flags)
+{
+    if(!pr_mysql_native_matches((const uint8_t *)scheme->s,scheme->l))
+        return original_conn.connect_handshake(conn,scheme,username,password,database,flags);
+    MYSQLND_VIO *vio=conn->vio;
+    const MYSQLND_CHARSET *charset=mysqlnd_find_charset_nr(45);
+    if(conn->options->charset_name)
+        charset=mysqlnd_find_charset_name(conn->options->charset_name);
+    /* MYSQLND_CAPABILITIES includes LOCAL_FILES and PDO requests
+       MULTI_STATEMENTS by default. Neither is advertised/enabled by
+       our restricted backend, as in the previous wire implementation.
+       Reject options that would change framing or affected-row semantics. */
+    const unsigned int allowed=MYSQLND_CAPABILITIES|CLIENT_CONNECT_WITH_DB|CLIENT_CONNECT_ATTRS|CLIENT_MULTI_STATEMENTS;
+    if(conn->persistent || !charset || charset->nr!=45 ||
+       (flags & ~allowed) ||
+       vio->data->options.ssl_key || vio->data->options.ssl_cert ||
+       vio->data->options.ssl_ca || vio->data->options.ssl_capath ||
+       vio->data->options.ssl_cipher || vio->data->options.ssl_passphrase ||
+       vio->data->options.ssl_verify_peer != MYSQLND_SSL_PEER_DEFAULT) {
+        SET_CLIENT_ERROR(conn->error_info,CR_CONNECTION_ERROR,UNKNOWN_SQLSTATE,"Unsupported native MySQL handshake options");
+        return FAIL;
+    }
+    pr_backend_meta meta={0};int err=2002;
+    void *h=pr_mysql_native_open_authenticated(
+        (const uint8_t *)username->s,username->l,
+        (const uint8_t *)password->s,password->l,
+        (const uint8_t *)database->s,database->l,&meta,&err);
+    if(!h){
+        if(err==1045){SET_CLIENT_ERROR(conn->error_info,1045,"28000","Access denied");}
+        else{SET_CLIENT_ERROR(conn->error_info,CR_CONNECTION_ERROR,UNKNOWN_SQLSTATE,"Native MySQL lease unavailable");}
+        return FAIL;
+    }
+    php_stream *stream=native_stream(h);
+    if(!stream){SET_CLIENT_ERROR(conn->error_info,CR_CONNECTION_ERROR,UNKNOWN_SQLSTATE,"Native MySQL stream allocation failed");return FAIL;}
+    vio->data->m.close_stream(vio,conn->stats,conn->error_info);
+    if(PASS!=vio->data->m.set_stream(vio,stream)){
+        php_stream_free(stream,PHP_STREAM_FREE_CLOSE|PHP_STREAM_FREE_RSRC_DTOR);
+        return FAIL;
+    }
+    conn->protocol_frame_codec->data->m.reset(conn->protocol_frame_codec,conn->stats,conn->error_info);
+    conn->thread_id=meta.thread_id;
+    conn->protocol_version=10;
+    conn->server_version=mnd_pestrdup((const char *)meta.version,conn->persistent);
+    conn->charset=charset;
+    conn->greet_charset=charset;
+    conn->server_capabilities=CLIENT_LONG_PASSWORD|CLIENT_LONG_FLAG|CLIENT_CONNECT_WITH_DB|
+        CLIENT_PROTOCOL_41|CLIENT_TRANSACTIONS|CLIENT_SECURE_CONNECTION|CLIENT_MULTI_RESULTS|CLIENT_PLUGIN_AUTH;
+    /* COM_CHANGE_USER is unsupported; no upstream auth nonce is exposed. */
+    conn->m->set_client_option(conn,MYSQLND_OPT_AUTH_PROTOCOL,"caching_sha2_password");
+    UPSERT_STATUS_RESET(conn->upsert_status);
+    UPSERT_STATUS_SET_SERVER_STATUS(conn->upsert_status,meta.status);
+    return PASS;
+}
+
 void pr_mysqlnd_install(void) {
     if(!pr_mysql_native_enabled()||installed)return;
     original=*mysqlnd_vio_get_methods();
@@ -87,7 +162,14 @@ void pr_mysqlnd_install(void) {
     methods.enable_ssl=native_enable_ssl;
     mysqlnd_vio_set_methods(&methods);
     installed=1;
+    if(pr_mysql_native_direct_enabled()){
+        original_conn=*mysqlnd_conn_data_get_methods();
+        MYSQLND_CLASS_METHODS_TYPE(mysqlnd_conn_data) cm=original_conn;
+        cm.connect_handshake=native_handshake;
+        mysqlnd_conn_data_set_methods(&cm);direct_installed=1;
+    }
 }
 void pr_mysqlnd_uninstall(void) {
+    if(direct_installed){mysqlnd_conn_data_set_methods(&original_conn);direct_installed=0;}
     if(installed){mysqlnd_vio_set_methods(&original);installed=0;}
 }
