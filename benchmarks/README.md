@@ -73,3 +73,5 @@ Next native iteration replaces logical handshake with direct credential validati
 
 
 Acquisition/reset iteration: native full benchmark with PHRUNNER_NATIVE_BATCH_RESET=1, same fixture and four workers/sockets, separate sampled profile, short native sequential reset c25 one-round diagnostic control in native-sequential-reset. No external performance comparisons repeated. Acquisition and reset counts validated; zero discards required. Default runtime remains sequential outside CI unless explicitly enabled. Pending verification.
+
+Verified acquisition/batch reset [47291907024](https://github.com/StefanoV1989/Phrunner/actions/runs/47291907024): C25 11181.01/6558.97/1969.47 RPS, 1422267 reused sessions, zero discards, all 60 samples. Short same-run sequential control and sampled batch profile available; not equivalent instrumentation or repeated randomized A/B. See STATUS.md.
