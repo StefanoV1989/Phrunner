@@ -67,3 +67,6 @@ Native optimization iteration: full native benchmark retains original four round
 
 
 Next native iteration replaces logical handshake with direct credential validation/lease acquisition; compatibility gate proves MYSQL_NATIVE_DIRECT_AUTH equals reused sessions in tests. Same benchmark and separate short profile, no repeated other controls. Legacy diagnostic mode uses PHRUNNER_NATIVE_LEGACY_HANDSHAKE=1; not measured by default. Pending CI.
+
+
+**Verified direct native authentication:** [47289875875](https://github.com/StefanoV1989/Phrunner/actions/runs/47289875875), c25 user/search/CRUD 8950.93/6263.01/2187.41 RPS, all 60 samples, 1276407 direct authentications/reused sessions, four physical sockets, zero discards. Mixed throughput and increased CRUD tail latency compared with preceding separate runner. Profile shows auth 0.371 us but checkout 140.911 us; see STATUS.md. Short same-run native legacy/direct controls may isolate effects. Keep default iterative benchmark native-only.
