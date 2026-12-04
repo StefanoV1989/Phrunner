@@ -8,6 +8,7 @@ fn default_listen()->SocketAddr { "127.0.0.1:8080".parse().unwrap() }
 fn default_threads()->usize { std::thread::available_parallelism().map(|v|v.get()).unwrap_or(4).min(128) }
 fn default_public()->PathBuf { "public".into() }
 fn default_ini()->PathBuf { "php.ini".into() }
+fn default_true()->bool {true}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Server {
@@ -23,8 +24,8 @@ impl Default for Server {
 struct Application { root:PathBuf, #[serde(default="default_public")] public:PathBuf }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Php { #[serde(default="default_ini")] ini:PathBuf }
-impl Default for Php { fn default()->Self { Self { ini:default_ini() } } }
+struct Php { #[serde(default="default_ini")] ini:PathBuf, #[serde(default)] entrypoints:Option<Vec<String>>, #[serde(default="default_true")] forward_authorization:bool }
+impl Default for Php { fn default()->Self { Self { ini:default_ini(),entrypoints:None,forward_authorization:true } } }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct FileConfig {
@@ -38,8 +39,9 @@ pub struct Config {
     pub inflight:usize,
     pub root:PathBuf,
     pub public:PathBuf,
-    pub script:PathBuf,
-    pub ini:PathBuf,
+    pub entrypoints:Vec<(String,PathBuf)>,
+    pub ini:Option<PathBuf>,
+    pub forward_authorization:bool,
 }
 fn finish(base:&Path, raw:FileConfig)->Result<Config> {
     let threads=raw.server.php_threads;
@@ -57,13 +59,34 @@ fn finish(base:&Path, raw:FileConfig)->Result<Config> {
     if public==root || !public.starts_with(&root) || !public.is_dir() {
         return Err("public must be a strict subdirectory of application root".into());
     }
-    let script=std::fs::canonicalize(public.join("index.php"))?;
-    if !script.starts_with(&public)||!script.is_file() {return Err("invalid public/index.php".into());}
-    let ini=std::fs::canonicalize(base.join(raw.php.ini))?;
-    if !ini.is_file() {return Err("PHP ini must be a file".into());}
-    // An INI inside a tenant-writable tree allows extension/config injection.
-    if ini.starts_with(&root) {return Err("PHP ini must be outside the application root".into());}
-    Ok(Config{listen,threads,inflight,root,public,script,ini})
+    let entrypoints=match raw.php.entrypoints{
+        Some(paths)=>paths,
+        None=>match std::fs::symlink_metadata(public.join("index.php")){
+            Ok(_)=>vec!["/index.php".into()],
+            Err(e) if e.kind()==std::io::ErrorKind::NotFound=>Vec::new(),
+            Err(e)=>return Err(e.into()),
+        }
+    };
+    if entrypoints.len()>128{return Err("too many PHP entrypoints".into())}
+    let public_fd=std::fs::File::open(&public)?;
+    let mut scripts=Vec::new();
+    for name in entrypoints{
+        if !name.ends_with(".php") || crate::routing::normalize(&name).as_deref()!=Some(name.as_str()) ||
+            name.contains('%') || scripts.iter().any(|(n,_)|n==&name){
+            return Err("invalid or duplicate PHP entrypoint".into())
+        }
+        // Validate using the same confined, no-symlink opener as static files.
+        crate::routing::open_regular(&public_fd,&name)?;
+        let script=public.join(name.trim_start_matches('/'));
+        if script.to_str().is_none(){return Err("non-UTF8 script path".into())}
+        scripts.push((name,script));
+    }
+    let ini=if scripts.is_empty(){None}else{
+        let ini=std::fs::canonicalize(base.join(raw.php.ini))?;
+        if !ini.is_file() || ini.starts_with(&root){return Err("PHP ini must be a file outside application root".into())}
+        Some(ini)
+    };
+    Ok(Config{listen,threads,inflight,root,public,entrypoints:scripts,ini,forward_authorization:raw.php.forward_authorization})
 }
 pub fn load(args:&[String])->Result<Config> {
     if args.first().map(String::as_str)==Some("--config") {

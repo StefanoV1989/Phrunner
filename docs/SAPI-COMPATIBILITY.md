@@ -11,3 +11,6 @@ Normalize request path exactly once to UTF-8 for routing; percent-encoded Unicod
 
 ## Authorization policy clarification (planned switch)
 Bearer and Basic forwarding passed previous CI. Default true; per-site [php] forward_authorization=false disables raw header and all derived PHP auth variables/paths (including internal rewrite/IPC), reject duplicate or ambiguous Authorization, no credentials logged. Test opt-out, tenant-specific behavior, concurrency and rewrite. Reverse proxy has separate explicit upstream policy. See SERVER-INSTALLATION.md. Existing forwarding behavior remains until new code gate.
+
+## Unified dispatch / auth option (pending CI)
+[php] entrypoints optional list; default root index.php only if present. No PHP init for no entrypoints. Actual selected script name/path/URI/query. [php] forward_authorization defaults true, false omits HTTP_AUTHORIZATION and skips PHP auth parsing; duplicate Authorization rejected. Clear inherited auth variables from server environment import. Tests mixed/static-only, Basic/Bearer/opt-out, duplicate and ambient isolation. Existing root and nested PHP still require trusted deployment tree. Path-limit gate 47328879961 passed; new gate pending.

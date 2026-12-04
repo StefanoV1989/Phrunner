@@ -62,6 +62,11 @@ static char *pr_cookies(void) {
 static void pr_variables(zval *arr) {
     pr_context *c=ctx();
     php_import_environment_variables(arr);
+    /* Never inherit HTTP authentication from process environment. */
+    zend_hash_str_del(Z_ARRVAL_P(arr),"HTTP_AUTHORIZATION",sizeof("HTTP_AUTHORIZATION")-1);
+    zend_hash_str_del(Z_ARRVAL_P(arr),"PHP_AUTH_USER",sizeof("PHP_AUTH_USER")-1);
+    zend_hash_str_del(Z_ARRVAL_P(arr),"PHP_AUTH_PW",sizeof("PHP_AUTH_PW")-1);
+    zend_hash_str_del(Z_ARRVAL_P(arr),"PHP_AUTH_DIGEST",sizeof("PHP_AUTH_DIGEST")-1);
     if (!c) return;
     for (size_t i=0; i<c->request->vars_len; i++) {
         const pr_var *v=&c->request->vars[i];

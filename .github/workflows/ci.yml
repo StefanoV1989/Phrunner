@@ -87,6 +87,8 @@ jobs:
           python3 -u tests/sapi_compat.py | tee benchmark-results/sapi-compat/result.log
           grep -q '^PHRUNNER_SAPI_COMPAT_OK' benchmark-results/sapi-compat/result.log
           grep -q '^PHRUNNER_SAPI_PATH_LIMITS_OK' benchmark-results/sapi-compat/result.log
+          python3 -u tests/unified_dispatch.py | tee benchmark-results/sapi-compat/unified.log
+          grep -q '^PHRUNNER_UNIFIED_DISPATCH_OK' benchmark-results/sapi-compat/unified.log
           PHP_CONFIG="$PWD/.build/php/bin/php-config" cargo test --release --bin phrunner routing::tests::canonical_path_policy
       - name: Upload compiled Linux test package
         uses: actions/upload-artifact@v4

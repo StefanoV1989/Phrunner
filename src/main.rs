@@ -3,7 +3,7 @@ mod config;
 mod sapi_profile;
 mod routing;
 use axum::{body::{Body, Bytes, to_bytes}, extract::{Request, State, ConnectInfo}, http::{header, HeaderName, HeaderValue, Method, Response, StatusCode}, Router};
-use std::{ffi::{CString, c_char, c_int}, net::SocketAddr, path::{Path, PathBuf}, sync::Arc, time::{Duration,Instant}};
+use std::{collections::HashMap, ffi::{CString, c_char, c_int}, net::SocketAddr, path::{Path, PathBuf}, sync::Arc, time::{Duration,Instant}};
 use tokio::sync::{oneshot, Semaphore, OwnedSemaphorePermit};
 const MAX_REQUEST: usize = 8 * 1024 * 1024;
 type Reply = Response<Body>;
@@ -32,13 +32,14 @@ extern "C" {
 }
 struct Job {
     method: String, uri: String, query: String, content_type: String, cookie: String,
-    authorization: String, body: Bytes, vars: Vec<(String, String)>, proto_num:c_int,
+    authorization: String, body: Bytes, vars: Vec<(String, String)>, proto_num:c_int, script:Arc<Script>,
     queued_at:Option<Instant>,
     reply: oneshot::Sender<Reply>,
     // Hold admission until the job completes or is discarded, even if HTTP times out.
     _admission: OwnedSemaphorePermit,
 }
-struct App { tx: crossbeam_channel::Sender<Job>, admission: Arc<Semaphore>, public: PathBuf, public_fd: Arc<std::fs::File>, script: PathBuf, local: SocketAddr, profile:bool }
+struct Script { name:String, filename:String, native:CString }
+struct App { tx: crossbeam_channel::Sender<Job>, admission: Arc<Semaphore>, public: PathBuf, public_fd: Arc<std::fs::File>, scripts:HashMap<String,Arc<Script>>, default_script:Option<Arc<Script>>, forward_authorization:bool, local: SocketAddr, profile:bool }
 fn plain(status: StatusCode, msg: &'static str) -> Reply {
     Response::builder().status(status).header(header::CONTENT_TYPE,"text/plain; charset=utf-8")
         .body(Body::from(msg)).unwrap()
@@ -47,13 +48,13 @@ fn c(s: &str) -> CString { CString::new(s).unwrap_or_default() }
 fn copy_bytes(p:*mut u8,n:usize)->Vec<u8>{
     if p.is_null() || n==0 { Vec::new() } else { unsafe { std::slice::from_raw_parts(p,n).to_vec() } }
 }
-fn execute(job:&Job, script:&CString, profile:Option<&mut sapi_profile::Profile>)->Reply {
+fn execute(job:&Job, profile:Option<&mut sapi_profile::Profile>)->Reply {
     let start=profile.as_ref().map(|_|Instant::now());
     let method=c(&job.method); let uri=c(&job.uri); let query=c(&job.query);
     let content=c(&job.content_type); let cookie=c(&job.cookie); let auth=c(&job.authorization);
     let strings: Vec<_> = job.vars.iter().map(|(k,v)|(c(k),c(v))).collect();
     let vars:Vec<_>=strings.iter().map(|(k,v)|Var{name:k.as_ptr(),value:v.as_ptr()}).collect();
-    let req=NativeRequest{method:method.as_ptr(),uri:uri.as_ptr(),query:query.as_ptr(),script:script.as_ptr(),
+    let req=NativeRequest{method:method.as_ptr(),uri:uri.as_ptr(),query:query.as_ptr(),script:job.script.native.as_ptr(),
         content_type:content.as_ptr(),cookie:cookie.as_ptr(),authorization:auth.as_ptr(),
         body:job.body.as_ptr(),body_len:job.body.len(),vars:vars.as_ptr(),vars_len:vars.len(),profile:i32::from(profile.is_some()),proto_num:job.proto_num};
     let mut out=NativeResponse::default();
@@ -113,32 +114,73 @@ fn value(req:&Request,name:&str)->String {
 }
 async fn handle(State(app):State<Arc<App>>,ConnectInfo(peer):ConnectInfo<SocketAddr>,req:Request)->Reply{
     let Some(path)=routing::normalize(req.uri().path()) else {return plain(StatusCode::NOT_FOUND,"Not found");};
-    if req.method()==Method::GET || req.method()==Method::HEAD {
-        if let Some(kind)=routing::mime(Path::new(path.as_ref())) {
-            let permit=match app.admission.clone().try_acquire_owned(){
-                Ok(p)=>p,Err(_)=>return plain(StatusCode::SERVICE_UNAVAILABLE,"Request admission limit reached")
-            };
-            let root=app.public_fd.clone();
-            let path=path.into_owned();
-            let head=req.method()==Method::HEAD;
-            // Keep the admission permit until filesystem work completes, including cancellation.
-            let result=tokio::task::spawn_blocking(move||{
-                let _permit=permit;
-                routing::read_static(&root,&path,head)
-            }).await;
-            if let Ok(Ok((len,data)))=result{
+    // Static resources bypass PHP dispatch. Directory indexes are explicit
+    // candidates; a missing index may proceed to the approved PHP controller.
+    let index_candidate=path.ends_with('/');
+    let static_candidate=if index_candidate{Some(format!("{path}index.html"))}
+        else if routing::mime(Path::new(path.as_ref())).is_some(){Some(path.to_string())}
+        else{None};
+    if let Some(candidate)=static_candidate{
+        let kind=routing::mime(Path::new(&candidate)).expect("known static MIME");
+        let permit=match app.admission.clone().try_acquire_owned(){
+            Ok(p)=>p,Err(_)=>return plain(StatusCode::SERVICE_UNAVAILABLE,"Request admission limit reached")
+        };
+        let root=app.public_fd.clone();
+        let head=req.method()==Method::HEAD;
+        let static_method=req.method()==Method::GET || head;
+        let result=tokio::task::spawn_blocking(move||{
+            let _permit=permit;
+            // For other methods, inspect only existence, not the entire file.
+            routing::read_static(&root,&candidate,head||!static_method)
+        }).await;
+        match result{
+            Ok(Ok((len,data)))=>{
+                if !static_method{
+                    return Response::builder().status(StatusCode::METHOD_NOT_ALLOWED).header(header::ALLOW,"GET, HEAD").body(Body::empty()).unwrap()
+                }
                 return Response::builder().header(header::CONTENT_TYPE,kind)
                     .header(header::X_CONTENT_TYPE_OPTIONS,"nosniff")
-                    .header(header::CONTENT_LENGTH,len.to_string())
-                    .body(Body::from(data)).unwrap()
+                    .header(header::CONTENT_LENGTH,len.to_string()).body(Body::from(data)).unwrap()
             }
-            return plain(StatusCode::NOT_FOUND,"Not found");
+            Ok(Err(e)) if e.kind()==std::io::ErrorKind::NotFound && (index_candidate||!static_method)=>{},
+            _=>return plain(StatusCode::NOT_FOUND,"Not found"),
         }
+    }
+    let script=if path.ends_with(".php"){
+        app.scripts.get(path.as_ref()).cloned()
+    }else if index_candidate{
+        app.scripts.get(&format!("{path}index.php")).cloned().or_else(||app.default_script.clone())
+    }else{
+        app.default_script.clone()
+    };
+    let Some(script)=script else {return plain(StatusCode::NOT_FOUND,"Not found");};
+    // A configured nested entrypoint is verified again before dispatch.
+    // As in the existing root controller, Zend executes the approved filename
+    // (OPcache/__FILE__ semantics). Trusted deploy tree required until
+    // race-safe PHP execution is independently validated.
+    if script.name!="/index.php"{
+        let root=app.public_fd.clone();let name=script.name.clone();
+        let permit=match app.admission.clone().try_acquire_owned(){
+            Ok(p)=>p,Err(_)=>return plain(StatusCode::SERVICE_UNAVAILABLE,"Request admission limit reached")
+        };
+        if !matches!(tokio::task::spawn_blocking(move||{
+            let _permit=permit;
+            routing::open_regular(&root,&name)
+        }).await,Ok(Ok(_))){return plain(StatusCode::NOT_FOUND,"Not found")}
     }
     let method=req.method().to_string();
     let uri=req.uri().path_and_query().map(|v|v.as_str()).unwrap_or("/").to_owned();
     let query=req.uri().query().unwrap_or("").to_owned();
-    let content_type=value(&req,"content-type"); let authorization=value(&req,"authorization");
+    let content_type=value(&req,"content-type");
+    let mut auth_values=req.headers().get_all(header::AUTHORIZATION).iter();
+    let authorization=match auth_values.next(){
+        Some(value) if auth_values.next().is_none()=>match value.to_str(){
+            Ok(v)=>if app.forward_authorization{v.to_owned()}else{String::new()},
+            Err(_)=>return plain(StatusCode::BAD_REQUEST,"Invalid authorization header"),
+        },
+        Some(_)=>return plain(StatusCode::BAD_REQUEST,"Duplicate authorization header"),
+        None=>String::new(),
+    };
     let cookie=req.headers().get_all(header::COOKIE).iter().filter_map(|v|v.to_str().ok()).collect::<Vec<_>>().join("; ");
     let host=value(&req,"host");
     let authority=if host.is_empty(){req.uri().authority().cloned()}else{host.parse::<axum::http::uri::Authority>().ok()};
@@ -151,14 +193,15 @@ async fn handle(State(app):State<Arc<App>>,ConnectInfo(peer):ConnectInfo<SocketA
     }
     let mut vars=vec![
         ("REQUEST_METHOD".into(),method.clone()),("REQUEST_URI".into(),uri.clone()),("QUERY_STRING".into(),query.clone()),
-        ("SCRIPT_FILENAME".into(),app.script.to_string_lossy().into_owned()),("SCRIPT_NAME".into(),"/index.php".into()),
-        ("PHP_SELF".into(),"/index.php".into()),("DOCUMENT_ROOT".into(),app.public.to_string_lossy().into_owned()),
+        ("SCRIPT_FILENAME".into(),script.filename.clone()),("SCRIPT_NAME".into(),script.name.clone()),
+        ("PHP_SELF".into(),script.name.clone()),("DOCUMENT_ROOT".into(),app.public.to_string_lossy().into_owned()),
         ("SERVER_PROTOCOL".into(),protocol.into()),("SERVER_SOFTWARE".into(),"PHrunner/0.1".into()),
         ("SERVER_NAME".into(),server_name),("SERVER_PORT".into(),app.local.port().to_string()),
         ("REMOTE_ADDR".into(),peer.ip().to_string()),("REMOTE_PORT".into(),peer.port().to_string()),
         ("REQUEST_SCHEME".into(),"http".into()),("HTTP_HOST".into(),authority.as_ref().map(|a|a.as_str().to_owned()).unwrap_or_default()),("CONTENT_TYPE".into(),content_type.clone()),
-        ("HTTP_COOKIE".into(),cookie.clone()),("HTTP_AUTHORIZATION".into(),authorization.clone()),
+        ("HTTP_COOKIE".into(),cookie.clone()),
     ];
+    if app.forward_authorization{vars.push(("HTTP_AUTHORIZATION".into(),authorization.clone()));}
     // HeaderMap keys are unique; combine repeated field values in wire order.
     // Underscores would collide with CGI's dash-to-underscore conversion.
     // Proxy/connection fields must not become HTTP_PROXY or hop-by-hop CGI vars.
@@ -186,7 +229,7 @@ async fn handle(State(app):State<Arc<App>>,ConnectInfo(peer):ConnectInfo<SocketA
     };
     vars.push(("CONTENT_LENGTH".into(),body.len().to_string()));
     let (tx,rx)=oneshot::channel();
-    if app.tx.try_send(Job{method:method.clone(),uri,query,content_type,cookie,authorization,body,vars,proto_num,queued_at:app.profile.then(Instant::now),reply:tx,_admission:permit}).is_err(){
+    if app.tx.try_send(Job{method:method.clone(),uri,query,content_type,cookie,authorization,body,vars,proto_num,script,queued_at:app.profile.then(Instant::now),reply:tx,_admission:permit}).is_err(){
         return plain(StatusCode::SERVICE_UNAVAILABLE,"PHP queue full");
     }
     match tokio::time::timeout(Duration::from_secs(60),rx).await{
@@ -213,12 +256,18 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
     if args.iter().any(|x|x=="--help"||x=="-h"){
         println!("Usage: phrunner --config PATH\n       phrunner [application directory] [port] [PHP threads] [max in-flight PHP requests]\nDefault: applications/demo 8080 available CPU threads, max(128, threads*4) in-flight");return Ok(())
     }
-    let config::Config{listen:local,threads,inflight,root,public,script,ini}=config::load(&args[1..])?;
+    let config::Config{listen:local,threads,inflight,root,public,entrypoints,ini,forward_authorization}=config::load(&args[1..])?;
     let public_fd=Arc::new(std::fs::File::open(&public)?);
     if !public_fd.metadata()?.is_dir(){return Err("public root must be directory".into())}
-    let ini_c=c(ini.to_str().ok_or("non-UTF8 ini path")?);
+    let scripts:HashMap<_,_>=entrypoints.into_iter().map(|(name,path)|{
+        let filename=path.to_str().expect("validated UTF-8").to_owned();
+        (name.clone(),Arc::new(Script{name, native:c(&filename), filename}))
+    }).collect();
+    let default_script=scripts.get("/index.php").cloned();
+    let php_enabled=ini.is_some();
+    let threads=if php_enabled{threads}else{0};
+    let ini_c=ini.as_ref().map(|p|p.to_str().ok_or("non-UTF8 ini path").map(c)).transpose()?;
     let binary_c=c(std::env::current_exe()?.to_str().ok_or("non-UTF8 binary path")?);
-    let script_c=c(script.to_str().ok_or("non-UTF8 script path")?);
     std::env::set_var("PHP_INI_SCAN_DIR","");
     std::env::set_current_dir(&root)?;
     // Reserve shutdown signals before creating ANY Tokio/PHP worker.
@@ -228,15 +277,17 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
     let rt=tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
     // Native MySQL transport owns only Rust sockets/tasks. Initialize it before
     // installing mysqlnd hooks; PHP worker threads are still created later.
-    phrunner::mysql_wire::start_native_from_env()?;
-    // PHP module startup must precede PHP worker creation.
-    if unsafe{pr_init(ini_c.as_ptr(),binary_c.as_ptr())}!=0{return Err("PHP module startup failed".into())}
+    if let Some(ini_c)=ini_c.as_ref(){
+        phrunner::mysql_wire::start_native_from_env()?;
+        // PHP module startup must precede PHP worker creation.
+        if unsafe{pr_init(ini_c.as_ptr(),binary_c.as_ptr())}!=0{return Err("PHP module startup failed".into())}
+    }
     let (tx,rx)=crossbeam_channel::bounded::<Job>(inflight);
     let admission=Arc::new(Semaphore::new(inflight));
     let profile=std::env::var("PHRUNNER_SAPI_PROFILE").as_deref()==Ok("1");
     let mut workers=Vec::new();
     for i in 0..threads{
-        let rx=rx.clone();let script=script_c.clone();
+        let rx=rx.clone();
         workers.push(std::thread::Builder::new().name(format!("php-{i}")).spawn(move||{
             unsafe{pr_thread_init()};
             let mut stats=sapi_profile::Profile::default();
@@ -245,7 +296,7 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
                 if !job.reply.is_closed(){
                     let sampled=profile&&requests%256==0;
                     requests=requests.wrapping_add(1);
-                    let r=execute(&job,&script,if sampled{Some(&mut stats)}else{None});
+                    let r=execute(&job,if sampled{Some(&mut stats)}else{None});
                     let _=job.reply.send(r);
                 }
             }
@@ -254,7 +305,7 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
         })?);
     }
     drop(rx);
-    let app=Arc::new(App{tx:tx.clone(),admission,public_fd,public,script,local,profile});
+    let app=Arc::new(App{tx:tx.clone(),admission,public_fd,public,scripts,default_script,forward_authorization,local,profile});
     let result=rt.block_on(async move{
         let shutdown_fd=tokio::io::unix::AsyncFd::new(shutdown_fd)?;
         let listener=tokio::net::TcpListener::bind(local).await?;
@@ -269,8 +320,7 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
     });
     drop(rt);drop(tx);
     for w in workers { let _=w.join(); }
-    unsafe{pr_shutdown()};
-    phrunner::mysql_wire::stop_native();
+    if php_enabled{unsafe{pr_shutdown()};phrunner::mysql_wire::stop_native();}
     result?;
     Ok(())
 }

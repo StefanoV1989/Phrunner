@@ -30,12 +30,25 @@ pub fn normalize(raw:&str)->Option<Cow<'_,str>>{
             segment.eq_ignore_ascii_case("composer.json") ||
             segment.eq_ignore_ascii_case("composer.lock") {return None}
     }
-    if decoded.as_ref()!="/index.php" && decoded.split('/').any(|s|s.to_ascii_lowercase().contains(".php")) {return None}
+    // PHP-like names may only be a final, exact lowercase .php extension.
+    // The dispatcher independently requires an approved entrypoint.
+    let mut segments=decoded.split('/').peekable();
+    while let Some(segment)=segments.next(){
+        let lower=segment.to_ascii_lowercase();
+        if lower.contains(".php") && !(segments.peek().is_none() && segment.ends_with(".php") &&
+            lower.matches(".php").count()==1){return None}
+        if [".phtml",".phar",".phps",".rs",".toml",".ini",".sql",".bak"].iter().any(|ext|
+            lower.ends_with(ext)||lower.contains(&format!("{ext}."))) {return None}
+    }
     Some(decoded)
 }
 pub fn mime(p:&Path)->Option<&'static str>{
     match p.extension()?.to_str()?.to_ascii_lowercase().as_str(){
-        "css"=>Some("text/css"),"js"=>Some("text/javascript"),"png"=>Some("image/png"),
+        "html"|"htm"=>Some("text/html; charset=utf-8"),"css"=>Some("text/css"),"js"|"mjs"=>Some("text/javascript"),
+        "json"=>Some("application/json"),"txt"=>Some("text/plain; charset=utf-8"),"wasm"=>Some("application/wasm"),
+        "svg"=>Some("image/svg+xml"),"avif"=>Some("image/avif"),"pdf"=>Some("application/pdf"),
+        "mp4"=>Some("video/mp4"),"webm"=>Some("video/webm"),"mp3"=>Some("audio/mpeg"),"ogg"=>Some("audio/ogg"),
+        "png"=>Some("image/png"),
         "jpg"|"jpeg"=>Some("image/jpeg"),"gif"=>Some("image/gif"),"webp"=>Some("image/webp"),
         "ico"=>Some("image/x-icon"),"woff"=>Some("font/woff"),"woff2"=>Some("font/woff2"),
         _=>None
@@ -45,7 +58,7 @@ pub fn mime(p:&Path)->Option<&'static str>{
 struct OpenHow{flags:u64,mode:u64,resolve:u64}
 // Linux openat2 atomically enforces the pinned public root boundary.
 // No symlink following (including in-root symlinks); fail closed on ENOSYS.
-pub fn read_static(root:&File,path:&str,head:bool)->io::Result<(u64,Vec<u8>)>{
+pub fn open_regular(root:&File,path:&str)->io::Result<File>{
     let relative=path.strip_prefix('/').ok_or_else(||io::Error::from(io::ErrorKind::InvalidInput))?;
     let name=CString::new(relative).map_err(|_|io::Error::from(io::ErrorKind::InvalidInput))?;
     const RESOLVE_NO_MAGICLINKS:u64=0x02;
@@ -59,7 +72,13 @@ pub fn read_static(root:&File,path:&str,head:bool)->io::Result<(u64,Vec<u8>)>{
     if fd<0{return Err(io::Error::last_os_error())}
     let file=unsafe{File::from_raw_fd(fd as i32)};
     let meta=file.metadata()?;
-    if !meta.is_file()||meta.len()>MAX_STATIC as u64{return Err(io::Error::from(io::ErrorKind::InvalidData))}
+    if !meta.is_file(){return Err(io::Error::from(io::ErrorKind::InvalidData))}
+    Ok(file)
+}
+pub fn read_static(root:&File,path:&str,head:bool)->io::Result<(u64,Vec<u8>)>{
+    let file=open_regular(root,path)?;
+    let meta=file.metadata()?;
+    if meta.len()>MAX_STATIC as u64{return Err(io::Error::from(io::ErrorKind::InvalidData))}
     if head{return Ok((meta.len(),Vec::new()))}
     let mut data=Vec::with_capacity(meta.len() as usize);
     file.take(MAX_STATIC as u64+1).read_to_end(&mut data)?;
@@ -73,7 +92,7 @@ mod tests{
         for path in ["/../x","/%2e%2e/x","/%252e%252e/x","/a%2fb","/a%5cb","/a%00b","/a%0ab","/a%ff","/a%","//host/x","/x//y","/a%23b","/a%3fb","/.env","/%76endor/x","/PHrunnerFile","/phrunnerfile.ERRORS.LOG","/x.php.css","/INDEX.PHP","/x.php/path","/composer.lock"]{
             assert!(normalize(path).is_none(),"{path}");
         }
-        for (raw,expected) in [("/","/"),("/index.php","/index.php"),("/%69ndex.php","/index.php"),("/hello%20world","/hello world"),("/%E6%97%A5%E6%9C%AC.css","/日本.css"),("/a+b","/a+b"),("/a/","/a/")]{
+        for (raw,expected) in [("/","/"),("/index.php","/index.php"),("/%69ndex.php","/index.php"),("/hello%20world","/hello world"),("/%E6%97%A5%E6%9C%AC.css","/日本.css"),("/a+b","/a+b"),("/a/","/a/"),("/api/index.php","/api/index.php")]{
             assert_eq!(normalize(raw).unwrap(),expected);
         }
     }
