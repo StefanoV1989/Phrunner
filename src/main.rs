@@ -316,7 +316,13 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
     let app=Arc::new(App{tx:tx.clone(),admission,public_fd,public,scripts,default_script,forward_authorization,local,profile});
     let result=rt.block_on(async move{
         let shutdown_fd=tokio::io::unix::AsyncFd::new(shutdown_fd)?;
-        let listener=tokio::net::TcpListener::bind(local).await?;
+        // Small streamed HTTP responses must not wait for a delayed TCP ACK.
+        use axum::serve::ListenerExt;
+        let listener=tokio::net::TcpListener::bind(local).await?.tap_io(|socket| {
+            if let Err(error)=socket.set_nodelay(true) {
+                eprintln!("PHrunner: TCP_NODELAY failed: {error}");
+            }
+        });
         println!("PHrunner listening on http://{local} ({threads} PHP ZTS threads, {inflight} max in-flight PHP requests)");
         axum::serve(listener,Router::new().fallback(handle).with_state(app).into_make_service_with_connect_info::<SocketAddr>())
             .with_graceful_shutdown(async move {

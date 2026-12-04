@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Real HTTP streaming before PHP completion, ordinary buffering, failure and cleanup."""
-import http.client,pathlib,signal,subprocess,tempfile,time,shutil
+import http.client,pathlib,signal,subprocess,tempfile,time,shutil,statistics
 ROOT=pathlib.Path(__file__).resolve().parents[1]
 OUT=ROOT/'benchmark-results/sapi-compat';OUT.mkdir(parents=True,exist_ok=True)
 with tempfile.TemporaryDirectory() as td:
@@ -23,6 +23,8 @@ if ($path==='/stream' || $path==='/fatal' || $path==='/disconnect') {
     if (!is_file($gate)) {throw new RuntimeException('client did not receive first event');}
     echo "data: second\\n\\n";flush();
     register_shutdown_function(function(){echo "data: shutdown\\n\\n";});
+} elseif ($path==='/tiny-flush') {
+    header('Content-Type: application/json');echo '{"ok":true}';flush();
 } elseif ($path==='/head') {
     header('X-Head: yes');echo 'hello';flush();
 } elseif ($path==='/204') {
@@ -43,6 +45,25 @@ if ($path==='/stream' || $path==='/fatal' || $path==='/disconnect') {
                     conn,r=connect('/');assert r.read()==b'{"ok":true}';assert r.getheader('Content-Length')=='11';conn.close();break
                 except OSError:time.sleep(.1)
             else:raise RuntimeError('not ready')
+            # Same socket, repeated small explicit flushes: a missing TCP_NODELAY
+            # previously incurred an approximately 40 ms delayed ACK penalty.
+            def tiny_samples(path):
+                conn=http.client.HTTPConnection('127.0.0.1',18091,timeout=5)
+                samples=[]
+                try:
+                    for i in range(32):
+                        start=time.perf_counter_ns()
+                        conn.request('GET',path)
+                        response=conn.getresponse()
+                        assert response.status==200 and response.read()==b'{"ok":true}'
+                        assert conn.sock is not None,'keepalive unexpectedly closed'
+                        if i>=4:samples.append((time.perf_counter_ns()-start)/1e6)
+                finally:conn.close()
+                return statistics.median(samples)
+            buffered=tiny_samples('/')
+            flushed=tiny_samples('/tiny-flush')
+            print(f'HTTP_KEEPALIVE_LATENCY buffered_ms={buffered:.3f} flushed_ms={flushed:.3f}',flush=True)
+            assert flushed < max(15.0,buffered*4), (buffered,flushed)
             conn,r=connect('/stream')
             try:
                 assert r.status==200 and r.getheader('X-Stream')=='yes'
