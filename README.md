@@ -25,7 +25,7 @@ If you believe in this mission, **please star this repository on GitHub**. Stars
 
 ## Current development status
 
-The embedded HTTP runtime, request isolation, hot file updates, per-instance TOML, MySQL pool, external wire proxy and opt-in in-process mysqlnd integration have passed CI. Direct native authentication eliminates the synthetic local handshake; the latest experimental batched-reset benchmark reused four physical connections for 1,422,267 sessions with zero discards and confirmed drain. C25 throughput: 11,181 user lookups/s, 6,559 joined searches/s, 1,969 transactional CRUD requests/s using ordinary nonpersistent PDO. Batched reset remains opt-in; historical results on different runners are not controlled speedup claims. See [STATUS.md](docs/STATUS.md) and [ROADMAP.md](ROADMAP.md).
+The embedded HTTP runtime, request isolation, hot file updates, per-instance TOML, MySQL pool, external wire proxy and opt-in in-process mysqlnd integration have passed CI. Direct native authentication eliminates the synthetic local handshake. The latest experimental batched-reset benchmark reused four physical connections for 1,425,902 sessions with zero discards and confirmed drain. C25 throughput: 11,271 user lookups/s, 6,592 joined searches/s, 2,001 transactional CRUD requests/s using ordinary nonpersistent PDO. SAPI lifecycle profiling and HTTP request-body ownership optimization passed initial tests. Batched reset remains opt-in; historical results on different runners are not controlled speedup claims. See [STATUS.md](docs/STATUS.md) and [ROADMAP.md](ROADMAP.md).
 
 Verified minimal uncached HTTP ping: 60,247 req/s median at concurrency 25 on one four-thread GitHub runner ([run 47242912722](https://github.com/StefanoV1989/Phrunner/actions/runs/47242912722)). This is not an application CRUD benchmark or a claim of superiority over Laravel Rust.
 
@@ -50,7 +50,7 @@ sudo apt install libxml2 libssl3t64 libcurl4t64 libonig5 libicu74 libpq5 libzip4
 ```
 Check `ldd ./phrunner` and `system-libraries.txt`. The first build is experimental; availability depends on a successful CI run. No Windows-native/macOS binaries yet.
 
-Latest experimental binary: [successful run 47291907024 — Linux artifact](https://github.com/StefanoV1989/Phrunner/actions/runs/47291907024/artifacts/15819729527). Still experimental, not production-ready. [Raw benchmark results](https://github.com/StefanoV1989/Phrunner/actions/runs/47291907024/artifacts/15821400129).
+Latest experimental binary: [successful run 47294647248 — Linux artifact](https://github.com/StefanoV1989/Phrunner/actions/runs/47294647248/artifacts/15821847779). Still experimental, not production-ready. [Raw benchmark results](https://github.com/StefanoV1989/Phrunner/actions/runs/47294647248/artifacts/15820409396).
 
 ## Configure an application (CI validated)
 Edit the shipped `phrunner.toml` or create a separate file outside the app:

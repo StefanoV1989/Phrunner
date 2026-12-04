@@ -198,3 +198,22 @@ C25 p95/p99 ms 2.528/2.720, 4.168/4.448, 15.222/17.935; CPU cores 1.96/1.67/0.84
 
 ## SAPI profiling and HTTP body ownership iteration — pending CI
 User approved uppercase route language and Apache-inspired bracket flags, complete reference docs. Added design drafts only; no routing functionality yet. For next performance stage, sampled worker-local wall-clock timings (1/256 per worker) queue wait, Rust marshal, PHP startup including auth, PHP execute, PHP shutdown, total native bridge, response construction; separate independent profiles of synthetic ping/route172/route5000/middleware and existing native DB profile. Total bridge includes PHP stages (not additive), queue starts at job submission, no payload logged; profile enabled only via PHRUNNER_SAPI_PROFILE=1. Change HTTP request body to retain axum Bytes instead of copy to Vec, same bounded body and lifetime through synchronous C call, large binary body regression. C/Rust ABI fields updated together. Unprofiled throughput unchanged workload, database code untouched, no speedup claim before CI. Profile reports are not throughput controls; next inspect measured breakdown and evaluate direct physical socket lease. Latest green remains 47291907024.
+
+## Verified GREEN SAPI lifecycle checkpoint — 2026-12-04
+[Run 47294647248](https://github.com/StefanoV1989/Phrunner/actions/runs/47294647248), commit 62740ae, job 144911096299. [Binary](https://github.com/StefanoV1989/Phrunner/actions/runs/47294647248/artifacts/15821847779), [raw data](https://github.com/StefanoV1989/Phrunner/actions/runs/47294647248/artifacts/15820409396). All required steps succeeded: six Rust unit tests, two pool integration tests (8000 sessions/4 sockets, 36408.36/s; 3200 isolation sessions), HTTP including 256 KiB body, hot edit, graceful signals, config, external wire and native PDO compatibility including 800 concurrent isolation requests, native benchmark all 60 samples, independent SAPI profiles. Native stats ready=743774 slow=682128 batch_resets=1425906 created=4 reused=1425902 reset=1425906 discarded=0 drained=true. Whole-job MySQL Connections=42, Aborted_connects=0, Max_used_connections=5.
+| C | User RPS | Search RPS | CRUD RPS |
+|---:|---:|---:|---:|
+| 1 | 3580.73 | 2527.47 | 893.32 |
+| 10 | 10985.06 | 6599.44 | 2011.43 |
+| 25 | 11271.18 | 6592.04 | 2000.96 |
+| 50 | 11390.40 | 6567.95 | 1994.03 |
+| 100 | 10927.45 | 6565.80 | 1990.83 |
+C25 p95/p99 ms 2.510/2.702, 4.136/4.414, 14.470/16.795; CPU cores 1.98/1.68/0.85; RSS MiB 39.6/42.6/43.0. Vs previous different runner throughput +0.81%/+0.50%/+1.60%, essentially stable; no causal speedup claim. C25 sampled DB profile: auth 0.387 us, checkout 59.001 us, session 466.370 us, batch reset 99.300 us, ready checkout 0.373 us, waiting 103.963 us. Profile batch 11256.61/6544.60/1957.64 RPS; sequential unprofiled short control 10578.17/6220.38/1934.27, diagnostic only.
+Independent C25 synthetic single-round profiles (us, sampled wall time):
+| Case | Samples | RPS | Queue | Marshal | Startup | Execute | Shutdown | Bridge total | Response |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| ping | 945 | 58376.01 | 262.208 | 2.190 | 9.228 | 32.962 | 21.410 | 63.938 | 0.663 |
+| route172 | 749 | 45499.83 | 323.018 | 2.225 | 10.574 | 52.127 | 18.238 | 81.310 | 0.677 |
+| route5000 | 85 | 5146.23 | 3098.275 | 2.688 | 15.513 | 757.753 | 44.678 | 818.714 | 1.762 |
+| middleware | 936 | 56904.35 | 258.542 | 2.180 | 9.093 | 33.061 | 22.891 | 65.422 | 0.710 |
+Native DB profile aggregate all three workloads, 324 SAPI samples: queue 2745.558, marshal 2.333, startup 17.052, execute 539.671, shutdown 28.036, bridge_total 585.342, response 1.583 us. Aggregate mixes workloads and includes DB wait in execute; bridge_total includes PHP stages. Queue is wall waiting, not direct CPU overhead. Synthetic route5000 constructs 5000 closures on each request, execution dominates (~92.6% of three PHP phases); no inference about Ariel without matched fixture. Profiling results separate from uninstrumented throughput; optional runtime_once remains deferred. Next investigate direct physical socket transport without actor/duplex (must preserve full protocol framing/auth/timeout/reset and memory safety), matched PHP thread/DB pool sweep, actual application compatibility, then server features. SAPI marshal/response micro-optimization lower priority; no production-ready claim. PHrunnerFile specification only.
