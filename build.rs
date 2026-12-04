@@ -15,15 +15,19 @@ fn main() {
         if let Some(dir) = flag.strip_prefix("-I") { builder.include(dir); }
         else { builder.flag(flag); }
     }
-    builder.compile("phrunner_bridge");
+    // Explicitly link the C archive to the executable, not the Rust library.
+    builder.cargo_metadata(false).compile("phrunner_bridge");
+    let bridge = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR")).join("libphrunner_bridge.a");
+    assert!(bridge.is_file(), "native bridge archive missing");
     let prefix = PathBuf::from(config(&cfg, "--prefix").trim());
     let lib = [prefix.join("lib/libphp.a"), prefix.join("lib64/libphp.a")].into_iter()
         .find(|p| p.is_file()).expect("static libphp.a missing");
-    println!("cargo:rustc-link-arg=-Wl,--export-dynamic");
-    println!("cargo:rustc-link-arg=-Wl,--start-group");
-    println!("cargo:rustc-link-arg={}", lib.display());
+    println!("cargo:rustc-link-arg-bin=phrunner=-Wl,--export-dynamic");
+    println!("cargo:rustc-link-arg-bin=phrunner=-Wl,--start-group");
+    println!("cargo:rustc-link-arg-bin=phrunner={}", bridge.display());
+    println!("cargo:rustc-link-arg-bin=phrunner={}", lib.display());
     for flag in config(&cfg, "--ldflags").split_whitespace().chain(config(&cfg, "--libs").split_whitespace()) {
-        println!("cargo:rustc-link-arg={flag}");
+        println!("cargo:rustc-link-arg-bin=phrunner={flag}");
     }
-    println!("cargo:rustc-link-arg=-Wl,--end-group");
+    println!("cargo:rustc-link-arg-bin=phrunner=-Wl,--end-group");
 }
