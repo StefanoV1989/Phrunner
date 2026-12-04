@@ -5,79 +5,8 @@
 use super::*;
 use tokio::io::AsyncBufReadExt;
 
-#[derive(Clone,Copy,Debug,PartialEq,Eq)]
-enum Phase{
-    Idle, First(u8), PrepareParams{left:u64,cols:u64}, PrepareParamEnd(u64),
-    PrepareCols(u64), PrepareColEnd, Columns{left:u64,cmd:u8},
-    ColumnEnd(u8), Rows(u8), Quit,
-}
-fn prepare_cols(cols:u64)->Phase{if cols==0{Phase::Idle}else{Phase::PrepareCols(cols)}}
-fn after_status(cmd:u8,status:u16)->Result<Phase>{
-    if status&MORE==0{Ok(Phase::Idle)}else if cmd==3{Ok(Phase::First(cmd))}else{Err(invalid())}
-}
-fn command_phase(b:&[u8])->Result<Phase>{
-    let cmd=*b.first().ok_or_else(invalid)?;
-    match cmd{
-        1 if b.len()==1=>Ok(Phase::Quit),
-        0x19|0x18=>Ok(Phase::Idle),
-        2|3|0x0e|0x16|0x1a|0x1f=>Ok(Phase::First(cmd)),
-        0x17 if b.len()>=10&&b[5]==0=>Ok(Phase::First(cmd)),
-        0x1b if b==[0x1b,1,0]=>Ok(Phase::First(cmd)),
-        _=>Err(invalid())
-    }
-}
-fn next_phase(phase:Phase,b:&[u8])->Result<Phase>{
-    let tag=*b.first().ok_or_else(invalid)?;
-    match phase{
-        Phase::First(0x16)=>{
-            if tag==0xff{return Ok(Phase::Idle)}
-            if b.len()!=12||tag!=0{return Err(invalid())}
-            let cols=u16le(&b[5..])? as u64;let params=u16le(&b[7..])? as u64;
-            if cols>MAX_COLUMNS||params>MAX_COLUMNS{return Err(invalid())}
-            Ok(if params>0{Phase::PrepareParams{left:params,cols}}else{prepare_cols(cols)})
-        },
-        Phase::First(cmd)=>{
-            match tag{
-                0xfb=>Err(invalid()), // Never expose a LOCAL INFILE request.
-                0xff=>Ok(Phase::Idle),
-                0=>after_status(cmd,ok_status(b)?),
-                0xfe if b.len()==5=>after_status(cmd,eof_status(b)?),
-                _=>{
-                    if cmd!=3&&cmd!=0x17{return Err(invalid())}
-                    let mut count=b;let n=lenenc(&mut count)?;
-                    if n==0||n>MAX_COLUMNS||!count.is_empty(){return Err(invalid())}
-                    Ok(Phase::Columns{left:n,cmd})
-                }
-            }
-        },
-        Phase::PrepareParams{left,cols}=>{
-            if tag==0xff{return Err(invalid())}
-            Ok(if left==1{Phase::PrepareParamEnd(cols)}else{Phase::PrepareParams{left:left-1,cols}})
-        },
-        Phase::PrepareParamEnd(cols)=>{eof_status(b)?;Ok(prepare_cols(cols))},
-        Phase::PrepareCols(left)=>{
-            if tag==0xff{return Err(invalid())}
-            Ok(if left==1{Phase::PrepareColEnd}else{Phase::PrepareCols(left-1)})
-        },
-        Phase::PrepareColEnd=>{eof_status(b)?;Ok(Phase::Idle)},
-        Phase::Columns{left,cmd}=>{
-            if tag==0xff{return Err(invalid())}
-            Ok(if left==1{Phase::ColumnEnd(cmd)}else{Phase::Columns{left:left-1,cmd}})
-        },
-        Phase::ColumnEnd(cmd)=>{eof_status(b)?;Ok(Phase::Rows(cmd))},
-        Phase::Rows(cmd)=>{
-            if tag==0xff{Ok(Phase::Idle)}
-            else if tag==0xfe&&b.len()<9{after_status(cmd,eof_status(b)?)}
-            else{Ok(Phase::Rows(cmd))}
-        },
-        _=>Err(invalid())
-    }
-}
-fn frame_len(h:&[u8])->Result<usize>{
-    if h.len()<4{return Err(invalid())}
-    let n=h[0]as usize|((h[1]as usize)<<8)|((h[2]as usize)<<16);
-    if n==0||n>MAX_PACKET{return Err(invalid())}Ok(n+4)
-}
+use super::framing::{Phase,command_phase,next_phase,frame_len};
+
 pub(super) struct Lease{
     back:Option<Backend>,
     pool:Arc<Pool>,
@@ -238,13 +167,14 @@ mod tests{
         assert!(next_phase(Phase::First(3),&[252,1]).is_err());
         assert!(next_phase(Phase::First(3),&[252,1,16]).is_err());
         let eof=[0xfe,0,0,2,0];
+        let col=[0,0,0,0,0,0,12,0,0,0,0,0,0,0,0,0,0,0,0];
         let mut phase=Phase::First(0x16);
-        for p in [&[0,1,0,0,0,1,0,1,0,0,0,0][..],&[1,2],&eof,&[1,2],&eof]{
+        for p in [&[0,1,0,0,0,1,0,1,0,0,0,0][..],&col,&eof,&col,&eof]{
             phase=next_phase(phase,p).unwrap();
         }
         assert_eq!(phase,Phase::Idle);
         let mut phase=Phase::First(3);
-        for p in [&[1][..],&[1,2],&eof,&[0xfb],&eof]{phase=next_phase(phase,p).unwrap();}
+        for p in [&[1][..],&col,&eof,&[0xfb],&eof]{phase=next_phase(phase,p).unwrap();}
         assert_eq!(phase,Phase::Idle);
         let more=[0xfe,0,0,10,0];
         assert_eq!(next_phase(Phase::Rows(3),&more).unwrap(),Phase::First(3));
@@ -256,7 +186,7 @@ mod tests{
     }
     // Use a real loopback socket and a scripted peer, not a real MySQL server.
     // The PHP-facing synchronous API runs outside the Tokio executor.
-    fn fault_lease(rt:&tokio::runtime::Runtime, payload:Vec<u8>, stall:bool)->(Lease,Arc<Pool>,Arc<Semaphore>,tokio::task::JoinHandle<()>){
+    fn fault_lease(rt:&tokio::runtime::Runtime, payload:Vec<u8>, stall:bool, expect_write:bool)->(Lease,Arc<Pool>,Arc<Semaphore>,tokio::task::JoinHandle<()>){
         let (socket,peer,addr)=rt.block_on(async{
             let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr=listener.local_addr().unwrap();
@@ -271,9 +201,10 @@ mod tests{
         let permit=admission.clone().try_acquire_owned().unwrap();
         let actor=rt.spawn(async move{
             let mut peer=peer;
-            let mut cmd=[0;5];
+            let mut cmd=[0;6];
+            if !expect_write{assert!(peer.read_exact(&mut cmd).await.is_err());return}
             peer.read_exact(&mut cmd).await.unwrap();
-            assert_eq!(cmd,[1,0,0,0,3]);
+            assert_eq!(cmd,[2,0,0,0,3,b'x']);
             if stall{tokio::time::sleep(Duration::from_millis(250)).await;}
             else if !payload.is_empty(){peer.write_all(&payload).await.unwrap();}
             // Dropping the peer simulates EOF, including mid-frame.
@@ -292,10 +223,10 @@ mod tests{
             (vec![1,0,0,1,0xfb],false), // forbidden LOCAL INFILE
             (vec![],true), // actual timed read of a stalled peer
         ]{
-            let (mut lease,pool,admission,actor)=fault_lease(&rt,payload,stall);
+            let (mut lease,pool,admission,actor)=fault_lease(&rt,payload,stall,true);
             // Fragmented command must not be sent until complete.
-            lease.write(rt.handle(),&[1,0]).unwrap();
-            lease.write(rt.handle(),&[0,0,3]).unwrap();
+            lease.write(rt.handle(),&[2,0]).unwrap();
+            lease.write(rt.handle(),&[0,0,3,b'x']).unwrap();
             if stall{lease.deadline=Some(Instant::now()+Duration::from_millis(40));}
             let mut out=[0xa5;16];
             let (result,_)=lease.read(rt.handle(),&mut out);
@@ -312,6 +243,21 @@ mod tests{
             assert_eq!(admission.available_permits(),1);
             rt.block_on(actor).unwrap();
         }
+    }
+
+    #[test]fn physical_failed_write_discards_socket(){
+        let rt=tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
+        let (mut lease,pool,admission,actor)=fault_lease(&rt,vec![],false,false);
+        rt.block_on(lease.back.as_mut().unwrap().io.get_mut().shutdown()).unwrap();
+        // Wait until the peer observed EOF. A send on a shut down write half fails.
+        rt.block_on(actor).unwrap();
+        assert!(lease.write(rt.handle(),&[2,0,0,0,3,b'x']).is_err());
+        assert!(lease.write(rt.handle(),&[1,0,0,0,1]).is_err());
+        lease.close(rt.handle(),false);
+        assert_eq!(pool.discarded.load(Ordering::Relaxed),1);
+        assert_eq!(pool.reset.load(Ordering::Relaxed),0);
+        assert_eq!(pool.slots.available_permits(),1);
+        assert_eq!(admission.available_permits(),1);
     }
 
 }

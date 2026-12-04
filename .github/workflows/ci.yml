@@ -189,7 +189,7 @@ jobs:
         env:
           PHRUNNER_NATIVE_MYSQL: "1"
           PHRUNNER_NATIVE_BATCH_RESET: "1"
-          PHRUNNER_NATIVE_PHYSICAL: "1"
+          # Intentionally unset: the native direct-auth default must be physical.
           PHRUNNER_PROXY_UPSTREAM: 127.0.0.1:13306
           PHRUNNER_PROXY_USER: phrunner_ci
           PHRUNNER_PROXY_DB: phrunner_ci
@@ -233,6 +233,9 @@ jobs:
           python3 -u tests/mysql_native_recovery.py | tee benchmark-results/mysql/native/recovery.log
           grep -q '^MYSQL_NATIVE_RECOVERY_OK transport=physical ' benchmark-results/mysql/native/recovery.log
           grep -q '^MYSQL_NATIVE_RECOVERY_OK transport=actor ' benchmark-results/mysql/native/recovery.log
+          python3 -u tests/mysql_native_commit_fault.py | tee benchmark-results/mysql/native/commit-fault.log
+          grep -q '^MYSQL_NATIVE_COMMIT_FAULT_OK transport=physical ' benchmark-results/mysql/native/commit-fault.log
+          grep -q '^MYSQL_NATIVE_COMMIT_FAULT_OK transport=actor ' benchmark-results/mysql/native/commit-fault.log
           python3 benchmarks/mysql.py --mode native --concurrency 1,10,25,50,100
           grep '^MYSQL_NATIVE_DIRECT_AUTH authenticated=[1-9][0-9]*' benchmark-results/mysql/native/server.log
           grep '^MYSQL_NATIVE_ACQUISITION ' benchmark-results/mysql/native/server.log

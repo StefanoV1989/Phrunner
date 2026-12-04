@@ -61,3 +61,6 @@ Run 47306906358 green; physical wins all 18 sizing endpoint comparisons, 8/8 bes
 
 ## Verified larger sizing and next recovery gate
 Run 47309706351 green, physical 16/16 C25 9243.65/6913.96/2368.91 RPS, all scripted faults and 180s soak passed. Runner AMD EPYC 9V74 differs from earlier Xeon 6975P-C and EPYC 7763; fixed CPU probe stable within run. Next C50 sweep to 32/32 plus asymmetric pairs and repeated 12/12, 360s physical soak, real active MySQL connection kill and transaction rollback/reconnection for both transports. Pending CI, no default change. See STATUS.md.
+
+## Verified MySQL checkpoint and next gate
+Run 47316006777 green: real active MySQL transaction failure/recovery both transports, 96 sizing samples, six-minute soak. Physical C50 24/24 14547.98/10651.09/3657.22 RPS; 32/32 4019.18 CRUD RPS. Stop indiscriminate sizing. Next commit shares framing parser, tests write-half failure and real lost COMMIT acknowledgement, makes physical the experimental native default with explicit actor fallback at startup; pending CI. After green proceed SAPI compatibility and PHrunnerFile (exact filename retained, more than rewrite), then hosting, reverse proxy, PostgreSQL (exclusive physical sessions, reset, failure/no replay, native PDO compatibility and matched benchmarks); no automatic failover/replay on query errors. See STATUS.md.

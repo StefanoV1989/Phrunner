@@ -60,6 +60,19 @@ try {
         $p->commit();
         echo json_encode(['id'=>$id,'ok'=>true]);return;
     }
+
+    if($path==='/fault-commit'){
+        $p->beginTransaction();
+        $p->exec("INSERT INTO phrunner_native_fault VALUES (1,'committed')");
+        try{$p->commit();}
+        catch(PDOException $e){echo json_encode(['id'=>$id,'failed'=>true]);return;}
+        throw new RuntimeException('lost acknowledgement unexpectedly succeeded');
+    }
+    if($path==='/fault-commit-verify'){
+        check((int)$p->query('SELECT COUNT(*) FROM phrunner_native_fault')->fetchColumn()===1,'unexpected replay or lost committed row');
+        check($p->query('SELECT payload FROM phrunner_native_fault WHERE id=1')->fetchColumn()==='committed','commit not persisted');
+        echo json_encode(['id'=>$id,'ok'=>true]);return;
+    }
     if($path==='/fault-verify'){
         check($p->query('SELECT payload FROM phrunner_native_fault WHERE id=1')->fetchColumn()==='recovered','recovered commit missing');
         check((int)$p->query('SELECT COUNT(*) FROM phrunner_native_fault')->fetchColumn()===1,'unexpected replay or extra row');

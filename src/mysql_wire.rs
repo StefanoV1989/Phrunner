@@ -9,6 +9,9 @@ use tokio::{io::{AsyncRead,AsyncWrite,AsyncReadExt,AsyncWriteExt,BufReader,ReadB
 
 #[path="mysql_direct.rs"]
 mod direct;
+#[path="mysql_framing.rs"]
+mod framing;
+use framing::{Phase,command_phase,next_phase};
 type Result<T>=io::Result<T>;
 const MAX_PACKET:usize=8*1024*1024;
 const MAX_COLUMNS:u64=4096;
@@ -93,14 +96,7 @@ async fn send(s:&mut (impl AsyncWrite+Unpin),seq:&mut u8,b:&[u8])->Result<()>{
     let mut p=Vec::with_capacity(n+4);p.extend([n as u8,(n>>8)as u8,(n>>16)as u8,*seq]);p.extend_from_slice(b);
     *seq=seq.wrapping_add(1);s.write_all(&p).await
 }
-async fn relay(back:&mut Backend,front:&mut (impl AsyncWrite+Unpin),seq:&mut u8,p:&mut Packet)->Result<()>{
-    read_into(back,seq,p).await?;
-    // LOCAL INFILE is never negotiated. Never ask a client to read a file.
-    // Only the initial result packet is checked by response(), as 0xfb
-    // is also a legitimate NULL marker in a text row.
-    front.write_all(&p.0).await?;Ok(())
-}
-fn ok_status(p:&[u8])->Result<u16>{if p.first()!=Some(&0){return Err(invalid())}let mut b=&p[1..];lenenc(&mut b)?;lenenc(&mut b)?;u16le(take(&mut b,2)?)}
+fn ok_status(p:&[u8])->Result<u16>{if p.first()!=Some(&0){return Err(invalid())}let mut b=&p[1..];lenenc(&mut b)?;lenenc(&mut b)?;let status=u16le(take(&mut b,2)?)?;take(&mut b,2)?;Ok(status)}
 fn eof_status(p:&[u8])->Result<u16>{if p.len()!=5||p[0]!=0xfe{return Err(invalid())}u16le(&p[3..])}
 fn error_packet()->&'static[u8]{b"\xff\x15\x04#28000Access denied"}
 fn generic_ok()->&'static[u8]{b"\x00\x00\x00\x02\x00\x00\x00"}
@@ -289,6 +285,7 @@ impl Pool{
             }else{
                 restore(&mut s,&self.settings.db,profile).await?;
             }
+            if !s.io.buffer().is_empty(){return Err(invalid())}
             Ok::<(),io::Error>(())
         }).await;
         if matches!(result,Ok(Ok(()))){
@@ -301,42 +298,6 @@ impl Pool{
         self.discarded.fetch_add(1,Ordering::Relaxed);
     }
 }
-async fn metadata(back:&mut Backend,front:&mut (impl AsyncWrite+Unpin),seq:&mut u8,n:u64,p:&mut Packet)->Result<()>{
-    if n>MAX_COLUMNS{return Err(invalid())}
-    for _ in 0..n{relay(back,front,seq,p).await?;if p.body()[0]==0xff{return Err(invalid())}}
-    if n>0{relay(back,front,seq,p).await?;eof_status(p.body())?;}
-    Ok(())
-}
-async fn response(back:&mut Backend,front:&mut (impl AsyncWrite+Unpin),seq:&mut u8,cmd:u8,p:&mut Packet)->Result<()>{
-    if cmd==0x16{
-        relay(back,front,seq,p).await?;let b=p.body();
-        if b[0]==0xff{return Ok(())}if b.len()!=12||b[0]!=0{return Err(invalid())}
-        let cols=u16le(&b[5..])? as u64;let params=u16le(&b[7..])? as u64;
-        metadata(back,front,seq,params,p).await?;metadata(back,front,seq,cols,p).await?;return Ok(())
-    }
-    loop{
-        read_into(back,seq,p).await?;let b=p.body();
-        if b[0]==0xfb{return Err(invalid())}
-        front.write_all(&p.0).await?;
-        let status=match b[0]{
-            0xff=>return Ok(()),
-            0=>ok_status(b)?,
-            0xfe if b.len()==5=>eof_status(b)?,
-            _=>{
-                if cmd!=3&&cmd!=0x17{return Err(invalid())}
-                let mut count=b;let n=lenenc(&mut count)?;if n==0||!count.is_empty(){return Err(invalid())}
-                metadata(back,front,seq,n,p).await?;
-                loop{
-                    relay(back,front,seq,p).await?;let b=p.body();
-                    if b[0]==0xff{return Ok(())}
-                    if b[0]==0xfe&&b.len()<9{break eof_status(b)?}
-                }
-            }
-        };
-        if status&MORE==0{return Ok(())}
-        if cmd==0x17{return Err(invalid())}
-    }
-}
 async fn session(front:&mut (impl AsyncRead+AsyncWrite+Unpin),back:&mut Backend,profile:Option<&Profile>)->Result<()>{
     // Request-local scratch only: never carry packet contents across leases.
     let mut command=Packet(Vec::with_capacity(512));
@@ -345,17 +306,20 @@ async fn session(front:&mut (impl AsyncRead+AsyncWrite+Unpin),back:&mut Backend,
         let mut seq=0;
         timeout(Duration::from_secs(60),read_into(front,&mut seq,&mut command)).await.map_err(|_|timed_out())??;
         let b=command.body();let cmd=b[0];
-        if cmd==1{if b.len()!=1{return Err(invalid())}return Ok(())}
-        match cmd{
-            2|3|0x0e|0x16|0x19|0x1a|0x1f|0x18=>{},
-            0x17 if b.len()>=10&&b[5]==0=>{},
-            0x1b if b==[0x1b,1,0]=>{},
-            _=>return Err(invalid())
+        let mut phase=command_phase(b)?;
+        if phase==Phase::Quit{
+            if !back.io.buffer().is_empty(){return Err(invalid())}
+            return Ok(())
         }
+        if !back.io.buffer().is_empty(){return Err(invalid())}
         let m=profile.and_then(|p|p.commands.get(cmd as usize));let t=mark(m);
         timeout(Duration::from_secs(30),async{
             back.write_all(&command.0).await?;
-            if cmd!=0x19&&cmd!=0x18{response(back,front,&mut seq,cmd,&mut reply).await?}
+            while phase!=Phase::Idle{
+                read_into(back,&mut seq,&mut reply).await?;
+                phase=next_phase(phase,reply.body())?;
+                front.write_all(&reply.0).await?;
+            }
             Ok::<(),io::Error>(())
         }).await.map_err(|_|timed_out())??;
         finish(m,t);
@@ -467,8 +431,13 @@ pub fn start_native_from_env()->Result<()> {
     let scheme=format!("tcp://{}",settings.upstream).into_bytes();
     let runtime=tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
     let batch=std::env::var("PHRUNNER_NATIVE_BATCH_RESET").as_deref()==Ok("1");
-    let physical=std::env::var("PHRUNNER_NATIVE_PHYSICAL").as_deref()==Ok("1");
     let direct_handshake=std::env::var("PHRUNNER_NATIVE_LEGACY_HANDSHAKE").as_deref()!=Ok("1");
+    let physical=match std::env::var("PHRUNNER_NATIVE_PHYSICAL"){
+        Ok(v) if v=="1"=>true,
+        Ok(v) if v=="0"=>false,
+        Err(std::env::VarError::NotPresent)=>direct_handshake,
+        _=>return Err(config_error()),
+    };
     if physical&&!direct_handshake{return Err(config_error())}
     let pool=Arc::new(Pool::with_batch(settings.clone(),batch));
     runtime.block_on(async{
@@ -751,6 +720,7 @@ mod tests{
         assert!(lenenc(&mut &[251][..]).is_err());
         assert_eq!(lenenc(&mut &[253,1,2,0][..]).unwrap(),513);
         assert_eq!(ok_status(generic_ok()).unwrap(),2);
+        assert!(ok_status(&[0,0,0,2,0]).is_err());
         assert_eq!(eof_status(&[254,0,0,8,0]).unwrap(),8);
         assert!(eof_status(&[254,0]).is_err());
     }

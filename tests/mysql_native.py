@@ -49,7 +49,7 @@ def run(threads,fn,stop_signal):
     assert int(acquire[3])==(int(m[3]) if env.get('PHRUNNER_NATIVE_BATCH_RESET')=='1' else 0), 'reset path accounting mismatch'
     assert int(m[3])==int(m[1])+int(m[2]), 'not all leases were reset'
     physical=re.search(r'MYSQL_NATIVE_PHYSICAL leases=(\d+)',path.read_text())
-    assert physical and int(physical[1])==(int(auth[1]) if env.get('PHRUNNER_NATIVE_PHYSICAL')=='1' else 0), 'physical transport accounting mismatch'
+    assert physical and int(physical[1])==(int(auth[1]) if env.get('PHRUNNER_NATIVE_PHYSICAL','1')=='1' else 0), 'physical transport accounting mismatch'
 def isolation(get):
     assert get('/bad-password')=={'ok':True}
     assert get('/bad-user')=={'ok':True}
