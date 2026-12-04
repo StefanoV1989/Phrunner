@@ -26,6 +26,8 @@ with tempfile.TemporaryDirectory() as d:
         assert echo=={'method':'POST','query':{'x':'42'},'body':'{"hello":1}','post':[],'cookie':'abc','authorization':'Bearer test'},echo
         form=req('/echo',b'a=b',{'Content-Type':'application/x-www-form-urlencoded'})[2]
         assert form['post']=={'a':'b'},form
+        large=b'x'*262144
+        assert req('/echo',large,{'Content-Type':'application/octet-stream'})[2]['body']==large.decode(), 'large HTTP body changed'
         def isolate(i):
             token=f'token-{i}'
             b=req('/isolation?token='+token,headers={'Cookie':'test='+token})[2]

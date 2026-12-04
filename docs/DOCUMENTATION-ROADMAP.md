@@ -1,0 +1,14 @@
+# Documentation release requirements
+Publish versioned, English-first documentation (README quick start, reference and guides), with a clear supported/experimental/planned distinction. Future dedicated docs site optional; source Markdown in repository is canonical. Keep commands/config examples runnable on supported Linux releases, test examples in CI, show exact version and prerequisites, troubleshooting and migration/rollback. Each feature PR updates docs and tests together. No marketing speed claims beyond verified matched benchmarks.
+
+Required sections before production:
+- Installation, package checksum and system libraries, upgrade/rollback, systemd, local quick start and Composer deployment.
+- Architecture and lifecycle: Rust HTTP, Zend ZTS, request/worker boundaries, OPcache, extension compatibility, native DB transport and limits, no blanket leak-free promise.
+- CLI reference: every command/flag, arguments, defaults, exit statuses and examples; configuration validation and reload.
+- Configuration reference: every TOML key, type, default, valid range, scope, required/optional, conflicts, examples, secret handling, restart/reload impact. Global and per-site settings.
+- Three modes: standalone PHP/static, hosting multi-domain isolated users, reverse proxy (including non-PHP). TLS/ACME, IP/ports, DNS, vhosts, trusted forwarded headers, Unix sockets, permissions, resource limits.
+- PHrunner Routes language: formal grammar, all supported directives/conditions/flags/captures/variables, matching and query semantics, ordering, examples, hot reload, invalid configurations, migration from Apache/Nginx/Caddy. Current draft REWRITE-SPEC.md is not working syntax yet.
+- Database configuration: PDO unchanged, supported MySQL versions/options, pool sizing, reset/auth/credentials/TLS, PostgreSQL when verified, troubleshooting and safe fallback policy.
+- Hot deployment/reload, atomic releases and OPcache, process manager, logs/metrics, failure handling, load and security tests.
+- Benchmark reproduction, environment, lifecycle comparisons and limitations; no private Ariel data.
+- Security guide, threat model, known limitations, reporting, release gates and compatibility matrix. Never tell users to expose experimental builds.

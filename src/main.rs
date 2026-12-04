@@ -1,7 +1,8 @@
 mod shutdown;
 mod config;
-use axum::{body::{Body, to_bytes}, extract::{Request, State, ConnectInfo}, http::{header, HeaderName, HeaderValue, Method, Response, StatusCode}, Router};
-use std::{ffi::{CString, c_char, c_int}, net::SocketAddr, path::{Path, PathBuf}, sync::Arc, time::Duration};
+mod sapi_profile;
+use axum::{body::{Body, Bytes, to_bytes}, extract::{Request, State, ConnectInfo}, http::{header, HeaderName, HeaderValue, Method, Response, StatusCode}, Router};
+use std::{ffi::{CString, c_char, c_int}, net::SocketAddr, path::{Path, PathBuf}, sync::Arc, time::{Duration,Instant}};
 use tokio::sync::{oneshot, Semaphore, OwnedSemaphorePermit};
 const MAX_REQUEST: usize = 8 * 1024 * 1024;
 type Reply = Response<Body>;
@@ -11,13 +12,14 @@ struct Var { name: *const c_char, value: *const c_char }
 struct NativeRequest {
     method: *const c_char, uri: *const c_char, query: *const c_char, script: *const c_char,
     content_type: *const c_char, cookie: *const c_char, authorization: *const c_char,
-    body: *const u8, body_len: usize, vars: *const Var, vars_len: usize,
+    body: *const u8, body_len: usize, vars: *const Var, vars_len: usize, profile:c_int,
 }
 #[repr(C)]
 #[derive(Default)]
 struct NativeResponse {
     body: *mut u8, headers: *mut u8, body_len: usize, body_cap: usize,
     headers_len: usize, headers_cap: usize, status: c_int, failed: c_int,
+    startup_ns:u64, execute_ns:u64, shutdown_ns:u64,
 }
 extern "C" {
     fn pr_init(ini: *const c_char, binary: *const c_char) -> c_int;
@@ -29,12 +31,13 @@ extern "C" {
 }
 struct Job {
     method: String, uri: String, query: String, content_type: String, cookie: String,
-    authorization: String, body: Vec<u8>, vars: Vec<(String, String)>,
+    authorization: String, body: Bytes, vars: Vec<(String, String)>,
+    queued_at:Option<Instant>,
     reply: oneshot::Sender<Reply>,
     // Hold admission until the job completes or is discarded, even if HTTP times out.
     _admission: OwnedSemaphorePermit,
 }
-struct App { tx: crossbeam_channel::Sender<Job>, admission: Arc<Semaphore>, public: PathBuf, script: PathBuf, local: SocketAddr }
+struct App { tx: crossbeam_channel::Sender<Job>, admission: Arc<Semaphore>, public: PathBuf, script: PathBuf, local: SocketAddr, profile:bool }
 fn plain(status: StatusCode, msg: &'static str) -> Reply {
     Response::builder().status(status).header(header::CONTENT_TYPE,"text/plain; charset=utf-8")
         .body(Body::from(msg)).unwrap()
@@ -43,21 +46,25 @@ fn c(s: &str) -> CString { CString::new(s).unwrap_or_default() }
 fn copy_bytes(p:*mut u8,n:usize)->Vec<u8>{
     if p.is_null() || n==0 { Vec::new() } else { unsafe { std::slice::from_raw_parts(p,n).to_vec() } }
 }
-fn execute(job:&Job, script:&CString)->Reply {
+fn execute(job:&Job, script:&CString, profile:Option<&mut sapi_profile::Profile>)->Reply {
+    let start=profile.as_ref().map(|_|Instant::now());
     let method=c(&job.method); let uri=c(&job.uri); let query=c(&job.query);
     let content=c(&job.content_type); let cookie=c(&job.cookie); let auth=c(&job.authorization);
     let strings: Vec<_> = job.vars.iter().map(|(k,v)|(c(k),c(v))).collect();
     let vars:Vec<_>=strings.iter().map(|(k,v)|Var{name:k.as_ptr(),value:v.as_ptr()}).collect();
     let req=NativeRequest{method:method.as_ptr(),uri:uri.as_ptr(),query:query.as_ptr(),script:script.as_ptr(),
         content_type:content.as_ptr(),cookie:cookie.as_ptr(),authorization:auth.as_ptr(),
-        body:job.body.as_ptr(),body_len:job.body.len(),vars:vars.as_ptr(),vars_len:vars.len()};
+        body:job.body.as_ptr(),body_len:job.body.len(),vars:vars.as_ptr(),vars_len:vars.len(),profile:i32::from(profile.is_some())};
     let mut out=NativeResponse::default();
+    let entered=profile.as_ref().map(|_|Instant::now());
     let rc=unsafe { pr_execute(&req,&mut out) };
+    let returned=profile.as_ref().map(|_|Instant::now());
+    let timings=[out.startup_ns,out.execute_ns,out.shutdown_ns];
     let status=StatusCode::from_u16(out.status as u16).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     let body=copy_bytes(out.body,out.body_len);
     let headers=copy_bytes(out.headers,out.headers_len);
     unsafe {pr_free(&mut out)};
-    if rc!=0 {return plain(StatusCode::INTERNAL_SERVER_ERROR,"PHP response exceeded limit");}
+    if rc!=0 {if let Some(p)=profile{p.failed+=1;}return plain(StatusCode::INTERNAL_SERVER_ERROR,"PHP response exceeded limit");}
     let mut res=Response::new(Body::from(body));
     *res.status_mut()=status;
     for line in headers.split(|b|*b==b'\n') {
@@ -70,6 +77,9 @@ fn execute(job:&Job, script:&CString)->Reply {
     }
     if !res.headers().contains_key(header::CONTENT_TYPE){
         res.headers_mut().insert(header::CONTENT_TYPE,HeaderValue::from_static("text/html; charset=UTF-8"));
+    }
+    if let (Some(p),Some(start),Some(entered),Some(returned),Some(queued))=(profile,start,entered,returned,job.queued_at){
+        p.record([sapi_profile::ns(start.saturating_duration_since(queued)),sapi_profile::ns(entered.duration_since(start)),timings[0],timings[1],timings[2],sapi_profile::ns(returned.duration_since(entered)),sapi_profile::ns(returned.elapsed())],job.body.len());
     }
     res
 }
@@ -139,12 +149,12 @@ async fn handle(State(app):State<Arc<App>>,ConnectInfo(peer):ConnectInfo<SocketA
         Ok(p)=>p, Err(_)=>return plain(StatusCode::SERVICE_UNAVAILABLE,"PHP admission limit reached")
     };
     let body=match tokio::time::timeout(Duration::from_secs(15),to_bytes(req.into_body(),MAX_REQUEST)).await{
-        Ok(Ok(b))=>b.to_vec(),Ok(Err(_))=>return plain(StatusCode::PAYLOAD_TOO_LARGE,"Request too large"),
+        Ok(Ok(b))=>b,Ok(Err(_))=>return plain(StatusCode::PAYLOAD_TOO_LARGE,"Request too large"),
         Err(_)=>return plain(StatusCode::REQUEST_TIMEOUT,"Request body timeout")
     };
     vars.push(("CONTENT_LENGTH".into(),body.len().to_string()));
     let (tx,rx)=oneshot::channel();
-    if app.tx.try_send(Job{method:method.clone(),uri,query,content_type,cookie,authorization,body,vars,reply:tx,_admission:permit}).is_err(){
+    if app.tx.try_send(Job{method:method.clone(),uri,query,content_type,cookie,authorization,body,vars,queued_at:app.profile.then(Instant::now),reply:tx,_admission:permit}).is_err(){
         return plain(StatusCode::SERVICE_UNAVAILABLE,"PHP queue full");
     }
     match tokio::time::timeout(Duration::from_secs(60),rx).await{
@@ -180,17 +190,28 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
     if unsafe{pr_init(ini_c.as_ptr(),binary_c.as_ptr())}!=0{return Err("PHP module startup failed".into())}
     let (tx,rx)=crossbeam_channel::bounded::<Job>(inflight);
     let admission=Arc::new(Semaphore::new(inflight));
+    let profile=std::env::var("PHRUNNER_SAPI_PROFILE").as_deref()==Ok("1");
     let mut workers=Vec::new();
     for i in 0..threads{
         let rx=rx.clone();let script=script_c.clone();
         workers.push(std::thread::Builder::new().name(format!("php-{i}")).spawn(move||{
             unsafe{pr_thread_init()};
-            while let Ok(job)=rx.recv(){if !job.reply.is_closed(){let r=execute(&job,&script);let _=job.reply.send(r);}}
+            let mut stats=sapi_profile::Profile::default();
+            let mut requests=0u64;
+            while let Ok(job)=rx.recv(){
+                if !job.reply.is_closed(){
+                    let sampled=profile&&requests%256==0;
+                    requests=requests.wrapping_add(1);
+                    let r=execute(&job,&script,if sampled{Some(&mut stats)}else{None});
+                    let _=job.reply.send(r);
+                }
+            }
             unsafe{pr_thread_shutdown()};
+            if profile{stats.report(i,requests);}
         })?);
     }
     drop(rx);
-    let app=Arc::new(App{tx:tx.clone(),admission,public,script,local});
+    let app=Arc::new(App{tx:tx.clone(),admission,public,script,local,profile});
     let result=rt.block_on(async move{
         let shutdown_fd=tokio::io::unix::AsyncFd::new(shutdown_fd)?;
         let listener=tokio::net::TcpListener::bind(local).await?;

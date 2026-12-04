@@ -10,11 +10,13 @@ typedef struct {
     size_t body_len;
     const pr_var *vars;
     size_t vars_len;
+    int profile;
 } pr_request;
 typedef struct {
     uint8_t *body, *headers;
     size_t body_len, body_cap, headers_len, headers_cap;
     int status, failed;
+    uint64_t startup_ns, execute_ns, shutdown_ns;
 } pr_response;
 int pr_init(const char *ini, const char *binary);
 void pr_shutdown(void);

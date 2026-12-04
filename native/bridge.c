@@ -10,6 +10,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <signal.h>
+#include <time.h>
 
 #ifndef ZTS
 #error PHrunner requires PHP ZTS
@@ -115,6 +116,16 @@ void pr_shutdown(void) {
 }
 void pr_thread_init(void) { (void)ts_resource(0); }
 void pr_thread_shutdown(void) { ts_free_thread(); }
+/* CLOCK_MONOTONIC, only on explicitly sampled requests. Never log
+   application content, credentials or request identifiers. */
+static uint64_t pr_now_ns(void) {
+    struct timespec ts;
+    if(clock_gettime(CLOCK_MONOTONIC,&ts)!=0) return 0;
+    return (uint64_t)ts.tv_sec*1000000000ull+(uint64_t)ts.tv_nsec;
+}
+static uint64_t pr_elapsed(uint64_t start,uint64_t end) {
+    return start && end>=start ? end-start : 0;
+}
 int pr_execute(const pr_request *req, pr_response *res) {
     pr_context context={req,res,0};
     volatile int started=0, failed=0;
@@ -132,10 +143,12 @@ int pr_execute(const pr_request *req, pr_response *res) {
     SG(request_info).headers_only=0;
     SG(request_info).argc=0; SG(request_info).argv=NULL;
     SG(sapi_headers).http_response_code=200;
+    volatile uint64_t startup_begin=req->profile?pr_now_ns():0, execute_begin=0;
     zend_first_try {
         if (req->authorization && req->authorization[0]) php_handle_auth_data(req->authorization);
         if (php_request_startup()==SUCCESS) {
             started=1;
+            if(req->profile){execute_begin=pr_now_ns();res->startup_ns=pr_elapsed(startup_begin,execute_begin);}
             zend_file_handle file;
             zend_stream_init_filename(&file,req->script);
             if (!php_execute_script(&file) && EG(exit_status)!=0) failed=1;
@@ -148,12 +161,15 @@ int pr_execute(const pr_request *req, pr_response *res) {
         fprintf(stderr,"PHrunner: PHP request startup failed\n");
         abort();
     }
+    uint64_t shutdown_begin=req->profile?pr_now_ns():0;
+    if(req->profile)res->execute_ns=pr_elapsed(execute_begin,shutdown_begin);
     zend_first_try {
         php_request_shutdown(NULL);
     } zend_catch {
         fprintf(stderr,"PHrunner: PHP request shutdown failed\n");
         abort();
     } zend_end_try();
+    if(req->profile)res->shutdown_ns=pr_elapsed(shutdown_begin,pr_now_ns());
     SG(server_context)=NULL;
     SG(request_info).request_method=NULL;
     SG(request_info).request_uri=NULL;

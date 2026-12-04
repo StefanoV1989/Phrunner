@@ -92,3 +92,7 @@ See [benchmark instructions](benchmarks/README.md) for the disposable PDO/MySQL 
 
 ### Experimental native mysqlnd integration (initial CI verified)
 The opt-in native mode uses mysqlnd VIO and connect_handshake hooks to route ordinary nonpersistent PDO connections to PHrunner's Rust pool inside the same process without a local proxy network socket or synthetic greeting/authentication packets. Direct authentication and lease acquisition have passed initial CI tests. Physical MySQL connections still authenticate normally at creation. Production transport/security are incomplete. No application source changes intended. See [protocol design](docs/MYSQL-PROTOCOL.md) and [status](docs/STATUS.md).
+
+
+## Documentation development
+[Hosting roadmap](docs/HOSTING-ROADMAP.md), [PHrunner Routes language draft](docs/REWRITE-SPEC.md) and [documentation release requirements](docs/DOCUMENTATION-ROADMAP.md) describe planned features, not current configuration support. Uppercase routing directives and Apache-inspired flags are a proposed independent syntax. Full configuration/CLI/language reference and tested deployment examples are required before stable release.
