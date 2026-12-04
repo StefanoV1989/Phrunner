@@ -128,6 +128,8 @@ impl Lease{
         Ok(n<frame.len())
     }
     pub(super) fn write(&mut self,rt:&tokio::runtime::Handle,mut bytes:&[u8])->Result<bool>{
+        // Once poisoned, never allow subsequent I/O to make a failed stream reusable.
+        if self.poisoned{return Err(invalid())}
         // A panic or any error keeps this lease poisoned until destruction.
         self.poisoned=true;
         let mut waited=false;
@@ -183,6 +185,7 @@ impl Lease{
         Ok(!ready)
     }
     pub(super) fn read(&mut self,rt:&tokio::runtime::Handle,out:&mut[u8])->(Result<usize>,usize){
+        if self.poisoned{return (Err(invalid()),0)}
         self.poisoned=true;
         let mut waited=false;
         let result=(||{
@@ -251,4 +254,64 @@ mod tests{
         assert!(frame_len(&[1,0,128,0]).is_err());
         assert_eq!(frame_len(&[1,0,0,0]).unwrap(),5);
     }
+    // Use a real loopback socket and a scripted peer, not a real MySQL server.
+    // The PHP-facing synchronous API runs outside the Tokio executor.
+    fn fault_lease(rt:&tokio::runtime::Runtime, payload:Vec<u8>, stall:bool)->(Lease,Arc<Pool>,Arc<Semaphore>,tokio::task::JoinHandle<()>){
+        let (socket,peer,addr)=rt.block_on(async{
+            let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr=listener.local_addr().unwrap();
+            let socket=TcpStream::connect(addr).await.unwrap();
+            let (peer,_)=listener.accept().await.unwrap();
+            (socket,peer,addr)
+        });
+        let pool=Arc::new(Pool::new(Arc::new(Settings{listen:addr,upstream:addr,user:b"test".to_vec(),db:b"test".to_vec(),
+            password:b"test".to_vec(),upstream_password:b"test".to_vec(),max:1})));
+        let admission=Arc::new(Semaphore::new(1));
+        let slot=pool.slots.clone().try_acquire_owned().unwrap();
+        let permit=admission.clone().try_acquire_owned().unwrap();
+        let actor=rt.spawn(async move{
+            let mut peer=peer;
+            let mut cmd=[0;5];
+            peer.read_exact(&mut cmd).await.unwrap();
+            assert_eq!(cmd,[1,0,0,0,3]);
+            if stall{tokio::time::sleep(Duration::from_millis(250)).await;}
+            else if !payload.is_empty(){peer.write_all(&payload).await.unwrap();}
+            // Dropping the peer simulates EOF, including mid-frame.
+        });
+        let back=Backend{io:BufReader::new(socket),meta:BackendMeta{thread_id:1,status:2,version:[0;128]}};
+        (Lease::new(back,pool.clone(),slot,permit,false),pool,admission,actor)
+    }
+
+    #[test]fn physical_faults_discard_and_release_capacity(){
+        let rt=tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
+        for (payload,stall) in [
+            (vec![],false), // EOF before header
+            (vec![7,0],false), // truncated header
+            (vec![7,0,0,1,0,0],false), // truncated payload
+            (vec![7,0,0,2,0,0,0,2,0,0,0],false), // wrong sequence
+            (vec![1,0,0,1,0xfb],false), // forbidden LOCAL INFILE
+            (vec![],true), // actual timed read of a stalled peer
+        ]{
+            let (mut lease,pool,admission,actor)=fault_lease(&rt,payload,stall);
+            // Fragmented command must not be sent until complete.
+            lease.write(rt.handle(),&[1,0]).unwrap();
+            lease.write(rt.handle(),&[0,0,3]).unwrap();
+            if stall{lease.deadline=Some(Instant::now()+Duration::from_millis(40));}
+            let mut out=[0xa5;16];
+            let (result,_)=lease.read(rt.handle(),&mut out);
+            assert!(result.is_err());
+            if stall{assert_eq!(result.unwrap_err().kind(),io::ErrorKind::TimedOut);}
+            assert_eq!(out,[0xa5;16],"invalid data exposed to mysqlnd");
+            assert!(lease.write(rt.handle(),&[1,0,0,0,1]).is_err(),"poisoned lease accepted command");
+            assert!(lease.read(rt.handle(),&mut out).0.is_err(),"poisoned lease accepted read");
+            lease.close(rt.handle(),false);
+            assert_eq!(pool.discarded.load(Ordering::Relaxed),1);
+            assert_eq!(pool.reset.load(Ordering::Relaxed),0);
+            assert!(pool.idle.lock().unwrap().is_empty());
+            assert_eq!(pool.slots.available_permits(),1);
+            assert_eq!(admission.available_permits(),1);
+            rt.block_on(actor).unwrap();
+        }
+    }
+
 }

@@ -7,6 +7,7 @@ p.add_argument('--label',default='phrunner')
 p.add_argument('--output',default='benchmark-results')
 p.add_argument('--concurrency',default='1,10,25,50,100')
 p.add_argument('--rounds',type=int,default=4)
+p.add_argument('--duration',type=int,default=3,choices=range(1,121),metavar='SECONDS')
 p.add_argument('--pid',type=int,action='append',default=[],help='server process roots for CPU/RSS measurement')
 p.add_argument('--db-port',type=int,help='optional TCP socket-state diagnostics for the disposable DB')
 p.add_argument('--method',choices=('GET','POST'),default='GET')
@@ -63,7 +64,7 @@ for c in concurrencies:
         socket_snapshot('after_warmup',c,rnd)
         if re.search(r'Socket errors:|Non-2xx or 3xx responses: [1-9]',warm):raise RuntimeError(warm)
         before=resources(); start=time.monotonic()
-        result=subprocess.run(base+['-d3s','--latency','-s',str(lua),a.url],check=True,capture_output=True,text=True,env=wrk_env).stdout
+        result=subprocess.run(base+[f'-d{a.duration}s','--latency','-s',str(lua),a.url],check=True,capture_output=True,text=True,env=wrk_env).stdout
         elapsed=time.monotonic()-start; after=resources()
         (out/f'{a.label}-c{c}-r{rnd}.txt').write_text(result)
         socket_snapshot('after_measurement',c,rnd)

@@ -93,7 +93,8 @@ jobs:
       - name: Record benchmark environment
         run: |
           mkdir -p benchmark-results
-          (lscpu; free -h; rustc --version; .build/php/bin/php -v) > benchmark-results/environment.txt
+          (lscpu; free -h; rustc --version; .build/php/bin/php -v) | tee benchmark-results/environment.txt
+          python3 benchmarks/runner_diagnostics.py before
       - name: Benchmark uncached PHP ping
         if: ${{ inputs.full_comparison == true }}
         run: |
@@ -243,10 +244,17 @@ jobs:
           # Same-run resource sizing and matched transport pairs (unprofiled).
           python3 benchmarks/native_sweep.py
           cat benchmark-results/mysql/native-sweep/report.md >> "$GITHUB_STEP_SUMMARY"
+          # Bounded soak, separate from throughput sweep; 60s per endpoint.
+          PHRUNNER_PROXY_MAX=8 python3 benchmarks/mysql.py --mode native --threads 8 --concurrency 25 --rounds 1 --duration 60 --output benchmark-results/mysql/native-soak
+          cat benchmark-results/mysql/native-soak/report.md >> "$GITHUB_STEP_SUMMARY"
       - name: Profile PHP lifecycle (independent diagnostic samples)
         run: |
           python3 benchmarks/sapi_profile.py
           cat benchmark-results/sapi-profile/report.md >> "$GITHUB_STEP_SUMMARY"
+      - name: Record final runner diagnostics
+        if: ${{ always() && !cancelled() }}
+        run: |
+          if [ -x target/release/phrunner ]; then python3 benchmarks/runner_diagnostics.py after; fi
       - name: Collect database and socket diagnostics
         if: always()
         run: |

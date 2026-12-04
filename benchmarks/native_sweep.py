@@ -10,8 +10,8 @@ import sys
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 OUT = ROOT / 'benchmark-results/mysql/native-sweep'
-# Vary one resource around 4/4; include 8/8 to expose combined oversubscription.
-CONFIGS = [(4, 4), (2, 4), (4, 2), (4, 8), (8, 4), (8, 8)]
+# Compare larger equal thread/pool pairs, repeat 4/4 at the end to expose drift.
+CONFIGS = [(4, 4), (8, 8), (12, 12), (16, 16), (4, 4)]
 ROUNDS = 2
 CASES = ('user', 'search', 'crud')
 OUT.mkdir(parents=True, exist_ok=True)
@@ -22,12 +22,12 @@ results = []
 rows = ['# Native MySQL sizing sweep (C25, two rounds, unprofiled)',
         '', 'Same fixture and runner; alternating pair order. Exploratory, not a causal or external-runtime speedup claim.',
         'CPU/RSS cover PHrunner only, not MySQL or wrk. No cache; acknowledged reset remains mandatory.', '',
-        '| PHP threads | DB slots | Transport | Case | RPS | p95 ms | p99 ms | CPU cores | RSS MiB |',
-        '|---:|---:|---|---|---:|---:|---:|---:|---:|']
+        '| Pass | PHP threads | DB slots | Transport | Case | RPS | p95 ms | p99 ms | CPU cores | RSS MiB |',
+        '|---:|---:|---:|---|---|---:|---:|---:|---:|---:|']
 for index, (threads, slots) in enumerate(CONFIGS):
     for physical in ((0, 1) if index % 2 == 0 else (1, 0)):
         transport = 'physical' if physical else 'actor'
-        label = f't{threads}-p{slots}-{transport}'
+        label = f'pass{index+1}-t{threads}-p{slots}-{transport}'
         dest = OUT / label
         run_env = dict(env, PHRUNNER_PROXY_MAX=str(slots), PHRUNNER_NATIVE_PHYSICAL=str(physical))
         subprocess.run([sys.executable, str(ROOT / 'benchmarks/mysql.py'), '--mode', 'native',
@@ -40,7 +40,7 @@ for index, (threads, slots) in enumerate(CONFIGS):
         created, reused, reset, discarded = map(int, match.groups())
         if not (0 < created <= slots and reused > 0 and reset == created + reused and discarded == 0):
             raise RuntimeError(f'{label}: inconsistent pool bounds/reset accounting')
-        result = dict(threads=threads, slots=slots, transport=transport, created=created,
+        result = dict(pass_number=index+1, threads=threads, slots=slots, transport=transport, created=created,
                       reused=reused, reset=reset, discarded=discarded, cases={})
         for case in CASES:
             samples = json.loads((dest / f'{case}-samples.json').read_text())
@@ -51,7 +51,7 @@ for index, (threads, slots) in enumerate(CONFIGS):
                           p99_ms=med('p99_us') / 1000, cpu_cores=med('cpu_cores'),
                           rss_mib=med('rss_mib_end'))
             result['cases'][case] = values
-            rows.append(f"| {threads} | {slots} | {transport} | {case} | {values['rps']:.2f} | "
+            rows.append(f"| {index+1} | {threads} | {slots} | {transport} | {case} | {values['rps']:.2f} | "
                         f"{values['p95_ms']:.3f} | {values['p99_ms']:.3f} | "
                         f"{values['cpu_cores']:.2f} | {values['rss_mib']:.1f} |")
         results.append(result)

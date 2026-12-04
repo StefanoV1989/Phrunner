@@ -55,3 +55,6 @@ Native direct auth now has explicit PHRUNNER_NATIVE_PHYSICAL=1 option: exclusive
 
 ## Verified physical transport and next sizing experiment
 Run 47303187377 green: C25 user/search/CRUD 10735.84/6624.72/2156.48 RPS, 1418659 reused sessions, four sockets, zero discards, clean drain. Short same-run actor control 11128.46/6411.01/1958.18 RPS; physical favors CRUD but not every endpoint, unequal sample counts/order. Keep both transports; actor still default. Next same-run thread/pool sweep (see STATUS.md, pending CI), then protocol fault injection/soak and compatibility, followed by hosting milestones. No change to mandatory isolation/reset or optional runtime_once deferral. PHrunnerFile still design only.
+
+## Verified sizing and runner investigation
+Run 47306906358 green; physical wins all 18 sizing endpoint comparisons, 8/8 best tested on that runner. Logs show cloud changed AWS us-east-1 to Azure eastus with same image; large slowdown also in independent PHP and pool probes. Exact root cause unresolved. Next CI captures CPU/quotas/pressure/toolchain/hash and fixed-work before/after probes, tests 4/4 through 16/16 plus repeat baseline, 8/8 short soak and first physical socket fault tests; pending verification. Keep actor default and production gate unchanged. See STATUS.md.

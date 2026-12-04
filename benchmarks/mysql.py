@@ -16,6 +16,7 @@ p.add_argument('--port',type=int,default=18083)
 p.add_argument('--threads',type=int,default=4)
 p.add_argument('--concurrency',default='1,10,25,50,100')
 p.add_argument('--rounds',type=int,default=4)
+p.add_argument('--duration',type=int,default=3,choices=range(1,121),metavar='SECONDS')
 a=p.parse_args()
 env=dict(os.environ,PHRUNNER_BENCH_PERSISTENT='1' if a.mode=='persistent' else '0',PHP_INI_SCAN_DIR='')
 for key in ('PHRUNNER_BENCH_DSN','PHRUNNER_BENCH_USER','PHRUNNER_BENCH_PASSWORD'):
@@ -45,7 +46,7 @@ with (out/'server.log').open('wb') as log:
         else: raise RuntimeError('MySQL fixture not ready')
         rows=['| Case | Concurrency | Median RPS | p95 ms | p99 ms | CPU cores | RSS MiB |','|---|---:|---:|---:|---:|---:|---:|']
         for name,method in [('user','GET'),('search','GET'),('crud','POST')]:
-            args=[sys.executable,str(ROOT/'benchmarks/run.py'),'--url',base+'/'+name,'--label',name,'--output',str(out),'--concurrency',a.concurrency,'--pid',str(server.pid),'--method',method,'--db-port',str(a.db_port),'--rounds',str(a.rounds)]
+            args=[sys.executable,str(ROOT/'benchmarks/run.py'),'--url',base+'/'+name,'--label',name,'--output',str(out),'--concurrency',a.concurrency,'--pid',str(server.pid),'--method',method,'--db-port',str(a.db_port),'--rounds',str(a.rounds),'--duration',str(a.duration)]
             if a.proxy_pid:args+=['--pid',str(a.proxy_pid)]
             if name!='crud':args+=['--expected-file',str(out/f'{name}-expected.json')]
             subprocess.run(args,check=True,env=env,cwd=ROOT)
@@ -54,7 +55,7 @@ with (out/'server.log').open('wb') as log:
                 group=[s for s in samples if s['c']==c]
                 med=lambda k:statistics.median(s[k] for s in group)
                 rows.append(f"| {name} | {c} | {med('rps'):.2f} | {med('p95_us')/1000:.3f} | {med('p99_us')/1000:.3f} | {med('cpu_cores'):.2f} | {med('rss_mib_end'):.1f} |")
-        report=f'# PHrunner MySQL: {a.mode}\n\n'+'\n'.join(rows)+'\n'
+        report=f'# PHrunner MySQL: {a.mode} ({a.duration}s per measured sample)\n\n'+'\n'.join(rows)+'\n'
         (out/'report.md').write_text(report)
         print(report)
         # All CRUD transactions should have committed with no remaining rows.
