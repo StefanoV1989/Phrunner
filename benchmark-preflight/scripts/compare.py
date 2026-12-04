@@ -10,9 +10,9 @@ assert MODE in ('smoke','quick','full')
 VALIDATION_ONLY=os.environ.get('BENCH_VALIDATE_ONLY')=='1'
 # Exact same two logical CPUs on public and private runners. DB, app and
 # load generator share them, rather than assuming four dedicated CPUs.
-CPU_SET='0,1'
-RUNTIMES=('fpm','franken','rust','phrunner')
-ORDER=((0,1,3,2),(1,2,0,3),(2,3,1,0),(3,0,2,1))
+CPU_SET='0,1,2,3'
+RUNTIMES=('fpm','franken','octane','rust','phrunner')
+ORDER=((0,1,2,3,4),(4,3,2,1,0))
 EXPECTED={'ping':b'{"ok":true}','route':b'999999','middleware':b'{"ok":true}','user':b'{"ok":true,"id":1}','search':b'{"ok":true,"count":25}','crud':b'{"ok":true}'}
 METHOD={s:('POST' if s=='crud' else 'GET') for s in EXPECTED}
 rows=[]
@@ -30,13 +30,15 @@ def start(runtime,native=True,profile=False):
     mount=['-v',str(ROOT/'app')+':/app']
     if runtime in ('fpm','franken'):
         args=mount+['bench-'+runtime]
+    elif runtime=='octane':
+        args=['-v',str(ROOT/'app-octane')+':/app','-w','/app','bench-franken','php','artisan','octane:start','--server=frankenphp','--host=127.0.0.1','--port=18080','--admin-port=2019','--workers=8','--max-requests=1000000','--log-level=warn','--no-interaction']
     elif runtime=='phrunner':
         env={'PHRUNNER_NATIVE_MYSQL':'1','PHRUNNER_NATIVE_BATCH_RESET':'1','PHRUNNER_PROXY_UPSTREAM':'127.0.0.1:13306','PHRUNNER_PROXY_USER':'bench','PHRUNNER_PROXY_DB':'bench','PHRUNNER_PROXY_PASSWORD':'bench-ci-only','PHRUNNER_PROXY_UPSTREAM_PASSWORD':'bench-ci-only','PHRUNNER_PROXY_MAX':'8'}
         if not native:env={}
         if profile:env['PHRUNNER_SAPI_PROFILE']='1'
         args=mount+['-v',str(ROOT/'phrunner-bin')+':/opt/phrunner:ro','-v',str(ROOT/'docker/phrunner.toml')+':/etc/phrunner.toml:ro']+sum((['-e',f'{k}={v}'] for k,v in env.items()),[])+['bench-native','/opt/phrunner/phrunner','--config','/etc/phrunner.toml']
     else:
-        env={'APP_ENV':'production','APP_DEBUG':'false','APP_KEY':'base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=','APP_URL':'http://127.0.0.1:18080','SERVER_HOST':'127.0.0.1','SERVER_PORT':'18080','DB_CONNECTION':'mysql','DATABASE_URL':'mysql://bench:bench-ci-only@127.0.0.1:13306/bench','SESSION_DRIVER':'memory','CACHE_STORE':'memory','LOG_CHANNEL':'stderr','LOG_LEVEL':'error','APP_BASE_PATH':'/app','TOKIO_WORKER_THREADS':'2','TZ':'UTC'}
+        env={'APP_ENV':'production','APP_DEBUG':'false','APP_KEY':'base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=','APP_URL':'http://127.0.0.1:18080','SERVER_HOST':'127.0.0.1','SERVER_PORT':'18080','DB_CONNECTION':'mysql','DATABASE_URL':'mysql://bench:bench-ci-only@127.0.0.1:13306/bench','SESSION_DRIVER':'memory','CACHE_STORE':'memory','LOG_CHANNEL':'stderr','LOG_LEVEL':'error','APP_BASE_PATH':'/app','TOKIO_WORKER_THREADS':'4','TZ':'UTC'}
         args=['-v',str(ROOT/'laravel-rust')+':/app','-w','/app']+sum((['-e',f'{k}={v}'] for k,v in env.items()),[])+['bench-native','/app/target/release/laravel-rust-skeleton']
     cmd(base+args)
     last=None
@@ -64,7 +66,7 @@ def stop(label):
             raise RuntimeError('PHrunner native transport not proven by shutdown stats')
     sp.run(['docker','rm','-f','bench-app'],stdout=sp.DEVNULL,stderr=sp.DEVNULL)
 def wrk(s,c,seconds,path):
-    args=['taskset','-c',CPU_SET,'wrk','-t1','-c'+str(c),'-d'+str(seconds)+'s','--timeout','10s','--latency','-s',str(ROOT/'scripts/wrk.lua'),url(s),'--',METHOD[s],EXPECTED[s].decode()]
+    args=['taskset','-c',CPU_SET,'wrk','-t'+str(min(c,4)),'-c'+str(c),'-d'+str(seconds)+'s','--timeout','10s','--latency','-s',str(ROOT/'scripts/wrk.lua'),url(s),'--',METHOD[s],EXPECTED[s].decode()]
     with path.open('w') as f:cmd(args,stdout=f,stderr=sp.STDOUT,timeout=seconds+30)
     raw=path.read_text()
     m=re.search(r'BENCH_METRIC requests=(\d+) checked=(\d+) bad=(\d+) duration_us=(\d+) p50_us=(\d+) p95_us=(\d+) p99_us=(\d+)',raw)
@@ -136,16 +138,16 @@ if __name__=='__main__':
                         w=csv.DictWriter(f,fieldnames=list(rows[0]));w.writeheader();w.writerows(rows)
                     if not VALIDATION_ONLY:print(json.dumps(row),flush=True)
             run_arm(runtime,f'round{rnd}',timed)
-    assert len(rows)==4*4*len(cases)
+    assert len(rows)==len(RUNTIMES)*len(ORDER)*len(cases)
     if VALIDATION_ONLY:
         # Exercise CSV, report construction and aggregation without publishing
         # comparative values in public logs or artifacts.
         print('ALL_TIMED_PATH_SAMPLES_OK',len(rows),flush=True)
-    report=['# Matched Laravel runtime benchmark','',f'Mode: {MODE}; four rounds; medians. All endpoint/body checks passed. CPU % is Docker cumulative CPU delta / monotonic wall time between snapshots; memory is raw cgroup usage at end (includes cache); peak optional if exposed by Docker. App, DB and generator share two logical CPUs. PHP patch and dependency versions in artifacts.','',
+    report=['# Matched Laravel runtime benchmark','',f'Mode: {MODE}; two opposite-order rounds; medians. All endpoint/body checks passed. CPU % is Docker cumulative CPU delta / monotonic wall time between snapshots; memory is raw cgroup usage at end (includes cache); peak optional if exposed by Docker. App, DB and generator share four logical CPUs; four wrk threads at C25. PHP arms use immutable OPcache (timestamp checks disabled), Octane is a distinct persistent application arm. PHrunner uses frozen baseline with known flush/keepalive anomaly. PHP patch and dependency versions in artifacts.','',
             '| Endpoint | C | Runtime | RPS | p95 ms | p99 ms | CPU % | RAM MiB | PHrunner/Rust |','|---|---:|---|---:|---:|---:|---:|---:|---:|']
     for s,c in cases:
         grouped={rt:[r for r in rows if (r['scenario'],r['concurrency'],r['runtime'])==(s,c,rt)] for rt in RUNTIMES}
-        assert all(len(g)==4 for g in grouped.values())
+        assert all(len(g)==len(ORDER) for g in grouped.values())
         def med(rt,key):return statistics.median(r[key] for r in grouped[rt])
         for rt in RUNTIMES:
             ratio=f"{med('phrunner','rps')/med('rust','rps'):.3f}x" if rt=='phrunner' else '—'

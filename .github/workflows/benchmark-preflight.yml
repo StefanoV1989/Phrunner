@@ -1,18 +1,18 @@
-name: Temporary Laravel compatibility preflight
+name: Public matched Laravel and Octane comparison
 on:
   push:
-    branches: [ci/benchmark-preflight]
+    branches: [ci/benchmark-octane]
   workflow_dispatch:
 permissions:
   contents: read
   actions: read
 concurrency:
-  group: temporary-laravel-preflight
-  cancel-in-progress: true
+  group: public-laravel-octane
+  cancel-in-progress: false
 jobs:
-  smoke:
+  compare:
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 45
     defaults:
       run:
         working-directory: benchmark-preflight
@@ -20,36 +20,47 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Exact same runner checks as private workflow
-        run: bash scripts/check-runner.sh
-      - name: Prepare only verified PHrunner and MySQL
+      - name: Validate runner and CPU allocation
+        run: |
+          bash scripts/check-runner.sh
+          test "$(nproc)" -ge 4
+          for cpu in 0 1 2 3; do taskset -c "$cpu" true; done
+      - uses: actions/checkout@v4
+        with:
+          repository: laravel/rust
+          ref: 53c0ea15446e62fa719844c8b0a7426e72fc8baa
+          path: benchmark-preflight/laravel-rust
+          persist-credentials: false
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            benchmark-preflight/laravel-rust/target
+            benchmark-preflight/laravel-rust/Cargo.lock
+            benchmark-preflight/.cache/composer
+          key: public-octane-v1-${{ hashFiles('benchmark-preflight/rust/**', 'benchmark-preflight/scripts/prepare.sh') }}
+          restore-keys: |
+            public-octane-v1-
+            public-laravel-preflight-v2-
+      - name: Prepare five benchmark configurations
         env:
           GH_TOKEN: ${{ github.token }}
           ALLOW_SOURCE_BUILD: "false"
         run: |
           sudo apt-get update
           sudo apt-get install -y wrk unzip
-          bash scripts/get-phrunner.sh
-          docker build -t bench-native -f docker/native.Dockerfile .
-          docker pull mysql:8.4.13
-          python3 -m py_compile scripts/diagnose-pdo-control.py
-      - name: Matched old and new PDO controls
-        run: python3 -u scripts/diagnose-pdo-control.py
-      - name: Preserve dependency versions and diagnostics only
+          bash scripts/prepare.sh
+      - name: Preflight and compare all five configurations
+        env:
+          MODE: quick
+        run: python3 -u scripts/compare.py
+      - name: Preserve synthetic public benchmark data
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: preflight-diagnostics
-          path: |
-            benchmark-preflight/results/Cargo.lock
-            benchmark-preflight/results/composer.lock
-            benchmark-preflight/results/*version.txt
-            benchmark-preflight/results/*sha256.txt
-            benchmark-preflight/results/*ldd.txt
-            benchmark-preflight/results/*server.log
-            benchmark-preflight/results/pdo-control.json
-            benchmark-preflight/results/runner.txt
-            benchmark-preflight/results/r*-*.txt
+          name: laravel-octane-comparison
+          path: benchmark-preflight/results/
           if-no-files-found: warn
       - name: Clean up
         if: always()
