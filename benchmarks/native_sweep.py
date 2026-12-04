@@ -10,8 +10,8 @@ import sys
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 OUT = ROOT / 'benchmark-results/mysql/native-sweep'
-# Compare larger equal thread/pool pairs, repeat 4/4 at the end to expose drift.
-CONFIGS = [(4, 4), (8, 8), (12, 12), (16, 16), (4, 4)]
+# C50 to exercise up to 32 active PHP threads. Repeated 12/12 drift control.
+CONFIGS = [(12, 12), (16, 16), (20, 20), (24, 24), (32, 32), (12, 24), (24, 12), (12, 12)]
 ROUNDS = 2
 CASES = ('user', 'search', 'crud')
 OUT.mkdir(parents=True, exist_ok=True)
@@ -19,7 +19,7 @@ env = dict(os.environ, PHRUNNER_NATIVE_MYSQL='1', PHRUNNER_NATIVE_BATCH_RESET='1
 for name in ('PHRUNNER_PROXY_PROFILE', 'PHRUNNER_SAPI_PROFILE', 'PHRUNNER_NATIVE_LEGACY_HANDSHAKE'):
     env.pop(name, None)
 results = []
-rows = ['# Native MySQL sizing sweep (C25, two rounds, unprofiled)',
+rows = ['# Native MySQL sizing sweep (C50, two rounds, unprofiled)',
         '', 'Same fixture and runner; alternating pair order. Exploratory, not a causal or external-runtime speedup claim.',
         'CPU/RSS cover PHrunner only, not MySQL or wrk. No cache; acknowledged reset remains mandatory.', '',
         '| Pass | PHP threads | DB slots | Transport | Case | RPS | p95 ms | p99 ms | CPU cores | RSS MiB |',
@@ -31,7 +31,7 @@ for index, (threads, slots) in enumerate(CONFIGS):
         dest = OUT / label
         run_env = dict(env, PHRUNNER_PROXY_MAX=str(slots), PHRUNNER_NATIVE_PHYSICAL=str(physical))
         subprocess.run([sys.executable, str(ROOT / 'benchmarks/mysql.py'), '--mode', 'native',
-                        '--threads', str(threads), '--concurrency', '25', '--rounds', str(ROUNDS),
+                        '--threads', str(threads), '--concurrency', '50', '--rounds', str(ROUNDS),
                         '--output', str(dest)], cwd=ROOT, env=run_env, check=True)
         log = (dest / 'server.log').read_text(errors='replace')
         match = re.search(r'MYSQL_NATIVE_STATS created=(\d+) reused=(\d+) reset=(\d+) discarded=(\d+) drained=true', log)
@@ -44,7 +44,7 @@ for index, (threads, slots) in enumerate(CONFIGS):
                       reused=reused, reset=reset, discarded=discarded, cases={})
         for case in CASES:
             samples = json.loads((dest / f'{case}-samples.json').read_text())
-            if len(samples) != ROUNDS or {s['round'] for s in samples} != set(range(1, ROUNDS + 1)) or any(s['c'] != 25 for s in samples):
+            if len(samples) != ROUNDS or {s['round'] for s in samples} != set(range(1, ROUNDS + 1)) or any(s['c'] != 50 for s in samples):
                 raise RuntimeError(f'{label}/{case}: unexpected sample set')
             med = lambda key: statistics.median(s[key] for s in samples)
             values = dict(rps=med('rps'), p95_ms=med('p95_us') / 1000,

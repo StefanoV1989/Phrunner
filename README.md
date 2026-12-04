@@ -25,7 +25,7 @@ If you believe in this mission, **please star this repository on GitHub**. Stars
 
 ## Current development status
 
-The embedded HTTP runtime, request isolation, hot file updates, per-instance TOML, MySQL pool, external wire proxy and opt-in in-process mysqlnd integration have passed CI. Direct native authentication eliminates the synthetic local handshake. The latest experimental physical-transport benchmark reused four physical connections for 1,418,659 sessions with zero discards and confirmed drain. C25 throughput: 10,736 user lookups/s, 6,625 joined searches/s, 2,156 transactional CRUD requests/s using ordinary nonpersistent PDO. Physical transport is opt-in; the actor remains the default. SAPI lifecycle profiling and HTTP request-body ownership optimization passed initial tests. Batched reset remains opt-in; historical results on different runners are not controlled speedup claims. See [STATUS.md](docs/STATUS.md) and [ROADMAP.md](ROADMAP.md).
+The embedded HTTP runtime, request isolation, hot file updates, per-instance TOML, MySQL pool, external wire proxy and opt-in in-process mysqlnd integration have passed CI. Direct native authentication eliminates the synthetic local handshake. The latest verified full 4/4 physical-transport benchmark reused four physical connections for 1,052,935 sessions with zero discards and confirmed drain. C25 throughput: 7,188 user lookups/s, 5,368 joined searches/s, 1,915 transactional CRUD requests/s using ordinary nonpersistent PDO on an AMD EPYC 9V74 runner. Separate same-run 16/16 sizing samples reached 9,244 / 6,914 / 2,369 RPS; different runner hardware and sample counts preclude direct historical speedup claims. Physical transport is opt-in; the actor remains the default. SAPI lifecycle profiling and HTTP request-body ownership optimization passed initial tests. Batched reset remains opt-in; historical results on different runners are not controlled speedup claims. See [STATUS.md](docs/STATUS.md) and [ROADMAP.md](ROADMAP.md).
 
 Verified minimal uncached HTTP ping: 60,247 req/s median at concurrency 25 on one four-thread GitHub runner ([run 47242912722](https://github.com/StefanoV1989/Phrunner/actions/runs/47242912722)). This is not an application CRUD benchmark or a claim of superiority over Laravel Rust.
 
@@ -50,7 +50,7 @@ sudo apt install libxml2 libssl3t64 libcurl4t64 libonig5 libicu74 libpq5 libzip4
 ```
 Check `ldd ./phrunner` and `system-libraries.txt`. The first build is experimental; availability depends on a successful CI run. No Windows-native/macOS binaries yet.
 
-Latest experimental binary: [successful run 47303187377 — Linux artifact](https://github.com/StefanoV1989/Phrunner/actions/runs/47303187377/artifacts/15825199224). Still experimental, not production-ready. [Raw benchmark results](https://github.com/StefanoV1989/Phrunner/actions/runs/47303187377/artifacts/15825429242).
+Latest experimental binary: [successful run 47309706351 — Linux artifact](https://github.com/StefanoV1989/Phrunner/actions/runs/47309706351/artifacts/15827203543). Still experimental, not production-ready. [Raw benchmark results](https://github.com/StefanoV1989/Phrunner/actions/runs/47309706351/artifacts/15829586417).
 
 ## Configure an application (CI validated)
 Edit the shipped `phrunner.toml` or create a separate file outside the app:

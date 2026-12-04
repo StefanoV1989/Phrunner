@@ -58,3 +58,6 @@ Run 47303187377 green: C25 user/search/CRUD 10735.84/6624.72/2156.48 RPS, 141865
 
 ## Verified sizing and runner investigation
 Run 47306906358 green; physical wins all 18 sizing endpoint comparisons, 8/8 best tested on that runner. Logs show cloud changed AWS us-east-1 to Azure eastus with same image; large slowdown also in independent PHP and pool probes. Exact root cause unresolved. Next CI captures CPU/quotas/pressure/toolchain/hash and fixed-work before/after probes, tests 4/4 through 16/16 plus repeat baseline, 8/8 short soak and first physical socket fault tests; pending verification. Keep actor default and production gate unchanged. See STATUS.md.
+
+## Verified larger sizing and next recovery gate
+Run 47309706351 green, physical 16/16 C25 9243.65/6913.96/2368.91 RPS, all scripted faults and 180s soak passed. Runner AMD EPYC 9V74 differs from earlier Xeon 6975P-C and EPYC 7763; fixed CPU probe stable within run. Next C50 sweep to 32/32 plus asymmetric pairs and repeated 12/12, 360s physical soak, real active MySQL connection kill and transaction rollback/reconnection for both transports. Pending CI, no default change. See STATUS.md.

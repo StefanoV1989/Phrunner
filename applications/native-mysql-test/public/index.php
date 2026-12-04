@@ -33,6 +33,39 @@ try {
     check($p->getAttribute(PDO::ATTR_PERSISTENT)===false,'PDO was made persistent');
     $id=(int)$p->query('SELECT CONNECTION_ID()')->fetchColumn();
     $q='SELECT DATABASE(),@@character_set_client,@@character_set_connection,@@character_set_results,@@collation_connection,@@autocommit,@@sql_mode,@@time_zone';
+
+    // Destructive fault-injection fixture, used only by the disposable CI runner.
+    if($path==='/fault-prepare'){
+        $p->exec('DROP TABLE IF EXISTS phrunner_native_fault');
+        $p->exec('CREATE TABLE phrunner_native_fault (id INT PRIMARY KEY, payload VARCHAR(32)) ENGINE=InnoDB');
+        echo json_encode(['id'=>$id]);return;
+    }
+    if($path==='/fault-transaction'){
+        $p->beginTransaction();
+        $p->exec("INSERT INTO phrunner_native_fault VALUES (1,'must rollback')");
+        $p->exec("SET @phrunner_native_fault='must disappear'");
+        try{
+            $p->query('SELECT SLEEP(15)')->fetchColumn();
+        }catch(PDOException $e){
+            echo json_encode(['id'=>$id,'failed'=>true]);return;
+        }
+        throw new RuntimeException('interrupted query unexpectedly succeeded');
+    }
+    if($path==='/fault-recover'){
+        check($p->query('SELECT @phrunner_native_fault')->fetchColumn()===null,'failed session variable leaked');
+        check((int)$p->query('SELECT COUNT(*) FROM phrunner_native_fault')->fetchColumn()===0,'failed transaction committed');
+        $p->beginTransaction();
+        // Same PK proves the old transaction no longer owns the row lock.
+        $p->exec("INSERT INTO phrunner_native_fault VALUES (1,'recovered')");
+        $p->commit();
+        echo json_encode(['id'=>$id,'ok'=>true]);return;
+    }
+    if($path==='/fault-verify'){
+        check($p->query('SELECT payload FROM phrunner_native_fault WHERE id=1')->fetchColumn()==='recovered','recovered commit missing');
+        check((int)$p->query('SELECT COUNT(*) FROM phrunner_native_fault')->fetchColumn()===1,'unexpected replay or extra row');
+        $p->exec('DROP TABLE phrunner_native_fault');
+        echo json_encode(['id'=>$id,'ok'=>true]);return;
+    }
     if($path==='/metadata'){
         check(str_starts_with($p->getAttribute(PDO::ATTR_SERVER_VERSION),'8.4.'),'unexpected MySQL server version');
         check($p->getAttribute(PDO::ATTR_SERVER_VERSION)===$p->query('SELECT VERSION()')->fetchColumn(),'server metadata mismatch');

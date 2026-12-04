@@ -230,6 +230,9 @@ jobs:
           trap - EXIT
           ulimit -c 0
           grep -q '^MYSQL_NATIVE_PDO_OK' benchmark-results/mysql/native/compatibility.log
+          python3 -u tests/mysql_native_recovery.py | tee benchmark-results/mysql/native/recovery.log
+          grep -q '^MYSQL_NATIVE_RECOVERY_OK transport=physical ' benchmark-results/mysql/native/recovery.log
+          grep -q '^MYSQL_NATIVE_RECOVERY_OK transport=actor ' benchmark-results/mysql/native/recovery.log
           python3 benchmarks/mysql.py --mode native --concurrency 1,10,25,50,100
           grep '^MYSQL_NATIVE_DIRECT_AUTH authenticated=[1-9][0-9]*' benchmark-results/mysql/native/server.log
           grep '^MYSQL_NATIVE_ACQUISITION ' benchmark-results/mysql/native/server.log
@@ -244,8 +247,8 @@ jobs:
           # Same-run resource sizing and matched transport pairs (unprofiled).
           python3 benchmarks/native_sweep.py
           cat benchmark-results/mysql/native-sweep/report.md >> "$GITHUB_STEP_SUMMARY"
-          # Bounded soak, separate from throughput sweep; 60s per endpoint.
-          PHRUNNER_PROXY_MAX=8 python3 benchmarks/mysql.py --mode native --threads 8 --concurrency 25 --rounds 1 --duration 60 --output benchmark-results/mysql/native-soak
+          # Bounded longer soak, separate from throughput sweep; 120s per endpoint.
+          PHRUNNER_PROXY_MAX=16 python3 benchmarks/mysql.py --mode native --threads 16 --concurrency 50 --rounds 1 --duration 120 --output benchmark-results/mysql/native-soak
           cat benchmark-results/mysql/native-soak/report.md >> "$GITHUB_STEP_SUMMARY"
       - name: Profile PHP lifecycle (independent diagnostic samples)
         run: |
