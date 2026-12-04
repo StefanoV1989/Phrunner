@@ -81,8 +81,8 @@ git -C laravel-rust rev-parse HEAD > results/rust-source.txt
 sha256sum laravel-rust/target/release/laravel-rust-skeleton > results/rust-sha256.txt
 docker run --rm -v "$PWD/laravel-rust:/app:ro" bench-native ldd -r /app/target/release/laravel-rust-skeleton > results/rust-ldd.txt 2>&1
 ! grep -Ei 'not found|undefined symbol|version .* not found' results/rust-ldd.txt
-# The disposable DB lives in a fixed separate CPU set on host loopback.
-docker run -d --name bench-db --network host --cpuset-cpus=2 --memory=2g -e MYSQL_ROOT_PASSWORD=bench-root-only -e MYSQL_DATABASE=bench -e MYSQL_USER=bench -e MYSQL_PASSWORD=bench-ci-only mysql:8.4.13 --bind-address=127.0.0.1 --port=13306 --max-connections=128 --character-set-server=utf8mb4 --collation-server=utf8mb4_general_ci --mysqlx=OFF
+# The disposable DB lives in a same two logical CPUs as all runtime arms and load generator.
+docker run -d --name bench-db --network host --cpuset-cpus=0,1 --memory=2g -e MYSQL_ROOT_PASSWORD=bench-root-only -e MYSQL_DATABASE=bench -e MYSQL_USER=bench -e MYSQL_PASSWORD=bench-ci-only mysql:8.4.13 --bind-address=127.0.0.1 --port=13306 --max-connections=128 --character-set-server=utf8mb4 --collation-server=utf8mb4_general_ci --mysqlx=OFF
 ready=0
 for _ in $(seq 1 90); do
   if docker exec bench-db mysql -h127.0.0.1 -P13306 -ubench -pbench-ci-only bench -N -e 'SELECT 1' 2>/dev/null | grep -qx 1; then ready=1; break; fi

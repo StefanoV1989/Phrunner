@@ -7,6 +7,10 @@ OUT=ROOT/'results'
 OUT.mkdir(exist_ok=True)
 MODE=os.environ.get('MODE','quick')
 assert MODE in ('smoke','quick','full')
+VALIDATION_ONLY=os.environ.get('BENCH_VALIDATE_ONLY')=='1'
+# Exact same two logical CPUs on public and private runners. DB, app and
+# load generator share them, rather than assuming four dedicated CPUs.
+CPU_SET='0,1'
 RUNTIMES=('fpm','franken','rust','phrunner')
 ORDER=((0,1,3,2),(1,2,0,3),(2,3,1,0),(3,0,2,1))
 EXPECTED={'ping':b'{"ok":true}','route':b'999999','middleware':b'{"ok":true}','user':b'{"ok":true,"id":1}','search':b'{"ok":true,"count":25}','crud':b'{"ok":true}'}
@@ -22,7 +26,7 @@ def validate(s):
         b=r.read()
         assert r.status==200 and r.headers.get_content_type()=='application/json' and b==EXPECTED[s],(s,r.status,b[:500])
 def start(runtime):
-    base=['docker','run','-d','--name','bench-app','--network','host','--cpuset-cpus=0,1','--memory=2g','--pids-limit=512']
+    base=['docker','run','-d','--name','bench-app','--network','host','--cpuset-cpus='+CPU_SET,'--memory=2g','--pids-limit=512']
     mount=['-v',str(ROOT/'app')+':/app']
     if runtime in ('fpm','franken'):
         args=mount+['bench-'+runtime]
@@ -58,7 +62,7 @@ def stop(label):
             raise RuntimeError('PHrunner native transport not proven by shutdown stats')
     sp.run(['docker','rm','-f','bench-app'],stdout=sp.DEVNULL,stderr=sp.DEVNULL)
 def wrk(s,c,seconds,path):
-    args=['taskset','-c','3','wrk','-t1','-c'+str(c),'-d'+str(seconds)+'s','--timeout','10s','--latency','-s',str(ROOT/'scripts/wrk.lua'),url(s),'--',METHOD[s],EXPECTED[s].decode()]
+    args=['taskset','-c',CPU_SET,'wrk','-t1','-c'+str(c),'-d'+str(seconds)+'s','--timeout','10s','--latency','-s',str(ROOT/'scripts/wrk.lua'),url(s),'--',METHOD[s],EXPECTED[s].decode()]
     with path.open('w') as f:cmd(args,stdout=f,stderr=sp.STDOUT,timeout=seconds+30)
     raw=path.read_text()
     m=re.search(r'BENCH_METRIC requests=(\d+) checked=(\d+) bad=(\d+) duration_us=(\d+) p50_us=(\d+) p95_us=(\d+) p99_us=(\d+)',raw)
@@ -69,11 +73,17 @@ def wrk(s,c,seconds,path):
     assert n>0 and checked==n and bad==0,(path.name,m.groups())
     return dict(rps=float(rate[1]),requests=n,duration_us=d,p50_ms=p50/1000,p95_ms=p95/1000,p99_ms=p99/1000)
 def cgroup_snapshot():
-    pid=int(output(['docker','inspect','-f','{{.State.Pid}}','bench-app']).strip())
-    line=next(s for s in pathlib.Path(f'/proc/{pid}/cgroup').read_text().splitlines() if s.startswith('0::'))
-    path=pathlib.Path('/sys/fs/cgroup')/line.split('::',1)[1].lstrip('/')
-    cpu=dict(x.split() for x in (path/'cpu.stat').read_text().splitlines())
-    return int(cpu['usage_usec']),int((path/'memory.current').read_text()),int((path/'memory.peak').read_text())
+    # Docker Engine reports normalized counters for both cgroup v1 and v2.
+    # Use one-shot cumulative statistics, not docker stats' sampled CPU %.
+    # No dependency on host cgroup mount layout or memory.peak availability.
+    raw=output(['curl','-fsS','--max-time','10','--unix-socket','/var/run/docker.sock',
+                'http://localhost/containers/bench-app/stats?stream=false&one-shot=true'])
+    data=json.loads(raw)
+    cpu_ns=int(data['cpu_stats']['cpu_usage']['total_usage'])
+    mem=int(data['memory_stats']['usage'])
+    peak=data['memory_stats'].get('max_usage')
+    assert cpu_ns>=0 and mem>0,(cpu_ns,mem)
+    return cpu_ns,mem,int(peak) if peak is not None else None,time.monotonic_ns()
 def assert_db():
     assert mysql('SELECT COUNT(*) FROM bench_writes')=='0','CRUD leaked rows'
     assert mysql('SELECT COUNT(*) FROM users')=='1000'
@@ -91,12 +101,58 @@ def run_arm(runtime,label,fn):
 def preflight():
     for s in EXPECTED:
         validate(s)
+    before,_,_,t0=cgroup_snapshot()
     for s in EXPECTED:
         wrk(s,2,1,OUT/f'{runtime}-smoke-{s}.txt')
+    after,_,_,t1=cgroup_snapshot()
+    assert after>before and t1>t0,'invalid Docker CPU accounting'
     assert_db()
 assert_db()
 for runtime in RUNTIMES:
     run_arm(runtime,'smoke',preflight)
     print('SMOKE_OK',runtime,flush=True)
 print('ALL_RUNTIME_PREFLIGHTS_OK',flush=True)
-raise SystemExit(0)
+if MODE=='smoke':raise SystemExit(0)
+cases=list(product(EXPECTED,(25,) if MODE=='quick' else (1,10,25,50,100)))
+for rnd,order in enumerate(ORDER,1):
+    for index in order:
+        runtime=RUNTIMES[index]
+        def timed():
+            for s,c in cases:
+                name=f'r{rnd}-{runtime}-{s}-c{c}'
+                validate(s)
+                wrk(s,c,1,OUT/(name+'-warm.txt'))
+                a,_,_,t0=cgroup_snapshot()
+                result=wrk(s,c,1 if VALIDATION_ONLY else 3,OUT/(name+'.txt'))
+                b,mem,peak,t1=cgroup_snapshot()
+                assert b>=a and t1>t0,(a,b,t0,t1)
+                validate(s);assert_db()
+                row=dict(round=rnd,runtime=runtime,scenario=s,concurrency=c,**result,cpu_pct=(b-a)/(t1-t0)*100,memory_mib=mem/1048576,peak_mib=peak/1048576 if peak is not None else None)
+                rows.append(row)
+                with (OUT/'samples.csv').open('w',newline='') as f:
+                    w=csv.DictWriter(f,fieldnames=list(rows[0]));w.writeheader();w.writerows(rows)
+                if not VALIDATION_ONLY:print(json.dumps(row),flush=True)
+        run_arm(runtime,f'round{rnd}',timed)
+assert len(rows)==4*4*len(cases)
+if VALIDATION_ONLY:
+    # Exercise CSV, report construction and aggregation without publishing
+    # comparative values in public logs or artifacts.
+    print('ALL_TIMED_PATH_SAMPLES_OK',len(rows),flush=True)
+report=['# Matched Laravel runtime benchmark','',f'Mode: {MODE}; four rounds; medians. All endpoint/body checks passed. CPU % is Docker cumulative CPU delta / monotonic wall time between snapshots; memory is raw cgroup usage at end (includes cache); peak optional if exposed by Docker. App, DB and generator share two logical CPUs. PHP patch and dependency versions in artifacts.','',
+        '| Endpoint | C | Runtime | RPS | p95 ms | p99 ms | CPU % | RAM MiB | PHrunner/Rust |','|---|---:|---|---:|---:|---:|---:|---:|---:|']
+for s,c in cases:
+    grouped={rt:[r for r in rows if (r['scenario'],r['concurrency'],r['runtime'])==(s,c,rt)] for rt in RUNTIMES}
+    assert all(len(g)==4 for g in grouped.values())
+    def med(rt,key):return statistics.median(r[key] for r in grouped[rt])
+    for rt in RUNTIMES:
+        ratio=f"{med('phrunner','rps')/med('rust','rps'):.3f}x" if rt=='phrunner' else '—'
+        report.append(f"| {s} | {c} | {rt} | {med(rt,'rps'):.2f} | {med(rt,'p95_ms'):.3f} | {med(rt,'p99_ms'):.3f} | {med(rt,'cpu_pct'):.1f} | {med(rt,'memory_mib'):.1f} | {ratio} |")
+text='\n'.join(report)+'\n'
+(OUT/'report.md').write_text(text)
+if VALIDATION_ONLY:
+    assert (OUT/'report.md').stat().st_size>0
+    print('REPORT_GENERATION_OK',flush=True)
+else:
+    if os.environ.get('GITHUB_STEP_SUMMARY'):
+        with open(os.environ['GITHUB_STEP_SUMMARY'],'a') as f:f.write(text)
+    print(text,flush=True)
