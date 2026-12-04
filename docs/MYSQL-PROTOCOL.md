@@ -38,3 +38,6 @@ Keep mysqlnd responsible for PDO objects, statements and parsing. Hook its VIO m
 
 ### Verified native transport checkpoint
 Run 47276692891 passed native actual HTTP PDO compatibility and 800 concurrent isolation requests, clean SIGINT/SIGTERM, then full native benchmark: four physical sockets, 1210429 reused sessions, 1210433 confirmed resets including startup, zero discards, drained=true. Logical handshake remains; no native TCP frontend listener. Next profile and evaluate safe handshake removal before other tuning. Existing restrictions and production gates remain. See latest docs/STATUS.md.
+
+### Native I/O iteration (pending CI)
+Physical backend BufReader retains read-ahead across lease/reset; packet scratch is session-local, bounded by existing max packet and shrunk after large commands. Immediate duplex poll avoids Tokio runtime entry only when ready; pending/partial I/O uses timed fallback. No protocol/auth/reset changes, no cross-session scratch sharing, synthetic handshake still present. Separate sampled phase/FFI profile; tests include unbuffered 256 KiB native binary prepared query followed by another query. Pending validation.

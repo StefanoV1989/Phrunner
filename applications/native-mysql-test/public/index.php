@@ -44,6 +44,17 @@ try {
         $st=null;$p->exec('DROP TABLE phrunner_native_test');
         echo json_encode(['id'=>$id,'baseline'=>$p->query($q)->fetch(PDO::FETCH_NUM)]);return;
     }
+    if($path==='/large'){
+        // Both directions exceed the 64 KiB duplex and 16 KiB backend buffer.
+        $payload=str_repeat("a\0b\xff",65536);
+        $p->setAttribute(PDO::MYSQL_ATTR_USE_BUFFERED_QUERY,false);
+        $st=$p->prepare('SELECT CAST(? AS BINARY)');
+        $st->execute([$payload]);
+        check($st->fetchColumn()===$payload,'large binary payload mismatch');
+        $st->closeCursor();$st=null;
+        check((int)$p->query('SELECT 7')->fetchColumn()===7,'following query failed');
+        echo json_encode(['ok'=>true,'id'=>$id,'bytes'=>strlen($payload)]);return;
+    }
     if($path==='/stress'){
         check($p->query('SELECT @phrunner_native_token')->fetchColumn()===null,'prior request token leaked');
         $token=(string)($_GET['token']??'');

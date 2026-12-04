@@ -230,6 +230,10 @@ jobs:
           python3 benchmarks/mysql.py --mode native --concurrency 1,10,25,50,100
           grep '^MYSQL_NATIVE_STATS ' benchmark-results/mysql/native/server.log
           cat benchmark-results/mysql/native/report.md >> "$GITHUB_STEP_SUMMARY"
+          # Short independent sampled profile, never include these in the throughput medians.
+          PHRUNNER_PROXY_PROFILE=1 python3 benchmarks/mysql.py --mode native --concurrency 25 --rounds 1 --output benchmark-results/mysql/native-profile
+          grep '^MYSQL_PROXY_PROFILE ' benchmark-results/mysql/native-profile/server.log | tee -a "$GITHUB_STEP_SUMMARY"
+          grep '^MYSQL_NATIVE_PROFILE_BYTES ' benchmark-results/mysql/native-profile/server.log | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Collect database and socket diagnostics
         if: always()
         run: |

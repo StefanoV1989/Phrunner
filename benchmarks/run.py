@@ -6,11 +6,13 @@ p.add_argument('--url',default='http://127.0.0.1:8080/ping')
 p.add_argument('--label',default='phrunner')
 p.add_argument('--output',default='benchmark-results')
 p.add_argument('--concurrency',default='1,10,25,50,100')
+p.add_argument('--rounds',type=int,default=4)
 p.add_argument('--pid',type=int,action='append',default=[],help='server process roots for CPU/RSS measurement')
 p.add_argument('--db-port',type=int,help='optional TCP socket-state diagnostics for the disposable DB')
 p.add_argument('--method',choices=('GET','POST'),default='GET')
 p.add_argument('--expected-file',type=pathlib.Path,help='exact expected HTTP body (default: {"ok":true})')
 a=p.parse_args()
+assert 1<=a.rounds<=20
 expected=a.expected_file.read_bytes() if a.expected_file else b'{"ok":true}'
 wrk_env=dict(os.environ,PHRUNNER_WRK_METHOD=a.method)
 concurrencies=[int(c) for c in a.concurrency.split(',')]
@@ -53,7 +55,7 @@ def validate():
         assert r.status==200 and r.read()==expected, 'Unexpected response body'
 validate()
 for c in concurrencies:
-    for rnd in range(1,5):
+    for rnd in range(1,a.rounds+1):
         base=['wrk','-t'+str(min(c,4)),'-c'+str(c)]
         socket_snapshot('before_warmup',c,rnd)
         warm=subprocess.run(base+['-d1s','-s',str(lua),a.url],check=True,capture_output=True,text=True,env=wrk_env).stdout

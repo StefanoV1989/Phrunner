@@ -47,6 +47,7 @@ def isolation(get):
     assert get('/persistent-refused')=={'ok':True}
     a=get('/mutate');b=get('/verify')
     assert a==b,'connection ID or session defaults changed'
+    large=get('/large');assert large=={'ok':True,'id':a['id'],'bytes':262144},large
 def stress(get):
     with concurrent.futures.ThreadPoolExecutor(max_workers=32) as ex:
         results=list(ex.map(lambda i:get('/stress?token='+str(i)),range(800)))

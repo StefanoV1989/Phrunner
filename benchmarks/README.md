@@ -58,3 +58,6 @@ Default iterative CI now benchmarks the native mysqlnd VIO prototype only after 
 
 
 **First verified native benchmark:** [47276692891](https://github.com/StefanoV1989/Phrunner/actions/runs/47276692891), c25 native user/search/CRUD 9357.74/5567.27/1855.13 RPS, four physical sockets, 1210429 reused sessions, clean shutdown. All 60 measured samples passed. Historical controls are from a different runner; no causal speedup claim. Full numbers and resources in docs/STATUS.md. Native opt-in restrictions remain.
+
+
+Native optimization iteration: full native benchmark retains original four rounds/concurrency and workload. Separate native-profile directory: PHRUNNER_PROXY_PROFILE=1, c25, one round per endpoint, diagnostic phase/command/FFI timings and byte counters. Never combine profile RPS with throughput medians. New --rounds defaults to four. No direct/persistent benchmark on ordinary pushes.

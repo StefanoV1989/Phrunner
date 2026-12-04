@@ -5,7 +5,7 @@
 use sha2::{Digest,Sha256};
 use subtle::ConstantTimeEq;
 use std::{io,net::SocketAddr,sync::{Arc,Mutex,atomic::{AtomicU32,AtomicU64,Ordering}},time::{Duration,Instant}};
-use tokio::{io::{AsyncRead,AsyncWrite,AsyncReadExt,AsyncWriteExt},net::{TcpListener,TcpStream},sync::Semaphore,task::JoinSet,time::timeout};
+use tokio::{io::{AsyncRead,AsyncWrite,AsyncReadExt,AsyncWriteExt,BufReader,ReadBuf},net::{TcpListener,TcpStream},sync::Semaphore,task::JoinSet,time::timeout};
 
 type Result<T>=io::Result<T>;
 const MAX_PACKET:usize=8*1024*1024;
@@ -49,26 +49,31 @@ fn challenge()->Result<[u8;20]>{
     for x in &mut n{while *x==0{getrandom::getrandom(std::slice::from_mut(x)).map_err(|_|io::Error::other("random generator unavailable"))?;}}
     Ok(n)
 }
+// Retain read-ahead bytes on the physical lease, including through reset.
+type Backend=BufReader<TcpStream>;
 struct Packet(Vec<u8>);
 impl Packet{fn body(&self)->&[u8]{&self.0[4..]}}
-async fn read(s:&mut (impl AsyncRead+Unpin),seq:&mut u8)->Result<Packet>{
+async fn read_into(s:&mut (impl AsyncRead+Unpin),seq:&mut u8,p:&mut Packet)->Result<()>{
     let mut h=[0u8;4];s.read_exact(&mut h).await?;
     let n=h[0]as usize|((h[1]as usize)<<8)|((h[2]as usize)<<16);
     if n==0||n>MAX_PACKET||h[3]!=*seq{return Err(invalid())}
     *seq=seq.wrapping_add(1);
-    let mut b=vec![0;4+n];b[..4].copy_from_slice(&h);s.read_exact(&mut b[4..]).await?;Ok(Packet(b))
+    p.0.resize(4+n,0);p.0[..4].copy_from_slice(&h);s.read_exact(&mut p.0[4..]).await?;Ok(())
+}
+async fn read(s:&mut (impl AsyncRead+Unpin),seq:&mut u8)->Result<Packet>{
+    let mut p=Packet(Vec::new());read_into(s,seq,&mut p).await?;Ok(p)
 }
 async fn send(s:&mut (impl AsyncWrite+Unpin),seq:&mut u8,b:&[u8])->Result<()>{
     let n=b.len();if n==0||n>MAX_PACKET{return Err(invalid())}
     let mut p=Vec::with_capacity(n+4);p.extend([n as u8,(n>>8)as u8,(n>>16)as u8,*seq]);p.extend_from_slice(b);
     *seq=seq.wrapping_add(1);s.write_all(&p).await
 }
-async fn relay(back:&mut TcpStream,front:&mut (impl AsyncWrite+Unpin),seq:&mut u8)->Result<Packet>{
-    let p=read(back,seq).await?;
+async fn relay(back:&mut Backend,front:&mut (impl AsyncWrite+Unpin),seq:&mut u8,p:&mut Packet)->Result<()>{
+    read_into(back,seq,p).await?;
     // LOCAL INFILE is never negotiated. Never ask a client to read a file.
     // Only the initial result packet is checked by response(), as 0xfb
     // is also a legitimate NULL marker in a text row.
-    front.write_all(&p.0).await?;Ok(p)
+    front.write_all(&p.0).await?;Ok(())
 }
 fn ok_status(p:&[u8])->Result<u16>{if p.first()!=Some(&0){return Err(invalid())}let mut b=&p[1..];lenenc(&mut b)?;lenenc(&mut b)?;u16le(take(&mut b,2)?)}
 fn eof_status(p:&[u8])->Result<u16>{if p.len()!=5||p[0]!=0xfe{return Err(invalid())}u16le(&p[3..])}
@@ -112,8 +117,9 @@ fn verify_front(p:&[u8],s:&Settings,nonce:&[u8;20])->Result<()>{
     if user!=s.user.as_slice()||db!=s.db.as_slice()||plugin!=PLUGIN||!bool::from(proof.ct_eq(&scramble(&s.password,nonce))){return Err(auth_error())}
     Ok(())
 }
-async fn backend_connect(s:&Settings)->Result<TcpStream>{
-    let mut back=TcpStream::connect(s.upstream).await?;back.set_nodelay(true)?;
+async fn backend_connect(s:&Settings)->Result<Backend>{
+    let tcp=TcpStream::connect(s.upstream).await?;tcp.set_nodelay(true)?;
+    let mut back=BufReader::with_capacity(16*1024,tcp);
     let mut seq=0;let p=read(&mut back,&mut seq).await?;let mut b=p.body();
     if take(&mut b,1)?[0]!=10{return Err(invalid())}
     nul(&mut b)?;take(&mut b,4)?;let first=take(&mut b,8)?;take(&mut b,1)?;
@@ -135,11 +141,11 @@ async fn backend_connect(s:&Settings)->Result<TcpStream>{
     let p=read(&mut back,&mut seq).await?;ok_status(p.body())?;
     Ok(back)
 }
-async fn backend_ok(s:&mut TcpStream,command:&[u8])->Result<()>{
+async fn backend_ok(s:&mut Backend,command:&[u8])->Result<()>{
     let mut seq=0;send(s,&mut seq,command).await?;let p=read(s,&mut seq).await?;
     let st=ok_status(p.body())?;if st&MORE!=0{return Err(invalid())}Ok(())
 }
-async fn restore(s:&mut TcpStream,db:&[u8],profile:Option<&Profile>)->Result<()>{
+async fn restore(s:&mut Backend,db:&[u8],profile:Option<&Profile>)->Result<()>{
     // Reset is acknowledged before reuse. Restore database and collation
     // explicitly: clients may have used USE, SET NAMES or SET session vars.
     let m=profile.map(|p|&p.phases[3]);let t=mark(m);
@@ -158,85 +164,92 @@ impl Meter{
     fn add(&self,elapsed:Duration){self.count.fetch_add(1,Ordering::Relaxed);self.ns.fetch_add(elapsed.as_nanos().min(u64::MAX as u128) as u64,Ordering::Relaxed);}
     fn report(&self,name:&str){let n=self.count.load(Ordering::Relaxed);if n>0{println!("MYSQL_PROXY_PROFILE phase={} count={} total_ms={:.3} mean_us={:.3}",name,n,self.ns.load(Ordering::Relaxed) as f64/1e6,self.ns.load(Ordering::Relaxed) as f64/n as f64/1e3);}}
 }
-struct Profile{enabled:bool,phases:[Meter;7],commands:[Meter;32]}
+struct Profile{enabled:bool,phases:[Meter;7],commands:[Meter;32],ffi:[Meter;4],ffi_bytes:[AtomicU64;2]}
 impl Profile{
-    fn new()->Self{Self{enabled:std::env::var("PHRUNNER_PROXY_PROFILE").as_deref()==Ok("1"),phases:std::array::from_fn(|_|Meter::new()),commands:std::array::from_fn(|_|Meter::new())}}
-    fn report(&self){if self.enabled{for (i,n) in PHASES.iter().enumerate(){self.phases[i].report(n)}for (i,m) in self.commands.iter().enumerate(){m.report(&format!("cmd_{i:02x}"));}}}
+    fn new()->Self{Self{enabled:std::env::var("PHRUNNER_PROXY_PROFILE").as_deref()==Ok("1"),phases:std::array::from_fn(|_|Meter::new()),commands:std::array::from_fn(|_|Meter::new()),ffi:std::array::from_fn(|_|Meter::new()),ffi_bytes:std::array::from_fn(|_|0.into())}}
+    fn report(&self){if self.enabled{for (i,n) in PHASES.iter().enumerate(){self.phases[i].report(n)}for (i,m) in self.commands.iter().enumerate(){m.report(&format!("cmd_{i:02x}"));}
+        for (i,n) in ["ffi_read_ready","ffi_read_wait","ffi_write_ready","ffi_write_wait"].iter().enumerate(){self.ffi[i].report(n)}
+        println!("MYSQL_NATIVE_PROFILE_BYTES read={} written={}",self.ffi_bytes[0].load(Ordering::Relaxed),self.ffi_bytes[1].load(Ordering::Relaxed));
+    }} 
 }
 fn mark(p:Option<&Meter>)->Option<Instant>{p.map(|_|Instant::now())}
 fn finish(p:Option<&Meter>,start:Option<Instant>){if let (Some(m),Some(t))=(p,start){m.add(t.elapsed())}}
-struct Pool{profile:Profile,settings:Arc<Settings>,idle:Mutex<Vec<TcpStream>>,slots:Arc<Semaphore>,created:AtomicU64,reused:AtomicU64,reset:AtomicU64,discarded:AtomicU64}
+struct Pool{profile:Profile,settings:Arc<Settings>,idle:Mutex<Vec<Backend>>,slots:Arc<Semaphore>,created:AtomicU64,reused:AtomicU64,reset:AtomicU64,discarded:AtomicU64}
 impl Pool{
     fn new(settings:Arc<Settings>)->Self{Self{profile:Profile::new(),slots:Arc::new(Semaphore::new(settings.max)),settings,idle:Mutex::new(Vec::new()),created:0.into(),reused:0.into(),reset:0.into(),discarded:0.into()}}
-    async fn checkout(&self)->Result<TcpStream>{
+    async fn checkout(&self)->Result<Backend>{
         let idle=self.idle.lock().map_err(|_|invalid())?.pop();
         if let Some(s)=idle{self.reused.fetch_add(1,Ordering::Relaxed);return Ok(s)}
         let s=backend_connect(&self.settings).await?;self.created.fetch_add(1,Ordering::Relaxed);Ok(s)
     }
-    async fn recycle(&self,mut s:TcpStream,profile:Option<&Profile>){
+    async fn recycle(&self,mut s:Backend,profile:Option<&Profile>){
         if matches!(timeout(Duration::from_secs(5),restore(&mut s,&self.settings.db,profile)).await,Ok(Ok(()))){
             if let Ok(mut idle)=self.idle.lock(){idle.push(s);self.reset.fetch_add(1,Ordering::Relaxed);return}
         }
         self.discarded.fetch_add(1,Ordering::Relaxed);
     }
 }
-async fn metadata(back:&mut TcpStream,front:&mut (impl AsyncWrite+Unpin),seq:&mut u8,n:u64)->Result<()>{
+async fn metadata(back:&mut Backend,front:&mut (impl AsyncWrite+Unpin),seq:&mut u8,n:u64,p:&mut Packet)->Result<()>{
     if n>MAX_COLUMNS{return Err(invalid())}
-    for _ in 0..n{let p=relay(back,front,seq).await?;if p.body()[0]==0xff{return Err(invalid())}}
-    if n>0{let p=relay(back,front,seq).await?;eof_status(p.body())?;}
+    for _ in 0..n{relay(back,front,seq,p).await?;if p.body()[0]==0xff{return Err(invalid())}}
+    if n>0{relay(back,front,seq,p).await?;eof_status(p.body())?;}
     Ok(())
 }
-async fn response(back:&mut TcpStream,front:&mut (impl AsyncWrite+Unpin),seq:&mut u8,cmd:u8)->Result<()>{
+async fn response(back:&mut Backend,front:&mut (impl AsyncWrite+Unpin),seq:&mut u8,cmd:u8,p:&mut Packet)->Result<()>{
     if cmd==0x16{
-        let p=relay(back,front,seq).await?;let b=p.body();
+        relay(back,front,seq,p).await?;let b=p.body();
         if b[0]==0xff{return Ok(())}if b.len()!=12||b[0]!=0{return Err(invalid())}
         let cols=u16le(&b[5..])? as u64;let params=u16le(&b[7..])? as u64;
-        metadata(back,front,seq,params).await?;metadata(back,front,seq,cols).await?;return Ok(())
+        metadata(back,front,seq,params,p).await?;metadata(back,front,seq,cols,p).await?;return Ok(())
     }
     loop{
-        let p=read(back,seq).await?;let b=p.body();
-        if b[0]==0xfb{return Err(invalid())} // refuse local infile before forwarding
+        read_into(back,seq,p).await?;let b=p.body();
+        if b[0]==0xfb{return Err(invalid())}
         front.write_all(&p.0).await?;
         let status=match b[0]{
             0xff=>return Ok(()),
             0=>ok_status(b)?,
-            0xfe if b.len()==5=>eof_status(b)?, // COM_SET_OPTION
+            0xfe if b.len()==5=>eof_status(b)?,
             _=>{
                 if cmd!=3&&cmd!=0x17{return Err(invalid())}
                 let mut count=b;let n=lenenc(&mut count)?;if n==0||!count.is_empty(){return Err(invalid())}
-                metadata(back,front,seq,n).await?;
+                metadata(back,front,seq,n,p).await?;
                 loop{
-                    let row=relay(back,front,seq).await?;let b=row.body();
+                    relay(back,front,seq,p).await?;let b=p.body();
                     if b[0]==0xff{return Ok(())}
                     if b[0]==0xfe&&b.len()<9{break eof_status(b)?}
                 }
             }
         };
         if status&MORE==0{return Ok(())}
-        // Prepared multi-results are not negotiated in this milestone.
         if cmd==0x17{return Err(invalid())}
     }
 }
-async fn session(front:&mut (impl AsyncRead+AsyncWrite+Unpin),back:&mut TcpStream,profile:Option<&Profile>)->Result<()>{
+async fn session(front:&mut (impl AsyncRead+AsyncWrite+Unpin),back:&mut Backend,profile:Option<&Profile>)->Result<()>{
+    // Request-local scratch only: never carry packet contents across leases.
+    let mut command=Packet(Vec::with_capacity(512));
+    let mut reply=Packet(Vec::with_capacity(2048));
     loop{
         let mut seq=0;
-        let p=timeout(Duration::from_secs(60),read(front,&mut seq)).await.map_err(|_|timed_out())??;
-        let b=p.body();let cmd=b[0];
+        timeout(Duration::from_secs(60),read_into(front,&mut seq,&mut command)).await.map_err(|_|timed_out())??;
+        let b=command.body();let cmd=b[0];
         if cmd==1{if b.len()!=1{return Err(invalid())}return Ok(())}
-        // Allow commands with known response framing. No query text parsing.
         match cmd{
             2|3|0x0e|0x16|0x19|0x1a|0x1f|0x18=>{},
-            0x17 if b.len()>=10&&b[5]==0=>{}, // no server-side cursors
-            0x1b if b==[0x1b,1,0]=>{}, // multi-statements OFF only
+            0x17 if b.len()>=10&&b[5]==0=>{},
+            0x1b if b==[0x1b,1,0]=>{},
             _=>return Err(invalid())
         }
         let m=profile.and_then(|p|p.commands.get(cmd as usize));let t=mark(m);
         timeout(Duration::from_secs(30),async{
-            back.write_all(&p.0).await?;
-            if cmd!=0x19&&cmd!=0x18{response(back,front,&mut seq,cmd).await?}
+            back.write_all(&command.0).await?;
+            if cmd!=0x19&&cmd!=0x18{response(back,front,&mut seq,cmd,&mut reply).await?}
             Ok::<(),io::Error>(())
         }).await.map_err(|_|timed_out())??;
         finish(m,t);
+        // Do not retain unusually large scratch buffers for an idle session.
+        if command.0.capacity()>256*1024{command.0=Vec::with_capacity(512)}
+        if reply.0.capacity()>256*1024{reply.0=Vec::with_capacity(2048)}
     }
 }
 async fn client(mut front:impl AsyncRead+AsyncWrite+Unpin,pool:Arc<Pool>,id:u32)->Result<()>{
@@ -328,6 +341,7 @@ struct NativeStream {
     io:tokio::io::DuplexStream,
     runtime:tokio::runtime::Handle,
     failed:bool,
+    profile:Option<Arc<Pool>>,
 }
 pub fn start_native_from_env()->Result<()> {
     if std::env::var("PHRUNNER_NATIVE_MYSQL").as_deref()!=Ok("1"){return Ok(())}
@@ -389,10 +403,35 @@ pub extern "C" fn pr_mysql_native_open()->*mut std::ffi::c_void {
         let permit=s.admission.clone().try_acquire_owned().ok()?;
         let (local,remote)=tokio::io::duplex(64*1024);
         let pool=s.pool.clone();let id=s.ids.fetch_add(1,Ordering::Relaxed);
+        let profile=if pool.profile.enabled&&id%256==0{Some(pool.clone())}else{None};
         s.runtime.spawn(async move{let _permit=permit;let _=client(remote,pool,id).await;});
-        let stream=NativeStream{io:local,runtime:s.runtime.handle().clone(),failed:false};
+        let stream=NativeStream{io:local,runtime:s.runtime.handle().clone(),failed:false,profile};
         Some(Box::into_raw(Box::new(stream)).cast::<std::ffi::c_void>())
     }).ok().flatten().unwrap_or(std::ptr::null_mut())
+}
+// A duplex stream can complete a read/write immediately. Avoid entering
+// Tokio and allocating/registering a timer in that case. Pending registers
+// a no-op waker only for this probe; block_on immediately re-polls with
+// the real waker, including the readiness check, so no wake is lost.
+// There is exactly one owner of each endpoint.
+fn probe_read(io:&mut tokio::io::DuplexStream,bytes:&mut [u8])->std::task::Poll<Result<usize>>{
+    let mut cx=std::task::Context::from_waker(std::task::Waker::noop());
+    let mut buf=ReadBuf::new(bytes);
+    match std::pin::Pin::new(io).poll_read(&mut cx,&mut buf){
+        std::task::Poll::Ready(Ok(()))=>std::task::Poll::Ready(Ok(buf.filled().len())),
+        std::task::Poll::Ready(Err(e))=>std::task::Poll::Ready(Err(e)),
+        std::task::Poll::Pending=>std::task::Poll::Pending,
+    }
+}
+fn probe_write(io:&mut tokio::io::DuplexStream,bytes:&[u8])->std::task::Poll<Result<usize>>{
+    let mut cx=std::task::Context::from_waker(std::task::Waker::noop());
+    std::pin::Pin::new(io).poll_write(&mut cx,bytes)
+}
+fn ffi_measure(s:&NativeStream,start:Option<Instant>,index:usize,n:usize){
+    if let (Some(p),Some(t))=(&s.profile,start){
+        p.profile.ffi[index].add(t.elapsed());
+        p.profile.ffi_bytes[index/2].fetch_add(n as u64,Ordering::Relaxed);
+    }
 }
 #[no_mangle]
 pub unsafe extern "C" fn pr_mysql_native_read(handle:*mut std::ffi::c_void,buf:*mut u8,n:usize)->isize{
@@ -401,10 +440,18 @@ pub unsafe extern "C" fn pr_mysql_native_read(handle:*mut std::ffi::c_void,buf:*
         let s=unsafe{&mut *handle.cast::<NativeStream>()};
         if s.failed{return -1}
         let bytes=unsafe{std::slice::from_raw_parts_mut(buf,n)};
-        let rt=s.runtime.clone();
-        match rt.block_on(async{timeout(Duration::from_secs(35),s.io.read(bytes)).await}){
-            Ok(Ok(k))=>k as isize,
-            _=>{s.failed=true;-1}
+        let start=s.profile.as_ref().map(|_|Instant::now());
+        let (result,index)=match probe_read(&mut s.io,bytes){
+            std::task::Poll::Ready(v)=>(v,0),
+            std::task::Poll::Pending=>{
+                let rt=s.runtime.clone();
+                let v=rt.block_on(async{timeout(Duration::from_secs(35),s.io.read(bytes)).await}).map_err(|_|timed_out()).and_then(|v|v);
+                (v,1)
+            }
+        };
+        match result{
+            Ok(k)=>{ffi_measure(s,start,index,k);k as isize},
+            Err(_)=>{s.failed=true;-1}
         }
     })).unwrap_or(-1)
 }
@@ -415,9 +462,16 @@ pub unsafe extern "C" fn pr_mysql_native_write(handle:*mut std::ffi::c_void,buf:
         let s=unsafe{&mut *handle.cast::<NativeStream>()};
         if s.failed{return -1}
         let bytes=unsafe{std::slice::from_raw_parts(buf,n)};
+        let start=s.profile.as_ref().map(|_|Instant::now());
+        let sent=match probe_write(&mut s.io,bytes){
+            std::task::Poll::Ready(Ok(k))=>k,
+            std::task::Poll::Ready(Err(_))=>{s.failed=true;return -1},
+            std::task::Poll::Pending=>0,
+        };
+        if sent==n{ffi_measure(s,start,2,n);return n as isize}
         let rt=s.runtime.clone();
-        match rt.block_on(async{timeout(Duration::from_secs(35),s.io.write_all(bytes)).await}){
-            Ok(Ok(()))=>n as isize,
+        match rt.block_on(async{timeout(Duration::from_secs(35),s.io.write_all(&bytes[sent..])).await}){
+            Ok(Ok(()))=>{ffi_measure(s,start,3,n);n as isize},
             _=>{s.failed=true;-1}
         }
     })).unwrap_or(-1)
@@ -430,6 +484,26 @@ pub unsafe extern "C" fn pr_mysql_native_close(handle:*mut std::ffi::c_void){
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[tokio::test]
+    async fn reusable_packet_and_duplex_probe(){
+        use std::task::Poll;
+        let (mut a,mut b)=tokio::io::duplex(32);
+        let mut one=[0;1];
+        assert!(matches!(probe_read(&mut a,&mut one),Poll::Pending));
+        assert!(matches!(probe_write(&mut b,b"x"),Poll::Ready(Ok(1))));
+        assert!(matches!(probe_read(&mut a,&mut one),Poll::Ready(Ok(1))));
+        assert_eq!(&one,b"x");
+        let mut p=Packet(Vec::with_capacity(16));
+        let mut send_seq=0;let mut recv_seq=0;
+        send(&mut b,&mut send_seq,b"abcdef").await.unwrap();
+        read_into(&mut a,&mut recv_seq,&mut p).await.unwrap();
+        let cap=p.0.capacity();assert_eq!(p.body(),b"abcdef");
+        send(&mut b,&mut send_seq,b"xy").await.unwrap();
+        read_into(&mut a,&mut recv_seq,&mut p).await.unwrap();
+        assert_eq!(p.body(),b"xy");assert_eq!(p.0.capacity(),cap);
+        send(&mut b,&mut send_seq,b"z").await.unwrap();
+        recv_seq=42;assert!(read_into(&mut a,&mut recv_seq,&mut p).await.is_err());
+    }
     #[test]fn framing_bounds(){
         assert!(lenenc(&mut &[252,1][..]).is_err());
         assert!(lenenc(&mut &[251][..]).is_err());
