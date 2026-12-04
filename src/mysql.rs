@@ -6,7 +6,8 @@
 //! adapter must hold a lease until the client disconnects and invalidate it
 //! on transport/protocol failure. No automatic replay of writes.
 use mysql_async::{Conn, Opts, OptsBuilder, Pool, PoolConstraints, PoolOpts};
-use std::{error::Error, fmt, time::Duration};
+use std::{error::Error, fmt, sync::Arc, time::Duration};
+use tokio::sync::Semaphore;
 
 #[derive(Clone, Copy, Debug)]
 pub struct PoolConfig {
@@ -22,11 +23,11 @@ impl Default for PoolConfig {
     }
 }
 
-#[derive(Debug)]
 pub enum PoolError {
     InvalidConfig,
     InvalidUrl,
     CheckoutTimeout,
+    Overloaded,
     Backend(mysql_async::Error),
 }
 impl fmt::Display for PoolError {
@@ -35,10 +36,15 @@ impl fmt::Display for PoolError {
         f.write_str(match self {
             Self::InvalidConfig=>"invalid MySQL pool configuration",
             Self::InvalidUrl=>"invalid MySQL connection URL",
+            Self::Overloaded=>"MySQL pool admission limit reached",
             Self::CheckoutTimeout=>"MySQL pool checkout timed out",
             Self::Backend(_)=>"MySQL backend operation failed",
         })
     }
+}
+// Debug is also redacted: derived Debug would expose backend error text.
+impl fmt::Debug for PoolError {
+    fn fmt(&self,f:&mut fmt::Formatter<'_>)->fmt::Result { fmt::Display::fmt(self,f) }
 }
 impl Error for PoolError {}
 impl From<mysql_async::Error> for PoolError {
@@ -51,6 +57,7 @@ impl From<mysql_async::Error> for PoolError {
 pub struct ConnectionManager {
     pool: Pool,
     config: PoolConfig,
+    admission: Arc<Semaphore>,
 }
 impl ConnectionManager {
     /// URL is trusted operator configuration, never user HTTP input.
@@ -68,10 +75,12 @@ impl ConnectionManager {
             .with_reset_connection(true);
         let opts=OptsBuilder::from_opts(opts).pool_opts(pool_opts)
             .secure_auth(true).enable_cleartext_plugin(false);
-        Ok(Self{pool:Pool::new(opts),config})
+        // Bound pending checkouts; physical connections remain bounded by PoolConstraints.
+        // No unbounded queue of tasks waiting on a saturated DB.
+        Ok(Self{pool:Pool::new(opts),config,admission:Arc::new(Semaphore::new(config.max.saturating_mul(8).max(64)))})
     }
 
-    /// Open minimum physical connections concurrently in use, then return
+    /// Open and hold the minimum number of physical connections, then return
     /// them to the shared pool. A failure prevents reporting readiness.
     pub async fn warmup(&self)->Result<(),PoolError> {
         let mut leases=Vec::with_capacity(self.config.min);
@@ -82,6 +91,7 @@ impl ConnectionManager {
 
     /// Session affinity is ownership of this lease, not an untrusted SQL tag.
     pub async fn acquire(&self)->Result<SessionLease,PoolError> {
+        let _permit=self.admission.try_acquire().map_err(|_|PoolError::Overloaded)?;
         let conn=tokio::time::timeout(self.config.acquire_timeout,self.pool.get_conn())
             .await.map_err(|_|PoolError::CheckoutTimeout)??;
         Ok(SessionLease { conn: Some(conn) })

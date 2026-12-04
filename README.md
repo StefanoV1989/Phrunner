@@ -1,8 +1,36 @@
-# PHrunner
+# PHrunner — PHP, powered by Rust
 
-Experimental PHP application server written in Rust + Tokio, with embedded PHP 8.5 ZTS. No PHP-FPM, no external PHP process. PHP is reinitialized per request. App and Composer dependencies stay on disk.
+**Keep writing PHP. Rethink the runtime.**
 
-## Try it (Linux x86_64, Ubuntu 24.04 or compatible; Windows via WSL2)
+PHrunner (PH + runner) is a free, open-source experimental PHP application server built with Rust, Tokio and embedded Zend Engine ZTS. Its mission is to help PHP remain a competitive choice for modern web development: native infrastructure, high concurrency, persistent connections, and the familiar PHP development and deployment workflow.
+
+We aim for Workerman-class performance and ultimately competitive results against native Rust applications on equivalent workloads, without requiring developers to rewrite their existing PHP code, keep application objects alive between requests, or rebuild their application for every update. These are goals, not performance guarantees. PHP source and Composer dependencies stay on disk; the runtime is distributed as a compiled binary.
+
+> **Experimental beta / pre-production. Do not use PHrunner in production, expose it to the Internet, or run untrusted PHP with it.** The MySQL proxy, production security, compatibility and release gates are not complete. A fast benchmark is not a security audit.
+
+## Why this project?
+
+- Preserve the PHP request lifecycle and straightforward deployments, while moving infrastructure into native Rust.
+- Embed PHP ZTS in dedicated threads; no external PHP-FPM required for the standard mode.
+- Keep database pooling transparent to existing PDO applications, with strict session ownership, reset and rollback. MySQL first, PostgreSQL later.
+- Make installation and configuration simple, including existing server infrastructure and eventual standalone HTTPS.
+- Keep optional native optimizations separate; no mandatory changes to PHP application code.
+- Publish reproducible benchmarks and limitations, not marketing-only speed claims.
+
+## Built with AI, supervised by a developer
+
+The project is developed with AI-assisted code generation and review, under the supervision of a developer with 17 years of PHP experience and experience in other programming languages. We plan extensive automated testing, independent AI-agent reviews, security analysis and community beta testing before and around a production-ready release. AI-generated code is not a substitute for verification; reported results refer only to tests actually completed.
+
+If you believe in this mission, **please star this repository on GitHub**. Stars help others discover the project, attract contributors and reviewers, and support a free tool that can benefit the whole PHP community. Issues, reproducible benchmarks, responsible security reports and contributions are welcome. If you reuse the code, respect the MIT license and applicable third-party licenses and attribution.
+
+## Current development status
+
+The embedded HTTP runtime, request isolation smoke tests, hot file updates, and per-instance TOML configuration have passed CI. The native MySQL pool foundation has passed integration tests; it is **not yet connected to PDO**. The direct PDO benchmark has an unresolved error under connection churn. See [STATUS.md](docs/STATUS.md) for evidence, results and the next steps, and [ROADMAP.md](ROADMAP.md) for the production acceptance criteria.
+
+Verified minimal uncached HTTP ping: 60,247 req/s median at concurrency 25 on one four-thread GitHub runner ([run 47242912722](https://github.com/StefanoV1989/Phrunner/actions/runs/47242912722)). This is not an application CRUD benchmark or a claim of superiority over Laravel Rust.
+
+
+## Local development testing only (Linux x86_64, Ubuntu 24.04 or compatible; Windows via WSL2)
 
 1. Open [Actions](https://github.com/StefanoV1989/Phrunner/actions), select a build whose **Validate HTTP and concurrent request isolation** and package upload steps succeeded, download artifact `phrunner-linux-x86_64`, unzip it and extract the included tar.gz.
 2. In the extracted `phrunner-linux-x86_64` folder, place your PHP app in `applications/myapp/`. Its entry point must be `public/index.php`. Install its Composer dependencies normally first.
@@ -22,9 +50,9 @@ sudo apt install libxml2 libssl3t64 libcurl4t64 libonig5 libicu74 libpq5 libzip4
 ```
 Check `ldd ./phrunner` and `system-libraries.txt`. The first build is experimental; availability depends on a successful CI run. No Windows-native/macOS binaries yet.
 
-Verified experimental binary: [successful run 47151194545 — Linux artifact](https://github.com/StefanoV1989/Phrunner/actions/runs/47151194545/artifacts/15749066276). Uncached minimal ping: 26,297 req/s median at 25 concurrent connections, four PHP threads. See [status](docs/STATUS.md) for scope and limitations.
+Latest experimental binary: [run 47242912722 — Linux artifact](https://github.com/StefanoV1989/Phrunner/actions/runs/47242912722/artifacts/15792336710). Build and HTTP/config tests passed; overall CI failed in direct PDO benchmarking. See [status](docs/STATUS.md) for limitations.
 
-## Configure an application (new, CI validation pending)
+## Configure an application (CI validated)
 Edit the shipped `phrunner.toml` or create a separate file outside the app:
 
 ```toml
@@ -56,7 +84,7 @@ Requires Rust/Cargo and internet access. PHP source release checksum pinned in s
 
 ## Status
 
-First experimental milestone, not production-ready. Loopback only. One application per instance, front controller, limited static assets, buffered body/response, no TLS, native MySQL pool foundation under CI validation (not yet wired to PHP or exposed as a proxy), no automatic Composer installation, no support promise for arbitrary apps/extensions. Extra trusted ABI-matched extensions can be configured in php.ini; directory loading and compatibility matrix are later stages. Do not expose to the Internet or host untrusted PHP code. MySQL is the only database pooling target in the current scope. No application code modifications required in the planned standard mode. See [ROADMAP.md](ROADMAP.md) and [benchmarks](benchmarks/README.md). Native bootstrap data cache and PDO bridge are deliberately deferred until baseline profiling.
+First experimental milestone, not production-ready. Loopback only. One application per instance, front controller, limited static assets, buffered body/response, no TLS, native MySQL pool foundation verified in integration tests (not yet wired to PHP or exposed as a proxy), no automatic Composer installation, no support promise for arbitrary apps/extensions. Extra trusted ABI-matched extensions can be configured in php.ini; directory loading and compatibility matrix are later stages. Do not expose to the Internet or host untrusted PHP code. MySQL first; PostgreSQL follows the initial performance experiment. No application code modifications required in the planned standard mode. See [ROADMAP.md](ROADMAP.md) and [benchmarks](benchmarks/README.md). Native bootstrap data cache and PDO bridge are deliberately deferred until baseline profiling.
 
 
 ## Own MySQL benchmark (experimental)

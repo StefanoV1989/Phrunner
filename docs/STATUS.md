@@ -1,49 +1,47 @@
-# Current status — 2026-12-04 (JST)
+# PHrunner — handoff and verified status (2026-12-04 JST)
 
-## Verified P0
-- [Run 47103531145](https://github.com/StefanoV1989/Phrunner/actions/runs/47103531145), commit 532a9fc: PHP 8.5.13 ZTS SDK, Rust release, packaging, OPcache, HTTP headers/cookies, JSON/form POST, concurrent isolation, denied paths, atomic hot edit passed. Old 16-slot queue produced non-success responses at c=25; invalid measurement.
-- [Run 47151194545](https://github.com/StefanoV1989/Phrunner/actions/runs/47151194545), commit 027db3e: ALL steps successful, including 100-client /slow regression and all 20 error-free uncached ping samples. [Verified Linux package](https://github.com/StefanoV1989/Phrunner/actions/runs/47151194545/artifacts/15749066276). [Raw benchmark artifact](https://github.com/StefanoV1989/Phrunner/actions/runs/47151194545/artifacts/15747689679).
-- Four PHP threads, four 3-second samples per concurrency, OPcache enabled, no response cache. Minimal demo, NOT Ariel or Laravel. Historical benchmark (RPS and latencies are medians):
+Start here in a new chat. Public repo StefanoV1989/Phrunner, main. Read ROADMAP.md, docs/MYSQL-PROTOCOL.md, docs/DEPLOYMENT.md, docs/PROCESS-SUPERVISOR.md, README and latest Actions. Do not restart the architecture discussion. No proprietary Ariel code/data in this repository.
 
-| C | RPS | p50 ms | p95 ms | p99 ms |
+## Last verified run
+[47242912722](https://github.com/StefanoV1989/Phrunner/actions/runs/47242912722), commit 50e98d9, job 144738974471. Build, native MySQL pool, HTTP smoke, config regression, artifact and ping passed; overall failure only at direct PDO HTTP benchmark. Previous linking issue resolved by d99c4eb; do not rerun old commits. [Binary](https://github.com/StefanoV1989/Phrunner/actions/runs/47242912722/artifacts/15792336710), [raw results](https://github.com/StefanoV1989/Phrunner/actions/runs/47242912722/artifacts/15793020200). Loopback only, experimental beta, not production-ready.
+
+### HTTP minimal ping (PHP 8.5.13 ZTS, 4 PHP threads, OPcache, no HTTP cache)
+| C | Median RPS | p50 ms | p95 ms | p99 ms |
 |---:|---:|---:|---:|---:|
-| 1 | 6208.55 | 0.155 | 0.202 | 0.229 |
-| 10 | 23474.95 | 0.308 | 0.596 | 0.835 |
-| 25 | 26297.26 | 0.868 | 1.309 | 1.708 |
-| 50 | 26237.40 | 1.784 | 2.271 | 2.655 |
-| 100 | 26159.08 | 3.800 | 4.365 | 4.768 |
+| 1 | 16088.43 | 0.059 | 0.098 | 0.116 |
+| 10 | 56852.02 | 0.128 | 0.251 | 0.479 |
+| 25 | 60247.13 | 0.379 | 0.575 | 0.888 |
+| 50 | 60227.31 | 0.775 | 1.016 | 1.313 |
+| 100 | 59829.18 | 1.643 | 1.954 | 2.304 |
+Different GitHub runner hardware varies (latest Xeon 6975P-C, 4 logical CPUs). Not a framework/CRUD comparison. Previous run 47151194545 c25 26297.26 RPS. TOML multiple independent instances, root/public/ini, ports, hot edit, POST/cookies, OPcache, request reset tests passed.
 
-P0 initial acceptance achieved for tested scope. Not production-ready, not proven leak-free, no database pool.
+### Native MySQL pool foundation
+Real MySQL 8.4 integration tests passed: physical connection reuse, timeout, rollback abandoned transaction, cleared variable/temp table, prepared CRUD, commit, discard, pool contention. 800 sessions across 32 logical clients and four physical connections: MYSQL_POOL_OK sessions=800 physical_connections=4 elapsed_s=0.044 sessions_per_s=18104.67. Previous run 18068.45 sessions/s. This is a short Rust lease/query/return microtest, NOT PHP HTTP RPS. No proxy listener and no PDO integration yet.
 
-## Verified historical paired benchmark (now archived)
-[Run 47152954530](https://github.com/StefanoV1989/Phrunner/actions/runs/47152954530) succeeded, commit 1e2e30c. Synthetic same-runner fixture, PHP 8.5.13, four execution slots, c=25:
+### Direct PDO benchmark blocker
+Fixture uses new nonpersistent PDO with native prepares per request, 100 authors and 10000 posts. /user c=1 four valid samples: 1434.41, 1431.25, 851.20, 739.11 RPS (median 1141.225, declining); c=10 first sample 1674.53 RPS, second invalid: 1386.10 total responses/s, 328 of 4177 non-success (7.85%). /search and /crud never reached. Previous run 47242192236 failed similarly (353 of 4144). Downloaded artifact server.log: 335 PDOException lines; no SQLSTATE/vendor code, so cause unproven. Likely ephemeral TCP ports/TIME_WAIT or Docker NAT connection churn, but MySQL limits or mysqlnd/ZTS issue also possible. No complete direct baseline, no pooled PHP benchmark. Never treat errors as successful throughput.
+
+## Current commit (CI pending)
+- Pool: bounded concurrent checkout admission (64 minimum, 8*max), redacted Debug/Display, mandatory session reset unchanged, explicit discard. Added saturation/cancellation regression, 8000-session native microtest and 3200-session concurrent state isolation regression. Not a comprehensive audit; no promise of absence of leaks. Pool still not wired to HTTP/PDO.
+- PDO benchmark: safe diagnostic stage, SQLSTATE, vendor numeric code only; TCP state counts and ephemeral range per sample; aggregated errors and DB connection counters. Added separate persistent PDO control before direct mode, same fixture and no SQL or response cache changes. Persistent PDO is experimental control, not the recommended production mode. No sysctl tuning, no retry, no weakened thresholds. Verify latest CI and diagnose from real evidence.
+- Public README: free open-source mission, AI-generated development supervised by developer with 17 years PHP experience, planned independent AI/agent review and community beta tests, stars welcome, explicit pre-production warning. No claim of production readiness.
+
+## Immediate next steps
+1. Inspect CI for pool tests, persistent and direct benchmarks. If PDO fails, read diagnostics SQLSTATE/vendor/phase and TCP counts (06=TIME_WAIT), MySQL counters. Confirm cause, don't guess. If TCP churn confirmed, document limit and choose a controlled equivalent fresh environment/cooldown or explicitly disclosed tuning for direct vs pooled comparison. Do not silently switch direct to persistent or ignore errors.
+2. Review pool lifecycle, transport TLS enforcement and credential/config policy. Native pool current raw Conn access is internal only; future proxy must not expose arbitrary handles or trust client tags. Add reset/reconnect/timeout/abandoned transaction and resource soak tests. Longer benchmarks and CPU/RSS/latency measurements before claiming optimization. No security guarantee from Rust/ZTS alone.
+3. Implement authenticated transparent MySQL wire protocol proxy: no SQL translation or enumeration, relay packets where feasible, one backend lease per logical authenticated session, preserve prepared statements/metadata/transactions/status, mandatory confirmed reset, discard uncertainty, no write replay. mysql_async pool is client API; raw forwarding may need separate transport/pool. Protocol and PDO integration tests before exposure. Compare direct vs persistent vs proxy on same own fixture, not other runtimes.
+4. MySQL only initial performance gate, PostgreSQL support after measurement, later Redis/Memcached. Full SAPI compatibility, HTTPS/trusted forwarding, security audit/fuzz/soak, release-ready packaging and benchmark CLI. Production gate mandatory.
+5. Optional native runtime_once only after external architecture complete; no mandatory PHP changes. Final private repo (owner supplies Ariel) three-way matched MySQL CRUD Eloquent vs Laravel Rust ORM: unchanged Ariel+PHrunner, optional optimized Ariel+PHrunner, Laravel Rust. Never copy private code/results into public repo.
+
+## Historical public comparison (archived, no more external-runtime public runs)
+[47152954530](https://github.com/StefanoV1989/Phrunner/actions/runs/47152954530) commit 1e2e30c, same synthetic fixture, four slots, c=25:
 | Case | PHrunner RPS | FPM RPS | Workerman RPS |
 |---|---:|---:|---:|
 | ping | 51528.14 | 15310.69 | 188875.01 |
 | route172 | 42900.22 | 15221.56 | 188110.04 |
 | route5000 | 5960.54 | 4682.76 | 190731.92 |
 | middleware | 52021.74 | 15026.66 | 191162.72 |
-Workerman caches generated catalogs; isolated modes rebuild. Not Ariel/Laravel and not directly comparable to prior different runner.
+Workerman direct, no Rust reverse proxy; builds catalogs once, isolated modes rebuild. Not Ariel/Laravel. 3.37x FPM ping, 0.27x Workerman. Initial run 47103531145 fixed queue overflow in 027db3e.
 
-## Current work — MySQL native pool foundation
-User approved revised scope on 2026-12-04: own public benchmark only, MySQL only, external transparent optimization first; final private three-way benchmark on Ariel unchanged, Ariel + optional runtime_once, Laravel Rust after production readiness. No public Ariel data. Existing comparison code retained for historical reproducibility but no longer run in default CI.
-
-- New Rust ConnectionManager using mysql_async with bounded pool, mandatory session reset, lease ownership, timeout, warmup and discard. Real MySQL 8.4 CI integration tests: reuse physical ID, rollback abandoned transaction, reset variables/temp tables, prepared CRUD, commit, discard, pool contention and 800 concurrent-client sessions. Test results pending.
-- IMPORTANT: pool foundation is not yet wired to the HTTP binary or PDO. No proxy listener is exposed and no DB speedup for PHP is claimed. Next: implement authenticated local MySQL protocol front end, verify actual PDO/mysqlnd prepared statements and session semantics, then benchmark public PHP fixture against its own direct DB path. Keep failure closed; no unsafe query multiplexing.
-- Production gate remains open; see ROADMAP.md. Runtime remains experimental.
-
-## Scope update and PDO baseline (2026-12-04)
-- PostgreSQL support follows initial MySQL performance measurements; no PostgreSQL benchmarks needed now. Workerman was benchmarked directly, not behind Rust; optional process supervisor (start/stop/restart/status/logs/metrics) added after core, no mandatory reverse proxy. Standard PHrunner has no Workerman process.
-- Added own disposable MySQL HTTP fixture and benchmark: native PDO, seeded 100 authors/10000 posts, user/search/transactional POST CRUD, exact response checks, no residual rows, same PHrunner runtime direct or optional persistent control. Future proxy uses same DSN-driven app unchanged. Default CI runs direct PDO only plus native pool tests; no other runtime comparisons.
-- Added docs/MYSQL-PROTOCOL.md with transparent protocol acceptance criteria. Pool remains disconnected from PHP until authenticated protocol adapter is implemented. No proxy speedup claimed.
-- Previous native pool commit 6fd6a78 was present on main but Actions did not show a run for that SHA when inspected; workflow is active. Inspect this new commit's run and fix compilation/test errors before further proxy integration.
-
-## Build failure and corrective change
-- [Run 47240431202](https://github.com/StefanoV1989/Phrunner/actions/runs/47240431202), commit 6fd6a78, failed in Rust executable linking (undefined pr_init/pr_execute/pr_free/pr_thread_init/pr_thread_shutdown/pr_shutdown). Adding a library target caused cc to attach native archive metadata to the library instead of executable. No MySQL tests or CRUD benchmark results from that run.
-- Fix build.rs: explicitly link native C bridge archive and static libphp into binary only, in the same linker group, avoiding automatic cc metadata. Pool-only test targets no longer link the embedded engine. Verify with CI; do not claim fix succeeded until compiled and tested.
-- User confirmed transparent SQL forwarding, no SQL rewriting or query conversion; document wire protocol and session reset requirements. Generic process supervisor accepts exact argv/cwd, Workerman foreground without -d, ordinary PHP scripts and Laravel/Ariel CLI, later stage (docs/PROCESS-SUPERVISOR.md).
-
-## Configuration and hosting scope
-- Run [47241595128](https://github.com/StefanoV1989/Phrunner/actions/runs/47241595128), commit 7fdf493, also failed with the same old C bridge linker symbols; it predates the d99c4eb linker correction. No MySQL performance data yet. Latest correction run not visible when checked; new commit includes it, do not rerun older failing SHA.
-- Added per-instance TOML config (listen, threads, max_inflight, external root, public subdirectory, external ini), legacy CLI unchanged; package includes config and docs. Explicit loopback-only gate remains; standalone public/IP and virtual hosts require TLS and security work. Added regression for two independent instances, different roots/ports, private paths, invalid configs. CI pending.
-- Provider mode requires OS isolation per tenant, not shared PHP process; panel reverse proxy first, direct HTTPS later. See docs/DEPLOYMENT.md. PM2-style status PID, uptime, auto/manual restart counters and exit status now explicit in docs/PROCESS-SUPERVISOR.md. No process manager implementation yet.
+## Agreed design and future work
+Universal MIT (own code) runtime, static PHP ZTS, optional ABI-matched extensions via config, external app/vendor, Composer install explicit. Full request reset, hot deploy, no mandatory PHP edits. Configured per-instance root/public/ini/listen, loopback now. Standalone 80/443 TLS or panel reverse proxy eventually, virtual hosts via gateway to isolated per-tenant processes/UIDs, no same-process untrusted tenant hosting. Generic supervisor later: exact argv/cwd, Workerman foreground without -d, Laravel/Ariel queues/scheduler and PHP socket scripts, PID, statuses, uptime, restart counters, CPU/RSS, log rotation. See roadmap and docs. Never expose current beta publicly.

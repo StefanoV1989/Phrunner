@@ -9,6 +9,7 @@ p.add_argument('--binary',type=pathlib.Path,default=ROOT/'target/release/phrunne
 p.add_argument('--php',type=pathlib.Path,default=ROOT/'.build/php/bin/php')
 p.add_argument('--mode',choices=('direct','persistent','proxy'),default='direct')
 p.add_argument('--seed',action='store_true',help='recreate only phrunner_bench_* disposable tables')
+p.add_argument('--db-port',type=int,default=13306,help='DB port for TCP diagnostic counters')
 p.add_argument('--port',type=int,default=18083)
 p.add_argument('--threads',type=int,default=4)
 p.add_argument('--concurrency',default='1,10,25,50,100')
@@ -38,7 +39,7 @@ with (out/'server.log').open('wb') as log:
         else: raise RuntimeError('MySQL fixture not ready')
         rows=['| Case | Concurrency | Median RPS | p95 ms | p99 ms | CPU cores | RSS MiB |','|---|---:|---:|---:|---:|---:|---:|']
         for name,method in [('user','GET'),('search','GET'),('crud','POST')]:
-            args=[sys.executable,str(ROOT/'benchmarks/run.py'),'--url',base+'/'+name,'--label',name,'--output',str(out),'--concurrency',a.concurrency,'--pid',str(server.pid),'--method',method]
+            args=[sys.executable,str(ROOT/'benchmarks/run.py'),'--url',base+'/'+name,'--label',name,'--output',str(out),'--concurrency',a.concurrency,'--pid',str(server.pid),'--method',method,'--db-port',str(a.db_port)]
             if name!='crud':args+=['--expected-file',str(out/f'{name}-expected.json')]
             subprocess.run(args,check=True,env=env,cwd=ROOT)
             samples=json.loads((out/f'{name}-samples.json').read_text())
@@ -55,3 +56,7 @@ with (out/'server.log').open('wb') as log:
         if server.poll() is None: server.send_signal(signal.SIGINT)
         try:server.wait(timeout=15)
         except subprocess.TimeoutExpired:server.kill();server.wait()
+        log.flush()
+        from collections import Counter
+        diagnostics=Counter(line.strip() for line in (out/'server.log').read_text(errors='replace').splitlines() if 'PHRUNNER_DB_ERROR ' in line)
+        for line,count in diagnostics.most_common(20): print(f'{count} x {line}',flush=True)

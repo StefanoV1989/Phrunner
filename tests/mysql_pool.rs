@@ -54,6 +54,34 @@ async fn mysql_pool_lifecycle() {
     drop(fourth);
     pool.shutdown().await.unwrap();
 
+    // Regression: cap waiting work, cancellation releases admission and no
+    // abandoned checkout can monopolize a physical session.
+    let cfg=PoolConfig{min:1,max:1,acquire_timeout:Duration::from_secs(5),..PoolConfig::default()};
+    let bounded=ConnectionManager::new(&url,cfg).unwrap();
+    let held=bounded.acquire().await.unwrap();
+    let mut waiters=Vec::new();
+    for _ in 0..64 {
+        let p=bounded.clone();
+        waiters.push(tokio::spawn(async move { p.acquire().await }));
+    }
+    // Wait until all 64 spawned acquisitions have actually entered the queue.
+    // Probe until the queue is full; no fixed scheduling assumption.
+    let mut full=false;
+    for _ in 0..100 {
+        match tokio::time::timeout(Duration::from_millis(10),bounded.acquire()).await {
+            Ok(Err(PoolError::Overloaded))=>{full=true;break;},
+            Err(_)=>tokio::task::yield_now().await,
+            _=>panic!("unexpected admission outcome"),
+        }
+    }
+    assert!(full,"waiting queue did not reach bounded admission");
+    for t in waiters { t.abort(); let _=t.await; }
+    drop(held);
+    let mut next=bounded.acquire().await.unwrap();
+    assert_eq!(next.connection().query_first::<u64,_>("SELECT 1").await.unwrap(),Some(1));
+    drop(next);
+    bounded.shutdown().await.unwrap();
+
     let cfg=PoolConfig{min:4,max:4,acquire_timeout:Duration::from_secs(10),..PoolConfig::default()};
     let pool=ConnectionManager::new(&url,cfg).unwrap();
     pool.warmup().await.unwrap();
@@ -63,7 +91,7 @@ async fn mysql_pool_lifecycle() {
         let pool=pool.clone();
         tasks.push(tokio::spawn(async move {
             let mut ids=HashSet::new();
-            for round in 0..25u64 {
+            for round in 0..250u64 {
                 let mut lease=pool.acquire().await.unwrap();
                 let c=lease.connection();
                 let result:(u64,u64)=c.exec_first("SELECT CONNECTION_ID(), CAST(? AS UNSIGNED)",(client*100+round,)).await.unwrap().unwrap();
@@ -78,6 +106,41 @@ async fn mysql_pool_lifecycle() {
     for task in tasks { ids.extend(task.await.unwrap()); }
     assert!(ids.len()<=4 && !ids.is_empty(),"pool exceeded physical connection limit: {ids:?}");
     let elapsed=start.elapsed().as_secs_f64();
-    println!("MYSQL_POOL_OK sessions=800 physical_connections={} elapsed_s={elapsed:.3} sessions_per_s={:.2}",ids.len(),800.0/elapsed);
+    println!("MYSQL_POOL_OK sessions=8000 physical_connections={} elapsed_s={elapsed:.3} sessions_per_s={:.2}",ids.len(),8000.0/elapsed);
     pool.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor="multi_thread",worker_threads=4)]
+#[ignore = "requires disposable MySQL test database and PHRUNNER_TEST_MYSQL_URL"]
+async fn concurrent_session_reset() {
+    let url=std::env::var("PHRUNNER_TEST_MYSQL_URL").expect("test database URL required");
+    let cfg=PoolConfig{min:4,max:4,acquire_timeout:Duration::from_secs(10),..PoolConfig::default()};
+    let pool=ConnectionManager::new(&url,cfg).unwrap();
+    pool.warmup().await.unwrap();
+    let mut tasks=Vec::new();
+    for client in 0..32u64 {
+        let p=pool.clone();
+        tasks.push(tokio::spawn(async move {
+            for round in 0..100u64 {
+                let mut lease=p.acquire().await.unwrap();
+                let c=lease.connection();
+                let prev:Option<String>=c.query_first::<Option<String>,_>("SELECT @phrunner_isolation_token").await.unwrap().unwrap();
+                assert!(prev.is_none(),"session variable leaked");
+                let token=client*100+round;
+                c.exec_drop("SET @phrunner_isolation_token = ?",(token,)).await.unwrap();
+                let own:u64=c.query_first("SELECT @phrunner_isolation_token").await.unwrap().unwrap();
+                assert_eq!(own,token);
+                c.query_drop("START TRANSACTION").await.unwrap();
+                // Deliberately abandon the transaction. Check next lease is clean.
+                drop(lease);
+            }
+        }));
+    }
+    for t in tasks {t.await.unwrap();}
+    let mut l=pool.acquire().await.unwrap();
+    let prev:Option<String>=l.connection().query_first::<Option<String>,_>("SELECT @phrunner_isolation_token").await.unwrap().unwrap();
+    assert!(prev.is_none());
+    drop(l);
+    pool.shutdown().await.unwrap();
+    println!("MYSQL_ISOLATION_OK sessions=3200 clients=32");
 }

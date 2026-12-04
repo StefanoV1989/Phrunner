@@ -70,7 +70,7 @@ jobs:
           cargo test --release --lib
           set -o pipefail
           cargo test --release --test mysql_pool -- --ignored --nocapture 2>&1 | tee benchmark-results/mysql/pool-test.log
-          grep MYSQL_POOL_OK benchmark-results/mysql/pool-test.log >> "$GITHUB_STEP_SUMMARY"
+          grep -E 'MYSQL_POOL_OK|MYSQL_ISOLATION_OK' benchmark-results/mysql/pool-test.log >> "$GITHUB_STEP_SUMMARY"
       - name: Validate HTTP and concurrent request isolation
         run: |
           python3 tests/smoke.py
@@ -98,7 +98,18 @@ jobs:
           curl -fsS http://127.0.0.1:8080/version | tee benchmark-results/php-version.json
           python3 benchmarks/run.py
           cat benchmark-results/phrunner-report.md >> "$GITHUB_STEP_SUMMARY"
+      - name: Benchmark PHrunner own MySQL CRUD (PDO persistent control)
+        id: persistent
+        env:
+          PHRUNNER_BENCH_DSN: mysql:host=127.0.0.1;port=13306;dbname=phrunner_ci;charset=utf8mb4
+          PHRUNNER_BENCH_USER: phrunner_ci
+          PHRUNNER_BENCH_PASSWORD: phrunner-ci-test-only
+        run: |
+          python3 benchmarks/mysql.py --seed --mode persistent --concurrency 1,10,25,50,100
+          cat benchmark-results/mysql/persistent/report.md >> "$GITHUB_STEP_SUMMARY"
       - name: Benchmark PHrunner own MySQL CRUD (direct PDO baseline)
+        if: ${{ !cancelled() && (steps.persistent.outcome == 'success' || steps.persistent.outcome == 'failure') }}
+        id: direct
         env:
           PHRUNNER_BENCH_DSN: mysql:host=127.0.0.1;port=13306;dbname=phrunner_ci;charset=utf8mb4
           PHRUNNER_BENCH_USER: phrunner_ci
@@ -106,6 +117,19 @@ jobs:
         run: |
           python3 benchmarks/mysql.py --seed --mode direct --concurrency 1,10,25,50,100
           cat benchmark-results/mysql/direct/report.md >> "$GITHUB_STEP_SUMMARY"
+      - name: Collect database and socket diagnostics
+        if: always()
+        run: |
+          mkdir -p benchmark-results/mysql
+          { cat /proc/sys/net/ipv4/ip_local_port_range; ss -s; } | tee benchmark-results/mysql/network-final.txt
+          for f in benchmark-results/mysql/*/*-tcp.jsonl; do
+            if [ -f "$f" ]; then echo "$f"; tail -n 3 "$f"; fi
+          done
+          cid="$(docker ps --filter ancestor=mysql:8.4 --format '{{.ID}}' | head -n 1)"
+          if [ -n "$cid" ]; then
+            docker exec "$cid" sh -c 'MYSQL_PWD="$MYSQL_ROOT_PASSWORD" mysql -uroot -N -e "SHOW GLOBAL STATUS"' | grep -E '^(Connections|Aborted_connects|Threads_connected|Max_used_connections|Connection_errors_[^[:space:]]+)[[:space:]]' > benchmark-results/mysql/mysql-status.txt || true
+            cat benchmark-results/mysql/mysql-status.txt
+          fi
       - name: Upload benchmark logs and report
         if: always()
         uses: actions/upload-artifact@v4

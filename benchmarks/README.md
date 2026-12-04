@@ -35,3 +35,6 @@ python3 benchmarks/mysql.py --mode persistent
 ```
 
 Modes direct/persistent use normal PDO; mode proxy currently only labels and uses the supplied DSN. It does NOT start a proxy. Four 3s samples per concurrency; PHP fixture checks CRUD effects, response equivalence and zero residual writes. No competing runtime is executed. CI validation pending. See docs/MYSQL-PROTOCOL.md.
+
+## Diagnostics checkpoint
+Direct PDO failed after many fresh connections in run 47242912722; cause not confirmed. CI now runs a separately labeled persistent PDO control before direct and records safe SQLSTATE/vendor/phase and TCP state counters per sample (06=TIME_WAIT), plus MySQL connection counters. No sysctl tuning, automatic retry or relaxed error checks. Native pool benchmark extended to 8000 simple sessions plus 3200 concurrent isolation checks; not PHP HTTP RPS. See STATUS.md.

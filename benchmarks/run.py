@@ -7,6 +7,7 @@ p.add_argument('--label',default='phrunner')
 p.add_argument('--output',default='benchmark-results')
 p.add_argument('--concurrency',default='1,10,25,50,100')
 p.add_argument('--pid',type=int,action='append',default=[],help='server process roots for CPU/RSS measurement')
+p.add_argument('--db-port',type=int,help='optional TCP socket-state diagnostics for the disposable DB')
 p.add_argument('--method',choices=('GET','POST'),default='GET')
 p.add_argument('--expected-file',type=pathlib.Path,help='exact expected HTTP body (default: {"ok":true})')
 a=p.parse_args()
@@ -35,6 +36,18 @@ def resources():
 out=pathlib.Path(a.output);out.mkdir(parents=True,exist_ok=True)
 lua=pathlib.Path(__file__).with_name('metrics.lua').resolve()
 samples=[]
+def socket_snapshot(phase,c,rnd):
+    if not a.db_port: return
+    from collections import Counter
+    counts=Counter()
+    for filename in ('/proc/net/tcp','/proc/net/tcp6'):
+        try:
+            for line in pathlib.Path(filename).read_text().splitlines()[1:]:
+                fields=line.split()
+                if int(fields[2].rsplit(':',1)[1],16)==a.db_port: counts[fields[3]]+=1
+        except OSError: pass
+    data={'phase':phase,'concurrency':c,'round':rnd,'states_hex':dict(counts),'ephemeral_range':pathlib.Path('/proc/sys/net/ipv4/ip_local_port_range').read_text().strip()}
+    with (out/f'{a.label}-tcp.jsonl').open('a') as log:log.write(json.dumps(data)+'\n')
 def validate():
     with urllib.request.urlopen(urllib.request.Request(a.url,method=a.method,data=b'' if a.method=='POST' else None),timeout=10) as r:
         assert r.status==200 and r.read()==expected, 'Unexpected response body'
@@ -42,13 +55,16 @@ validate()
 for c in concurrencies:
     for rnd in range(1,5):
         base=['wrk','-t'+str(min(c,4)),'-c'+str(c)]
+        socket_snapshot('before_warmup',c,rnd)
         warm=subprocess.run(base+['-d1s','-s',str(lua),a.url],check=True,capture_output=True,text=True,env=wrk_env).stdout
         (out/f'{a.label}-c{c}-r{rnd}-warmup.txt').write_text(warm)
+        socket_snapshot('after_warmup',c,rnd)
         if re.search(r'Socket errors:|Non-2xx or 3xx responses: [1-9]',warm):raise RuntimeError(warm)
         before=resources(); start=time.monotonic()
         result=subprocess.run(base+['-d3s','--latency','-s',str(lua),a.url],check=True,capture_output=True,text=True,env=wrk_env).stdout
         elapsed=time.monotonic()-start; after=resources()
         (out/f'{a.label}-c{c}-r{rnd}.txt').write_text(result)
+        socket_snapshot('after_measurement',c,rnd)
         if re.search(r'Socket errors:|Non-2xx or 3xx responses: [1-9]',result):raise RuntimeError(result)
         r=re.search(r'Requests/sec:\s*([\d.]+)',result)
         q=re.search(r'METRIC requests=(\d+) p50_us=([\d.]+) p95_us=([\d.]+) p99_us=([\d.]+)',result)
