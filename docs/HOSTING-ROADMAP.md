@@ -37,3 +37,6 @@ Virtual hosts are a normal feature of the installed server, no --hosting flag ne
 
 ## Latest deployment clarification
 One official vhost-based server model regardless of number of sites or Docker/native/local installation. Current direct startup is transitional internal regression/benchmark tooling, not an official standalone deployment mode. Coexist behind panel-managed Nginx on private alternate port (per-domain proxy), clean host owns public listeners after gates, or distinct non-overlapping IPs. No mandatory applications directory; trusted proxy semantics and same-run overhead measurements required. See SERVER-INSTALLATION.md.
+
+## Latest framework-neutral scope
+Ariel-specific runtime integration and private comparison removed from active deliverables, PHanel parked. Replace with public matched standard PHP/framework fixtures (Laravel, Symfony, CakePHP, WordPress), normal PDO, no required custom APIs or retained PHP objects. Generic runtime_once research also deferred indefinitely. Prioritize security and reproducible evidence over claims.

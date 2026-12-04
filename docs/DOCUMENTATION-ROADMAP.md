@@ -20,3 +20,5 @@ Required sections before production:
 - Unified web dispatch examples: mixed static frontend + public/api/index.php and private PHP application code; pure static without php.ini/index.php, normal direct URLs and rewrite-selected nested entrypoint, actual CGI metadata, no static-mode switch. Distinguish per-request PHP bypass from once-per-process Zend initialization; document tested entrypoint/OS policy and defaults.
 
 - Standard installed multi-site server guide (no mandatory hosting flag), arbitrary approved roots, systemd/virtual hosts, per-site optional PHP and DB, Authorization default/opt-out, panel migration limitations, graceful config and source reload, direct vs multi-site matched benchmarks. See SERVER-INSTALLATION.md.
+
+- Public framework-neutral compatibility matrix and tested deployment examples: Laravel, Symfony, CakePHP, WordPress, plain PHP, pinned versions and prerequisites, conventional Composer/entrypoint/rewrite configuration, reproducible matched public workloads and raw metrics. No proprietary Ariel integration, no PHanel dependency; neither is scheduled. Document implementation and AI-assisted development honestly.

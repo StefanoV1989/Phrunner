@@ -47,3 +47,6 @@ Build local OCI image in CI, verify no root, no hidden secrets, binary/version/A
 
 ## Unified configuration contract
 Docker uses the same standard virtual-host config as installed Linux, even for one project; the previous single-instance Compose example is illustrative and must be migrated to the finalized one-site vhost schema. No separate public standalone mode, no required applications/ directory. Mount project root/config as appropriate; test Host routing, local port publishing, trusted proxy policy and graceful shutdown. See SERVER-INSTALLATION.md.
+
+## Framework-neutral examples (latest scope)
+Do not develop a private Ariel integration or migration example. Docker and native examples target standard PHP, Laravel, Symfony, CakePHP, WordPress as validated; same config model and no framework code changes. PHanel parked.
