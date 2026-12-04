@@ -224,6 +224,7 @@ void pr_free(pr_response *res) {
  * explicit value boundary; no PHP request-allocated zval outlives shutdown.
  * A Zend bailout poisons the process, never continue in an unknown context. */
 static __thread zval persistent_handler;
+static __thread zval persistent_dispatch;
 static __thread int persistent_started;
 static __thread uint64_t persistent_generation;
 static __thread unsigned persistent_count;
@@ -232,6 +233,8 @@ void pr_persistent_shutdown(void) {
     if (!persistent_started) return;
     SG(server_context)=NULL;
     zend_first_try {
+        if (!Z_ISUNDEF(persistent_dispatch)) zval_ptr_dtor(&persistent_dispatch);
+        ZVAL_UNDEF(&persistent_dispatch);
         if (!Z_ISUNDEF(persistent_handler)) zval_ptr_dtor(&persistent_handler);
         ZVAL_UNDEF(&persistent_handler);
         php_request_shutdown(NULL);
@@ -258,6 +261,7 @@ static int persistent_boot(const char *path,uint64_t generation) {
     SG(request_info).argv=NULL;
     SG(sapi_headers).http_response_code=200;
     ZVAL_UNDEF(&persistent_handler);
+    ZVAL_UNDEF(&persistent_dispatch);
     volatile int success=0;
     zend_first_try {
         if (php_request_startup()!=SUCCESS) abort();
@@ -267,6 +271,15 @@ static int persistent_boot(const char *path,uint64_t generation) {
         zend_result result=zend_execute_scripts(ZEND_REQUIRE,&persistent_handler,1,&file);
         zend_destroy_file_handle(&file);
         success=result==SUCCESS && !EG(exception) && zend_is_callable(&persistent_handler,0,NULL);
+        /* A userland Throwable crossing the outermost Zend call becomes
+           a fatal error when there is no PHP caller frame. Catch it inside
+           a fixed, trusted PHP trampoline; NULL forces a full recycle. */
+        if (success) {
+            success=zend_eval_string(
+                "static function($handler, array $request) { try { return $handler($request); } catch (\\Throwable $error) { return null; } }",
+                &persistent_dispatch,"PHrunner persistent dispatch")==SUCCESS
+                && !EG(exception) && zend_is_callable(&persistent_dispatch,0,NULL);
+        }
     } zend_catch { fprintf(stderr,"PHrunner: persistent bootstrap bailout\n"); abort(); } zend_end_try();
     if (!success) {
         if(EG(exception)) zend_clear_exception();
@@ -291,19 +304,21 @@ int pr_persistent_execute(const pr_request *req,pr_response *res,const char *boo
     zend_first_try {
         if (!SG(headers_sent)) sapi_header_op(SAPI_HEADER_DELETE_ALL,NULL);
         SG(sapi_headers).http_response_code=200;
-        zval input,server,result;
-        array_init_size(&input,6);
-        add_assoc_string(&input,"method",(char *)req->method);
-        add_assoc_string(&input,"uri",(char *)req->uri);
-        add_assoc_string(&input,"query",(char *)req->query);
-        add_assoc_string(&input,"cookie",(char *)req->cookie);
-        add_assoc_stringl(&input,"body",req->body_len?(char *)req->body:"",req->body_len);
+        zval args[2],server,result;
+        ZVAL_COPY(&args[0],&persistent_handler);
+        zval *input=&args[1];
+        array_init_size(input,6);
+        add_assoc_string(input,"method",(char *)req->method);
+        add_assoc_string(input,"uri",(char *)req->uri);
+        add_assoc_string(input,"query",(char *)req->query);
+        add_assoc_string(input,"cookie",(char *)req->cookie);
+        add_assoc_stringl(input,"body",req->body_len?(char *)req->body:"",req->body_len);
         array_init_size(&server,req->vars_len);
         for(size_t i=0;i<req->vars_len;i++)
             add_assoc_string(&server,req->vars[i].name,(char *)req->vars[i].value);
-        add_assoc_zval(&input,"server",&server);
+        add_assoc_zval(input,"server",&server);
         ZVAL_UNDEF(&result);
-        if (call_user_function(EG(function_table),NULL,&persistent_handler,&result,1,&input)==SUCCESS
+        if (call_user_function(EG(function_table),NULL,&persistent_dispatch,&result,2,args)==SUCCESS
             && !EG(exception) && Z_TYPE(result)==IS_ARRAY && !SG(headers_sent)
             && !res->failed && res->body_len==0 && res->headers_len==0) {
             zval *status=zend_hash_str_find(Z_ARRVAL(result),"status",6);
@@ -325,7 +340,8 @@ int pr_persistent_execute(const pr_request *req,pr_response *res,const char *boo
                 if (good) res->status=(int)Z_LVAL_P(status);
             }
         }
-        zval_ptr_dtor(&input);
+        zval_ptr_dtor(&args[1]);
+        zval_ptr_dtor(&args[0]);
         if (!Z_ISUNDEF(result)) zval_ptr_dtor(&result);
         if (EG(exception)) {zend_clear_exception();good=0;}
         if (!SG(headers_sent)) sapi_header_op(SAPI_HEADER_DELETE_ALL,NULL);
