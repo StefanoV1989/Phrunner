@@ -22,37 +22,19 @@ jobs:
           persist-credentials: false
       - name: Exact same runner checks as private workflow
         run: bash scripts/check-runner.sh
-      - uses: actions/checkout@v4
-        with:
-          repository: laravel/rust
-          ref: 53c0ea15446e62fa719844c8b0a7426e72fc8baa
-          path: benchmark-preflight/laravel-rust
-          persist-credentials: false
-      - uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            benchmark-preflight/laravel-rust/target
-            benchmark-preflight/laravel-rust/Cargo.lock
-            benchmark-preflight/.cache/composer
-            benchmark-preflight/phrunner-bin
-          key: public-laravel-preflight-v2-${{ hashFiles('benchmark-preflight/rust/**', 'benchmark-preflight/scripts/prepare.sh', 'benchmark-preflight/scripts/get-phrunner.sh') }}
-          restore-keys: |
-            public-laravel-preflight-v2-
-      - name: Prepare four runtimes using verified PHrunner artifact
+      - name: Prepare only verified PHrunner and MySQL
         env:
           GH_TOKEN: ${{ github.token }}
           ALLOW_SOURCE_BUILD: "false"
         run: |
           sudo apt-get update
           sudo apt-get install -y wrk unzip
-          bash scripts/prepare.sh
-      - name: Diagnose final response flush and persistent HTTP behavior
-        run: |
-          php -l php/probe.php
-          python3 -m py_compile scripts/diagnose-flush.py scripts/compare.py
-          python3 -u scripts/diagnose-flush.py
+          bash scripts/get-phrunner.sh
+          docker build -t bench-native -f docker/native.Dockerfile .
+          docker pull mysql:8.4.13
+          python3 -m py_compile scripts/diagnose-pdo-control.py
+      - name: Matched old and new PDO controls
+        run: python3 -u scripts/diagnose-pdo-control.py
       - name: Preserve dependency versions and diagnostics only
         if: always()
         uses: actions/upload-artifact@v4
@@ -65,7 +47,9 @@ jobs:
             benchmark-preflight/results/*sha256.txt
             benchmark-preflight/results/*ldd.txt
             benchmark-preflight/results/*server.log
-            benchmark-preflight/results/flush-diagnostic.json
+            benchmark-preflight/results/pdo-control.json
+            benchmark-preflight/results/runner.txt
+            benchmark-preflight/results/r*-*.txt
           if-no-files-found: warn
       - name: Clean up
         if: always()
