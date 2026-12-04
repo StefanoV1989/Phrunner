@@ -71,7 +71,7 @@ class Relay:
                             if len(buf)<n+4:break
                             packet=bytes(buf[:n+4]);del buf[:n+4]
                             # Fixture-only interception; runtime never parses SQL.
-                            if side==0 and packet[3]==0 and packet[4:]==b'\x03COMMIT':
+                            if side==0 and packet[3]==0 and packet[4:5]==b'\x03' and packet[5:].strip().upper()==b'COMMIT':
                                 with self.lock:self.count+=1
                                 pending=True
                             if side==1 and pending:

@@ -81,4 +81,4 @@ with (out/'server.log').open('wb') as log:
         if env.get('PHRUNNER_NATIVE_BATCH_RESET')=='1' and int(acquire[3])!=int(stats[3]): raise RuntimeError('Native batch reset accounting mismatch')
         if int(stats[4])!=0: raise RuntimeError('Native benchmark discarded backend sockets')
         physical=re.search(r'MYSQL_NATIVE_PHYSICAL leases=(\d+)',(out/'server.log').read_text(errors='replace'))
-        if not physical or int(physical[1])!=(int(auth[1]) if env.get('PHRUNNER_NATIVE_PHYSICAL')=='1' else 0): raise RuntimeError('Physical transport accounting mismatch')
+        if not physical or int(physical[1])!=(int(auth[1]) if env.get('PHRUNNER_NATIVE_PHYSICAL', '0' if env.get('PHRUNNER_NATIVE_LEGACY_HANDSHAKE')=='1' else '1')=='1' else 0): raise RuntimeError('Physical transport accounting mismatch')
