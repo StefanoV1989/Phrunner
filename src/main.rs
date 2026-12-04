@@ -12,7 +12,7 @@ struct Var { name: *const c_char, value: *const c_char }
 struct NativeRequest {
     method: *const c_char, uri: *const c_char, query: *const c_char, script: *const c_char,
     content_type: *const c_char, cookie: *const c_char, authorization: *const c_char,
-    body: *const u8, body_len: usize, vars: *const Var, vars_len: usize, profile:c_int,
+    body: *const u8, body_len: usize, vars: *const Var, vars_len: usize, profile:c_int, proto_num:c_int,
 }
 #[repr(C)]
 #[derive(Default)]
@@ -31,7 +31,7 @@ extern "C" {
 }
 struct Job {
     method: String, uri: String, query: String, content_type: String, cookie: String,
-    authorization: String, body: Bytes, vars: Vec<(String, String)>,
+    authorization: String, body: Bytes, vars: Vec<(String, String)>, proto_num:c_int,
     queued_at:Option<Instant>,
     reply: oneshot::Sender<Reply>,
     // Hold admission until the job completes or is discarded, even if HTTP times out.
@@ -54,7 +54,7 @@ fn execute(job:&Job, script:&CString, profile:Option<&mut sapi_profile::Profile>
     let vars:Vec<_>=strings.iter().map(|(k,v)|Var{name:k.as_ptr(),value:v.as_ptr()}).collect();
     let req=NativeRequest{method:method.as_ptr(),uri:uri.as_ptr(),query:query.as_ptr(),script:script.as_ptr(),
         content_type:content.as_ptr(),cookie:cookie.as_ptr(),authorization:auth.as_ptr(),
-        body:job.body.as_ptr(),body_len:job.body.len(),vars:vars.as_ptr(),vars_len:vars.len(),profile:i32::from(profile.is_some())};
+        body:job.body.as_ptr(),body_len:job.body.len(),vars:vars.as_ptr(),vars_len:vars.len(),profile:i32::from(profile.is_some()),proto_num:job.proto_num};
     let mut out=NativeResponse::default();
     let entered=profile.as_ref().map(|_|Instant::now());
     let rc=unsafe { pr_execute(&req,&mut out) };
@@ -65,15 +65,22 @@ fn execute(job:&Job, script:&CString, profile:Option<&mut sapi_profile::Profile>
     let headers=copy_bytes(out.headers,out.headers_len);
     unsafe {pr_free(&mut out)};
     if rc!=0 {if let Some(p)=profile{p.failed+=1;}return plain(StatusCode::INTERNAL_SERVER_ERROR,"PHP response exceeded limit");}
+    let body_len=body.len();
     let mut res=Response::new(Body::from(body));
     *res.status_mut()=status;
     for line in headers.split(|b|*b==b'\n') {
         let Some(colon)=line.iter().position(|b|*b==b':') else {continue};
         let Ok(name)=HeaderName::from_bytes(&line[..colon]) else {continue};
-        if matches!(name.as_str(),"connection"|"content-length"|"transfer-encoding"|"keep-alive"|"upgrade"|"trailer"|"te"|"proxy-connection") {continue}
+        if name!=header::CONNECTION && hop_by_hop(name.as_str()) {continue}
         let mut val=&line[colon+1..];
         while val.first().is_some_and(|b|*b==b' '||*b==b'\t'){val=&val[1..]}
         if let Ok(value)=HeaderValue::from_bytes(val){res.headers_mut().append(name,value);}
+    }
+    // Connection-nominated response fields must never escape the origin hop.
+    for name in connection_tokens(res.headers()){res.headers_mut().remove(name);}
+    res.headers_mut().remove(header::CONNECTION);
+    if job.method=="HEAD" && !status.is_informational() && status!=StatusCode::NO_CONTENT && status!=StatusCode::NOT_MODIFIED {
+        if let Ok(v)=HeaderValue::from_bytes(body_len.to_string().as_bytes()){res.headers_mut().insert(header::CONTENT_LENGTH,v);}
     }
     if !res.headers().contains_key(header::CONTENT_TYPE){
         res.headers_mut().insert(header::CONTENT_TYPE,HeaderValue::from_static("text/html; charset=UTF-8"));
@@ -82,6 +89,23 @@ fn execute(job:&Job, script:&CString, profile:Option<&mut sapi_profile::Profile>
         p.record([sapi_profile::ns(start.saturating_duration_since(queued)),sapi_profile::ns(entered.duration_since(start)),timings[0],timings[1],timings[2],sapi_profile::ns(returned.duration_since(entered)),sapi_profile::ns(returned.elapsed())],job.body.len());
     }
     res
+}
+fn hop_by_hop(name:&str)->bool{
+    matches!(name,"connection"|"content-length"|"transfer-encoding"|"keep-alive"|"upgrade"|"trailer"|"te"|"proxy-connection"|"proxy-authenticate"|"proxy-authorization")
+}
+fn connection_tokens(headers:&axum::http::HeaderMap)->Vec<HeaderName>{
+    headers.get_all(header::CONNECTION).iter().filter_map(|v|v.to_str().ok())
+        .flat_map(|v|v.split(',')).filter_map(|v|HeaderName::from_bytes(v.trim().as_bytes()).ok()).collect()
+}
+fn protocol(version:axum::http::Version)->(&'static str,c_int){
+    use axum::http::Version;
+    match version{
+        Version::HTTP_09=>("HTTP/0.9",9),
+        Version::HTTP_10=>("HTTP/1.0",1000),
+        Version::HTTP_2=>("HTTP/2.0",2000),
+        Version::HTTP_3=>("HTTP/3.0",3000),
+        _=>("HTTP/1.1",1001)
+    }
 }
 fn value(req:&Request,name:&str)->String {
     req.headers().get(name).and_then(|h|h.to_str().ok()).unwrap_or("").to_owned()
@@ -111,6 +135,7 @@ async fn handle(State(app):State<Arc<App>>,ConnectInfo(peer):ConnectInfo<SocketA
                             if let Ok(data)=tokio::fs::read(real).await{
                                 return Response::builder().header(header::CONTENT_TYPE,kind)
                                     .header(header::X_CONTENT_TYPE_OPTIONS,"nosniff")
+                                    .header(header::CONTENT_LENGTH,data.len().to_string())
                                     .body(Body::from(if req.method()==Method::HEAD{Vec::new()}else{data})).unwrap()
                             }
                         }
@@ -129,20 +154,37 @@ async fn handle(State(app):State<Arc<App>>,ConnectInfo(peer):ConnectInfo<SocketA
     let content_type=value(&req,"content-type"); let authorization=value(&req,"authorization");
     let cookie=req.headers().get_all(header::COOKIE).iter().filter_map(|v|v.to_str().ok()).collect::<Vec<_>>().join("; ");
     let host=value(&req,"host");
-    let protocol=format!("{:?}",req.version());
+    let authority=if host.is_empty(){req.uri().authority().cloned()}else{host.parse::<axum::http::uri::Authority>().ok()};
+    let server_name=authority.as_ref().map(|a|a.host().to_owned()).unwrap_or_else(||app.local.ip().to_string());
+    let (protocol,proto_num)=protocol(req.version());
+    // Reject ambiguous connection-nominated core metadata rather than pass it to PHP.
+    let nominated=connection_tokens(req.headers());
+    if nominated.iter().any(|n|matches!(n.as_str(),"host"|"cookie"|"authorization"|"content-type"|"content-length")){
+        return plain(StatusCode::BAD_REQUEST,"Invalid connection headers");
+    }
     let mut vars=vec![
         ("REQUEST_METHOD".into(),method.clone()),("REQUEST_URI".into(),uri.clone()),("QUERY_STRING".into(),query.clone()),
         ("SCRIPT_FILENAME".into(),app.script.to_string_lossy().into_owned()),("SCRIPT_NAME".into(),"/index.php".into()),
         ("PHP_SELF".into(),"/index.php".into()),("DOCUMENT_ROOT".into(),app.public.to_string_lossy().into_owned()),
-        ("SERVER_PROTOCOL".into(),protocol),("SERVER_SOFTWARE".into(),"PHrunner/0.1".into()),
-        ("SERVER_NAME".into(),app.local.ip().to_string()),("SERVER_PORT".into(),app.local.port().to_string()),
+        ("SERVER_PROTOCOL".into(),protocol.into()),("SERVER_SOFTWARE".into(),"PHrunner/0.1".into()),
+        ("SERVER_NAME".into(),server_name),("SERVER_PORT".into(),app.local.port().to_string()),
         ("REMOTE_ADDR".into(),peer.ip().to_string()),("REMOTE_PORT".into(),peer.port().to_string()),
-        ("REQUEST_SCHEME".into(),"http".into()),("HTTP_HOST".into(),host),("CONTENT_TYPE".into(),content_type.clone()),
+        ("REQUEST_SCHEME".into(),"http".into()),("HTTP_HOST".into(),authority.as_ref().map(|a|a.as_str().to_owned()).unwrap_or_default()),("CONTENT_TYPE".into(),content_type.clone()),
         ("HTTP_COOKIE".into(),cookie.clone()),("HTTP_AUTHORIZATION".into(),authorization.clone()),
     ];
-    for (name,val) in req.headers(){
-        if matches!(name.as_str(),"host"|"cookie"|"authorization"|"content-type"|"content-length"|"proxy"){continue}
-        if let Ok(v)=val.to_str(){vars.push((format!("HTTP_{}",name.as_str().to_ascii_uppercase().replace('-',"_")),v.to_owned()));}
+    // HeaderMap keys are unique; combine repeated field values in wire order.
+    // Underscores would collide with CGI's dash-to-underscore conversion.
+    // Proxy/connection fields must not become HTTP_PROXY or hop-by-hop CGI vars.
+    for name in req.headers().keys(){
+        let n=name.as_str();
+        if n.contains('_') || hop_by_hop(n) || nominated.contains(name) ||
+            matches!(n,"host"|"cookie"|"authorization"|"content-type"|"proxy"){continue}
+        let mut values=req.headers().get_all(name).iter().filter_map(|v|v.to_str().ok());
+        if let Some(first)=values.next(){
+            let mut combined=first.to_owned();
+            for v in values{combined.push_str(", ");combined.push_str(v);}
+            vars.push((format!("HTTP_{}",n.to_ascii_uppercase().replace('-',"_")),combined));
+        }
     }
     // Bound queued and executing requests before buffering their bodies.
     let permit=match app.admission.clone().try_acquire_owned(){
@@ -154,11 +196,20 @@ async fn handle(State(app):State<Arc<App>>,ConnectInfo(peer):ConnectInfo<SocketA
     };
     vars.push(("CONTENT_LENGTH".into(),body.len().to_string()));
     let (tx,rx)=oneshot::channel();
-    if app.tx.try_send(Job{method:method.clone(),uri,query,content_type,cookie,authorization,body,vars,queued_at:app.profile.then(Instant::now),reply:tx,_admission:permit}).is_err(){
+    if app.tx.try_send(Job{method:method.clone(),uri,query,content_type,cookie,authorization,body,vars,proto_num,queued_at:app.profile.then(Instant::now),reply:tx,_admission:permit}).is_err(){
         return plain(StatusCode::SERVICE_UNAVAILABLE,"PHP queue full");
     }
     match tokio::time::timeout(Duration::from_secs(60),rx).await{
-        Ok(Ok(mut r))=>{if method=="HEAD"{*r.body_mut()=Body::empty();}r},
+        Ok(Ok(mut r))=>{
+            // HTTP body suppression is enforced at the boundary even if PHP echoes.
+            if r.status().is_informational() || r.status()==StatusCode::NO_CONTENT || r.status()==StatusCode::NOT_MODIFIED{
+                *r.body_mut()=Body::empty();
+                r.headers_mut().remove(header::CONTENT_LENGTH);
+            }else if method=="HEAD"{
+                *r.body_mut()=Body::empty();
+            }
+            r
+        },
         Ok(Err(_))=>plain(StatusCode::INTERNAL_SERVER_ERROR,"PHP worker stopped"),
         Err(_)=>plain(StatusCode::GATEWAY_TIMEOUT,"PHP request timed out"),
     }

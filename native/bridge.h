@@ -10,7 +10,7 @@ typedef struct {
     size_t body_len;
     const pr_var *vars;
     size_t vars_len;
-    int profile;
+    int profile, proto_num;
 } pr_request;
 typedef struct {
     uint8_t *body, *headers;

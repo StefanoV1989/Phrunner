@@ -82,6 +82,10 @@ jobs:
         run: |
           python3 tests/smoke.py
           python3 tests/config.py
+          set -o pipefail
+          mkdir -p benchmark-results/sapi-compat
+          python3 -u tests/sapi_compat.py | tee benchmark-results/sapi-compat/result.log
+          grep -q '^PHRUNNER_SAPI_COMPAT_OK' benchmark-results/sapi-compat/result.log
       - name: Upload compiled Linux test package
         uses: actions/upload-artifact@v4
         with:

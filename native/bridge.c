@@ -67,6 +67,10 @@ static void pr_variables(zval *arr) {
         const pr_var *v=&c->request->vars[i];
         php_register_variable_safe(v->name,v->value,strlen(v->value),arr);
     }
+    /* Authentication is parsed by PHP, not by the Rust HTTP layer. */
+    if (SG(request_info).auth_user) php_register_variable_safe("PHP_AUTH_USER",SG(request_info).auth_user,strlen(SG(request_info).auth_user),arr);
+    if (SG(request_info).auth_password) php_register_variable_safe("PHP_AUTH_PW",SG(request_info).auth_password,strlen(SG(request_info).auth_password),arr);
+    if (SG(request_info).auth_digest) php_register_variable_safe("PHP_AUTH_DIGEST",SG(request_info).auth_digest,strlen(SG(request_info).auth_digest),arr);
 }
 static int pr_headers(sapi_headers_struct *headers) {
     pr_context *c=ctx();
@@ -138,7 +142,7 @@ int pr_execute(const pr_request *req, pr_response *res) {
     SG(request_info).path_translated=(char *)req->script;
     SG(request_info).content_type=req->content_type;
     SG(request_info).content_length=(zend_long)req->body_len;
-    SG(request_info).proto_num=1001;
+    SG(request_info).proto_num=req->proto_num;
     SG(request_info).no_headers=0;
     SG(request_info).headers_only=0;
     SG(request_info).argc=0; SG(request_info).argv=NULL;
