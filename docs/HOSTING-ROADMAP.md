@@ -25,3 +25,6 @@ Full SAPI/extension compatibility including upload/multipart, sessions, PHP/HTTP
 
 ## Approved syntax and documentation decision (2026-12-04)
 Superseded by latest naming/casing decision: PHrunnerFile per application root, Title-case directives, uppercase flags, proposed hybrid line/block syntax. No RewriteEngine On or mandatory semicolons. Automatic discovery and tenant-editable per-site routing, atomic reload, no global routing file needed. Admin settings remain separate. See REWRITE-SPEC.md and DOCUMENTATION-ROADMAP.md. Design only.
+
+## Per-site database registry (approved direction, planned)
+See [DATABASE-REGISTRY.md](DATABASE-REGISTRY.md). Global config holds edge/routing and resource budgets; each admin-owned site TOML defines its own [databases.*] aliases and credentials, restricted to its isolated worker process/UID. Site ID, not untrusted Host, selects the instance. Same alias name in distinct sites is independent; no implicit global shared pool or cross-site secrets. Domains of same application may share that site's worker. Normal direct connections subject to OS/admin egress policy. PHrunnerFile cannot change database mappings. Reload via validated worker generation, drain/revoke old credentials, account for aggregate budgets across processes. Mixed driver support is planned, not implemented.
