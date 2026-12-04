@@ -1,0 +1,75 @@
+name: Temporary Laravel compatibility preflight
+on:
+  push:
+    branches: [ci/benchmark-preflight]
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: temporary-laravel-preflight
+  cancel-in-progress: true
+jobs:
+  smoke:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    defaults:
+      run:
+        working-directory: benchmark-preflight
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Cheap syntax checks
+        run: |
+          for f in php/*.php; do php -l "$f"; done
+          python3 -m py_compile scripts/compare.py
+          bash -n scripts/prepare.sh
+          bash -n scripts/get-phrunner.sh
+          for cpu in 0 1 2 3; do taskset -c "$cpu" true; done
+      - uses: actions/checkout@v4
+        with:
+          repository: laravel/rust
+          ref: 53c0ea15446e62fa719844c8b0a7426e72fc8baa
+          path: benchmark-preflight/laravel-rust
+          persist-credentials: false
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            benchmark-preflight/laravel-rust/target
+            benchmark-preflight/laravel-rust/Cargo.lock
+            benchmark-preflight/.cache/composer
+            benchmark-preflight/phrunner-bin
+          key: public-laravel-preflight-v1-${{ hashFiles('benchmark-preflight/rust/**', 'benchmark-preflight/scripts/prepare.sh', 'benchmark-preflight/scripts/get-phrunner.sh') }}
+          restore-keys: |
+            public-laravel-preflight-v1-
+      - name: Prepare four runtimes using verified PHrunner artifact
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ALLOW_SOURCE_BUILD: "false"
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y wrk unzip
+          bash scripts/prepare.sh
+      - name: Compile and smoke-test all runtime endpoints (no timed comparison)
+        env:
+          MODE: smoke
+        run: python3 -u scripts/compare.py
+      - name: Preserve dependency versions and diagnostics only
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: preflight-diagnostics
+          path: |
+            benchmark-preflight/results/Cargo.lock
+            benchmark-preflight/results/composer.lock
+            benchmark-preflight/results/*version.txt
+            benchmark-preflight/results/*sha256.txt
+            benchmark-preflight/results/*ldd.txt
+            benchmark-preflight/results/*server.log
+          if-no-files-found: warn
+      - name: Clean up
+        if: always()
+        run: docker rm -f bench-app bench-db 2>/dev/null || true
