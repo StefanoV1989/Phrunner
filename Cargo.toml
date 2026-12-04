@@ -9,6 +9,8 @@ build = "build.rs"
 axum = "0.8"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "signal", "fs", "time"] }
 crossbeam-channel = "0.5"
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"
 mysql_async = { version = "=0.36.1", default-features = false, features = ["default-rustls-ring"] }
 
 [build-dependencies]

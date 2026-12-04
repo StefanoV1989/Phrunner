@@ -72,7 +72,9 @@ jobs:
           cargo test --release --test mysql_pool -- --ignored --nocapture 2>&1 | tee benchmark-results/mysql/pool-test.log
           grep MYSQL_POOL_OK benchmark-results/mysql/pool-test.log >> "$GITHUB_STEP_SUMMARY"
       - name: Validate HTTP and concurrent request isolation
-        run: python3 tests/smoke.py
+        run: |
+          python3 tests/smoke.py
+          python3 tests/config.py
       - name: Upload compiled Linux test package
         uses: actions/upload-artifact@v4
         with:

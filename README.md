@@ -24,6 +24,27 @@ Check `ldd ./phrunner` and `system-libraries.txt`. The first build is experiment
 
 Verified experimental binary: [successful run 47151194545 — Linux artifact](https://github.com/StefanoV1989/Phrunner/actions/runs/47151194545/artifacts/15749066276). Uncached minimal ping: 26,297 req/s median at 25 concurrent connections, four PHP threads. See [status](docs/STATUS.md) for scope and limitations.
 
+## Configure an application (new, CI validation pending)
+Edit the shipped `phrunner.toml` or create a separate file outside the app:
+
+```toml
+[server]
+listen = "127.0.0.1:8080"
+php_threads = 4
+max_inflight = 128
+[application]
+root = "/srv/sites/myapp"
+public = "public_html"
+[php]
+ini = "/opt/phrunner/php.ini"
+```
+
+```bash
+./phrunner --config /etc/phrunner/myapp.toml
+```
+
+The public directory must be inside (not equal to) the root, with index.php. The ini must be outside the application. Relative root/ini paths are relative to the TOML file. Run separate instances on separate loopback ports. See [deployment models](docs/DEPLOYMENT.md). Public binding and provider isolation are not ready; do not expose this experimental release even through a proxy.
+
 ## Build from source (developers only)
 
 Ubuntu 24.04:

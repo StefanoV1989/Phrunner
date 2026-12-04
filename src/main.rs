@@ -1,3 +1,4 @@
+mod config;
 use axum::{body::{Body, to_bytes}, extract::{Request, State, ConnectInfo}, http::{header, HeaderName, HeaderValue, Method, Response, StatusCode}, Router};
 use std::{ffi::{CString, c_char, c_int}, net::SocketAddr, path::{Path, PathBuf}, sync::Arc, time::Duration};
 use tokio::sync::{oneshot, Semaphore, OwnedSemaphorePermit};
@@ -154,17 +155,9 @@ async fn handle(State(app):State<Arc<App>>,ConnectInfo(peer):ConnectInfo<SocketA
 fn main()->Result<(),Box<dyn std::error::Error>>{
     let args:Vec<String>=std::env::args().collect();
     if args.iter().any(|x|x=="--help"||x=="-h"){
-        println!("Usage: phrunner [application directory] [port] [PHP threads] [max in-flight PHP requests]\nDefault: applications/demo 8080 available CPU threads, max(128, threads*4) in-flight");return Ok(())
+        println!("Usage: phrunner --config PATH\n       phrunner [application directory] [port] [PHP threads] [max in-flight PHP requests]\nDefault: applications/demo 8080 available CPU threads, max(128, threads*4) in-flight");return Ok(())
     }
-    let home=std::env::current_dir()?;
-    let root=std::fs::canonicalize(args.get(1).map(String::as_str).unwrap_or("applications/demo"))?;
-    let port:u16=args.get(2).map(|v|v.parse()).transpose()?.unwrap_or(8080);
-    let threads:usize=args.get(3).map(|v|v.parse()).transpose()?.unwrap_or_else(||std::thread::available_parallelism().map(|v|v.get()).unwrap_or(4));
-    if !(1..=128).contains(&threads){return Err("PHP threads must be 1..128".into())}
-    let public=std::fs::canonicalize(root.join("public"))?;
-    let script=std::fs::canonicalize(public.join("index.php"))?;
-    if !public.starts_with(&root)||!script.starts_with(&public)||!script.is_file(){return Err("invalid public/index.php".into())}
-    let ini=std::fs::canonicalize(home.join("php.ini"))?;
+    let config::Config{listen:local,threads,inflight,root,public,script,ini}=config::load(&args[1..])?;
     let ini_c=c(ini.to_str().ok_or("non-UTF8 ini path")?);
     let binary_c=c(std::env::current_exe()?.to_str().ok_or("non-UTF8 binary path")?);
     let script_c=c(script.to_str().ok_or("non-UTF8 script path")?);
@@ -172,8 +165,6 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
     std::env::set_current_dir(&root)?;
     // PHP module startup must precede worker and Tokio thread creation.
     if unsafe{pr_init(ini_c.as_ptr(),binary_c.as_ptr())}!=0{return Err("PHP module startup failed".into())}
-    let inflight:usize=args.get(4).map(|v|v.parse()).transpose()?.unwrap_or_else(||128.max(threads*4));
-    if inflight<threads || inflight>4096{return Err("in-flight PHP requests must be >= PHP threads and <=4096".into())}
     let (tx,rx)=crossbeam_channel::bounded::<Job>(inflight);
     let admission=Arc::new(Semaphore::new(inflight));
     let mut workers=Vec::new();
@@ -186,7 +177,6 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
         })?);
     }
     drop(rx);
-    let local=SocketAddr::from(([127,0,0,1],port));
     let app=Arc::new(App{tx:tx.clone(),admission,public,script,local});
     let rt=tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
     let result=rt.block_on(async move{
