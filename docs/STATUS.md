@@ -304,3 +304,6 @@ Document first-class static site mode and safe file serving, no arbitrary server
 
 ## Unified request dispatch correction — 2026-12-04
 User clarified: no mandatory static application mode. Serve existing public HTML/CSS/JS/assets via Rust, execute approved public PHP scripts including nested /api/index.php (query/rewrite), no mandatory root index.php. Pure static sites must not initialize Zend/PHP workers/pools; mixed static requests never use PHP lifecycle, lazy module init subject to safety review. See STATIC-SITES.md and ROADMAP.md; documentation-only, preserve in-flight Action 47328879961 with [skip ci]. Current executable still root-index-only until new code checkpoint passes.
+
+## Standard server installation and Authorization decision — 2026-12-04
+User clarified normal Virtual Host configuration as standard installed server, arbitrary approved root/public directories, per-site databases optional, default Authorization forwarding with configurable opt-out. Existing direct CLI remains. See SERVER-INSTALLATION.md. Documentation only, [skip ci] preserves running path-policy gate 47328879961; no new implementation/test claim.

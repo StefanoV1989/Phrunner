@@ -56,3 +56,6 @@ Global /etc/phrunner/phrunner.toml defines trusted edge listeners, TLS/routing a
 
 ## Database priority clarification
 Implement and optimize MySQL multi-alias registry first. PostgreSQL deferred as independent adapter design with separate tests and matched benchmarks; choose native mechanism from evidence rather than copying mysqlnd. No claim of one database being faster without comparable workload and hardware. Docker support must distinguish actual Compose DNS hosts from PHrunner internal aliases; preserve direct access and review remote TLS/network policy. See DOCKER-ROADMAP.md.
+
+## Standard server virtual-host default
+No required hosting switch. Per-site independent DB registries in standard installed server config; same genuine DB endpoint/schema may be intentionally used by several sites but never implicit cross-site pool/credential sharing. No DB required for static/PHP without DB. See SERVER-INSTALLATION.md.

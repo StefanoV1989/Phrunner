@@ -19,3 +19,6 @@ See [HOSTING-ROADMAP.md](HOSTING-ROADMAP.md) for the proposed standalone/edge se
 
 ## Native-first and optional Docker distribution (planned)
 See [DOCKER-ROADMAP.md](DOCKER-ROADMAP.md). Native Linux packages and systemd remain primary. Optional maintained OCI images for local development and production after appropriate gates, same embedded runtime, explicit container listener and networking, non-root, volumes, graceful shutdown, tested amd64 then arm64, Docker Hub release automation. Do not publish or expose current experimental binary. MySQL Compose service name is an actual DNS endpoint; PHrunner aliases are adapter-local and independent. Current loopback-only gates must be addressed before native pool works across containers.
+
+## Standard installed server (planned)
+One PHrunner system service, /etc/phrunner/phrunner.toml and sites.d/*.toml, one or many domains, any approved absolute application root (including existing /var/www, /home/user/public_html layouts subject to private/public separation). No mandatory applications directory or hosting mode flag. See SERVER-INSTALLATION.md for proposed syntax and authorization, reload, panel migration and performance. Current binary remains single-app and loopback-only.

@@ -18,3 +18,5 @@ Required sections before production:
 - Static-only deployment reference: no PHP init, index handling, MIME/security allowlist, SPA opt-in, method/404/HEAD/range/cache policy, bounded file transfer, browser WASM as static asset, no server-side Rust or automatic WASM execution; tested examples and benchmark limitations. See STATIC-SITES.md.
 
 - Unified web dispatch examples: mixed static frontend + public/api/index.php and private PHP application code; pure static without php.ini/index.php, normal direct URLs and rewrite-selected nested entrypoint, actual CGI metadata, no static-mode switch. Distinguish per-request PHP bypass from once-per-process Zend initialization; document tested entrypoint/OS policy and defaults.
+
+- Standard installed multi-site server guide (no mandatory hosting flag), arbitrary approved roots, systemd/virtual hosts, per-site optional PHP and DB, Authorization default/opt-out, panel migration limitations, graceful config and source reload, direct vs multi-site matched benchmarks. See SERVER-INSTALLATION.md.
