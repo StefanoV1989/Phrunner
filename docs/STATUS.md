@@ -15,9 +15,19 @@
 
 P0 initial acceptance achieved for tested scope. Not production-ready, not proven leak-free, no database pool.
 
-## Current work — paired benchmark
-- Added independent public workload with ping, 172/5000 route catalog and 3 middleware, shared PHP functions.
-- Same-runner PHrunner ZTS vs Nginx/FPM NTS vs Workerman NTS; PHP 8.5.13, four execution slots, same payload; Workerman prepares routes once, isolated modes rebuild. Synthetic workload, not actual framework routing.
-- Measure RPS, p50/p95/p99, process-tree CPU and aggregate RSS; reject all non-success/socket errors. No response cache.
-- CI validation pending for comparison. Inspect latest run and fix actual failures; record final results and resolved Workerman lock.
-- Next: realistic Laravel fixture, compatibility/security P1, connection manager P2, then performance gate per ROADMAP.md. Native bootstrap optimization remains optional and deferred.
+## Verified historical paired benchmark (now archived)
+[Run 47152954530](https://github.com/StefanoV1989/Phrunner/actions/runs/47152954530) succeeded, commit 1e2e30c. Synthetic same-runner fixture, PHP 8.5.13, four execution slots, c=25:
+| Case | PHrunner RPS | FPM RPS | Workerman RPS |
+|---|---:|---:|---:|
+| ping | 51528.14 | 15310.69 | 188875.01 |
+| route172 | 42900.22 | 15221.56 | 188110.04 |
+| route5000 | 5960.54 | 4682.76 | 190731.92 |
+| middleware | 52021.74 | 15026.66 | 191162.72 |
+Workerman caches generated catalogs; isolated modes rebuild. Not Ariel/Laravel and not directly comparable to prior different runner.
+
+## Current work — MySQL native pool foundation
+User approved revised scope on 2026-12-04: own public benchmark only, MySQL only, external transparent optimization first; final private three-way benchmark on Ariel unchanged, Ariel + optional runtime_once, Laravel Rust after production readiness. No public Ariel data. Existing comparison code retained for historical reproducibility but no longer run in default CI.
+
+- New Rust ConnectionManager using mysql_async with bounded pool, mandatory session reset, lease ownership, timeout, warmup and discard. Real MySQL 8.4 CI integration tests: reuse physical ID, rollback abandoned transaction, reset variables/temp tables, prepared CRUD, commit, discard, pool contention and 800 concurrent-client sessions. Test results pending.
+- IMPORTANT: pool foundation is not yet wired to the HTTP binary or PDO. No proxy listener is exposed and no DB speedup for PHP is claimed. Next: implement authenticated local MySQL protocol front end, verify actual PDO/mysqlnd prepared statements and session semantics, then benchmark public PHP fixture against its own direct DB path. Keep failure closed; no unsafe query multiplexing.
+- Production gate remains open; see ROADMAP.md. Runtime remains experimental.

@@ -13,6 +13,21 @@ jobs:
   linux-x86_64:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
+    services:
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_ROOT_PASSWORD: phrunner-ci-root-only
+          MYSQL_DATABASE: phrunner_ci
+          MYSQL_USER: phrunner_ci
+          MYSQL_PASSWORD: phrunner-ci-test-only
+        ports:
+          - 13306:3306
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 --silent"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=30
     steps:
       - uses: actions/checkout@v4
       - name: Install build dependencies
@@ -46,6 +61,16 @@ jobs:
           rustup toolchain install stable --profile minimal
           rustup override set stable
           bash scripts/build.sh
+      - name: Validate native MySQL connection manager
+        env:
+          PHRUNNER_TEST_MYSQL_URL: mysql://phrunner_ci:phrunner-ci-test-only@127.0.0.1:13306/phrunner_ci
+        run: |
+          export PHP_CONFIG="$PWD/.build/php/bin/php-config"
+          mkdir -p benchmark-results/mysql
+          cargo test --release --lib
+          set -o pipefail
+          cargo test --release --test mysql_pool -- --ignored --nocapture 2>&1 | tee benchmark-results/mysql/pool-test.log
+          grep MYSQL_POOL_OK benchmark-results/mysql/pool-test.log >> "$GITHUB_STEP_SUMMARY"
       - name: Validate HTTP and concurrent request isolation
         run: python3 tests/smoke.py
       - name: Upload compiled Linux test package
@@ -71,34 +96,6 @@ jobs:
           curl -fsS http://127.0.0.1:8080/version | tee benchmark-results/php-version.json
           python3 benchmarks/run.py
           cat benchmark-results/phrunner-report.md >> "$GITHUB_STEP_SUMMARY"
-      - name: Install comparison HTTP server
-        run: |
-          sudo apt-get install -y nginx
-          command -v composer
-      - name: Restore comparison PHP SDK
-        id: nts-cache
-        uses: actions/cache/restore@v4
-        with:
-          path: .build/php-nts
-          key: php-nts-fpm-ubuntu24-${{ hashFiles('scripts/build-benchmark-php.sh') }}
-      - name: Build equivalent NTS PHP for FPM and Workerman
-        run: bash scripts/build-benchmark-php.sh
-      - name: Save comparison PHP SDK
-        if: steps.nts-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
-        with:
-          path: .build/php-nts
-          key: php-nts-fpm-ubuntu24-${{ hashFiles('scripts/build-benchmark-php.sh') }}
-      - name: Install Workerman benchmark dependency
-        run: |
-          mkdir -p benchmark-results/comparison
-          .build/php-nts/bin/php -c php.ini "$(command -v composer)" --working-dir=benchmarks/workerman install --no-interaction --no-progress --prefer-dist --no-dev
-          cp benchmarks/workerman/composer.lock benchmark-results/comparison/workerman-composer.lock
-          nginx -v 2> benchmark-results/comparison/nginx-version.txt
-      - name: Compare PHrunner, PHP-FPM and Workerman on the same runner
-        run: |
-          python3 benchmarks/compare.py
-          cat benchmark-results/comparison/comparison.md >> "$GITHUB_STEP_SUMMARY"
       - name: Upload benchmark logs and report
         if: always()
         uses: actions/upload-artifact@v4

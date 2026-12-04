@@ -17,3 +17,6 @@ Queue regression (run 47103531145): at c=25 the old 16-slot queue returned 25,03
 - Server processes are run serially to avoid competition. Output includes raw wrk samples, median rates and latency, end-of-sample aggregate RSS (shared pages may be counted repeatedly), CPU cores consumed, and resolved Workerman dependency lock file.
 - Composer resolves the 5.1-compatible Workerman release at first run; lock archived with results. Commit the verified lock for reproducibility in the next step. No private Ariel source or numbers used.
 - A separate realistic Laravel comparison and DB benchmark remain planned; no claim of parity based solely on ping.
+
+## Current scope (2026-12-04)
+Historical comparisons are retained for reproducibility but removed from default CI. Only PHrunner HTTP and MySQL own benchmarks going forward. Native pool integration logs measure lease + simple prepared query + reset, not PHP HTTP CRUD. The future local MySQL proxy must pass real PDO tests before measuring application throughput. Final equivalent Ariel/Laravel Rust CRUD comparison is on a separate private repository supplied by the owner, including optional runtime_once variant. See ROADMAP.md.
