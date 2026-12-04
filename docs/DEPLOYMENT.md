@@ -12,3 +12,7 @@ Only one owner can bind the same address/port/protocol, including wildcard liste
 
 ## Provider mode and virtual hosts (planned)
 Do NOT host unrelated customer PHP in the same Zend process/UID: request reset and virtual hosts are not an OS security boundary. Use one PHrunner process per tenant/application, isolated Linux user, filesystem permissions and preferably container/sandbox and resource limits, individual PHP settings and DB credentials. SFTP chroot or scoped account; separate upload/app root and public document root, deny access to configs and binaries. Explicit host allowlist, per-domain TLS/SNI, reject unknown hosts; use existing trusted edge or later dedicated PHrunner edge/gateway routing to isolated tenant instances, not multiple tenant apps in one PHP process. One binary can be shared read-only, configuration per instance. Direct bind per IP is optional, not a prerequisite. Test symlink escapes and concurrent deployments, access across tenant users, hostile PHP, quotas and control plane authentication before supporting providers. Systemd template service and managed certificate renewal are later production tasks.
+
+
+## Expanded standalone hosting plan
+See [HOSTING-ROADMAP.md](HOSTING-ROADMAP.md) for the proposed standalone/edge service, multi-site config, restricted Apache rewrite compatibility and atomic hot reload, reverse proxy and production gates. These are planned, not supported by the current binary. No panel required; existing proxy setups remain optional.
