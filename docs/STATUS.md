@@ -51,3 +51,23 @@ Universal MIT (own code) runtime, static PHP ZTS, optional ABI-matched extension
 - Next change replaces timing-dependent saturation with 64 explicitly polled Pending checkout futures while the sole physical lease is held, asserts the 65th fails with Overloaded, cancels the pending futures, verifies a new pending checkout is admitted, then releases the lease and checks normal SQL execution. No production admission/reset/timeout behavior is weakened. Also makes the 8000-session test tokens unique (client*250+round). CI must validate the fix; if it still fails, investigate actual pool/admission lifecycle instead of relaxing the test.
 - The build also reports existing C warnings for memrchr implicit declaration and php_execute_script boolean compared with FAILURE (-1). Treat these as native safety/correctness blockers to verify against pinned PHP headers and fix; add regression before release. Do not conflate with PDO failure.
 - Immediate next step: inspect new CI, then persistent/direct PDO diagnostics; transparent wire proxy still not implemented. Keep prior verified benchmarks and security gates unchanged.
+
+## Verified results — run 47260178632 (2026-12-04 JST)
+[Action](https://github.com/StefanoV1989/Phrunner/actions/runs/47260178632), commit 9ff41be, job 144797414550. Build, native pool lifecycle/admission/cancellation, isolation, HTTP/config smoke, package, ping and PDO persistent control ALL passed. Direct nonpersistent PDO failed in /user c25 round3 warmup. Proxy NOT implemented.
+
+Native Rust: 8000 lease/query/return sessions, four physical connections, 1.211 s, 6605.72 sessions/s; concurrent_session_reset 3200 sessions/32 clients passed. Different run and test length from 800-session microtest; do not infer a performance regression from that comparison.
+
+| Concurrency | HTTP ping RPS | Persistent PDO user RPS | search RPS | CRUD RPS |
+|---:|---:|---:|---:|---:|
+| 1 | 7039.13 | 1642.12 | 1307.68 | 458.74 |
+| 10 | 26730.40 | 4439.15 | 3449.13 | 1172.99 |
+| 25 | 30565.00 | 4359.06 | 3403.65 | 1167.47 |
+| 50 | 30675.47 | 4321.88 | 3411.86 | 1174.62 |
+| 100 | 30770.60 | 4274.14 | 3396.61 | 1172.64 |
+
+Persistent PDO c25 p95/p99 ms: user 6.160/6.999, search 7.869/8.929, CRUD 22.811/25.829. PHP RSS c25 39.5/42.8/43.6 MiB. All measured samples and warmups succeeded and residual CRUD rows zero. Four established DB sockets in persistent diagnostics. This is not the Rust proxy.
+
+Direct PDO /user c1 median 951.275, c10 median 729.315, c25 first two samples 714.15/759.68; incomplete, do not use as final comparative baseline. Failed warmup: 91 non-success of 270. 109 PDOException log entries, stage=connect state=HY000 vendor=2006 (server gone away). Host total TCP TIME_WAIT 42264; 12814 to published port 13306. Ephemeral range 32768–60999. MySQL Connections 32554, Aborted_connects 99, Max_used_connections 8, Connection_errors_max_connections 0 and other recorded Connection_errors_* zero. Strong evidence of connection churn/network path or handshake failure, not proven exact cause or exhaustion of all ephemeral ports. No evidence of exceeding server max_connections.
+
+## Next CI change
+Replace GitHub Docker service port publishing with disposable MySQL 8.4 container using Linux host network, bound strictly to 127.0.0.1:13306, X plugin disabled, authenticated readiness probe, cleanup and server logs. Same endpoint/fixture/worker settings for both PDO modes and native tests. Eliminates Docker port mapping NAT/userland proxy as a variable; no runtime behavior or security check changed, no kernel tuning, no retries, no ignored errors. Record tcp_tw_reuse and socket stats. If it fails again, examine full MySQL logs and connection churn and reproduce with a minimal standalone PHP CLI connect/disconnect test before changing runtime. Compare only within same runner/environment. Public standard Linux runner has 4 vCPU/16GB, private 2 vCPU/8GB; final private matched comparison remains required. New run pending validation.

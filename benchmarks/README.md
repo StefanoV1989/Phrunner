@@ -38,3 +38,5 @@ Modes direct/persistent use normal PDO; mode proxy currently only labels and use
 
 ## Diagnostics checkpoint
 Direct PDO failed after many fresh connections in run 47242912722; cause not confirmed. CI now runs a separately labeled persistent PDO control before direct and records safe SQLSTATE/vendor/phase and TCP state counters per sample (06=TIME_WAIT), plus MySQL connection counters. No sysctl tuning, automatic retry or relaxed error checks. Native pool benchmark extended to 8000 simple sessions plus 3200 concurrent isolation checks; not PHP HTTP RPS. See STATUS.md.
+
+Run 47260178632 completed all persistent PDO samples; direct failed with HY000/2006 on connect. Subsequent CI uses disposable MySQL 8.4 on host-network loopback rather than Docker-published port, to isolate connection-churn/NAT behavior. Both modes use the same endpoint, no sysctl tuning or retry. Do not mix results across these environments or different runner sizes. See docs/STATUS.md.

@@ -13,27 +13,29 @@ jobs:
   linux-x86_64:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
-    services:
-      mysql:
-        image: mysql:8.4
-        env:
-          MYSQL_ROOT_PASSWORD: phrunner-ci-root-only
-          MYSQL_DATABASE: phrunner_ci
-          MYSQL_USER: phrunner_ci
-          MYSQL_PASSWORD: phrunner-ci-test-only
-        ports:
-          - 13306:3306
-        options: >-
-          --health-cmd="mysqladmin ping -h 127.0.0.1 --silent"
-          --health-interval=5s
-          --health-timeout=5s
-          --health-retries=30
     steps:
       - uses: actions/checkout@v4
       - name: Install build dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y build-essential pkg-config autoconf bison re2c curl xz-utils libxml2-dev libssl-dev libcurl4-openssl-dev libonig-dev libicu-dev libpq-dev libzip-dev libjpeg-dev libpng-dev libfreetype6-dev libsodium-dev libsqlite3-dev zlib1g-dev wrk
+      - name: Start isolated CI MySQL on host loopback (no Docker NAT)
+        run: |
+          docker run -d --name phrunner-ci-mysql --network host \
+            -e MYSQL_ROOT_PASSWORD=phrunner-ci-root-only \
+            -e MYSQL_DATABASE=phrunner_ci \
+            -e MYSQL_USER=phrunner_ci \
+            -e MYSQL_PASSWORD=phrunner-ci-test-only \
+            mysql:8.4 --bind-address=127.0.0.1 --port=13306 --mysqlx=OFF
+          for i in {1..90}; do
+            if docker exec phrunner-ci-mysql sh -c 'MYSQL_PWD="$MYSQL_PASSWORD" mysql --protocol=TCP -h127.0.0.1 -P13306 -u"$MYSQL_USER" "$MYSQL_DATABASE" -N -e "SELECT 1"' 2>/dev/null | grep -qx 1; then
+              echo "MySQL ready on loopback"
+              exit 0
+            fi
+            sleep 2
+          done
+          docker logs --tail 100 phrunner-ci-mysql
+          exit 1
       - name: Restore PHP SDK
         id: php-cache
         uses: actions/cache/restore@v4
@@ -121,15 +123,19 @@ jobs:
         if: always()
         run: |
           mkdir -p benchmark-results/mysql
-          { cat /proc/sys/net/ipv4/ip_local_port_range; ss -s; } | tee benchmark-results/mysql/network-final.txt
+          { cat /proc/sys/net/ipv4/ip_local_port_range; cat /proc/sys/net/ipv4/tcp_tw_reuse; ss -s; } | tee benchmark-results/mysql/network-final.txt
           for f in benchmark-results/mysql/*/*-tcp.jsonl; do
             if [ -f "$f" ]; then echo "$f"; tail -n 3 "$f"; fi
           done
-          cid="$(docker ps --filter ancestor=mysql:8.4 --format '{{.ID}}' | head -n 1)"
-          if [ -n "$cid" ]; then
+          cid=phrunner-ci-mysql
+          if docker inspect "$cid" >/dev/null 2>&1; then
             docker exec "$cid" sh -c 'MYSQL_PWD="$MYSQL_ROOT_PASSWORD" mysql -uroot -N -e "SHOW GLOBAL STATUS"' | grep -E '^(Connections|Aborted_connects|Threads_connected|Max_used_connections|Connection_errors_[^[:space:]]+)[[:space:]]' > benchmark-results/mysql/mysql-status.txt || true
             cat benchmark-results/mysql/mysql-status.txt
+            docker logs --tail 100 "$cid" > benchmark-results/mysql/mysql-server.log 2>&1 || true
           fi
+      - name: Stop disposable MySQL
+        if: always()
+        run: docker rm -f phrunner-ci-mysql || true
       - name: Upload benchmark logs and report
         if: always()
         uses: actions/upload-artifact@v4
