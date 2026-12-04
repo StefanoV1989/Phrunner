@@ -307,3 +307,6 @@ User clarified: no mandatory static application mode. Serve existing public HTML
 
 ## Standard server installation and Authorization decision — 2026-12-04
 User clarified normal Virtual Host configuration as standard installed server, arbitrary approved root/public directories, per-site databases optional, default Authorization forwarding with configurable opt-out. Existing direct CLI remains. See SERVER-INSTALLATION.md. Documentation only, [skip ci] preserves running path-policy gate 47328879961; no new implementation/test claim.
+
+## Unified server deployment decision — 2026-12-04
+User prefers one official vhost-based configuration for all deployments, including one site and Docker; retain direct CLI only as transitional internal test/benchmark tooling. Coexistence behind Nginx/private port, clean host, non-overlapping dedicated IP listeners and trusted proxy/panel migration documented. Path CI 47328879961 completed success on 9952162; detailed logs to be recorded next code checkpoint. Docs-only [skip ci], no runtime change. See SERVER-INSTALLATION.md.

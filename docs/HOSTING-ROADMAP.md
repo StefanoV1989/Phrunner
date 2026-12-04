@@ -34,3 +34,6 @@ See [STATIC-SITES.md](STATIC-SITES.md). Unified normal server dispatches authori
 
 ## Default installation clarification
 Virtual hosts are a normal feature of the installed server, no --hosting flag needed. Arbitrary approved app roots, existing public_html layouts, one service/edge, isolated per-site workers, optional DB pools, default Authorization forwarding with per-site opt-out. See [SERVER-INSTALLATION.md](SERVER-INSTALLATION.md). Direct single-app remains for local development and trusted deployments; benchmark IPC cost separately. Planned.
+
+## Latest deployment clarification
+One official vhost-based server model regardless of number of sites or Docker/native/local installation. Current direct startup is transitional internal regression/benchmark tooling, not an official standalone deployment mode. Coexist behind panel-managed Nginx on private alternate port (per-domain proxy), clean host owns public listeners after gates, or distinct non-overlapping IPs. No mandatory applications directory; trusted proxy semantics and same-run overhead measurements required. See SERVER-INSTALLATION.md.

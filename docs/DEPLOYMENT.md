@@ -22,3 +22,6 @@ See [DOCKER-ROADMAP.md](DOCKER-ROADMAP.md). Native Linux packages and systemd re
 
 ## Standard installed server (planned)
 One PHrunner system service, /etc/phrunner/phrunner.toml and sites.d/*.toml, one or many domains, any approved absolute application root (including existing /var/www, /home/user/public_html layouts subject to private/public separation). No mandatory applications directory or hosting mode flag. See SERVER-INSTALLATION.md for proposed syntax and authorization, reload, panel migration and performance. Current binary remains single-app and loopback-only.
+
+## Unified vhost installation and coexistence
+Use the same standard server/vhost configuration for one local site, many sites, Docker or private upstream behind panel-managed Nginx. No required standalone/hosting switch. Nginx public :80/:443 can forward selected domains to PHrunner 127.0.0.1:8081, other domains to Apache/FPM; preserve Host/auth/URI and configure trusted proxy metadata, no arbitrary X-Forwarded trust. Dedicated IP binding requires non-overlapping sockets, not just different hostnames. Existing direct CLI retained temporarily for internal benchmark/regression tests. See SERVER-INSTALLATION.md; proposed, not production guidance.
