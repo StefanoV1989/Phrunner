@@ -23,7 +23,7 @@ jobs:
       - name: Install build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential pkg-config autoconf bison re2c curl xz-utils libxml2-dev libssl-dev libcurl4-openssl-dev libonig-dev libicu-dev libpq-dev libzip-dev libjpeg-dev libpng-dev libfreetype6-dev libsodium-dev libsqlite3-dev zlib1g-dev wrk
+          sudo apt-get install -y build-essential pkg-config autoconf bison re2c curl xz-utils libxml2-dev libssl-dev libcurl4-openssl-dev libonig-dev libicu-dev libpq-dev libzip-dev libjpeg-dev libpng-dev libfreetype6-dev libsodium-dev libsqlite3-dev zlib1g-dev wrk gdb
       - name: Start isolated CI MySQL on host loopback (no Docker NAT)
         run: |
           docker run -d --name phrunner-ci-mysql --network host \
@@ -199,7 +199,33 @@ jobs:
         run: |
           set -o pipefail
           mkdir -p benchmark-results/mysql/native
-          python3 tests/mysql_native.py | tee benchmark-results/mysql/native/compatibility.log
+          # Disposable hosted runner only. Keep core dumps out of artifacts:
+          # process memory may contain credentials or application data.
+          old_core_pattern="$(cat /proc/sys/kernel/core_pattern)"
+          core_dir="$(mktemp -d "$RUNNER_TEMP/phrunner-native-core.XXXXXX")"
+          chmod 700 "$core_dir"
+          cleanup_core() {
+            sudo sysctl -q -w "kernel.core_pattern=$old_core_pattern" || true
+            rm -rf -- "$core_dir"
+          }
+          trap cleanup_core EXIT
+          sudo sysctl -q -w "kernel.core_pattern=$core_dir/core-%p"
+          ulimit -c unlimited
+          if python3 -u tests/mysql_native.py 2>&1 | tee benchmark-results/mysql/native/compatibility.log; then
+            :
+          else
+            shopt -s nullglob
+            cores=("$core_dir"/core-*)
+            for core in "${cores[@]}"; do
+              # Do not print local variables, arguments, environment or memory.
+              gdb -nx -nh -batch -iex 'set auto-load off' -ex 'set print frame-arguments none' -ex 'set pagination off' -ex 'thread apply all bt 16' ./target/release/phrunner "$core" 2>&1 | tee -a benchmark-results/mysql/native/crash-backtrace.log || true
+            done
+            if [ "${#cores[@]}" -eq 0 ]; then echo 'No native core captured; inspect process exit and request phase.'; fi
+            exit 1
+          fi
+          cleanup_core
+          trap - EXIT
+          ulimit -c 0
           grep -q '^MYSQL_NATIVE_PDO_OK' benchmark-results/mysql/native/compatibility.log
           python3 benchmarks/mysql.py --mode native --concurrency 1,10,25,50,100
           grep '^MYSQL_NATIVE_STATS ' benchmark-results/mysql/native/server.log

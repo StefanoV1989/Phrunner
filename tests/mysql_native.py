@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """HTTP integration: actual nonpersistent PDO, same DSN, no local proxy listener."""
-import concurrent.futures,json,os,pathlib,re,signal,subprocess,time,urllib.request
+import concurrent.futures,json,os,pathlib,re,signal,subprocess,time,urllib.request,urllib.error
 ROOT=pathlib.Path(__file__).resolve().parents[1]
 OUT=ROOT/'benchmark-results'/'mysql'/'native'
 OUT.mkdir(parents=True,exist_ok=True)
@@ -16,16 +16,27 @@ def run(threads,fn):
                 time.sleep(.1)
             else:raise RuntimeError('native server not ready')
             def get(path):
-                with urllib.request.urlopen('http://127.0.0.1:18084'+path,timeout=20) as r:
-                    assert r.status==200
-                    return json.load(r)
+                label=path.split('?',1)[0]
+                if label!='/stress': print(f'MYSQL_NATIVE_TEST_BEGIN workers={threads} path={label}',flush=True)
+                try:
+                    with urllib.request.urlopen('http://127.0.0.1:18084'+path,timeout=20) as response:
+                        if response.status!=200: raise RuntimeError(f'Unexpected HTTP status {response.status} for {label}')
+                        result=json.load(response)
+                except Exception as e:
+                    print(f'MYSQL_NATIVE_TEST_ERROR path={label} process_status={proc.poll()} exception={type(e).__name__}',flush=True)
+                    raise
+                if label!='/stress': print(f'MYSQL_NATIVE_TEST_END workers={threads} path={label}',flush=True)
+                return result
             fn(get)
         finally:
             if proc.poll() is None:proc.send_signal(signal.SIGINT)
             try:proc.wait(timeout=30)
             except subprocess.TimeoutExpired:proc.kill();proc.wait()
+            print(f'MYSQL_NATIVE_PROCESS_EXIT pid={proc.pid} returncode={proc.returncode}',flush=True)
+            if proc.returncode is not None and proc.returncode<0:
+                print(f'MYSQL_NATIVE_PROCESS_SIGNAL {signal.Signals(-proc.returncode).name}',flush=True)
             print(path.read_text(errors='replace'),flush=True)
-    assert proc.returncode==0
+    assert proc.returncode==0, f'PHrunner exited with status {proc.returncode}'
     m=re.search(r'MYSQL_NATIVE_STATS created=(\d+) reused=(\d+) reset=(\d+) discarded=(\d+) drained=true',path.read_text())
     assert m and int(m[1])==threads and int(m[2])>0 and int(m[4])==0, 'native reuse/reset proof missing'
 def isolation(get):
