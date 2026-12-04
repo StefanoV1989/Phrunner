@@ -240,9 +240,9 @@ jobs:
           grep '^MYSQL_PROXY_PROFILE ' benchmark-results/mysql/native-profile/server.log | tee -a "$GITHUB_STEP_SUMMARY"
           grep '^MYSQL_NATIVE_PROFILE_BYTES ' benchmark-results/mysql/native-profile/server.log | tee -a "$GITHUB_STEP_SUMMARY"
           grep '^PHRUNNER_SAPI_PROFILE ' benchmark-results/mysql/native-profile/server.log | tee -a "$GITHUB_STEP_SUMMARY"
-          # Short same-run actor control, identical batch reset and no instrumentation.
-          PHRUNNER_NATIVE_PHYSICAL=0 python3 benchmarks/mysql.py --mode native --concurrency 25 --rounds 2 --output benchmark-results/mysql/native-actor-control
-          cat benchmark-results/mysql/native-actor-control/report.md >> "$GITHUB_STEP_SUMMARY"
+          # Same-run resource sizing and matched transport pairs (unprofiled).
+          python3 benchmarks/native_sweep.py
+          cat benchmark-results/mysql/native-sweep/report.md >> "$GITHUB_STEP_SUMMARY"
       - name: Profile PHP lifecycle (independent diagnostic samples)
         run: |
           python3 benchmarks/sapi_profile.py

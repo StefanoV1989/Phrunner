@@ -52,3 +52,6 @@ Run 47294647248 (62740ae) green, HTTP Bytes body ownership and 256 KiB regressio
 
 ## Physical transport experiment (pending CI)
 Native direct auth now has explicit PHRUNNER_NATIVE_PHYSICAL=1 option: exclusive physical backend leased to owning PHP thread, validated incremental framing, no query actor/duplex, async reset only after clean COM_QUIT. Existing actor remains default and reference. CI physical full benchmark and short same-run actor control, strict physical counts, all prior tests. No speedup claim before verification; review parser equivalence/failure paths and wider soak. See STATUS.md.
+
+## Verified physical transport and next sizing experiment
+Run 47303187377 green: C25 user/search/CRUD 10735.84/6624.72/2156.48 RPS, 1418659 reused sessions, four sockets, zero discards, clean drain. Short same-run actor control 11128.46/6411.01/1958.18 RPS; physical favors CRUD but not every endpoint, unequal sample counts/order. Keep both transports; actor still default. Next same-run thread/pool sweep (see STATUS.md, pending CI), then protocol fault injection/soak and compatibility, followed by hosting milestones. No change to mandatory isolation/reset or optional runtime_once deferral. PHrunnerFile still design only.
