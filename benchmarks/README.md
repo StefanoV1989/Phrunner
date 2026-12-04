@@ -70,3 +70,6 @@ Next native iteration replaces logical handshake with direct credential validati
 
 
 **Verified direct native authentication:** [47289875875](https://github.com/StefanoV1989/Phrunner/actions/runs/47289875875), c25 user/search/CRUD 8950.93/6263.01/2187.41 RPS, all 60 samples, 1276407 direct authentications/reused sessions, four physical sockets, zero discards. Mixed throughput and increased CRUD tail latency compared with preceding separate runner. Profile shows auth 0.371 us but checkout 140.911 us; see STATUS.md. Short same-run native legacy/direct controls may isolate effects. Keep default iterative benchmark native-only.
+
+
+Acquisition/reset iteration: native full benchmark with PHRUNNER_NATIVE_BATCH_RESET=1, same fixture and four workers/sockets, separate sampled profile, short native sequential reset c25 one-round diagnostic control in native-sequential-reset. No external performance comparisons repeated. Acquisition and reset counts validated; zero discards required. Default runtime remains sequential outside CI unless explicitly enabled. Pending verification.

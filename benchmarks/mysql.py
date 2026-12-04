@@ -72,3 +72,10 @@ with (out/'server.log').open('wb') as log:
         import re
         stats=re.search(r'MYSQL_NATIVE_STATS created=(\d+) reused=(\d+) reset=(\d+) discarded=(\d+) drained=true',(out/'server.log').read_text(errors='replace'))
         if not stats or int(stats[2])==0: raise RuntimeError('Native benchmark missing verified pool reuse and drain')
+        acquire=re.search(r'MYSQL_NATIVE_ACQUISITION ready=(\d+) slow=(\d+) batch_resets=(\d+)',(out/'server.log').read_text(errors='replace'))
+        auth=re.search(r'MYSQL_NATIVE_DIRECT_AUTH authenticated=(\d+)',(out/'server.log').read_text(errors='replace'))
+        if not acquire or not auth: raise RuntimeError('Native acquisition accounting missing')
+        if env.get('PHRUNNER_NATIVE_LEGACY_HANDSHAKE')!='1':
+            if int(acquire[1])+int(acquire[2])!=int(auth[1]): raise RuntimeError('Native acquisition accounting mismatch')
+        if env.get('PHRUNNER_NATIVE_BATCH_RESET')=='1' and int(acquire[3])!=int(stats[3]): raise RuntimeError('Native batch reset accounting mismatch')
+        if int(stats[4])!=0: raise RuntimeError('Native benchmark discarded backend sockets')

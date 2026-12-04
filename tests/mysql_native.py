@@ -44,6 +44,10 @@ def run(threads,fn,stop_signal):
     assert m and int(m[1])==threads and int(m[2])>0 and int(m[4])==0, 'native reuse/reset proof missing'
     auth=re.search(r'MYSQL_NATIVE_DIRECT_AUTH authenticated=(\d+)',path.read_text())
     assert auth and int(auth[1])==int(m[2]), 'native handshake bypass not exercised for every reused session'
+    acquire=re.search(r'MYSQL_NATIVE_ACQUISITION ready=(\d+) slow=(\d+) batch_resets=(\d+)',path.read_text())
+    assert acquire and int(acquire[1])+int(acquire[2])==int(auth[1]), 'acquisition accounting mismatch'
+    assert int(acquire[3])==(int(m[3]) if env.get('PHRUNNER_NATIVE_BATCH_RESET')=='1' else 0), 'reset path accounting mismatch'
+    assert int(m[3])==int(m[1])+int(m[2]), 'not all leases were reset'
 def isolation(get):
     assert get('/bad-password')=={'ok':True}
     assert get('/bad-user')=={'ok':True}

@@ -5,7 +5,7 @@
 use sha2::{Digest,Sha256};
 use subtle::ConstantTimeEq;
 use std::{io,net::SocketAddr,sync::{Arc,Mutex,atomic::{AtomicU32,AtomicU64,Ordering}},time::{Duration,Instant}};
-use tokio::{io::{AsyncRead,AsyncWrite,AsyncReadExt,AsyncWriteExt,BufReader,ReadBuf},net::{TcpListener,TcpStream},sync::Semaphore,task::JoinSet,time::timeout};
+use tokio::{io::{AsyncRead,AsyncWrite,AsyncReadExt,AsyncWriteExt,BufReader,ReadBuf},net::{TcpListener,TcpStream},sync::{Semaphore,OwnedSemaphorePermit},task::JoinSet,time::timeout};
 
 type Result<T>=io::Result<T>;
 const MAX_PACKET:usize=8*1024*1024;
@@ -178,6 +178,35 @@ async fn backend_ok(s:&mut Backend,command:&[u8],scratch:&mut Packet)->Result<()
     let st=ok_status(scratch.body())?;if st&MORE!=0{return Err(invalid())}
     s.meta.status=st;Ok(())
 }
+const RESET_COMMAND:&[u8]=&[0x1f];
+const CHARSET_COMMAND:&[u8]=b"\x03SET NAMES utf8mb4 COLLATE utf8mb4_general_ci";
+fn schema_command(db:&[u8])->Vec<u8>{
+    let mut command=Vec::with_capacity(db.len()+1);command.push(2);command.extend_from_slice(db);command
+}
+fn maintenance_frames(db:&[u8])->Vec<u8>{
+    let schema=schema_command(db);
+    let mut frames=Vec::with_capacity(RESET_COMMAND.len()+schema.len()+CHARSET_COMMAND.len()+12);
+    for command in [RESET_COMMAND,schema.as_slice(),CHARSET_COMMAND]{
+        let n=command.len();frames.extend([n as u8,(n>>8)as u8,(n>>16)as u8,0]);frames.extend_from_slice(command);
+    }
+    frames
+}
+// Experimental fixed command pipeline for MySQL 8.4 only. These are
+// independent command-phase packets, each with sequence 0. Never batch
+// application commands. Every reply must be a complete OK with sequence 1;
+// any error, timeout or unexpected framing destroys the physical lease.
+async fn restore_batch(io:&mut (impl AsyncRead+AsyncWrite+Unpin),frames:&[u8])->Result<u16>{
+    io.write_all(frames).await?;
+    let mut scratch=Packet(Vec::with_capacity(256));
+    let mut status=0;
+    for _ in 0..3{
+        let mut seq=1;
+        read_into(io,&mut seq,&mut scratch).await?;
+        status=ok_status(scratch.body())?;
+        if status&MORE!=0{return Err(invalid())}
+    }
+    Ok(status)
+}
 async fn restore(s:&mut Backend,db:&[u8],profile:Option<&Profile>)->Result<()>{
     // Reset is acknowledged before reuse. Restore database and collation
     // explicitly: clients may have used USE, SET NAMES or SET session vars.
@@ -185,20 +214,20 @@ async fn restore(s:&mut Backend,db:&[u8],profile:Option<&Profile>)->Result<()>{
     let mut scratch=Packet(Vec::with_capacity(256));
     backend_ok(s,&[0x1f],&mut scratch).await?;finish(m,t);
     let m=profile.map(|p|&p.phases[4]);let t=mark(m);
-    let mut init=vec![2];init.extend(db);backend_ok(s,&init,&mut scratch).await?;finish(m,t);
+    let init=schema_command(db);backend_ok(s,&init,&mut scratch).await?;finish(m,t);
     let m=profile.map(|p|&p.phases[5]);let t=mark(m);
-    backend_ok(s,b"\x03SET NAMES utf8mb4 COLLATE utf8mb4_general_ci",&mut scratch).await?;finish(m,t);Ok(())
+    backend_ok(s,CHARSET_COMMAND,&mut scratch).await?;finish(m,t);Ok(())
 }
 // Sample only one in 256 frontend sessions; disabled in the throughput run.
 // Counters contain no SQL, packet contents, credentials or user identifiers.
-const PHASES:[&str;7]=["auth","checkout","session","reset","restore_db","restore_charset","auth_reply"];
+const PHASES:[&str;11]=["auth","checkout","session","reset","restore_db","restore_charset","auth_reply","reset_batch","checkout_ready","checkout_wait","checkout_connect"];
 struct Meter{count:AtomicU64,ns:AtomicU64}
 impl Meter{
     fn new()->Self{Self{count:0.into(),ns:0.into()}}
     fn add(&self,elapsed:Duration){self.count.fetch_add(1,Ordering::Relaxed);self.ns.fetch_add(elapsed.as_nanos().min(u64::MAX as u128) as u64,Ordering::Relaxed);}
     fn report(&self,name:&str){let n=self.count.load(Ordering::Relaxed);if n>0{println!("MYSQL_PROXY_PROFILE phase={} count={} total_ms={:.3} mean_us={:.3}",name,n,self.ns.load(Ordering::Relaxed) as f64/1e6,self.ns.load(Ordering::Relaxed) as f64/n as f64/1e3);}}
 }
-struct Profile{enabled:bool,phases:[Meter;7],commands:[Meter;32],ffi:[Meter;4],ffi_bytes:[AtomicU64;2]}
+struct Profile{enabled:bool,phases:[Meter;11],commands:[Meter;32],ffi:[Meter;4],ffi_bytes:[AtomicU64;2]}
 impl Profile{
     fn new()->Self{Self{enabled:std::env::var("PHRUNNER_PROXY_PROFILE").as_deref()==Ok("1"),phases:std::array::from_fn(|_|Meter::new()),commands:std::array::from_fn(|_|Meter::new()),ffi:std::array::from_fn(|_|Meter::new()),ffi_bytes:std::array::from_fn(|_|0.into())}}
     fn report(&self){if self.enabled{for (i,n) in PHASES.iter().enumerate(){self.phases[i].report(n)}for (i,m) in self.commands.iter().enumerate(){m.report(&format!("cmd_{i:02x}"));}
@@ -208,17 +237,64 @@ impl Profile{
 }
 fn mark(p:Option<&Meter>)->Option<Instant>{p.map(|_|Instant::now())}
 fn finish(p:Option<&Meter>,start:Option<Instant>){if let (Some(m),Some(t))=(p,start){m.add(t.elapsed())}}
-struct Pool{profile:Profile,settings:Arc<Settings>,idle:Mutex<Vec<Backend>>,slots:Arc<Semaphore>,created:AtomicU64,reused:AtomicU64,reset:AtomicU64,discarded:AtomicU64,direct_auth:AtomicU64}
+struct Pool{profile:Profile,settings:Arc<Settings>,idle:Mutex<Vec<Backend>>,slots:Arc<Semaphore>,created:AtomicU64,reused:AtomicU64,reset:AtomicU64,discarded:AtomicU64,direct_auth:AtomicU64,batch_frames:Option<Vec<u8>>,batch_resets:AtomicU64,ready_leases:AtomicU64,slow_leases:AtomicU64}
 impl Pool{
-    fn new(settings:Arc<Settings>)->Self{Self{profile:Profile::new(),slots:Arc::new(Semaphore::new(settings.max)),settings,idle:Mutex::new(Vec::new()),created:0.into(),reused:0.into(),reset:0.into(),discarded:0.into(),direct_auth:0.into()}}
-    async fn checkout(&self)->Result<Backend>{
+    fn new(settings:Arc<Settings>)->Self{Self::with_batch(settings,false)}
+    fn with_batch(settings:Arc<Settings>,batch:bool)->Self{
+        let batch_frames=batch.then(||maintenance_frames(&settings.db));
+        Self{profile:Profile::new(),slots:Arc::new(Semaphore::new(settings.max)),settings,idle:Mutex::new(Vec::new()),created:0.into(),reused:0.into(),reset:0.into(),discarded:0.into(),direct_auth:0.into(),batch_frames,batch_resets:0.into(),ready_leases:0.into(),slow_leases:0.into()}
+    }
+    fn take_idle(&self)->Result<Option<Backend>>{
         let idle=self.idle.lock().map_err(|_|invalid())?.pop();
-        if let Some(s)=idle{self.reused.fetch_add(1,Ordering::Relaxed);return Ok(s)}
-        let s=backend_connect(&self.settings).await?;self.created.fetch_add(1,Ordering::Relaxed);Ok(s)
+        if idle.is_some(){self.reused.fetch_add(1,Ordering::Relaxed);}
+        Ok(idle)
+    }
+    // A ready slot AND already-clean backend are required for synchronous
+    // acquisition. Keep the permit until the actor completes verified reset.
+    fn try_ready(&self)->Result<Option<(OwnedSemaphorePermit,Backend)>>{
+        let slot=match self.slots.clone().try_acquire_owned(){
+            Ok(p)=>p,
+            Err(tokio::sync::TryAcquireError::NoPermits)=>return Ok(None),
+            Err(tokio::sync::TryAcquireError::Closed)=>return Err(invalid()),
+        };
+        Ok(self.take_idle()?.map(|back|(slot,back)))
+    }
+    async fn acquire_slow(&self,profile:Option<&Profile>)->Result<(OwnedSemaphorePermit,Backend)>{
+        let m=profile.map(|p|&p.phases[9]);let t=mark(m);
+        let slot=self.slots.clone().acquire_owned().await.map_err(|_|invalid())?;
+        finish(m,t);
+        if let Some(back)=self.take_idle()?{return Ok((slot,back))}
+        let m=profile.map(|p|&p.phases[10]);let t=mark(m);
+        let back=self.connect_new().await?;finish(m,t);
+        Ok((slot,back))
+    }
+    async fn connect_new(&self)->Result<Backend>{
+        let s=backend_connect(&self.settings).await?;
+        if self.batch_frames.is_some()&&!s.meta.version.starts_with(b"8.4."){return Err(config_error())}
+        self.created.fetch_add(1,Ordering::Relaxed);Ok(s)
+    }
+    async fn checkout(&self)->Result<Backend>{
+        if let Some(s)=self.take_idle()?{return Ok(s)}
+        self.connect_new().await
     }
     async fn recycle(&self,mut s:Backend,profile:Option<&Profile>){
-        if matches!(timeout(Duration::from_secs(5),restore(&mut s,&self.settings.db,profile)).await,Ok(Ok(()))){
-            if let Ok(mut idle)=self.idle.lock(){idle.push(s);self.reset.fetch_add(1,Ordering::Relaxed);return}
+        let result=timeout(Duration::from_secs(5),async{
+            if let Some(frames)=&self.batch_frames{
+                let m=profile.map(|p|&p.phases[7]);let t=mark(m);
+                let status=restore_batch(&mut s,frames).await?;
+                if !s.io.buffer().is_empty(){return Err(invalid())}
+                s.meta.status=status;finish(m,t);
+            }else{
+                restore(&mut s,&self.settings.db,profile).await?;
+            }
+            Ok::<(),io::Error>(())
+        }).await;
+        if matches!(result,Ok(Ok(()))){
+            if let Ok(mut idle)=self.idle.lock(){
+                idle.push(s);
+                if self.batch_frames.is_some(){self.batch_resets.fetch_add(1,Ordering::Relaxed);}
+                self.reset.fetch_add(1,Ordering::Relaxed);return
+            }
         }
         self.discarded.fetch_add(1,Ordering::Relaxed);
     }
@@ -360,9 +436,8 @@ pub async fn run_from_env()->Result<()>{
 // handle. Rust owns every backend socket; no Zend pointer is sent to an actor.
 // The existing restricted wire state machine remains the authority for
 // authentication, result framing, COM_QUIT and confirmed reset.
-// There is NO local TCP/Unix listener; the logical handshake still occurs
-// over a bounded in-memory duplex channel. A later experiment may remove
-// that handshake using verified mysqlnd connection-state initialization.
+// No local TCP/Unix listener. Direct native authentication is the normal
+// experimental native path; synthetic handshake is explicit legacy mode.
 struct NativeService {
     runtime:tokio::runtime::Runtime,
     pool:Arc<Pool>,
@@ -387,7 +462,8 @@ pub fn start_native_from_env()->Result<()> {
     }
     let scheme=format!("tcp://{}",settings.upstream).into_bytes();
     let runtime=tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
-    let pool=Arc::new(Pool::new(settings.clone()));
+    let batch=std::env::var("PHRUNNER_NATIVE_BATCH_RESET").as_deref()==Ok("1");
+    let pool=Arc::new(Pool::with_batch(settings.clone(),batch));
     runtime.block_on(async{
         let mut initial=Vec::new();
         for _ in 0..settings.max {
@@ -400,7 +476,7 @@ pub fn start_native_from_env()->Result<()> {
     let mut guard=NATIVE.lock().map_err(|_|invalid())?;
     if guard.is_some(){return Err(config_error())}
     *guard=Some(NativeService{runtime,pool,admission:Arc::new(Semaphore::new(128)),ids:AtomicU32::new(1),scheme,direct_handshake:std::env::var("PHRUNNER_NATIVE_LEGACY_HANDSHAKE").as_deref()!=Ok("1")});
-    println!("MYSQL_NATIVE_READY pool={}",settings.max);
+    println!("MYSQL_NATIVE_READY pool={} batch_reset={}",settings.max,batch);
     Ok(())
 }
 pub fn stop_native(){
@@ -411,6 +487,7 @@ pub fn stop_native(){
         let drained=matches!(s.runtime.block_on(async{timeout(Duration::from_secs(10),s.admission.clone().acquire_many_owned(128)).await}),Ok(Ok(_)));
         s.pool.profile.report();
         println!("MYSQL_NATIVE_DIRECT_AUTH authenticated={}",s.pool.direct_auth.load(Ordering::Relaxed));
+        println!("MYSQL_NATIVE_ACQUISITION ready={} slow={} batch_resets={}",s.pool.ready_leases.load(Ordering::Relaxed),s.pool.slow_leases.load(Ordering::Relaxed),s.pool.batch_resets.load(Ordering::Relaxed));
         println!("MYSQL_NATIVE_STATS created={} reused={} reset={} discarded={} drained={}",
             s.pool.created.load(Ordering::Relaxed),s.pool.reused.load(Ordering::Relaxed),
             s.pool.reset.load(Ordering::Relaxed),s.pool.discarded.load(Ordering::Relaxed),drained);
@@ -483,14 +560,20 @@ pub unsafe extern "C" fn pr_mysql_native_open_authenticated(
         if !bool::from(valid){unsafe{*error=1045};return None}
         finish(if sampled{Some(&pool.profile.phases[0])}else{None},start);
         let start=if sampled{Some(Instant::now())}else{None};
-        let lease=rt.block_on(async{
-            timeout(Duration::from_secs(5),async{
-                let slot=pool.slots.clone().acquire_owned().await.map_err(|_|invalid())?;
-                let back=pool.checkout().await?;
-                Ok::<_,io::Error>((slot,back))
-            }).await.map_err(|_|timed_out())?
-        }).ok()?;
-        let (slot,mut back)=lease;
+        let profile=if sampled{Some(&pool.profile)}else{None};
+        let (slot,mut back)=match pool.try_ready().ok()?{
+            Some(lease)=>{
+                pool.ready_leases.fetch_add(1,Ordering::Relaxed);
+                finish(profile.map(|p|&p.phases[8]),start);
+                lease
+            },
+            None=>{
+                let lease=rt.block_on(async{
+                    timeout(Duration::from_secs(5),pool.acquire_slow(profile)).await.map_err(|_|timed_out())?
+                }).ok()?;
+                pool.slow_leases.fetch_add(1,Ordering::Relaxed);lease
+            }
+        };
         finish(if sampled{Some(&pool.profile.phases[1])}else{None},start);
         unsafe{*meta=back.meta};
         let (local,mut remote)=tokio::io::duplex(64*1024);
@@ -606,6 +689,36 @@ mod tests{
         assert_eq!(p.body(),b"xy");assert_eq!(p.0.capacity(),cap);
         send(&mut b,&mut send_seq,b"z").await.unwrap();
         recv_seq=42;assert!(read_into(&mut a,&mut recv_seq,&mut p).await.is_err());
+    }
+    #[tokio::test]
+    async fn reset_batch_requires_all_three_acknowledgements(){
+        let frames=maintenance_frames(b"test_db");
+        for bad_reply in 0..=3{
+            let (mut client,mut server)=tokio::io::duplex(256);
+            let expected=frames.clone();
+            let actor=tokio::spawn(async move{
+                let mut received=vec![0;expected.len()];
+                server.read_exact(&mut received).await.unwrap();
+                assert_eq!(received,expected);
+                for i in 1..=3{
+                    let mut seq=1;
+                    let body=if bad_reply==i{error_packet()}else{generic_ok()};
+                    send(&mut server,&mut seq,body).await.unwrap();
+                }
+            });
+            let result=restore_batch(&mut client,&frames).await;
+            assert_eq!(result.is_ok(),bad_reply==0);
+            actor.await.unwrap();
+        }
+        let (mut client,mut server)=tokio::io::duplex(256);
+        let n=frames.len();
+        let actor=tokio::spawn(async move{
+            server.read_exact(&mut vec![0;n]).await.unwrap();
+            let mut seq=1;send(&mut server,&mut seq,generic_ok()).await.unwrap();
+            // Disconnect before remaining acknowledgements.
+        });
+        assert!(restore_batch(&mut client,&frames).await.is_err());
+        actor.await.unwrap();
     }
     #[test]fn framing_bounds(){
         assert!(lenenc(&mut &[252,1][..]).is_err());

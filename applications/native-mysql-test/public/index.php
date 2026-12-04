@@ -45,6 +45,7 @@ try {
         $p->exec("SET @phrunner_native_secret='must disappear'");
         $p->exec('CREATE TEMPORARY TABLE phrunner_native_temp(id INT)');
         $p->exec("SET time_zone='+03:00'");
+        check((int)$p->query("SELECT GET_LOCK('phrunner_native_reset_lock',0)")->fetchColumn()===1,'named lock not acquired');
         $p->exec("SET NAMES latin1");
         $p->exec("USE information_schema");
         $p->exec("USE phrunner_ci");
@@ -56,6 +57,7 @@ try {
     }
     if($path==='/verify'){
         check($p->query('SELECT @phrunner_native_secret')->fetchColumn()===null,'variable leaked');
+        check((int)$p->query("SELECT IS_FREE_LOCK('phrunner_native_reset_lock')")->fetchColumn()===1,'named lock leaked');
         check((int)$p->query('SELECT COUNT(*) FROM phrunner_native_test')->fetchColumn()===0,'transaction leaked');
         try{$p->query('SELECT * FROM phrunner_native_temp');throw new RuntimeException('temp table leaked');}
         catch(PDOException $e){check($e->getCode()==='42S02','wrong SQLSTATE');}
