@@ -96,6 +96,14 @@ jobs:
           curl -fsS http://127.0.0.1:8080/version | tee benchmark-results/php-version.json
           python3 benchmarks/run.py
           cat benchmark-results/phrunner-report.md >> "$GITHUB_STEP_SUMMARY"
+      - name: Benchmark PHrunner own MySQL CRUD (direct PDO baseline)
+        env:
+          PHRUNNER_BENCH_DSN: mysql:host=127.0.0.1;port=13306;dbname=phrunner_ci;charset=utf8mb4
+          PHRUNNER_BENCH_USER: phrunner_ci
+          PHRUNNER_BENCH_PASSWORD: phrunner-ci-test-only
+        run: |
+          python3 benchmarks/mysql.py --seed --mode direct --concurrency 1,10,25,50,100
+          cat benchmark-results/mysql/direct/report.md >> "$GITHUB_STEP_SUMMARY"
       - name: Upload benchmark logs and report
         if: always()
         uses: actions/upload-artifact@v4

@@ -37,3 +37,6 @@ Requires Rust/Cargo and internet access. PHP source release checksum pinned in s
 
 First experimental milestone, not production-ready. Loopback only. One application per instance, front controller, limited static assets, buffered body/response, no TLS, native MySQL pool foundation under CI validation (not yet wired to PHP or exposed as a proxy), no automatic Composer installation, no support promise for arbitrary apps/extensions. Extra trusted ABI-matched extensions can be configured in php.ini; directory loading and compatibility matrix are later stages. Do not expose to the Internet or host untrusted PHP code. MySQL is the only database pooling target in the current scope. No application code modifications required in the planned standard mode. See [ROADMAP.md](ROADMAP.md) and [benchmarks](benchmarks/README.md). Native bootstrap data cache and PDO bridge are deliberately deferred until baseline profiling.
 
+
+## Own MySQL benchmark (experimental)
+See [benchmark instructions](benchmarks/README.md) for the disposable PDO/MySQL fixture and `python3 benchmarks/mysql.py`. The initial direct baseline does not use the Rust pool yet. PostgreSQL compatibility is planned after the MySQL experiment. See [protocol design](docs/MYSQL-PROTOCOL.md). Optional process supervision (including Workerman's own independent listener) is deferred until after core.

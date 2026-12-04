@@ -20,3 +20,18 @@ Queue regression (run 47103531145): at c=25 the old 16-slot queue returned 25,03
 
 ## Current scope (2026-12-04)
 Historical comparisons are retained for reproducibility but removed from default CI. Only PHrunner HTTP and MySQL own benchmarks going forward. Native pool integration logs measure lease + simple prepared query + reset, not PHP HTTP CRUD. The future local MySQL proxy must pass real PDO tests before measuring application throughput. Final equivalent Ariel/Laravel Rust CRUD comparison is on a separate private repository supplied by the owner, including optional runtime_once variant. See ROADMAP.md.
+
+### Own MySQL fixture
+`applications/mysql-benchmark` is a framework-independent native PDO fixture using 100 authors and 10,000 posts, native prepared statements, deterministic user lookup and 25-row joined search, plus POST /crud (insert/update/select/delete in a committed transaction). No response caching. Each timed request validates results in PHP, the harness also validates exact output before and after every measured run. Run with a disposable DB only:
+
+```bash
+export PHRUNNER_BENCH_DSN='mysql:host=127.0.0.1;port=3306;dbname=phrunner_bench;charset=utf8mb4'
+export PHRUNNER_BENCH_USER=benchmark
+read -rs PHRUNNER_BENCH_PASSWORD; export PHRUNNER_BENCH_PASSWORD
+python3 benchmarks/mysql.py --seed --mode direct
+# optional internal control (same runtime):
+python3 benchmarks/mysql.py --mode persistent
+# future proxy: point the DSN at the configured proxy and use --mode proxy, no PHP modifications
+```
+
+Modes direct/persistent use normal PDO; mode proxy currently only labels and uses the supplied DSN. It does NOT start a proxy. Four 3s samples per concurrency; PHP fixture checks CRUD effects, response equivalence and zero residual writes. No competing runtime is executed. CI validation pending. See docs/MYSQL-PROTOCOL.md.

@@ -7,7 +7,11 @@ p.add_argument('--label',default='phrunner')
 p.add_argument('--output',default='benchmark-results')
 p.add_argument('--concurrency',default='1,10,25,50,100')
 p.add_argument('--pid',type=int,action='append',default=[],help='server process roots for CPU/RSS measurement')
+p.add_argument('--method',choices=('GET','POST'),default='GET')
+p.add_argument('--expected-file',type=pathlib.Path,help='exact expected HTTP body (default: {"ok":true})')
 a=p.parse_args()
+expected=a.expected_file.read_bytes() if a.expected_file else b'{"ok":true}'
+wrk_env=dict(os.environ,PHRUNNER_WRK_METHOD=a.method)
 concurrencies=[int(c) for c in a.concurrency.split(',')]
 assert concurrencies and all(c>0 for c in concurrencies) and len(set(concurrencies))==len(concurrencies)
 
@@ -32,17 +36,17 @@ out=pathlib.Path(a.output);out.mkdir(parents=True,exist_ok=True)
 lua=pathlib.Path(__file__).with_name('metrics.lua').resolve()
 samples=[]
 def validate():
-    with urllib.request.urlopen(a.url,timeout=10) as r:
-        assert r.status==200 and r.read()==b'{"ok":true}', 'Unexpected ping response'
+    with urllib.request.urlopen(urllib.request.Request(a.url,method=a.method,data=b'' if a.method=='POST' else None),timeout=10) as r:
+        assert r.status==200 and r.read()==expected, 'Unexpected response body'
 validate()
 for c in concurrencies:
     for rnd in range(1,5):
         base=['wrk','-t'+str(min(c,4)),'-c'+str(c)]
-        warm=subprocess.run(base+['-d1s',a.url],check=True,capture_output=True,text=True).stdout
+        warm=subprocess.run(base+['-d1s','-s',str(lua),a.url],check=True,capture_output=True,text=True,env=wrk_env).stdout
         (out/f'{a.label}-c{c}-r{rnd}-warmup.txt').write_text(warm)
         if re.search(r'Socket errors:|Non-2xx or 3xx responses: [1-9]',warm):raise RuntimeError(warm)
         before=resources(); start=time.monotonic()
-        result=subprocess.run(base+['-d3s','--latency','-s',str(lua),a.url],check=True,capture_output=True,text=True).stdout
+        result=subprocess.run(base+['-d3s','--latency','-s',str(lua),a.url],check=True,capture_output=True,text=True,env=wrk_env).stdout
         elapsed=time.monotonic()-start; after=resources()
         (out/f'{a.label}-c{c}-r{rnd}.txt').write_text(result)
         if re.search(r'Socket errors:|Non-2xx or 3xx responses: [1-9]',result):raise RuntimeError(result)

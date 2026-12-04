@@ -1,0 +1,57 @@
+#!/usr/bin/env python3
+"""Own HTTP/PDO/MySQL benchmark, direct and optionally persistent/proxy control.
+Requires a disposable database and the three PHRUNNER_BENCH_* connection vars.
+"""
+import argparse,json,os,pathlib,signal,statistics,subprocess,sys,time,urllib.request
+ROOT=pathlib.Path(__file__).resolve().parents[1]
+p=argparse.ArgumentParser()
+p.add_argument('--binary',type=pathlib.Path,default=ROOT/'target/release/phrunner')
+p.add_argument('--php',type=pathlib.Path,default=ROOT/'.build/php/bin/php')
+p.add_argument('--mode',choices=('direct','persistent','proxy'),default='direct')
+p.add_argument('--seed',action='store_true',help='recreate only phrunner_bench_* disposable tables')
+p.add_argument('--port',type=int,default=18083)
+p.add_argument('--threads',type=int,default=4)
+p.add_argument('--concurrency',default='1,10,25,50,100')
+a=p.parse_args()
+env=dict(os.environ,PHRUNNER_BENCH_PERSISTENT='1' if a.mode=='persistent' else '0',PHP_INI_SCAN_DIR='')
+for key in ('PHRUNNER_BENCH_DSN','PHRUNNER_BENCH_USER','PHRUNNER_BENCH_PASSWORD'):
+    if key not in env: p.error(f'{key} required; use a disposable database')
+app=ROOT/'applications/mysql-benchmark'
+out=ROOT/'benchmark-results'/'mysql'/a.mode
+out.mkdir(parents=True,exist_ok=True)
+if a.seed:
+    subprocess.run([str(a.php.resolve()),'-c',str(ROOT/'php.ini'),str(app/'seed.php')],env=dict(env,PHRUNNER_BENCH_SEED='disposable-only'),check=True,cwd=ROOT)
+expected_user={'id':42,'name':'Author 42'}
+expected_search=[{'id':i,'title':f'Post {i}','author':f'Author {(i-1)%100+1}'} for i in range(100,125)]
+for name,value in [('user',expected_user),('search',expected_search)]:
+    (out/f'{name}-expected.json').write_text(json.dumps(value,separators=(',',':')))
+with (out/'server.log').open('wb') as log:
+    server=subprocess.Popen([str(a.binary.resolve()),str(app),str(a.port),str(a.threads),str(max(128, max(map(int,a.concurrency.split(',')))+a.threads))],env=env,cwd=ROOT,stdout=log,stderr=subprocess.STDOUT)
+    base=f'http://127.0.0.1:{a.port}'
+    try:
+        for _ in range(100):
+            if server.poll() is not None: raise RuntimeError('PHrunner exited; see server.log')
+            try:
+                with urllib.request.urlopen(base+'/health',timeout=2) as r:
+                    if r.read()==b'{"ok":true}': break
+            except OSError: time.sleep(.2)
+        else: raise RuntimeError('MySQL fixture not ready')
+        rows=['| Case | Concurrency | Median RPS | p95 ms | p99 ms | CPU cores | RSS MiB |','|---|---:|---:|---:|---:|---:|---:|']
+        for name,method in [('user','GET'),('search','GET'),('crud','POST')]:
+            args=[sys.executable,str(ROOT/'benchmarks/run.py'),'--url',base+'/'+name,'--label',name,'--output',str(out),'--concurrency',a.concurrency,'--pid',str(server.pid),'--method',method]
+            if name!='crud':args+=['--expected-file',str(out/f'{name}-expected.json')]
+            subprocess.run(args,check=True,env=env,cwd=ROOT)
+            samples=json.loads((out/f'{name}-samples.json').read_text())
+            for c in map(int,a.concurrency.split(',')):
+                group=[s for s in samples if s['c']==c]
+                med=lambda k:statistics.median(s[k] for s in group)
+                rows.append(f"| {name} | {c} | {med('rps'):.2f} | {med('p95_us')/1000:.3f} | {med('p99_us')/1000:.3f} | {med('cpu_cores'):.2f} | {med('rss_mib_end'):.1f} |")
+        report=f'# PHrunner MySQL: {a.mode}\n\n'+'\n'.join(rows)+'\n'
+        (out/'report.md').write_text(report)
+        print(report)
+        # All CRUD transactions should have committed with no remaining rows.
+        subprocess.run([str(a.php.resolve()),'-c',str(ROOT/'php.ini'),'-r','require $argv[1]; if ((int)bench_db()->query("SELECT COUNT(*) FROM phrunner_bench_writes")->fetchColumn() !== 0) exit(1);',str(app/'connection.php')],env=env,cwd=ROOT,check=True)
+    finally:
+        if server.poll() is None: server.send_signal(signal.SIGINT)
+        try:server.wait(timeout=15)
+        except subprocess.TimeoutExpired:server.kill();server.wait()
