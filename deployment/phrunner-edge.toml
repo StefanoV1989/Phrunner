@@ -1,6 +1,8 @@
 # Loopback virtual-host edge (candidate); start each backend separately.
 listen = "127.0.0.1:8080"
 max_inflight = 128
+# MiB of conservative request+response payload reservations (24 MiB/request).
+max_buffered_mib = 512
 
 [[sites]]
 hosts = ["site-a.example.com", "www.site-a.example.com"]
