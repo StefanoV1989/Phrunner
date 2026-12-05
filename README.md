@@ -6,7 +6,7 @@ PHrunner embeds PHP 8.5 ZTS (Zend Engine) in a Rust/Tokio/Axum HTTP server. Run 
 
 ## Quick start
 
-Linux x86_64, Ubuntu 24.04 or compatible. Download the `phrunner-linux-x86_64` artifact from a fully successful [build](https://github.com/StefanoV1989/Phrunner/actions), unzip, verify the tarball checksum, and extract.
+Linux x86_64, Ubuntu 24.04 or compatible. Download the tarball and checksum from [Releases](https://github.com/StefanoV1989/Phrunner/releases), or unzip the `phrunner-linux-x86_64` artifact from a fully successful [build](https://github.com/StefanoV1989/Phrunner/actions). Verify the tarball checksum and extract.
 
 ```sh
 sha256sum -c phrunner-linux-x86_64.tar.gz.sha256

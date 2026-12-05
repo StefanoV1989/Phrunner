@@ -318,3 +318,49 @@ jobs:
           name: benchmark-results
           path: benchmark-results/
           if-no-files-found: warn
+
+  # Publish only after every build and validation step succeeds on the
+  # explicitly selected release-candidate branch.
+  publish-prerelease:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/release/v0.1-candidate'
+    needs: linux-x86_64
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/download-artifact@v4
+        with:
+          name: phrunner-linux-x86_64
+          path: release-assets
+      - name: Validate release assets and promotion
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          (cd release-assets && sha256sum -c phrunner-linux-x86_64.tar.gz.sha256)
+          git fetch origin main
+          git merge-base --is-ancestor origin/main HEAD
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          if gh release view v0.1.0-rc.1 --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo 'Release already exists; refusing to overwrite it.'
+            exit 1
+          fi
+          if git ls-remote --exit-code --tags origin refs/tags/v0.1.0-rc.1 >/dev/null 2>&1; then
+            echo 'Tag already exists; refusing to overwrite it.'
+            exit 1
+          fi
+      - name: Promote tested commit and publish experimental prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          git push origin HEAD:refs/heads/main
+          gh release create v0.1.0-rc.1 \
+            release-assets/phrunner-linux-x86_64.tar.gz \
+            release-assets/phrunner-linux-x86_64.tar.gz.sha256 \
+            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --prerelease --title 'PHrunner v0.1.0-rc.1 — experimental' \
+            --notes-file docs/RELEASE-NOTES-v0.1.0-rc.1.md

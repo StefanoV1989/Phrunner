@@ -14,4 +14,4 @@ cp LICENSE dist/phrunner-linux-x86_64/licenses/PHrunner-LICENSE
 # Record dynamic system dependencies; only Zend/PHP itself is statically linked.
 ldd target/release/phrunner > dist/phrunner-linux-x86_64/system-libraries.txt
 tar -C dist -czf dist/phrunner-linux-x86_64.tar.gz phrunner-linux-x86_64
-sha256sum dist/phrunner-linux-x86_64.tar.gz > dist/phrunner-linux-x86_64.tar.gz.sha256
+(cd dist && sha256sum phrunner-linux-x86_64.tar.gz > phrunner-linux-x86_64.tar.gz.sha256)
