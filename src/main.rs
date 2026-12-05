@@ -305,7 +305,7 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
     if args.iter().any(|x|x=="--help"||x=="-h"){
         println!("Usage: phrunner --config PATH\n       phrunner [application directory] [port] [PHP threads] [max in-flight PHP requests]\nDefault: applications/demo 8080 available CPU threads, max(128, threads*4) in-flight");return Ok(())
     }
-    let config::Config{listen:local,threads,inflight,root,public,entrypoints,ini,forward_authorization}=config::load(&args[1..])?;
+    let config::Config{listen:local,threads,inflight,root,public,entrypoints,ini,forward_authorization,persistent_bootstrap}=config::load(&args[1..])?;
     let public_fd=Arc::new(std::fs::File::open(&public)?);
     if !public_fd.metadata()?.is_dir(){return Err("public root must be directory".into())}
     let scripts:HashMap<_,_>=entrypoints.into_iter().map(|(name,path)|{
@@ -313,7 +313,11 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
         (name.clone(),Arc::new(Script{name, native:c(&filename), filename}))
     }).collect();
     let default_script=scripts.get("/index.php").cloned();
-    let persistent=if let Some(path)=std::env::var_os("PHRUNNER_EXPERIMENTAL_PERSISTENT_BOOTSTRAP") {
+    let legacy_persistent=std::env::var_os("PHRUNNER_EXPERIMENTAL_PERSISTENT_BOOTSTRAP").map(PathBuf::from);
+    if persistent_bootstrap.is_some() && legacy_persistent.is_some(){
+        return Err("set either php.persistent_bootstrap or the legacy environment variable, not both".into())
+    }
+    let persistent=if let Some(path)=persistent_bootstrap.or(legacy_persistent) {
         if scripts.len()!=1 || default_script.is_none(){return Err("persistent prototype requires one index.php entrypoint".into())}
         let path=std::fs::canonicalize(root.join(path))?;
         if !path.is_file() || !path.starts_with(&root) || path.starts_with(&public) || path.extension().and_then(|x|x.to_str())!=Some("php"){return Err("persistent bootstrap must be a private PHP file".into())}

@@ -1,0 +1,21 @@
+[Unit]
+Description=PHrunner loopback instance %i (experimental)
+After=network.target
+
+[Service]
+Type=simple
+User=phrunner-%i
+Group=phrunner-%i
+ExecStart=/opt/phrunner/phrunner --config /etc/phrunner/%i.toml
+Restart=on-failure
+RestartSec=2
+TimeoutStopSec=30
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ProtectHome=true
+UMask=0027
+KillSignal=SIGTERM
+
+[Install]
+WantedBy=multi-user.target

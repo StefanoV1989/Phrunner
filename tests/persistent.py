@@ -25,9 +25,12 @@ return static function(array $r) use ($boot,$generation):array {
     }
 };
 """)
-    env=dict(os.environ,PHRUNNER_EXPERIMENTAL_PERSISTENT_BOOTSTRAP='bootstrap.php')
+    config=app.parent / (app.name+'-persistent.toml')
+    config.write_text('[server]\nlisten="127.0.0.1:18093"\nphp_threads=1\nmax_inflight=16\n[application]\nroot='+json.dumps(str(app))+'\n[php]\nini='+json.dumps(str(ROOT/'php.ini'))+'\npersistent_bootstrap="bootstrap.php"\n')
+    env=dict(os.environ)
+    env.pop('PHRUNNER_EXPERIMENTAL_PERSISTENT_BOOTSTRAP',None)
     with (OUT/'server.log').open('wb') as log:
-        p=subprocess.Popen([str(ROOT/'target/release/phrunner'),str(app),'18093','1','16'],cwd=ROOT,env=env,stdout=log,stderr=subprocess.STDOUT)
+        p=subprocess.Popen([str(ROOT/'target/release/phrunner'),'--config',str(config)],cwd=ROOT,env=env,stdout=log,stderr=subprocess.STDOUT)
         def get(path,headers=None,body=None):
             c=http.client.HTTPConnection('127.0.0.1',18093,timeout=5)
             try:
@@ -59,3 +62,4 @@ return static function(array $r) use ($boot,$generation):array {
             try:p.wait(timeout=20)
             except subprocess.TimeoutExpired:p.kill();p.wait()
         assert p.returncode==0,p.returncode
+    config.unlink()

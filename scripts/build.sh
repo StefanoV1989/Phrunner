@@ -7,7 +7,7 @@ cargo build --release
 ldd target/release/phrunner
 mkdir -p dist/phrunner-linux-x86_64
 cp target/release/phrunner php.ini phrunner.toml README.md ROADMAP.md dist/phrunner-linux-x86_64/
-cp -r applications extensions docs dist/phrunner-linux-x86_64/
+cp -r applications extensions docs deployment dist/phrunner-linux-x86_64/
 mkdir -p dist/phrunner-linux-x86_64/licenses
 cp .build/php-8.5.13/LICENSE dist/phrunner-linux-x86_64/licenses/PHP-LICENSE
 cp LICENSE dist/phrunner-linux-x86_64/licenses/PHrunner-LICENSE

@@ -11,3 +11,6 @@ public = "public"
 
 [php]
 ini = "php.ini"
+
+# Optional, experimental; path relative to application root, not public.
+# persistent_bootstrap = "bootstrap/phrunner.php"
