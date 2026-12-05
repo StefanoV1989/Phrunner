@@ -1,0 +1,49 @@
+name: Publish verified v0.2 release candidate
+on:
+  push:
+    branches: [release/publish-v0.2]
+permissions:
+  actions: read
+  contents: write
+concurrency:
+  group: publish-v0.2
+  cancel-in-progress: false
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    env:
+      VERIFIED_SHA: e0a5ffccdb2294b45921b4a884eb5fbb89495986
+      VERIFIED_RUN: "47478205906"
+      VERIFIED_ARTIFACT: "15914562484"
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Verify successful build and exact artifact provenance
+        run: |
+          set -euo pipefail
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$VERIFIED_RUN" > /tmp/run.json
+          jq -e --arg sha "$VERIFIED_SHA" '.head_sha == $sha and .conclusion == "success" and .status == "completed" and .head_branch == "release/v0.2-candidate"' /tmp/run.json
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$VERIFIED_RUN/jobs" | jq -e '.jobs | any(.name == "linux-x86_64" and .conclusion == "success")'
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$VERIFIED_ARTIFACT" | jq -e --arg sha "$VERIFIED_SHA" --argjson run "$VERIFIED_RUN" '.name == "phrunner-linux-x86_64" and .expired == false and .workflow_run.id == $run and .workflow_run.head_sha == $sha'
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$VERIFIED_ARTIFACT/zip" > /tmp/package.zip
+          mkdir release-assets
+          unzip /tmp/package.zip -d release-assets
+          (cd release-assets && sha256sum -c phrunner-linux-x86_64.tar.gz.sha256)
+          git fetch origin main
+          git merge-base --is-ancestor origin/main "$VERIFIED_SHA"
+      - name: Promote tested source and publish package
+        run: |
+          set -euo pipefail
+          if gh release view v0.2.0-rc.1 --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo 'Release already exists; refusing overwrite'; exit 1
+          fi
+          if git ls-remote --exit-code --tags origin refs/tags/v0.2.0-rc.1 >/dev/null 2>&1; then
+            echo 'Tag already exists; refusing overwrite'; exit 1
+          fi
+          git push origin "$VERIFIED_SHA:refs/heads/main"
+          gh release create v0.2.0-rc.1 release-assets/phrunner-linux-x86_64.tar.gz release-assets/phrunner-linux-x86_64.tar.gz.sha256 \
+            --repo "$GITHUB_REPOSITORY" --target "$VERIFIED_SHA" \
+            --prerelease --title 'PHrunner v0.2.0-rc.1 — experimental' \
+            --notes-file docs/RELEASE-NOTES-v0.2.0-rc.1.md
