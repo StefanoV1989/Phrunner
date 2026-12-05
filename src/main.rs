@@ -42,7 +42,7 @@ struct Job {
     _admission: Arc<OwnedSemaphorePermit>,
 }
 struct Script { name:String, filename:String, native:CString }
-struct App { tx: crossbeam_channel::Sender<Job>, admission: Arc<Semaphore>, public: PathBuf, public_fd: Arc<std::fs::File>, scripts:HashMap<String,Arc<Script>>, default_script:Option<Arc<Script>>, forward_authorization:bool, local: SocketAddr, profile:bool }
+struct App { tx: crossbeam_channel::Sender<Job>, admission: Arc<Semaphore>, public: PathBuf, public_fd: Arc<std::fs::File>, scripts:HashMap<String,Arc<Script>>, default_script:Option<Arc<Script>>, forward_authorization:bool, local: SocketAddr, profile:bool, tls:bool }
 fn plain(status: StatusCode, msg: &'static str) -> Reply {
     Response::builder().status(status).header(header::CONTENT_TYPE,"text/plain; charset=utf-8")
         .body(Body::from(msg)).unwrap()
@@ -234,9 +234,10 @@ async fn handle(State(app):State<Arc<App>>,ConnectInfo(peer):ConnectInfo<SocketA
         ("SERVER_PROTOCOL".into(),protocol.into()),("SERVER_SOFTWARE".into(),"PHrunner/0.1".into()),
         ("SERVER_NAME".into(),server_name),("SERVER_PORT".into(),app.local.port().to_string()),
         ("REMOTE_ADDR".into(),peer.ip().to_string()),("REMOTE_PORT".into(),peer.port().to_string()),
-        ("REQUEST_SCHEME".into(),"http".into()),("HTTP_HOST".into(),authority.as_ref().map(|a|a.as_str().to_owned()).unwrap_or_default()),("CONTENT_TYPE".into(),content_type.clone()),
+        ("REQUEST_SCHEME".into(),if app.tls{"https"}else{"http"}.into()),("HTTP_HOST".into(),authority.as_ref().map(|a|a.as_str().to_owned()).unwrap_or_default()),("CONTENT_TYPE".into(),content_type.clone()),
         ("HTTP_COOKIE".into(),cookie.clone()),
     ];
+    if app.tls{vars.push(("HTTPS".into(),"on".into()));}
     if app.forward_authorization{vars.push(("HTTP_AUTHORIZATION".into(),authorization.clone()));}
     // HeaderMap keys are unique; combine repeated field values in wire order.
     // Underscores would collide with CGI's dash-to-underscore conversion.
@@ -305,7 +306,7 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
     if args.iter().any(|x|x=="--help"||x=="-h"){
         println!("Usage: phrunner --config PATH\n       phrunner [application directory] [port] [PHP threads] [max in-flight PHP requests]\nDefault: applications/demo 8080 available CPU threads, max(128, threads*4) in-flight");return Ok(())
     }
-    let config::Config{listen:local,threads,inflight,root,public,entrypoints,ini,forward_authorization,persistent_bootstrap,persistent: inline_persistent}=config::load(&args[1..])?;
+    let config::Config{listen:local,threads,inflight,root,public,entrypoints,ini,forward_authorization,persistent_bootstrap,persistent: inline_persistent,tls}=config::load(&args[1..])?;
     let public_fd=Arc::new(std::fs::File::open(&public)?);
     if !public_fd.metadata()?.is_dir(){return Err("public root must be directory".into())}
     let scripts:HashMap<_,_>=entrypoints.into_iter().map(|(name,path)|{
@@ -380,9 +381,25 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
         })?);
     }
     drop(rx);
-    let app=Arc::new(App{tx:tx.clone(),admission,public_fd,public,scripts,default_script,forward_authorization,local,profile});
+    let app=Arc::new(App{tx:tx.clone(),admission,public_fd,public,scripts,default_script,forward_authorization,local,profile,tls:tls.is_some()});
     let result=rt.block_on(async move{
         let shutdown_fd=tokio::io::unix::AsyncFd::new(shutdown_fd)?;
+        if let Some((certificate,key))=tls{
+            let config=axum_server::tls_rustls::RustlsConfig::from_pem_file(certificate,key).await?;
+            let control=axum_server::Handle::new();
+            let stop=control.clone();
+            let signal_task=tokio::spawn(async move{
+                match shutdown::wait(shutdown_fd).await{
+                    Ok(signal)=>{println!("PHrunner TLS shutdown requested signal={signal}");stop.graceful_shutdown(Some(Duration::from_secs(30)));},
+                    Err(e)=>{eprintln!("PHrunner shutdown signal receiver failed: {e}");std::process::abort();}
+                }
+            });
+            println!("PHrunner listening on https://{local} ({threads} PHP ZTS threads, {inflight} max in-flight PHP requests)");
+            let result=axum_server::bind_rustls(local,config).handle(control)
+                .serve(Router::new().fallback(handle).with_state(app).into_make_service_with_connect_info::<SocketAddr>()).await;
+            signal_task.abort();
+            return result;
+        }
         // Small streamed HTTP responses must not wait for a delayed TCP ACK.
         use axum::serve::ListenerExt;
         let listener=tokio::net::TcpListener::bind(local).await?.tap_io(|socket| {

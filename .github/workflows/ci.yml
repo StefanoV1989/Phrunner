@@ -1,7 +1,7 @@
 name: Build, smoke test and benchmark PHrunner
 on:
   push:
-    branches: [main, release/v0.1-candidate]
+    branches: [main, release/v0.1-candidate, release/v0.2-candidate]
   pull_request:
   workflow_dispatch:
     inputs:
@@ -82,6 +82,7 @@ jobs:
         run: |
           python3 tests/smoke.py
           python3 tests/config.py
+          python3 tests/tls.py
           set -o pipefail
           mkdir -p benchmark-results/sapi-compat
           python3 -u tests/sapi_compat.py | tee benchmark-results/sapi-compat/result.log
@@ -112,6 +113,8 @@ jobs:
           set -o pipefail
           python3 -u tests/postgres.py | tee benchmark-results/postgres/result.log
           grep -q '^POSTGRES_PDO_PGSQL_OK' benchmark-results/postgres/result.log
+          PHP_CONFIG="$PWD/.build/php/bin/php-config" cargo test --release --test postgres_pool -- --ignored --nocapture | tee benchmark-results/postgres/pool.log
+          grep -q '^POSTGRES_NATIVE_POOL_OK' benchmark-results/postgres/pool.log
       - name: Stop disposable PostgreSQL
         if: always()
         run: docker rm -f phrunner-ci-postgres || true

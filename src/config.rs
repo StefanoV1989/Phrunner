@@ -15,10 +15,14 @@ struct Server {
     #[serde(default="default_listen")] listen:SocketAddr,
     #[serde(default="default_threads")] php_threads:usize,
     max_inflight:Option<usize>,
+    #[serde(default)] tls:Option<Tls>,
 }
 impl Default for Server {
-    fn default()->Self { Self { listen:default_listen(), php_threads:default_threads(),max_inflight:None } }
+    fn default()->Self { Self { listen:default_listen(), php_threads:default_threads(),max_inflight:None,tls:None } }
 }
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Tls { certificate:PathBuf, private_key:PathBuf }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Application { root:PathBuf, #[serde(default="default_public")] public:PathBuf }
@@ -44,6 +48,7 @@ pub struct Config {
     pub forward_authorization:bool,
     pub persistent_bootstrap:Option<PathBuf>,
     pub persistent:bool,
+    pub tls:Option<(PathBuf,PathBuf)>,
 }
 fn finish(base:&Path, raw:FileConfig)->Result<Config> {
     let threads=raw.server.php_threads;
@@ -88,7 +93,15 @@ fn finish(base:&Path, raw:FileConfig)->Result<Config> {
         if !ini.is_file() || ini.starts_with(&root){return Err("PHP ini must be a file outside application root".into())}
         Some(ini)
     };
-    Ok(Config{listen,threads,inflight,root,public,entrypoints:scripts,ini,forward_authorization:raw.php.forward_authorization,persistent_bootstrap:raw.php.persistent_bootstrap,persistent:raw.php.persistent})
+    let tls=if let Some(tls)=raw.server.tls{
+        let certificate=std::fs::canonicalize(base.join(tls.certificate))?;
+        let key=std::fs::canonicalize(base.join(tls.private_key))?;
+        if !certificate.is_file() || !key.is_file() || certificate.starts_with(&root) || key.starts_with(&root){
+            return Err("TLS certificate and key must be regular files outside the application root".into())
+        }
+        Some((certificate,key))
+    }else{None};
+    Ok(Config{listen,threads,inflight,root,public,entrypoints:scripts,ini,forward_authorization:raw.php.forward_authorization,persistent_bootstrap:raw.php.persistent_bootstrap,persistent:raw.php.persistent,tls})
 }
 pub fn load(args:&[String])->Result<Config> {
     if args.first().map(String::as_str)==Some("--config") {
@@ -106,6 +119,7 @@ pub fn load(args:&[String])->Result<Config> {
             listen:SocketAddr::from(([127,0,0,1],port)),
             php_threads:args.get(2).map(|v|v.parse()).transpose()?.unwrap_or_else(default_threads),
             max_inflight:args.get(3).map(|v|v.parse()).transpose()?,
+            tls:None,
         },
         application:Application {root:args.first().map(PathBuf::from).unwrap_or_else(||"applications/demo".into()),public:default_public()},
         php:Php::default(),

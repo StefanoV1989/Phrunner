@@ -95,10 +95,22 @@ The same index runs under normal PHP/FPM using the portable fallback. In PHrunne
 
 Ping memory (raw container cgroup usage): FPM 55.7 MiB, FrankenPHP 73.8, PHrunner classic 58.3, PHrunner persistent 140.4, Rust 35.7. Persistent mode is faster but retains application memory. PHP cannot be expected to match native Rust merely because the server is written in Rust.
 
+## Optional native TLS (v0.2 candidate)
+
+Configure PEM files outside the application root:
+
+```toml
+[server.tls]
+certificate = "/etc/phrunner/tls/fullchain.pem"
+private_key = "/etc/phrunner/tls/key.pem"
+```
+
+The same instance accepts HTTPS directly, using rustls. The classic PHP SAPI reports HTTPS and the request scheme from the actual transport, not a forwarded header. The candidate remains loopback-only; multi-domain routing, certificate automation, public hardening and independent review remain gates. The TLS implementation is pending CI verification.
+
 ## Databases
 
 - MySQL: stock PDO/MySQLi; experimental opt-in native Rust/mysqlnd pool, with physical session reset, discard on uncertainty and no write replay. See [protocol and constraints](docs/MYSQL-PROTOCOL.md).
-- PostgreSQL: embedded stock `pdo_pgsql` and `pgsql` extensions, using libpq. Direct PDO DSNs are unchanged. The release candidate adds real PostgreSQL integration tests; the transparent Rust-native pool and alias registry are not implemented. See [PostgreSQL](docs/POSTGRESQL.md).
+- PostgreSQL: embedded stock `pdo_pgsql` and `pgsql` extensions, using libpq. Direct PDO DSNs are unchanged. The release candidate adds real PostgreSQL integration tests; the v0.2 candidate adds a bounded Rust-native session pool with explicit ROLLBACK/DISCARD ALL; the transparent PDO adapter and alias registry are not implemented. See [PostgreSQL](docs/POSTGRESQL.md).
 - SQLite: stock PHP extensions. Other trusted ABI-matched ZTS extensions may be configured explicitly; no arbitrary extension auto-loading.
 
 ## Release scope
