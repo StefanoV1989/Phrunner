@@ -66,3 +66,84 @@ with tempfile.TemporaryDirectory() as td:
         for path in base.glob('*.log'):
             print(path.name,path.read_text()[-2000:])
         assert all(p.returncode==0 for p in procs),[p.returncode for p in procs]
+
+
+# Slow reader regression with a dedicated deterministic upstream. A large
+# response cannot fit in the downstream socket buffers; do not drain it.
+import socket, threading, http.server
+PAYLOAD=b'x'*(12*1024*1024)
+class LargeUpstream(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        data=PAYLOAD if self.path=='/large' else b'ok'
+        self.send_response(200)
+        self.send_header('Content-Length',str(len(data)))
+        self.end_headers()
+        try:self.wfile.write(data)
+        except (BrokenPipeError,ConnectionResetError):pass
+    def log_message(self,*args):pass
+
+def test_slow_reader(inflight,budget):
+    with tempfile.TemporaryDirectory() as td:
+        cfg=pathlib.Path(td)/'edge.toml'
+        cfg.write_text(f'listen="127.0.0.1:18123"\nmax_inflight={inflight}\nmax_buffered_mib={budget}\n[[sites]]\nhosts=["slow.test"]\nupstream="127.0.0.1:18124"\n')
+        log=pathlib.Path(td)/'edge.log'
+        with log.open('wb') as f:
+            proc=subprocess.Popen([str(BIN),'serve','--config',str(cfg)],cwd=ROOT,stdout=f,stderr=subprocess.STDOUT)
+        slow=None
+        def status():
+            c=http.client.HTTPConnection('127.0.0.1',18123,timeout=5)
+            try:
+                c.request('GET','/',headers={'Host':'slow.test'})
+                r=c.getresponse();return r.status,r.read()
+            finally:c.close()
+        try:
+            for _ in range(100):
+                try:
+                    if status()==(200,b'ok'):break
+                except OSError:pass
+                time.sleep(.1)
+            else:raise AssertionError('slow-reader edge not ready')
+            slow=socket.socket()
+            slow.setsockopt(socket.SOL_SOCKET,socket.SO_RCVBUF,4096)
+            slow.settimeout(10)
+            slow.connect(('127.0.0.1',18123))
+            slow.sendall(b'GET /large HTTP/1.1\r\nHost: slow.test\r\nConnection: close\r\n\r\n')
+            header=b''
+            while b'\r\n\r\n' not in header:
+                data=slow.recv(1024)
+                assert data,'premature response EOF'
+                header+=data
+                assert len(header)<65536
+            assert header.startswith(b'HTTP/1.1 200'),header[:100]
+            assert b'content-length: 12582912' in header.lower(),header[:200]
+            # The handler has returned, but the response is still in flight.
+            for _ in range(3):
+                assert status()[0]==503,'admission escaped while payload is retained'
+                time.sleep(.05)
+            slow.close();slow=None
+            for _ in range(100):
+                if status()==(200,b'ok'):break
+                time.sleep(.05)
+            else:raise AssertionError('admission leaked after downstream disconnect')
+            c=http.client.HTTPConnection('127.0.0.1',18123,timeout=10)
+            try:
+                c.request('GET','/large',headers={'Host':'slow.test'})
+                r=c.getresponse()
+                assert r.status==200 and r.read()==PAYLOAD
+            finally:c.close()
+            assert status()==(200,b'ok')
+        finally:
+            if slow is not None:slow.close()
+            if proc.poll() is None:proc.send_signal(signal.SIGTERM)
+            try:proc.wait(timeout=35)
+            except subprocess.TimeoutExpired:proc.kill();proc.wait()
+            print(log.read_text()[-2000:])
+            assert proc.returncode==0,proc.returncode
+
+with http.server.ThreadingHTTPServer(('127.0.0.1',18124),LargeUpstream) as upstream:
+    thread=threading.Thread(target=upstream.serve_forever,daemon=True);thread.start()
+    try:
+        test_slow_reader(1,512)  # inflight limit
+        test_slow_reader(64,24)  # aggregate payload reservation
+    finally:upstream.shutdown();thread.join(timeout=5)
+print('PHRUNNER_EDGE_BUFFER_BUDGET_OK slow reader admission, disconnect recovery, full response, aggregate budget')
