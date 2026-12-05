@@ -64,32 +64,19 @@ runphp php artisan --version | tee results/laravel-version.txt
 chmod -R a+rwX app/storage app/bootstrap/cache
 cp app/composer.lock results/composer.lock
 # Ordinary Laravel only; all PHP arms share the same app/vendor and lock.
-cp php/phrunner.php app/bootstrap/phrunner.php
+cp app/public/index.php app/public/index.stock.php
+# Keep both files outside the public tree except the selected index.
+mv app/public/index.stock.php app/bootstrap/index.stock.php
+cp ../examples/laravel/index.php app/bootstrap/index.inline.php
+cp ../compat/phrunner.php app/bootstrap/phrunner-compat.php
+runphp php -l bootstrap/index.inline.php
+runphp php -l bootstrap/phrunner-compat.php
 printf 'initial\n' > app/.phrunner-generation
 ! grep -q '"name": "laravel/octane"' app/composer.lock
 cp -r docker results/runtime-config
 docker run --rm bench-fpm php -v > results/php-fpm-version.txt
 docker run --rm bench-franken php -v > results/franken-php-version.txt
 docker run --rm bench-franken frankenphp version > results/franken-version.txt
-# Rust upstream pinned; checkout performed by workflow before this script.
-cp rust/app.rs rust/benchmark.rs laravel-rust/src/
-cp rust/database.rs laravel-rust/src/config/database.rs
-python3 - <<'PY'
-from pathlib import Path
-p=Path('laravel-rust/Cargo.toml')
-s=p.read_text()
-old='laravel-rust = { version = "0.1", features = ["database-postgres", "redis", "sqs"] }'
-assert old in s
-p.write_text(s.replace(old,'laravel-rust = { version = "=0.1.4", features = ["database-mysql", "redis", "sqs"] }'))
-PY
-rm -f laravel-rust/.cargo/config.toml
-rustup toolchain install 1.99.0 --profile minimal
-(cd laravel-rust && cargo +1.99.0 build --release && cargo +1.99.0 tree -p laravel-rust --depth 1) | tee results/rust-build.txt
-cp laravel-rust/Cargo.lock results/Cargo.lock
-git -C laravel-rust rev-parse HEAD > results/rust-source.txt
-sha256sum laravel-rust/target/release/laravel-rust-skeleton > results/rust-sha256.txt
-docker run --rm -v "$PWD/laravel-rust:/app:ro" bench-native ldd -r /app/target/release/laravel-rust-skeleton > results/rust-ldd.txt 2>&1
-! grep -Ei 'not found|undefined symbol|version .* not found' results/rust-ldd.txt
 # The disposable DB lives in a same two logical CPUs as all runtime arms and load generator.
 docker run -d --name bench-db --network host --cpuset-cpus=0,1,2,3 --memory=2g -e MYSQL_ROOT_PASSWORD=bench-root-only -e MYSQL_DATABASE=bench -e MYSQL_USER=bench -e MYSQL_PASSWORD=bench-ci-only mysql:8.4.13 --bind-address=127.0.0.1 --port=13306 --max-connections=128 --character-set-server=utf8mb4 --collation-server=utf8mb4_general_ci --mysqlx=OFF
 ready=0

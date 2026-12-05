@@ -1,0 +1,3 @@
+# Public Laravel v0.2 native single-index benchmark
+
+Same Laravel installation, lockfile, fixture routes and DB; FPM original, FPM keepalive, FPM same inline adapter via polyfill, FrankenPHP classic, PHrunner classic, PHrunner native inline persistent. Six endpoints, C25, two alternating rounds, exact status/body and persistent isolation checks. The native pool is enabled for PHrunner only; this is a whole-stack comparison, not isolation of the language/HTTP engine alone. No private frameworks. Run provenance is pinned to successful published v0.2 artifact 15914562484. Results must be taken from completed successful run; earlier separate-bootstrap numbers remain historical.

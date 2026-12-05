@@ -1,0 +1,37 @@
+name: Public Laravel native inline persistent benchmark
+on:
+  push:
+    branches: [ci/benchmark-laravel-inline]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: benchmark-preflight
+    steps:
+      - uses: actions/checkout@v4
+      - name: Prepare dependencies and verified package
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y wrk unzip jq
+          test "$(nproc)" -ge 4
+          for c in 0 1 2 3; do taskset -c "$c" true; done
+          mkdir -p results
+          (lscpu; free -h; uname -a) > results/runner.txt
+          bash scripts/prepare.sh
+      - name: Benchmark six PHP configurations (C25)
+        run: MODE=quick python3 -u scripts/compare.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: laravel-inline-v02
+          path: benchmark-preflight/results/
+      - name: Clean fixtures
+        if: always()
+        run: docker rm -f bench-app bench-db 2>/dev/null || true

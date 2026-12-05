@@ -11,7 +11,7 @@ VALIDATION_ONLY=os.environ.get('BENCH_VALIDATE_ONLY')=='1'
 # Exact same two logical CPUs on public and private runners. DB, app and
 # load generator share them, rather than assuming four dedicated CPUs.
 CPU_SET='0,1,2,3'
-RUNTIMES=('fpm','franken','rust','phrunner','phrunner-persistent')
+RUNTIMES=('fpm','fpm-keepalive','fpm-inline','franken','phrunner','phrunner-persistent')
 ORDER=(tuple(range(len(RUNTIMES))),tuple(reversed(range(len(RUNTIMES)))))
 EXPECTED={'ping':b'{"ok":true}','route':b'999999','middleware':b'{"ok":true}','user':b'{"ok":true,"id":1}','search':b'{"ok":true,"count":25}','crud':b'{"ok":true}'}
 METHOD={s:('POST' if s=='crud' else 'GET') for s in EXPECTED}
@@ -27,19 +27,21 @@ def validate(s):
         assert r.status==200 and r.headers.get_content_type()=='application/json' and b==EXPECTED[s],(s,r.status,b[:500])
 def start(runtime,native=True,profile=False):
     base=['docker','run','-d','--name','bench-app','--network','host','--cpuset-cpus='+CPU_SET,'--memory=2g','--pids-limit=512']
+    inline=runtime in ('fpm-inline','phrunner-persistent')
+    # All arms share the ordinary app and lockfile, but use the appropriate index.
+    source=ROOT/'app/bootstrap'/('index.inline.php' if inline else 'index.stock.php')
+    (ROOT/'app/public/index.php').write_bytes(source.read_bytes())
     mount=['-v',str(ROOT/'app')+':/app']
-    if runtime in ('fpm','franken'):
-        args=mount+['bench-'+runtime]
+    if runtime in ('fpm','fpm-keepalive','fpm-inline','franken'):
+        if runtime in ('fpm-keepalive','fpm-inline'):
+            mount+=['-v',str(ROOT/'docker/nginx-keepalive.conf')+':/etc/nginx/nginx.conf:ro']
+        args=mount+['bench-franken' if runtime=='franken' else 'bench-fpm']
     elif runtime in ('phrunner','phrunner-persistent'):
         env={'PHRUNNER_NATIVE_MYSQL':'1','PHRUNNER_NATIVE_BATCH_RESET':'1','PHRUNNER_PROXY_UPSTREAM':'127.0.0.1:13306','PHRUNNER_PROXY_USER':'bench','PHRUNNER_PROXY_DB':'bench','PHRUNNER_PROXY_PASSWORD':'bench-ci-only','PHRUNNER_PROXY_UPSTREAM_PASSWORD':'bench-ci-only','PHRUNNER_PROXY_MAX':'8'}
-        if runtime=='phrunner-persistent':
-            env['PHRUNNER_EXPERIMENTAL_PERSISTENT_BOOTSTRAP']='bootstrap/phrunner.php'
         if not native:env={}
         if profile:env['PHRUNNER_SAPI_PROFILE']='1'
-        args=mount+['-v',str(ROOT/'phrunner-bin')+':/opt/phrunner:ro','-v',str(ROOT/'docker/phrunner.toml')+':/etc/phrunner.toml:ro']+sum((['-e',f'{k}={v}'] for k,v in env.items()),[])+['bench-native','/opt/phrunner/phrunner','--config','/etc/phrunner.toml']
-    else:
-        env={'APP_ENV':'production','APP_DEBUG':'false','APP_KEY':'base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=','APP_URL':'http://127.0.0.1:18080','SERVER_HOST':'127.0.0.1','SERVER_PORT':'18080','DB_CONNECTION':'mysql','DATABASE_URL':'mysql://bench:bench-ci-only@127.0.0.1:13306/bench','SESSION_DRIVER':'memory','CACHE_STORE':'memory','LOG_CHANNEL':'stderr','LOG_LEVEL':'error','APP_BASE_PATH':'/app','TOKIO_WORKER_THREADS':'4','TZ':'UTC'}
-        args=['-v',str(ROOT/'laravel-rust')+':/app','-w','/app']+sum((['-e',f'{k}={v}'] for k,v in env.items()),[])+['bench-native','/app/target/release/laravel-rust-skeleton']
+        args=mount+['-v',str(ROOT/'phrunner-bin')+':/opt/phrunner:ro','-v',str(ROOT/'docker'/('phrunner-inline.toml' if runtime=='phrunner-persistent' else 'phrunner.toml'))+':/etc/phrunner.toml:ro']+sum((['-e',f'{k}={v}'] for k,v in env.items()),[])+['bench-native','/opt/phrunner/phrunner','--config','/etc/phrunner.toml']
+    else:raise ValueError(runtime)
     cmd(base+args)
     last=None
     for _ in range(60):
@@ -122,12 +124,18 @@ def persistent_isolation():
     assert reused,'no persistent worker reuse observed'
     print('LARAVEL_PHRUNNER_ISOLATION_OK auth query body SQL session and rollback',flush=True)
 def preflight():
-    if runtime!='rust':
+    if runtime in RUNTIMES:
         with urllib.request.urlopen('http://127.0.0.1:18080/__jit_status',timeout=10) as r:
             jit=json.loads(r.read())
         print('JIT_STATUS',runtime,json.dumps(jit),flush=True)
         assert jit['enabled'] and jit['on'] and jit['buffer_size']>0, (runtime,jit)
     if runtime=='phrunner-persistent':persistent_isolation()
+    if runtime=='fpm-inline':
+        boots=set()
+        for _ in range(5):
+            with urllib.request.urlopen(url('ping'),timeout=10) as r:
+                boot=r.headers.get('X-PHrunner-Boot');assert boot;boots.add(boot)
+        assert len(boots)==5,'FPM fallback unexpectedly resident'
     for s in EXPECTED:
         validate(s)
     before,_,_,t0=cgroup_snapshot()
@@ -168,14 +176,14 @@ if __name__=='__main__':
         # Exercise CSV, report construction and aggregation without publishing
         # comparative values in public logs or artifacts.
         print('ALL_TIMED_PATH_SAMPLES_OK',len(rows),flush=True)
-    report=['# Matched Laravel runtime benchmark','',f'Mode: {MODE}; two opposite-order rounds; medians. All endpoint/body checks passed. CPU % is Docker cumulative CPU delta / monotonic wall time between snapshots; memory is raw cgroup usage at end (includes cache); peak optional if exposed by Docker. App, DB and generator share four logical CPUs; four wrk threads at C25. PHP arms use immutable OPcache (timestamp checks disabled). All PHP arms use tracing JIT with a 64 MiB buffer, checked via HTTP preflight. PHrunner classic and persistent use verified candidate 9a82927e with TCP_NODELAY and worker FFI scratch optimizations. Both use the identical ordinary Laravel app, as do FPM and FrankenPHP. The persistent arm calls the original Laravel HTTP kernel without Octane, using benchmark-specific cleanup. Unsupported multipart/cookies/streaming and arbitrary mutable application state are not production-ready. PHP patch and dependency versions in artifacts.','',
-            '| Endpoint | C | Runtime | RPS | p95 ms | p99 ms | CPU % | RAM MiB | PHrunner/Rust |','|---|---:|---|---:|---:|---:|---:|---:|---:|']
+    report=['# Matched Laravel runtime benchmark','',f'Mode: {MODE}; two opposite-order rounds; medians. All endpoint/body checks passed. CPU and RAM are raw Docker cgroup measurements. App, database and load generator share four logical CPUs. All PHP arms use tracing JIT, verified over HTTP, and immutable OPcache. Verified published v0.2.0-rc.1 binary; ordinary Laravel with the real native single-index persistent API, no Octane. FPM keepalive uses an upstream keepalive cache and fastcgi_keep_conn. FPM-inline runs the same adapter through the portable fallback, so its overhead is visible. Classic arms use stock index.php. Native MySQL transport on PHrunner is verified. Stateless fixture only; no security/capacity guarantee. PHP patch and dependency versions in artifacts.','',
+            '| Endpoint | C | Runtime | RPS | p95 ms | p99 ms | CPU % | RAM MiB | RPS / FPM keepalive |','|---|---:|---|---:|---:|---:|---:|---:|---:|']
     for s,c in cases:
         grouped={rt:[r for r in rows if (r['scenario'],r['concurrency'],r['runtime'])==(s,c,rt)] for rt in RUNTIMES}
         assert all(len(g)==len(ORDER) for g in grouped.values())
         def med(rt,key):return statistics.median(r[key] for r in grouped[rt])
         for rt in RUNTIMES:
-            ratio=f"{med(rt,'rps')/med('rust','rps'):.3f}x" if rt.startswith('phrunner') else '—'
+            ratio=f"{med(rt,'rps')/med('fpm-keepalive','rps'):.3f}x"
             report.append(f"| {s} | {c} | {rt} | {med(rt,'rps'):.2f} | {med(rt,'p95_ms'):.3f} | {med(rt,'p99_ms'):.3f} | {med(rt,'cpu_pct'):.1f} | {med(rt,'memory_mib'):.1f} | {ratio} |")
     text='\n'.join(report)+'\n'
     (OUT/'report.md').write_text(text)
