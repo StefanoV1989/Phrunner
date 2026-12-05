@@ -1,0 +1,94 @@
+name: Public Laravel v0.3 saturation sweep
+on:
+  push:
+    branches: [ci/benchmark-laravel-saturation]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    strategy:
+      fail-fast: false
+      matrix:
+        workers: [8, 16, 32]
+    defaults:
+      run:
+        working-directory: benchmark-preflight
+    steps:
+      - uses: actions/checkout@v4
+      - name: Prepare dependencies and verified package
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y wrk unzip jq
+          test "$(nproc)" -ge 4
+          for c in 0 1 2 3; do taskset -c "$c" true; done
+          mkdir -p results
+          (lscpu; free -h; uname -a) > results/runner.txt
+          bash scripts/prepare.sh
+      - name: Benchmark six configurations at C25 C50 C100
+        env:
+          BENCH_WORKERS: ${{ matrix.workers }}
+        run: MODE=saturation python3 -u scripts/compare.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: laravel-v03-workers-${{ matrix.workers }}
+          path: benchmark-preflight/results/
+      - name: Clean fixtures
+        if: always()
+        run: docker rm -f bench-app bench-db 2>/dev/null || true
+
+  summarize:
+    needs: compare
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: laravel-v03-workers-*
+          path: sweep
+      - name: Compare verified peaks and matched worker/concurrency results
+        run: |
+          python3 - <<'PY'
+          import csv,json,pathlib,statistics,os
+          root=pathlib.Path('sweep')
+          files=sorted(root.glob('*/samples.csv'))
+          assert len(files)==3,files
+          rows=[r for p in files for r in csv.DictReader(p.open())]
+          assert len(rows)==3*6*6*3*2,len(rows)
+          assert {int(r['workers']) for r in rows}=={8,16,32}
+          assert {int(r['concurrency']) for r in rows}=={25,50,100}
+          endpoints=['ping','route','middleware','user','search','crud']
+          runtimes=['fpm','fpm-keepalive','fpm-inline','franken','phrunner','phrunner-persistent']
+          groups={}
+          for r in rows:
+              key=(int(r['workers']),int(r['concurrency']),r['scenario'],r['runtime'])
+              groups.setdefault(key,[]).append(r)
+          assert len(groups)==3*3*6*6 and all(len(v)==2 and {int(r['round']) for r in v}=={1,2} for v in groups.values())
+          def med(key,metric):return statistics.median(float(r[metric]) for r in groups[key])
+          lines=['# Laravel v0.3 saturation sweep','','4 shared logical CPUs per job; different jobs may be on different hosts. Matched comparisons are within the same worker-budget job. Peak figures are best observed across the tested grid, not a guarantee or directly paired samples. All arms have equal worker budgets and JIT.','', '| Endpoint | Runtime | Best observed RPS | Workers | Concurrency | p95 ms | RAM MiB |','|---|---|---:|---:|---:|---:|---:|']
+          for s in endpoints:
+              for rt in runtimes:
+                  k=max(((w,c,s,rt) for w in (8,16,32) for c in (25,50,100)),key=lambda k:med(k,'rps'))
+                  lines.append(f"| {s} | {rt} | {med(k,'rps'):.2f} | {k[0]} | {k[1]} | {med(k,'p95_ms'):.3f} | {med(k,'memory_mib'):.1f} |")
+          lines+=['','## Matched comparisons (same job, same C)','', '| Endpoint | Workers | C | FPM keepalive RPS | PHrunner classic RPS | PHrunner persistent RPS | Persistent/FPM |','|---|---:|---:|---:|---:|---:|---:|']
+          for s in endpoints:
+              for w in (8,16,32):
+                  for c in (25,50,100):
+                      f=med((w,c,s,'fpm-keepalive'),'rps')
+                      p=med((w,c,s,'phrunner'),'rps')
+                      i=med((w,c,s,'phrunner-persistent'),'rps')
+                      lines.append(f'| {s} | {w} | {c} | {f:.2f} | {p:.2f} | {i:.2f} | {i/f:.3f}x |')
+          report='\n'.join(lines)+'\n'
+          pathlib.Path('saturation-report.md').write_text(report)
+          with open(os.environ['GITHUB_STEP_SUMMARY'],'a') as f:f.write(report)
+          print(report,flush=True)
+          print('LARAVEL_SATURATION_OK',len(rows),flush=True)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: laravel-v03-saturation-summary
+          path: saturation-report.md

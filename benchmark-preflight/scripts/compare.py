@@ -6,7 +6,10 @@ ROOT=pathlib.Path.cwd()
 OUT=ROOT/'results'
 OUT.mkdir(exist_ok=True)
 MODE=os.environ.get('MODE','quick')
-assert MODE in ('smoke','quick','full')
+assert MODE in ('smoke','quick','full','saturation')
+WORKERS=int(os.environ.get('BENCH_WORKERS','8'))
+assert WORKERS in (8,16,32)
+CONCURRENCY=(25,50,100)
 VALIDATION_ONLY=os.environ.get('BENCH_VALIDATE_ONLY')=='1'
 # Exact same two logical CPUs on public and private runners. DB, app and
 # load generator share them, rather than assuming four dedicated CPUs.
@@ -33,16 +36,21 @@ def start(runtime,native=True,profile=False):
     (ROOT/'app/public/index.php').write_bytes(source.read_bytes())
     mount=['-v',str(ROOT/'app')+':/app']
     if runtime in ('fpm','fpm-keepalive','fpm-inline','franken'):
+        if runtime in ('fpm','fpm-keepalive','fpm-inline'):
+            mount+=['-v',str(OUT/'active-fpm.conf')+':/usr/local/etc/php-fpm.d/zzzz-benchmark.conf:ro']
         if runtime in ('fpm-keepalive','fpm-inline'):
-            mount+=['-v',str(ROOT/'docker/nginx-keepalive.conf')+':/etc/nginx/nginx.conf:ro']
+            mount+=['-v',str(OUT/'active-nginx.conf')+':/etc/nginx/nginx.conf:ro']
+        if runtime=='franken':
+            mount+=['-v',str(OUT/'active-Caddyfile')+':/etc/caddy/Caddyfile:ro']
         args=mount+['bench-franken' if runtime=='franken' else 'bench-fpm']
     elif runtime in ('phrunner','phrunner-persistent'):
-        env={'PHRUNNER_NATIVE_MYSQL':'1','PHRUNNER_NATIVE_BATCH_RESET':'1','PHRUNNER_PROXY_UPSTREAM':'127.0.0.1:13306','PHRUNNER_PROXY_USER':'bench','PHRUNNER_PROXY_DB':'bench','PHRUNNER_PROXY_PASSWORD':'bench-ci-only','PHRUNNER_PROXY_UPSTREAM_PASSWORD':'bench-ci-only','PHRUNNER_PROXY_MAX':'8'}
+        env={'PHRUNNER_NATIVE_MYSQL':'1','PHRUNNER_NATIVE_BATCH_RESET':'1','PHRUNNER_PROXY_UPSTREAM':'127.0.0.1:13306','PHRUNNER_PROXY_USER':'bench','PHRUNNER_PROXY_DB':'bench','PHRUNNER_PROXY_PASSWORD':'bench-ci-only','PHRUNNER_PROXY_UPSTREAM_PASSWORD':'bench-ci-only','PHRUNNER_PROXY_MAX':str(WORKERS)}
         if not native:env={}
         if profile:env['PHRUNNER_SAPI_PROFILE']='1'
-        args=mount+['-v',str(ROOT/'phrunner-bin')+':/opt/phrunner:ro','-v',str(ROOT/'docker'/('phrunner-inline.toml' if runtime=='phrunner-persistent' else 'phrunner.toml'))+':/etc/phrunner.toml:ro']+sum((['-e',f'{k}={v}'] for k,v in env.items()),[])+['bench-native','/opt/phrunner/phrunner','--config','/etc/phrunner.toml']
+        args=mount+['-v',str(ROOT/'phrunner-bin')+':/opt/phrunner:ro','-v',str(OUT/('active-inline.toml' if runtime=='phrunner-persistent' else 'active-classic.toml'))+':/etc/phrunner.toml:ro']+sum((['-e',f'{k}={v}'] for k,v in env.items()),[])+['bench-native','/opt/phrunner/phrunner','--config','/etc/phrunner.toml']
     else:raise ValueError(runtime)
     cmd(base+args)
+    print('BENCH_ARM_CONFIG',runtime,'workers',WORKERS,'pool',WORKERS if runtime.startswith('phrunner') else 'direct',flush=True)
     last=None
     for _ in range(60):
         state=output(['docker','inspect','-f','{{.State.Running}}','bench-app']).strip()
@@ -145,13 +153,20 @@ def preflight():
     assert after>before and t1>t0,'invalid Docker CPU accounting'
     assert_db()
 if __name__=='__main__':
+    # Generate explicit matched runtime configs; preserve originals for provenance.
+    docker=ROOT/'docker'
+    (OUT/'active-fpm.conf').write_text((docker/'fpm.conf').read_text().replace('pm.max_children = 8',f'pm.max_children = {WORKERS}'))
+    (OUT/'active-nginx.conf').write_text((docker/'nginx-keepalive.conf').read_text().replace('keepalive 4;',f'keepalive {WORKERS};'))
+    (OUT/'active-Caddyfile').write_text((docker/'Caddyfile').read_text().replace('num_threads 8',f'num_threads {WORKERS}').replace('max_threads 8',f'max_threads {WORKERS}'))
+    for source,target in [('phrunner.toml','active-classic.toml'),('phrunner-inline.toml','active-inline.toml')]:
+        (OUT/target).write_text((docker/source).read_text().replace('php_threads = 8',f'php_threads = {WORKERS}').replace('max_inflight = 256','max_inflight = 512'))
     assert_db()
     for runtime in RUNTIMES:
         run_arm(runtime,'smoke',preflight)
         print('SMOKE_OK',runtime,flush=True)
     print('ALL_RUNTIME_PREFLIGHTS_OK',flush=True)
     if MODE=='smoke':raise SystemExit(0)
-    cases=list(product(EXPECTED,(25,) if MODE=='quick' else (1,10,25,50,100)))
+    cases=list(product(EXPECTED,CONCURRENCY if MODE=='saturation' else (25,) if MODE=='quick' else (1,10,25,50,100)))
     for rnd,order in enumerate(ORDER,1):
         for index in order:
             runtime=RUNTIMES[index]
@@ -165,7 +180,7 @@ if __name__=='__main__':
                     b,mem,peak,t1=cgroup_snapshot()
                     assert b>=a and t1>t0,(a,b,t0,t1)
                     validate(s);assert_db()
-                    row=dict(round=rnd,runtime=runtime,scenario=s,concurrency=c,**result,cpu_pct=(b-a)/(t1-t0)*100,memory_mib=mem/1048576,peak_mib=peak/1048576 if peak is not None else None)
+                    row=dict(workers=WORKERS,round=rnd,runtime=runtime,scenario=s,concurrency=c,**result,cpu_pct=(b-a)/(t1-t0)*100,memory_mib=mem/1048576,peak_mib=peak/1048576 if peak is not None else None)
                     rows.append(row)
                     with (OUT/'samples.csv').open('w',newline='') as f:
                         w=csv.DictWriter(f,fieldnames=list(rows[0]));w.writeheader();w.writerows(rows)
@@ -176,7 +191,7 @@ if __name__=='__main__':
         # Exercise CSV, report construction and aggregation without publishing
         # comparative values in public logs or artifacts.
         print('ALL_TIMED_PATH_SAMPLES_OK',len(rows),flush=True)
-    report=['# Matched Laravel runtime benchmark','',f'Mode: {MODE}; two opposite-order rounds; medians. All endpoint/body checks passed. CPU and RAM are raw Docker cgroup measurements. App, database and load generator share four logical CPUs. All PHP arms use tracing JIT, verified over HTTP, and immutable OPcache. Verified published v0.2.0-rc.1 binary; ordinary Laravel with the real native single-index persistent API, no Octane. FPM keepalive uses an upstream keepalive cache and fastcgi_keep_conn. FPM-inline runs the same adapter through the portable fallback, so its overhead is visible. Classic arms use stock index.php. Native MySQL transport on PHrunner is verified. Stateless fixture only; no security/capacity guarantee. PHP patch and dependency versions in artifacts.','',
+    report=['# Matched Laravel runtime benchmark','',f'Mode: {MODE}; {WORKERS} PHP workers per runtime; PHrunner native MySQL pool {WORKERS}; two opposite-order rounds; medians. All endpoint/body checks passed. CPU and RAM are raw Docker cgroup measurements. App, database and load generator share four logical CPUs. All PHP arms use tracing JIT, verified over HTTP, and immutable OPcache. Verified v0.3 candidate binary (fd32fc0); ordinary Laravel with the real native single-index persistent API, no Octane. FPM keepalive uses an upstream keepalive cache and fastcgi_keep_conn. FPM-inline runs the same adapter through the portable fallback, so its overhead is visible. Classic arms use stock index.php. Native MySQL transport on PHrunner is verified. Stateless fixture only; no security/capacity guarantee. PHP patch and dependency versions in artifacts.','',
             '| Endpoint | C | Runtime | RPS | p95 ms | p99 ms | CPU % | RAM MiB | RPS / FPM keepalive |','|---|---:|---|---:|---:|---:|---:|---:|---:|']
     for s,c in cases:
         grouped={rt:[r for r in rows if (r['scenario'],r['concurrency'],r['runtime'])==(s,c,rt)] for rt in RUNTIMES}
@@ -187,6 +202,17 @@ if __name__=='__main__':
             report.append(f"| {s} | {c} | {rt} | {med(rt,'rps'):.2f} | {med(rt,'p95_ms'):.3f} | {med(rt,'p99_ms'):.3f} | {med(rt,'cpu_pct'):.1f} | {med(rt,'memory_mib'):.1f} | {ratio} |")
     text='\n'.join(report)+'\n'
     (OUT/'report.md').write_text(text)
+    # Best observed throughput per endpoint/runtime within this worker budget.
+    # Preserve full measurements; best RPS is not a common-concurrency ratio.
+    peaks=[]
+    for s in EXPECTED:
+        for rt in RUNTIMES:
+            scores=[]
+            for cc in sorted({r['concurrency'] for r in rows}):
+                group=[r for r in rows if r['scenario']==s and r['runtime']==rt and r['concurrency']==cc]
+                scores.append(dict(workers=WORKERS,endpoint=s,runtime=rt,concurrency=cc,rps=statistics.median(r['rps'] for r in group),p95_ms=statistics.median(r['p95_ms'] for r in group),ram_mib=statistics.median(r['memory_mib'] for r in group)))
+            peaks.append(max(scores,key=lambda r:r['rps']))
+    (OUT/'peaks.json').write_text(json.dumps(peaks,indent=2)+'\n')
     if VALIDATION_ONLY:
         assert (OUT/'report.md').stat().st_size>0
         print('REPORT_GENERATION_OK',flush=True)

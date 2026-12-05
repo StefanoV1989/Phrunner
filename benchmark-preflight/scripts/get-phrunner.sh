@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 mkdir -p results phrunner-bin .cache
-# Exact successful published v0.2 source and artifact.
-run=47478205906
-sha=e0a5ffccdb2294b45921b4a884eb5fbb89495986
-artifact=15914562484
+# Exact successful v0.3 candidate source and artifact.
+run=47487105802
+sha=fd32fc085ab57f391f1bf97ad3d71b0acfccae58
+artifact=15918942238
 gh api "repos/StefanoV1989/Phrunner/actions/runs/$run" | jq -e --arg sha "$sha" '.conclusion=="success" and .head_sha==$sha'
 gh api "repos/StefanoV1989/Phrunner/actions/artifacts/$artifact" | jq -e --arg sha "$sha" --argjson run "$run" '.expired==false and .workflow_run.id==$run and .workflow_run.head_sha==$sha'
 gh run download "$run" -R StefanoV1989/Phrunner -n phrunner-linux-x86_64 -D .cache/verified-package
