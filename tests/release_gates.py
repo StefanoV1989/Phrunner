@@ -54,7 +54,7 @@ with tempfile.TemporaryDirectory() as td:
 require dirname(__DIR__).'/compat.php';
 $boot=phrunner_run_once(static fn()=>bin2hex(random_bytes(8)));
 phrunner_on_request(static function(array $r) use($boot):array{
-    if ($r['uri']==='/busy') {
+    if (parse_url($r['uri'], PHP_URL_PATH)==='/busy') {
         $end=hrtime(true)+35_000_000;
         while(hrtime(true)<$end){}
     }

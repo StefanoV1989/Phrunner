@@ -86,6 +86,8 @@ The same index runs under normal PHP/FPM using the portable fallback. In PHrunne
 
 ## Verified benchmark — Laravel 12.75.0
 
+A new comparison using the native single-index callbacks and an optimized FPM keepalive control is running in the [public benchmark workflow](https://github.com/StefanoV1989/Phrunner/actions/workflows/laravel-inline.yml). The historical table below remains separately labeled until new results are verified.
+
 [Successful public run 47456557442](https://github.com/StefanoV1989/Phrunner/actions/runs/47456557442), 4 shared logical CPUs, C25, 5,000 fixture routes, median of two opposite-order rounds. Same ordinary Laravel app and dependency lock for all PHP arms. Tracing JIT enabled and checked via HTTP, immutable OPcache, no response cache. Exact response/body and DB checks passed. Rust uses a separate implementation of the synthetic workload, not identical framework internals. Results are not capacity or security guarantees.
 
 | Endpoint | FPM | FrankenPHP classic | PHrunner classic | PHrunner persistent | Laravel Rust | Persistent / FPM |
