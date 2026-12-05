@@ -1,0 +1,16 @@
+# Loopback virtual-host edge (candidate); start each backend separately.
+listen = "127.0.0.1:8080"
+max_inflight = 128
+
+[[sites]]
+hosts = ["site-a.example.com", "www.site-a.example.com"]
+upstream = "127.0.0.1:8081"
+
+[[sites]]
+hosts = ["site-b.example.com"]
+upstream = "127.0.0.1:8082"
+
+# Optional edge TLS (restart for certificate/listener updates).
+# [tls]
+# certificate = "/etc/phrunner/tls/fullchain.pem"
+# private_key = "/etc/phrunner/tls/key.pem"

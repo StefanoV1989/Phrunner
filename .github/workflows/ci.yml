@@ -1,7 +1,7 @@
 name: Build, smoke test and benchmark PHrunner
 on:
   push:
-    branches: [main, release/v0.1-candidate, release/v0.2-candidate, release/v0.3-candidate]
+    branches: [main, release/v0.1-candidate, release/v0.2-candidate, release/v0.3-candidate, release/v0.4-candidate]
   pull_request:
   workflow_dispatch:
     inputs:
@@ -23,7 +23,7 @@ jobs:
       - name: Install build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential pkg-config autoconf bison re2c curl xz-utils libxml2-dev libssl-dev libcurl4-openssl-dev libonig-dev libicu-dev libpq-dev libzip-dev libjpeg-dev libpng-dev libfreetype6-dev libsodium-dev libsqlite3-dev zlib1g-dev wrk gdb
+          sudo apt-get install -y build-essential pkg-config autoconf bison re2c curl xz-utils libxml2-dev libssl-dev libcurl4-openssl-dev libonig-dev libicu-dev libpq-dev libzip-dev libjpeg-dev libpng-dev libfreetype6-dev libsodium-dev libsqlite3-dev zlib1g-dev wrk gdb pgbouncer
       - name: Start isolated CI MySQL on host loopback (no Docker NAT)
         run: |
           docker run -d --name phrunner-ci-mysql --network host \
@@ -84,6 +84,7 @@ jobs:
           python3 tests/config.py
           python3 tests/tls.py
           python3 -u tests/release_gates.py
+          python3 -u tests/vhost_edge.py
           set -o pipefail
           mkdir -p benchmark-results/sapi-compat
           python3 -u tests/sapi_compat.py | tee benchmark-results/sapi-compat/result.log
@@ -116,6 +117,8 @@ jobs:
           grep -q '^POSTGRES_PDO_PGSQL_OK' benchmark-results/postgres/result.log
           PHP_CONFIG="$PWD/.build/php/bin/php-config" cargo test --release --test postgres_pool -- --ignored --nocapture | tee benchmark-results/postgres/pool.log
           grep -q '^POSTGRES_NATIVE_POOL_OK' benchmark-results/postgres/pool.log
+          python3 -u tests/postgres_pgbouncer.py | tee benchmark-results/postgres/pgbouncer.log
+          grep -q '^POSTGRES_PGBOUNCER_PDO_OK' benchmark-results/postgres/pgbouncer.log
       - name: Stop disposable PostgreSQL
         if: always()
         run: docker rm -f phrunner-ci-postgres || true

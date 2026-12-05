@@ -5,3 +5,6 @@
 - v0.2.0-rc.1 is published. v0.3 publication requires exact verified runtime artifact and checksum.
 
 Remaining scope: transparent PostgreSQL PDO/libpq integration, native multi-domain routing/supervisor and live reload, arbitrary persistent application isolation and public-network security review. Trusted loopback only; no production-ready guarantee.
+
+## v0.4 candidate
+Native loopback virtual-host router with fixed upstreams, host validation, bounded HTTP, last-good host reload and separate backend processes. Optional PgBouncer session pooling for stock embedded PDO/pgsql with real isolation checks. Pending CI. No native transparent libpq interception, integrated backend supervisor, public ingress or completed security audit. Do not call this production-ready.

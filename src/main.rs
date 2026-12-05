@@ -1,4 +1,5 @@
 mod shutdown;
+mod edge;
 mod config;
 mod sapi_profile;
 mod routing;
@@ -319,6 +320,12 @@ impl Persistent {
 }
 fn main()->Result<(),Box<dyn std::error::Error>>{
     let args:Vec<String>=std::env::args().collect();
+    if matches!(args.get(1).map(String::as_str),Some("serve"|"check-sites")){
+        if args.len()!=4 || args[2]!="--config"{return Err("usage: phrunner serve|check-sites --config PATH".into())}
+        let path=std::fs::canonicalize(&args[3])?;
+        if args[1]=="check-sites"{edge::check(&path)?;println!("PHrunner virtual host config OK");return Ok(())}
+        return tokio::runtime::Builder::new_multi_thread().enable_all().build()?.block_on(edge::run(path));
+    }
     if args.get(1).map(String::as_str)==Some("mysql-proxy") {
         if args.len()!=2 {return Err("mysql-proxy accepts configuration via environment only".into())}
         return Ok(tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?.block_on(phrunner::mysql_wire::run_from_env())?);
@@ -340,7 +347,7 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
         return Ok(())
     }
     if args.iter().any(|x|x=="--help"||x=="-h"){
-        println!("Usage: phrunner --config PATH\n       phrunner [application directory] [port] [PHP threads] [max in-flight PHP requests]\nDefault: applications/demo 8080 available CPU threads, max(128, threads*4) in-flight");return Ok(())
+        println!("Usage: phrunner serve --config PATH (virtual hosts)\n       phrunner check-sites --config PATH\n       phrunner --config PATH\n       phrunner [application directory] [port] [PHP threads] [max in-flight PHP requests]\nDefault: applications/demo 8080 available CPU threads, max(128, threads*4) in-flight");return Ok(())
     }
     let config::Config{listen:local,threads,inflight,root,public,entrypoints,ini,forward_authorization,persistent_bootstrap,persistent: inline_persistent,tls,hosts}=config::load(&args[1..])?;
     let public_fd=Arc::new(std::fs::File::open(&public)?);

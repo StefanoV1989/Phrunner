@@ -38,6 +38,10 @@ entrypoints = ["/index.php"]
 
 The v0.3 candidate adds `server.hosts = ["example.com"]` (in the `[server]` table) to reject requests for unknown hosts before PHP/static dispatch, and `phrunner --check-config /etc/phrunner/site.toml` for schema/path validation. This is not a full runtime or certificate check. Use one non-root service per site with a separate loopback port, PHP ini and credentials. See [deployment](deployment/README.md) for an example edge with multiple domains. The host check and extended lifecycle tests passed in CI 47487105802.
 
+## Native virtual host edge (v0.4 candidate)
+
+`phrunner serve --config /etc/phrunner/phrunner.toml` starts the Rust host router without loading Zend. Use [example global configuration](deployment/phrunner-edge.toml) and [systemd unit](deployment/phrunner-edge.service); each backend remains a separate PHrunner service, preferably a separate Unix account. `phrunner check-sites --config PATH` validates routing config; SIGHUP replaces only the host map atomically and retains last-good routes on invalid input. Listener/TLS/limit changes require restart. Unknown hosts are rejected. Both upstream and listener are loopback-only. The current edge buffers request/response, does not support WebSocket upgrades, CONNECT or SSE, and is not a public production gateway. Candidate CI tests routing and reload. Backend service lifecycle is administered by systemd, not automatically spawned by the edge.
+
 ## Development workflow and hot deployment
 
 PHrunner is not PHP-FPM internally: it embeds the PHP/Zend runtime in Rust instead of forwarding FastCGI requests. Classic mode deliberately preserves the familiar full-request PHP lifecycle. Each PHP request starts and shuts down independently; the next request sees newly deployed PHP source when OPcache timestamp revalidation is enabled (the supplied php.ini uses `opcache.validate_timestamps=1` and `opcache.revalidate_freq=0`). Use atomic file replacement or an atomic deployment procedure. Immutable OPcache settings require a restart/cache invalidation. Native resources, extensions and process-wide state still require normal operational monitoring.
@@ -116,7 +120,7 @@ The same instance accepts HTTPS directly, using rustls. The classic PHP SAPI rep
 ## Databases
 
 - MySQL: stock PDO/MySQLi; experimental opt-in native Rust/mysqlnd pool, with physical session reset, discard on uncertainty and no write replay. See [protocol and constraints](docs/MYSQL-PROTOCOL.md).
-- PostgreSQL: embedded stock `pdo_pgsql` and `pgsql` extensions, using libpq. Direct PDO DSNs are unchanged. The release candidate adds real PostgreSQL integration tests; the v0.2 candidate adds a bounded Rust-native session pool with explicit ROLLBACK/DISCARD ALL; the transparent PDO adapter and alias registry are not implemented. See [PostgreSQL](docs/POSTGRESQL.md).
+- PostgreSQL: embedded stock `pdo_pgsql` and `pgsql` extensions, using libpq. Direct PDO DSNs are unchanged. The release candidate adds real PostgreSQL integration tests; the v0.2 candidate adds a bounded Rust-native session pool with explicit ROLLBACK/DISCARD ALL; the v0.4 candidate provides an optional PgBouncer session-pooling configuration for ordinary PDO/pgsql; the separate native Rust pool is not transparently wired to libpq. See [PostgreSQL](docs/POSTGRESQL.md).
 - SQLite: stock PHP extensions. Other trusted ABI-matched ZTS extensions may be configured explicitly; no arbitrary extension auto-loading.
 
 ## Release scope
