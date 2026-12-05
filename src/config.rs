@@ -16,9 +16,10 @@ struct Server {
     #[serde(default="default_threads")] php_threads:usize,
     max_inflight:Option<usize>,
     #[serde(default)] tls:Option<Tls>,
+    #[serde(default)] hosts:Vec<String>,
 }
 impl Default for Server {
-    fn default()->Self { Self { listen:default_listen(), php_threads:default_threads(),max_inflight:None,tls:None } }
+    fn default()->Self { Self { listen:default_listen(), php_threads:default_threads(),max_inflight:None,tls:None,hosts:Vec::new() } }
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -49,8 +50,11 @@ pub struct Config {
     pub persistent_bootstrap:Option<PathBuf>,
     pub persistent:bool,
     pub tls:Option<(PathBuf,PathBuf)>,
+    pub hosts:Vec<String>,
 }
 fn finish(base:&Path, raw:FileConfig)->Result<Config> {
+    let hosts=raw.server.hosts.iter().map(|name|name.to_ascii_lowercase()).collect::<Vec<_>>();
+    if hosts.len()>128 || hosts.iter().any(|name|name.is_empty() || name.len()>253 || !name.split('.').all(|part|!part.is_empty() && part.len()<=63 && !part.starts_with('-') && !part.ends_with('-') && part.bytes().all(|b|b.is_ascii_alphanumeric() || b==b'-'))){return Err("server.hosts must contain valid DNS names or IPv4 literals".into())}
     let threads=raw.server.php_threads;
     let listen=raw.server.listen;
     if !listen.ip().is_loopback() || listen.port()==0 {
@@ -101,7 +105,7 @@ fn finish(base:&Path, raw:FileConfig)->Result<Config> {
         }
         Some((certificate,key))
     }else{None};
-    Ok(Config{listen,threads,inflight,root,public,entrypoints:scripts,ini,forward_authorization:raw.php.forward_authorization,persistent_bootstrap:raw.php.persistent_bootstrap,persistent:raw.php.persistent,tls})
+    Ok(Config{listen,threads,inflight,root,public,entrypoints:scripts,ini,forward_authorization:raw.php.forward_authorization,persistent_bootstrap:raw.php.persistent_bootstrap,persistent:raw.php.persistent,tls,hosts})
 }
 pub fn load(args:&[String])->Result<Config> {
     if args.first().map(String::as_str)==Some("--config") {
@@ -120,6 +124,7 @@ pub fn load(args:&[String])->Result<Config> {
             php_threads:args.get(2).map(|v|v.parse()).transpose()?.unwrap_or_else(default_threads),
             max_inflight:args.get(3).map(|v|v.parse()).transpose()?,
             tls:None,
+            hosts:Vec::new(),
         },
         application:Application {root:args.first().map(PathBuf::from).unwrap_or_else(||"applications/demo".into()),public:default_public()},
         php:Php::default(),

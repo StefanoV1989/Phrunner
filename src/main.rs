@@ -42,7 +42,7 @@ struct Job {
     _admission: Arc<OwnedSemaphorePermit>,
 }
 struct Script { name:String, filename:String, native:CString }
-struct App { tx: crossbeam_channel::Sender<Job>, admission: Arc<Semaphore>, public: PathBuf, public_fd: Arc<std::fs::File>, scripts:HashMap<String,Arc<Script>>, default_script:Option<Arc<Script>>, forward_authorization:bool, local: SocketAddr, profile:bool, tls:bool }
+struct App { tx: crossbeam_channel::Sender<Job>, admission: Arc<Semaphore>, public: PathBuf, public_fd: Arc<std::fs::File>, scripts:HashMap<String,Arc<Script>>, default_script:Option<Arc<Script>>, forward_authorization:bool, local: SocketAddr, profile:bool, tls:bool, hosts:Vec<String> }
 fn plain(status: StatusCode, msg: &'static str) -> Reply {
     Response::builder().status(status).header(header::CONTENT_TYPE,"text/plain; charset=utf-8")
         .body(Body::from(msg)).unwrap()
@@ -149,6 +149,26 @@ fn value(req:&Request,name:&str)->String {
     req.headers().get(name).and_then(|h|h.to_str().ok()).unwrap_or("").to_owned()
 }
 async fn handle(State(app):State<Arc<App>>,ConnectInfo(peer):ConnectInfo<SocketAddr>,req:Request)->Reply{
+    // Validate Host before even static dispatch. Explicit allowlists provide
+    // defense in depth when several isolated backend instances share an edge.
+    let mut host_values=req.headers().get_all(header::HOST).iter();
+    let header_host=match host_values.next(){
+        Some(v) if host_values.next().is_none()=>match v.to_str().ok().and_then(|s|s.parse::<axum::http::uri::Authority>().ok()){
+            Some(a)=>Some(a),None=>return plain(StatusCode::BAD_REQUEST,"Invalid Host")
+        },
+        Some(_)=>return plain(StatusCode::BAD_REQUEST,"Duplicate Host"),
+        None=>None,
+    };
+    let uri_host=req.uri().authority();
+    if let (Some(a),Some(b))=(&header_host,uri_host){
+        if !a.as_str().eq_ignore_ascii_case(b.as_str()){return plain(StatusCode::BAD_REQUEST,"Conflicting authority")}
+    }
+    if !app.hosts.is_empty(){
+        let authority=header_host.as_ref().or(uri_host);
+        if !authority.is_some_and(|a|app.hosts.iter().any(|h|h.eq_ignore_ascii_case(a.host()))){
+            return plain(StatusCode::MISDIRECTED_REQUEST,"Unknown host")
+        }
+    }
     let Some(path)=routing::normalize(req.uri().path()) else {return plain(StatusCode::NOT_FOUND,"Not found");};
     // Static resources bypass PHP dispatch. Directory indexes are explicit
     // candidates; a missing index may proceed to the approved PHP controller.
@@ -303,10 +323,26 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
         if args.len()!=2 {return Err("mysql-proxy accepts configuration via environment only".into())}
         return Ok(tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?.block_on(phrunner::mysql_wire::run_from_env())?);
     }
+    if args.get(1).map(String::as_str)==Some("--check-config"){
+        if args.len()!=3{return Err("usage: phrunner --check-config PATH".into())}
+        let checked=config::load(&["--config".into(),args[2].clone()])?;
+        if checked.persistent && checked.persistent_bootstrap.is_some(){return Err("conflicting persistent settings".into())}
+        if checked.persistent || checked.persistent_bootstrap.is_some(){
+            if checked.entrypoints.len()!=1 || checked.entrypoints[0].0!="/index.php"{return Err("persistent mode requires /index.php".into())}
+            let marker=checked.root.join(".phrunner-generation");
+            if !std::fs::symlink_metadata(marker)?.is_file(){return Err("invalid persistent generation marker".into())}
+            if let Some(path)=checked.persistent_bootstrap{
+                let path=std::fs::canonicalize(checked.root.join(path))?;
+                if !path.is_file() || !path.starts_with(&checked.root) || path.starts_with(&checked.public) || path.extension().and_then(|s|s.to_str())!=Some("php"){return Err("invalid legacy persistent bootstrap".into())}
+            }
+        }
+        println!("PHrunner configuration paths and schema OK (not a PHP/TLS execution test)");
+        return Ok(())
+    }
     if args.iter().any(|x|x=="--help"||x=="-h"){
         println!("Usage: phrunner --config PATH\n       phrunner [application directory] [port] [PHP threads] [max in-flight PHP requests]\nDefault: applications/demo 8080 available CPU threads, max(128, threads*4) in-flight");return Ok(())
     }
-    let config::Config{listen:local,threads,inflight,root,public,entrypoints,ini,forward_authorization,persistent_bootstrap,persistent: inline_persistent,tls}=config::load(&args[1..])?;
+    let config::Config{listen:local,threads,inflight,root,public,entrypoints,ini,forward_authorization,persistent_bootstrap,persistent: inline_persistent,tls,hosts}=config::load(&args[1..])?;
     let public_fd=Arc::new(std::fs::File::open(&public)?);
     if !public_fd.metadata()?.is_dir(){return Err("public root must be directory".into())}
     let scripts:HashMap<_,_>=entrypoints.into_iter().map(|(name,path)|{
@@ -381,7 +417,7 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
         })?);
     }
     drop(rx);
-    let app=Arc::new(App{tx:tx.clone(),admission,public_fd,public,scripts,default_script,forward_authorization,local,profile,tls:tls.is_some()});
+    let app=Arc::new(App{tx:tx.clone(),admission,public_fd,public,scripts,default_script,forward_authorization,local,profile,tls:tls.is_some(),hosts});
     let result=rt.block_on(async move{
         let shutdown_fd=tokio::io::unix::AsyncFd::new(shutdown_fd)?;
         if let Some((certificate,key))=tls{

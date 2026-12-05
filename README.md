@@ -2,7 +2,7 @@
 
 PHrunner embeds PHP 8.5 ZTS (Zend Engine) in a Rust/Tokio/Axum HTTP server. Run existing PHP applications in classic request mode without PHP-FPM, or explicitly opt into a persistent application adapter. PHP code still executes in Zend; it is not translated into Rust.
 
-**Release candidate, experimental / trusted loopback deployments only.** Public Internet exposure, arbitrary application-state isolation in persistent mode, full multi-tenant virtual hosting, integrated TLS, transparent PostgreSQL pooling and security review are not complete. Do not use it as a production Nginx replacement yet.
+**Release candidate, experimental / trusted loopback deployments only.** Public Internet exposure, arbitrary application-state isolation in persistent mode, full multi-tenant virtual hosting, transparent PostgreSQL pooling and security review are not complete. Do not use it as a production Nginx replacement yet.
 
 ## Quick start
 
@@ -34,6 +34,10 @@ entrypoints = ["/index.php"]
 
 `./phrunner --config /etc/phrunner/myapp.toml`. Only explicitly approved PHP entrypoints execute; other PHP files are not static assets. Public must be a strict subdirectory of the app root. One application per process. For separate sites use separate loopback ports and service instances. See [service installation example](deployment/README.md). Classic mode remains the default and normal index.php is unchanged.
 
+## Isolated site instances
+
+The v0.3 candidate adds `server.hosts = ["example.com"]` (in the `[server]` table) to reject requests for unknown hosts before PHP/static dispatch, and `phrunner --check-config /etc/phrunner/site.toml` for schema/path validation. This is not a full runtime or certificate check. Use one non-root service per site with a separate loopback port, PHP ini and credentials. See [deployment](deployment/README.md) for an example edge with multiple domains. The host check and extended lifecycle tests are pending CI.
+
 ## Development workflow and hot deployment
 
 PHrunner is not PHP-FPM internally: it embeds the PHP/Zend runtime in Rust instead of forwarding FastCGI requests. Classic mode deliberately preserves the familiar full-request PHP lifecycle. Each PHP request starts and shuts down independently; the next request sees newly deployed PHP source when OPcache timestamp revalidation is enabled (the supplied php.ini uses `opcache.validate_timestamps=1` and `opcache.revalidate_freq=0`). Use atomic file replacement or an atomic deployment procedure. Immutable OPcache settings require a restart/cache invalidation. Native resources, extensions and process-wide state still require normal operational monitoring.
@@ -53,7 +57,7 @@ entrypoints = ["/index.php"]
 persistent = true
 ```
 
-Create the private generation marker (`printf 'initial\\n' > .phrunner-generation` in the application root). Copy [compat/phrunner.php](compat/phrunner.php) into your private `bootstrap/phrunner-compat.php`. Then wrap your existing `public/index.php`:
+Create the private generation marker (`printf 'initial\n' > .phrunner-generation` in the application root). Copy [compat/phrunner.php](compat/phrunner.php) into your private `bootstrap/phrunner-compat.php`. Then wrap your existing `public/index.php`:
 
 ```php
 <?php
@@ -105,7 +109,7 @@ certificate = "/etc/phrunner/tls/fullchain.pem"
 private_key = "/etc/phrunner/tls/key.pem"
 ```
 
-The same instance accepts HTTPS directly, using rustls. The classic PHP SAPI reports HTTPS and the request scheme from the actual transport, not a forwarded header. The candidate remains loopback-only; multi-domain routing, certificate automation, public hardening and independent review remain gates. The TLS implementation is pending CI verification.
+The same instance accepts HTTPS directly, using rustls. The classic PHP SAPI reports HTTPS and the request scheme from the actual transport, not a forwarded header. The candidate remains loopback-only; multi-domain routing, certificate automation, public hardening and independent review remain gates. TLS was verified in [v0.2 CI](https://github.com/StefanoV1989/Phrunner/actions/runs/47478205906).
 
 ## Databases
 

@@ -282,9 +282,11 @@ static __thread zval persistent_dispatch;
 static __thread int persistent_started;
 static __thread uint64_t persistent_generation;
 static __thread unsigned persistent_count;
+static __thread zend_long persistent_timeout;
 
 void pr_persistent_shutdown(void) {
     if (!persistent_started) return;
+    zend_unset_timeout();
     SG(server_context)=NULL;
     zend_first_try {
         if (!Z_ISUNDEF(persistent_dispatch)) zval_ptr_dtor(&persistent_dispatch);
@@ -351,6 +353,10 @@ static int persistent_boot(const char *path,uint64_t generation) {
         pr_persistent_shutdown();
         return 0;
     }
+    // A Zend request spans the worker generation, not the logical request.
+    // Stop the bootstrap timer before waiting idle for the next HTTP job.
+    persistent_timeout=INI_INT("max_execution_time");
+    zend_unset_timeout();
     persistent_generation=generation;
     persistent_count=0;
     return 1;
@@ -375,6 +381,7 @@ int pr_persistent_execute(const pr_request *req,pr_response *res,const char *boo
     SG(server_context)=&context;
     volatile int good=0;
     zend_first_try {
+        zend_set_timeout(persistent_timeout,0);
         if (!SG(headers_sent)) sapi_header_op(SAPI_HEADER_DELETE_ALL,NULL);
         SG(sapi_headers).http_response_code=200;
         zval args[2],server,result;
@@ -417,6 +424,9 @@ int pr_persistent_execute(const pr_request *req,pr_response *res,const char *boo
         zval_ptr_dtor(&args[0]);
         if (!Z_ISUNDEF(result)) zval_ptr_dtor(&result);
         if (EG(exception)) {zend_clear_exception();good=0;}
+        zend_unset_timeout();
+        // A callback that changed its deadline must not alter subsequent jobs.
+        if (INI_INT("max_execution_time")!=persistent_timeout) good=0;
         if (!SG(headers_sent)) sapi_header_op(SAPI_HEADER_DELETE_ALL,NULL);
     } zend_catch { fprintf(stderr,"PHrunner: persistent callback bailout; refusing reuse\n"); abort(); } zend_end_try();
     SG(server_context)=NULL;

@@ -6,6 +6,7 @@ After=network.target
 Type=simple
 User=phrunner-%i
 Group=phrunner-%i
+ExecStartPre=/opt/phrunner/phrunner --check-config /etc/phrunner/%i.toml
 ExecStart=/opt/phrunner/phrunner --config /etc/phrunner/%i.toml
 Restart=on-failure
 RestartSec=2
