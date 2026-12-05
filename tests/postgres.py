@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Real embedded PDO_PGSQL and pgsql extension integration; no Rust pool claim."""
-import concurrent.futures,http.client,json,os,pathlib,signal,subprocess,tempfile,time
+import concurrent.futures,http.client,json,os,pathlib,re,signal,subprocess,tempfile,time
 ROOT=pathlib.Path(__file__).resolve().parents[1]
 OUT=ROOT/'benchmark-results/postgres'
 OUT.mkdir(parents=True,exist_ok=True)
@@ -39,6 +39,7 @@ $q=$pdo->prepare('DELETE FROM phrunner_pg_ci WHERE id=?');$q->execute([$id]);
 $pdo->commit();echo '{"ok":true}';
 ''')
     env=dict(os.environ)
+    env['PHRUNNER_LIBPQ_TRACE']='1'
     env.pop('PHRUNNER_EXPERIMENTAL_PERSISTENT_BOOTSTRAP',None)
     with (OUT/'server.log').open('wb') as log:
         p=subprocess.Popen([str(ROOT/'target/release/phrunner'),str(app),'18097','4','32'],cwd=ROOT,env=env,stdout=log,stderr=subprocess.STDOUT)
@@ -69,3 +70,11 @@ $pdo->commit();echo '{"ok":true}';
             try:p.wait(timeout=20)
             except subprocess.TimeoutExpired:p.kill();p.wait()
         assert p.returncode==0,p.returncode
+
+    diagnostic=(OUT/'server.log').read_text(errors='replace')
+    match=re.search(r'^PHRUNNER_LIBPQ_TRACE (.+)$',diagnostic,re.M)
+    assert match,'Missing libpq linker diagnostic'
+    counts={key:int(value) for key,value in re.findall(r'(\w+)=(\d+)',match.group(1))}
+    total=sum(counts[k] for k in ('sync','params','start','start_params'))
+    assert total>=206 and counts['finish']==total,counts
+    print('POSTGRES_LIBPQ_BOUNDARY_OK',counts,flush=True)
