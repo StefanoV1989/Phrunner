@@ -114,7 +114,8 @@ def test_slow_reader(inflight,budget):
                 assert data,'premature response EOF'
                 header+=data
                 assert len(header)<65536
-            assert header.startswith(b'HTTP/1.1 200'),header[:100]
+            # The upstream fixture defaults to HTTP/1.0; either version is valid here.
+            assert header.split(b'\r\n',1)[0].split()[:2] in ([b'HTTP/1.0',b'200'],[b'HTTP/1.1',b'200']),header[:100]
             assert b'content-length: 12582912' in header.lower(),header[:200]
             # The handler has returned, but the response is still in flight.
             for _ in range(3):
