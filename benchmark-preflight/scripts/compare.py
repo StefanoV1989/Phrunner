@@ -156,7 +156,7 @@ if __name__=='__main__':
     # Generate explicit matched runtime configs; preserve originals for provenance.
     docker=ROOT/'docker'
     (OUT/'active-fpm.conf').write_text((docker/'fpm.conf').read_text().replace('pm.max_children = 8',f'pm.max_children = {WORKERS}'))
-    (OUT/'active-nginx.conf').write_text((docker/'nginx-keepalive.conf').read_text().replace('keepalive 4;',f'keepalive {WORKERS};'))
+    (OUT/'active-nginx.conf').write_text((docker/'nginx-keepalive.conf').read_text().replace('keepalive 4;',f'keepalive {max(1,WORKERS//4)};'))
     (OUT/'active-Caddyfile').write_text((docker/'Caddyfile').read_text().replace('num_threads 8',f'num_threads {WORKERS}').replace('max_threads 8',f'max_threads {WORKERS}'))
     for source,target in [('phrunner.toml','active-classic.toml'),('phrunner-inline.toml','active-inline.toml')]:
         (OUT/target).write_text((docker/source).read_text().replace('php_threads = 8',f'php_threads = {WORKERS}').replace('max_inflight = 256','max_inflight = 512'))
