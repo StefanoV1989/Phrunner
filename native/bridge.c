@@ -115,9 +115,63 @@ static void pr_log(const char *message, int type) {
     (void)type;
     fprintf(stderr,"PHP: %s\n",message);
 }
+/* Only installed in explicit inline-persistent mode. Classic mode, FPM
+ * and other SAPIs use the portable PHP fallback instead. */
+static int pr_inline_mode;
+static __thread int pr_registration_open;
+static __thread zval persistent_handler;
+
+ZEND_BEGIN_ARG_INFO_EX(arginfo_phrunner_callback, 0, 0, 1)
+    ZEND_ARG_CALLABLE_INFO(0, callback, 0)
+ZEND_END_ARG_INFO()
+
+PHP_FUNCTION(phrunner_run_once) {
+    zval *callback;
+    ZEND_PARSE_PARAMETERS_START(1,1)
+        Z_PARAM_ZVAL(callback)
+    ZEND_PARSE_PARAMETERS_END();
+    if (!pr_registration_open) {
+        zend_throw_error(NULL,"phrunner_run_once is only valid during index.php bootstrap");
+        RETURN_THROWS();
+    }
+    if (!zend_is_callable(callback,0,NULL)) {
+        zend_argument_type_error(1,"must be a valid callable");
+        RETURN_THROWS();
+    }
+    if (call_user_function(EG(function_table),NULL,callback,return_value,0,NULL)!=SUCCESS) {
+        if (!EG(exception)) zend_throw_error(NULL,"PHrunner bootstrap callback failed");
+        RETURN_THROWS();
+    }
+    if (EG(exception)) RETURN_THROWS();
+}
+
+PHP_FUNCTION(phrunner_on_request) {
+    zval *callback;
+    ZEND_PARSE_PARAMETERS_START(1,1)
+        Z_PARAM_ZVAL(callback)
+    ZEND_PARSE_PARAMETERS_END();
+    if (!pr_registration_open || !Z_ISUNDEF(persistent_handler)) {
+        zend_throw_error(NULL,"phrunner_on_request requires exactly one registration during index.php bootstrap");
+        RETURN_THROWS();
+    }
+    if (!zend_is_callable(callback,0,NULL)) {
+        zend_argument_type_error(1,"must be a valid callable");
+        RETURN_THROWS();
+    }
+    ZVAL_COPY(&persistent_handler,callback);
+    RETURN_NULL();
+}
+
+static const zend_function_entry pr_inline_functions[] = {
+    PHP_FE(phrunner_run_once,arginfo_phrunner_callback)
+    PHP_FE(phrunner_on_request,arginfo_phrunner_callback)
+    PHP_FE_END
+};
+
 extern void pr_mysqlnd_install(void);
 extern void pr_mysqlnd_uninstall(void);
-int pr_init(const char *ini, const char *binary) {
+int pr_init(const char *ini, const char *binary, int inline_persistent) {
+    pr_inline_mode=inline_persistent;
     signal(SIGPIPE,SIG_IGN);
     php_tsrm_startup();
     zend_signal_startup();
@@ -133,6 +187,7 @@ int pr_init(const char *ini, const char *binary) {
     php_embed_module.php_ini_path_override=(char *)ini;
     php_embed_module.executable_location=(char *)binary;
     php_embed_module.php_ini_ignore_cwd=1;
+    php_embed_module.additional_functions=pr_inline_mode?pr_inline_functions:NULL;
     sapi_startup(&php_embed_module);
     if (php_embed_module.startup(&php_embed_module)!=SUCCESS) return -1;
     pr_mysqlnd_install();
@@ -223,7 +278,6 @@ void pr_free(pr_response *res) {
  * Not a general SAPI request. All request data and response bytes cross an
  * explicit value boundary; no PHP request-allocated zval outlives shutdown.
  * A Zend bailout poisons the process, never continue in an unknown context. */
-static __thread zval persistent_handler;
 static __thread zval persistent_dispatch;
 static __thread int persistent_started;
 static __thread uint64_t persistent_generation;
@@ -268,9 +322,20 @@ static int persistent_boot(const char *path,uint64_t generation) {
         persistent_started=1;
         zend_file_handle file;
         zend_stream_init_filename(&file,path);
-        zend_result result=zend_execute_scripts(ZEND_REQUIRE,&persistent_handler,1,&file);
+        zend_result result;
+        if (pr_inline_mode) {
+            zval bootstrap_result;
+            ZVAL_UNDEF(&bootstrap_result);
+            pr_registration_open=1;
+            result=zend_execute_scripts(ZEND_REQUIRE,&bootstrap_result,1,&file);
+            pr_registration_open=0;
+            if (!Z_ISUNDEF(bootstrap_result)) zval_ptr_dtor(&bootstrap_result);
+        } else {
+            result=zend_execute_scripts(ZEND_REQUIRE,&persistent_handler,1,&file);
+        }
         zend_destroy_file_handle(&file);
-        success=result==SUCCESS && !EG(exception) && zend_is_callable(&persistent_handler,0,NULL);
+        success=result==SUCCESS && !EG(exception) && !Z_ISUNDEF(persistent_handler)
+            && zend_is_callable(&persistent_handler,0,NULL);
         /* A userland Throwable crossing the outermost Zend call becomes
            a fatal error when there is no PHP caller frame. Catch it inside
            a fixed, trusted PHP trampoline; NULL forces a full recycle. */

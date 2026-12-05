@@ -12,5 +12,5 @@ public = "public"
 [php]
 ini = "php.ini"
 
-# Optional, experimental; path relative to application root, not public.
-# persistent_bootstrap = "bootstrap/phrunner.php"
+# Optional, experimental: use the same public/index.php with native callbacks.
+# persistent = true

@@ -24,8 +24,8 @@ impl Default for Server {
 struct Application { root:PathBuf, #[serde(default="default_public")] public:PathBuf }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Php { #[serde(default="default_ini")] ini:PathBuf, #[serde(default)] entrypoints:Option<Vec<String>>, #[serde(default="default_true")] forward_authorization:bool, #[serde(default)] persistent_bootstrap:Option<PathBuf> }
-impl Default for Php { fn default()->Self { Self { ini:default_ini(),entrypoints:None,forward_authorization:true,persistent_bootstrap:None } } }
+struct Php { #[serde(default="default_ini")] ini:PathBuf, #[serde(default)] entrypoints:Option<Vec<String>>, #[serde(default="default_true")] forward_authorization:bool, #[serde(default)] persistent_bootstrap:Option<PathBuf>, #[serde(default)] persistent:bool }
+impl Default for Php { fn default()->Self { Self { ini:default_ini(),entrypoints:None,forward_authorization:true,persistent_bootstrap:None,persistent:false } } }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct FileConfig {
@@ -43,6 +43,7 @@ pub struct Config {
     pub ini:Option<PathBuf>,
     pub forward_authorization:bool,
     pub persistent_bootstrap:Option<PathBuf>,
+    pub persistent:bool,
 }
 fn finish(base:&Path, raw:FileConfig)->Result<Config> {
     let threads=raw.server.php_threads;
@@ -87,7 +88,7 @@ fn finish(base:&Path, raw:FileConfig)->Result<Config> {
         if !ini.is_file() || ini.starts_with(&root){return Err("PHP ini must be a file outside application root".into())}
         Some(ini)
     };
-    Ok(Config{listen,threads,inflight,root,public,entrypoints:scripts,ini,forward_authorization:raw.php.forward_authorization,persistent_bootstrap:raw.php.persistent_bootstrap})
+    Ok(Config{listen,threads,inflight,root,public,entrypoints:scripts,ini,forward_authorization:raw.php.forward_authorization,persistent_bootstrap:raw.php.persistent_bootstrap,persistent:raw.php.persistent})
 }
 pub fn load(args:&[String])->Result<Config> {
     if args.first().map(String::as_str)==Some("--config") {

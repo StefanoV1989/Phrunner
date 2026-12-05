@@ -34,38 +34,43 @@ entrypoints = ["/index.php"]
 
 `./phrunner --config /etc/phrunner/myapp.toml`. Only explicitly approved PHP entrypoints execute; other PHP files are not static assets. Public must be a strict subdirectory of the app root. One application per process. For separate sites use separate loopback ports and service instances. See [service installation example](deployment/README.md). Classic mode remains the default and normal index.php is unchanged.
 
-## Optional persistent bootstrap
+## Optional persistent bootstrap — one entrypoint
 
-Add one line to the `[php]` section:
+Enable the mode explicitly in the existing configuration:
 
 ```toml
-persistent_bootstrap = "bootstrap/phrunner.php"
+[php]
+ini = "/opt/phrunner/php.ini"
+entrypoints = ["/index.php"]
+persistent = true
 ```
 
-Create a private generation marker and a private callback file. The bootstrap is evaluated once per Zend worker generation; the returned function runs per request.
-
-```sh
-printf 'initial\n' > /srv/sites/myapp/.phrunner-generation
-```
+Create the private generation marker (`printf 'initial\\n' > .phrunner-generation` in the application root). Copy [compat/phrunner.php](compat/phrunner.php) into your private `bootstrap/phrunner-compat.php`. Then wrap your existing `public/index.php`:
 
 ```php
 <?php
-// bootstrap/phrunner.php — outside the public root.
-require_once dirname(__DIR__).'/vendor/autoload.php';
-return static function (array $request): array {
+require_once dirname(__DIR__).'/bootstrap/phrunner-compat.php';
+
+$app = phrunner_run_once(static function () {
+    require_once dirname(__DIR__).'/vendor/autoload.php';
+    return require dirname(__DIR__).'/bootstrap/app.php';
+});
+
+phrunner_on_request(static function (array $request) use ($app): array {
+    // Handle the request using your application's lifecycle and reset state.
     return [
         'status' => 200,
         'headers' => ['Content-Type: application/json'],
         'body' => json_encode(['ok' => true], JSON_THROW_ON_ERROR),
     ];
-};
+});
 ```
 
-The callback receives method, uri, query, cookie, body and server. It must explicitly handle request-local application state and return status, headers and body. The server recycles after 10,000 callbacks, invalid result or generation marker replacement. Restart the process after code/dependency updates, especially with immutable OPcache. Do not assume arbitrary static variables, sessions, uploads, php://input, streaming or shutdown functions are isolated. Use classic mode for unsupported applications. [Contract and limitations](docs/PERSISTENT-CALLBACK-EXPERIMENT.md).
+The same index runs under normal PHP/FPM using the portable fallback. In PHrunner persistent mode the native functions are available before Composer: `phrunner_run_once` executes during worker bootstrap and returns its result; `phrunner_on_request` registers one callback for subsequent requests. In classic mode and FPM both callbacks run on each request. No second entrypoint. The callback receives method, uri, query, cookie, body and server; returns an explicit status, headers and body tuple. A bare include of an arbitrary router is not automatically safe. Use application-specific request cleanup. The worker recycles after 10,000 callbacks, invalid result or generation replacement; restart the process after code/ini/vendor deployment. No native SAPI sessions, uploads, php://input, arbitrary output/exit or streaming in this mode. See [contract](docs/PERSISTENT-CALLBACK-EXPERIMENT.md).
 
-### Laravel
+### Laravel example
 
-The public reproducible [standard Laravel adapter](benchmark-preflight/php/phrunner.php) uses Laravel's original HTTP kernel, no Octane package or vendor changes. The ordinary public/index.php is not edited; FPM and Nginx remain compatible. The adapter is a **stateless benchmark example**, not a generic production Laravel integration. Copying it does not establish isolation for arbitrary middleware, singleton services or applications. [Benchmark reproduction](benchmark-preflight/DIRECT-PERSISTENT.md).
+[Single-index Laravel example](examples/laravel/index.php) uses the standard Laravel HTTP kernel with the compatibility helper. It is for the stateless synthetic benchmark only, not a generic production adapter. The original measured [historical adapter](benchmark-preflight/php/phrunner.php) and workflow remain available for reproducibility. The numbers below were measured using the previous separate-bootstrap adapter, not the new native registration API; no speedup from that API is claimed yet.
 
 ## Verified benchmark — Laravel 12.75.0
 

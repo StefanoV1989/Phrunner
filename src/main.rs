@@ -24,7 +24,7 @@ struct NativeResponse {
     startup_ns:u64, execute_ns:u64, shutdown_ns:u64,
 }
 extern "C" {
-    fn pr_init(ini: *const c_char, binary: *const c_char) -> c_int;
+    fn pr_init(ini: *const c_char, binary: *const c_char, inline_persistent:c_int) -> c_int;
     fn pr_shutdown();
     fn pr_thread_init();
     fn pr_thread_shutdown();
@@ -305,7 +305,7 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
     if args.iter().any(|x|x=="--help"||x=="-h"){
         println!("Usage: phrunner --config PATH\n       phrunner [application directory] [port] [PHP threads] [max in-flight PHP requests]\nDefault: applications/demo 8080 available CPU threads, max(128, threads*4) in-flight");return Ok(())
     }
-    let config::Config{listen:local,threads,inflight,root,public,entrypoints,ini,forward_authorization,persistent_bootstrap}=config::load(&args[1..])?;
+    let config::Config{listen:local,threads,inflight,root,public,entrypoints,ini,forward_authorization,persistent_bootstrap,persistent: inline_persistent}=config::load(&args[1..])?;
     let public_fd=Arc::new(std::fs::File::open(&public)?);
     if !public_fd.metadata()?.is_dir(){return Err("public root must be directory".into())}
     let scripts:HashMap<_,_>=entrypoints.into_iter().map(|(name,path)|{
@@ -317,14 +317,23 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
     if persistent_bootstrap.is_some() && legacy_persistent.is_some(){
         return Err("set either php.persistent_bootstrap or the legacy environment variable, not both".into())
     }
-    let persistent=if let Some(path)=persistent_bootstrap.or(legacy_persistent) {
-        if scripts.len()!=1 || default_script.is_none(){return Err("persistent prototype requires one index.php entrypoint".into())}
-        let path=std::fs::canonicalize(root.join(path))?;
-        if !path.is_file() || !path.starts_with(&root) || path.starts_with(&public) || path.extension().and_then(|x|x.to_str())!=Some("php"){return Err("persistent bootstrap must be a private PHP file".into())}
+    let legacy_path=persistent_bootstrap.or(legacy_persistent);
+    if inline_persistent && legacy_path.is_some(){
+        return Err("php.persistent cannot be combined with a legacy separate bootstrap".into())
+    }
+    let persistent=if inline_persistent || legacy_path.is_some() {
+        if scripts.len()!=1 || default_script.is_none(){return Err("persistent mode requires exactly one /index.php entrypoint".into())}
+        let path=if inline_persistent {
+            PathBuf::from(&default_script.as_ref().unwrap().filename)
+        } else {
+            let path=std::fs::canonicalize(root.join(legacy_path.unwrap()))?;
+            if !path.is_file() || !path.starts_with(&root) || path.starts_with(&public) || path.extension().and_then(|x|x.to_str())!=Some("php"){return Err("legacy persistent bootstrap must be a private PHP file".into())}
+            path
+        };
         let marker=root.join(".phrunner-generation");
         let p=Persistent{bootstrap:c(path.to_str().ok_or("invalid bootstrap path")?),marker};
         p.generation()?;
-        println!("PHRUNNER_PERSISTENT_EXPERIMENTAL explicit adapter, recycle=10000");
+        println!("PHRUNNER_PERSISTENT_EXPERIMENTAL mode={}, recycle=10000",if inline_persistent{"index"}else{"legacy"});
         Some(Arc::new(p))
     }else{None};
     let php_enabled=ini.is_some();
@@ -343,7 +352,7 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
     if let Some(ini_c)=ini_c.as_ref(){
         phrunner::mysql_wire::start_native_from_env()?;
         // PHP module startup must precede PHP worker creation.
-        if unsafe{pr_init(ini_c.as_ptr(),binary_c.as_ptr())}!=0{return Err("PHP module startup failed".into())}
+        if unsafe{pr_init(ini_c.as_ptr(),binary_c.as_ptr(),i32::from(inline_persistent))}!=0{return Err("PHP module startup failed".into())}
     }
     let (tx,rx)=crossbeam_channel::bounded::<Job>(inflight);
     let admission=Arc::new(Semaphore::new(inflight));
