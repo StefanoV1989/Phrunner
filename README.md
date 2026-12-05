@@ -40,7 +40,7 @@ The v0.3 candidate adds `server.hosts = ["example.com"]` (in the `[server]` tabl
 
 ## Native virtual host edge (v0.4 candidate)
 
-`phrunner serve --config /etc/phrunner/phrunner.toml` starts the Rust host router without loading Zend. Use [example global configuration](deployment/phrunner-edge.toml) and [systemd unit](deployment/phrunner-edge.service); each backend remains a separate PHrunner service, preferably a separate Unix account. `phrunner check-sites --config PATH` validates routing config; SIGHUP replaces only the host map atomically and retains last-good routes on invalid input. Listener/TLS/limit changes require restart. Unknown hosts are rejected. Both upstream and listener are loopback-only. The current edge buffers request/response, does not support WebSocket upgrades, CONNECT or SSE, and is not a public production gateway. Candidate CI tests routing and reload. Backend service lifecycle is administered by systemd, not automatically spawned by the edge.
+`phrunner serve --config /etc/phrunner/phrunner.toml` starts the Rust host router without loading Zend. Use [example global configuration](deployment/phrunner-edge.toml) and [systemd unit](deployment/phrunner-edge.service); each backend remains a separate PHrunner service, preferably a separate Unix account. `phrunner check-sites --config PATH` validates routing config; SIGHUP replaces only the host map atomically and retains last-good routes on invalid input. Listener/TLS/limit changes require restart. Unknown hosts are rejected. Both upstream and listener are loopback-only. The current edge buffers request/response, does not support WebSocket upgrades, CONNECT or SSE, and is not a public production gateway. [v0.4 CI 47543018616](https://github.com/StefanoV1989/Phrunner/actions/runs/47543018616) passed routing, isolated backend processes, forwarding, unknown host rejection, invalid/valid route reload and upstream failure checks. Backend service lifecycle is administered by systemd, not automatically spawned by the edge.
 
 ## Development workflow and hot deployment
 
@@ -88,22 +88,22 @@ The same index runs under normal PHP/FPM using the portable fallback. In PHrunne
 
 [Single-index Laravel example](examples/laravel/index.php) uses the standard Laravel HTTP kernel with the compatibility helper. It is for the stateless synthetic benchmark only, not a generic production adapter. The original measured [historical adapter](benchmark-preflight/php/phrunner.php) and workflow remain available for reproducibility. The benchmark below uses the native registration API.
 
-## Verified benchmark — Laravel 12.75.0 (v0.3, 32 workers)
+## Verified benchmark — Laravel 12.75.0 (v0.3, full saturation sweep)
 
-[Public benchmark run 47529647811, successful 32-worker job](https://github.com/StefanoV1989/Phrunner/actions/runs/47529647811/job/145703746491). Exact v0.3 candidate binary from [green CI](https://github.com/StefanoV1989/Phrunner/actions/runs/47487105802), four shared logical CPUs, 32 PHP workers per runtime, PHrunner native MySQL pool 32, C25/C50/C100, two opposite-order rounds, tracing JIT verified, no response cache. Ordinary Laravel, native single-index API, identical application and DB. The native MySQL pool is used only by PHrunner. The 32-worker job completed all 216 samples. The other two worker-budget jobs failed post-load validation in FPM keepalive arms; the complete sweep is not yet validated. This table reports the best observed persistent result for each endpoint **within the successful 32-worker job**, with all other columns matched at that same concurrency. This is not a universal maximum or a claim that 32 workers are optimal.
+[Public benchmark run 47542384518](https://github.com/StefanoV1989/Phrunner/actions/runs/47542384518) completed all three worker-budget jobs (8, 16, 32) and the summary, 648 measurements total. Exact v0.3 candidate binary from [green CI](https://github.com/StefanoV1989/Phrunner/actions/runs/47487105802), four shared logical CPUs per job, C25/C50/C100, two opposite-order rounds, tracing JIT verified, no response cache. Ordinary Laravel, native single-index API, identical application and DB; PHrunner uses its native MySQL pool. The table reports the best observed persistent result per endpoint in the corrected 32-worker job, with other runtimes matched at the same concurrency. It is not a universal maximum.
 
-| Endpoint | C | FPM keepalive | PHrunner classic | PHrunner persistent | Persistent / FPM | Persistent RAM MiB |
-|---|---:|---:|---:|---:|---:|---:|
-| Ping | 100 | 2,520.28 | 2,604.91 | 12,246.10 | 4.859x | 260.5 |
-| Route | 100 | 2,448.71 | 2,547.34 | 11,718.94 | 4.786x | 372.2 |
-| Middleware | 100 | 2,447.35 | 2,520.01 | 11,682.94 | 4.774x | 213.5 |
-| User | 100 | 943.37 | 979.10 | 2,277.09 | 2.414x | 375.1 |
-| Search | 50 | 762.32 | 745.68 | 1,329.63 | 1.744x | 391.4 |
-| CRUD | 100 | 988.88 | 1,134.78 | 2,139.78 | 2.164x | 453.6 |
+| Endpoint | C | FPM | FPM keepalive | FrankenPHP classic | PHrunner classic | PHrunner persistent | Persistent / FPM keepalive | Persistent RAM MiB |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Ping | 100 | 1836.82 | 1881.77 | 1758.77 | 1962.51 | 11148.36 | 5.924x | 246.7 |
+| Route | 100 | 1801.69 | 1853.58 | 1743.35 | 1926.85 | 10334.05 | 5.575x | 345.7 |
+| Middleware | 100 | 1809.76 | 1855.40 | 1713.41 | 1903.93 | 9903.53 | 5.338x | 212.8 |
+| User | 100 | 784.19 | 781.88 | 758.69 | 811.24 | 1915.32 | 2.450x | 325.6 |
+| Search | 25 | 699.19 | 716.11 | 618.37 | 661.09 | 1182.90 | 1.652x | 331.9 |
+| CRUD | 50 | 944.96 | 956.46 | 913.31 | 1004.66 | 1771.11 | 1.852x | 373.7 |
 
-RAM is raw container cgroup usage (including cache), not peak PHP heap. Full results and benchmark sources: [saturation experiment](https://github.com/StefanoV1989/Phrunner/tree/172ad7cd46684868b6c8b340ec0efce7695a71aa/benchmark-preflight). The initial FPM upstream keepalive policy is under correction, so treat the matched 32-worker comparison as a completed individual job, not a finalized tuning study.
+Values are median RPS; RAM is raw container cgroup usage, not peak PHP heap. The FPM keepalive arm still has substantial tail-latency spikes at several high-concurrency settings, despite passing validation. Standard FPM is shown separately. FrankenPHP here is classic mode, not a worker-mode comparison. All arms use equal configured worker budgets, but four shared logical CPUs are not 32 physical cores. Results from separate jobs/hosts are not paired. The earlier [32-worker run](https://github.com/StefanoV1989/Phrunner/actions/runs/47529647811/job/145703746491) is historical, not the corrected complete sweep. Reproduction sources and full artifacts: [benchmark sources](https://github.com/StefanoV1989/Phrunner/tree/3c7961b4be980a3f5a87261100f214a545f0e3c2/benchmark-preflight) and [completed summary job](https://github.com/StefanoV1989/Phrunner/actions/runs/47542384518/job/145749070068). These are v0.3 numbers, not a measurement of the v0.4 edge.
 
-Earlier [v0.2 native inline benchmark](https://github.com/StefanoV1989/Phrunner/actions/runs/47486831819), eight workers/C25, and [historical separate-bootstrap benchmark](https://github.com/StefanoV1989/Phrunner/actions/runs/47456557442) remain available. Do not compare across runner jobs as if they were matched.
+Earlier [v0.2 native inline benchmark](https://github.com/StefanoV1989/Phrunner/actions/runs/47486831819) and [historical separate-bootstrap benchmark](https://github.com/StefanoV1989/Phrunner/actions/runs/47456557442) remain available.
 
 ## Optional native TLS
 
@@ -120,7 +120,7 @@ The same instance accepts HTTPS directly, using rustls. The classic PHP SAPI rep
 ## Databases
 
 - MySQL: stock PDO/MySQLi; experimental opt-in native Rust/mysqlnd pool, with physical session reset, discard on uncertainty and no write replay. See [protocol and constraints](docs/MYSQL-PROTOCOL.md).
-- PostgreSQL: embedded stock `pdo_pgsql` and `pgsql` extensions, using libpq. Direct PDO DSNs are unchanged. The release candidate adds real PostgreSQL integration tests; the v0.2 candidate adds a bounded Rust-native session pool with explicit ROLLBACK/DISCARD ALL; the v0.4 candidate provides an optional PgBouncer session-pooling configuration for ordinary PDO/pgsql; the separate native Rust pool is not transparently wired to libpq. See [PostgreSQL](docs/POSTGRESQL.md).
+- PostgreSQL: embedded stock `pdo_pgsql` and `pgsql` extensions, using libpq. Direct PDO DSNs are unchanged. The release candidate adds real PostgreSQL integration tests; the v0.2 candidate adds a bounded Rust-native session pool with explicit ROLLBACK/DISCARD ALL; the v0.4 candidate provides an optional PgBouncer session-pooling configuration for ordinary PDO/pgsql; the separate native Rust pool is not transparently wired to libpq. All three PostgreSQL integration gates passed in [v0.4 CI](https://github.com/StefanoV1989/Phrunner/actions/runs/47543018616). See [PostgreSQL](docs/POSTGRESQL.md).
 - SQLite: stock PHP extensions. Other trusted ABI-matched ZTS extensions may be configured explicitly; no arbitrary extension auto-loading.
 
 ## Release scope
