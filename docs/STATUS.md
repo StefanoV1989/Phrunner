@@ -1,7 +1,7 @@
 # Current verified status
 
-- [v0.2.0-rc.1](https://github.com/StefanoV1989/Phrunner/releases/tag/v0.2.0-rc.1) published from [successful CI 47478205906](https://github.com/StefanoV1989/Phrunner/actions/runs/47478205906): classic SAPI, single-index persistent callbacks, HTTP isolation, TLS, direct PostgreSQL PDO/pgsql, native exclusive PostgreSQL session pool, experimental MySQL transport.
-- Public Laravel historical benchmarks are documented in README. The new native inline comparison is a separate workflow; do not claim results before it succeeds.
-- v0.3 candidate: reset Zend execution deadline per logical callback; host allowlist, config schema/path checker and extended multiworker/hot-deploy tests. Pending CI.
+- [v0.3 CI 47487105802](https://github.com/StefanoV1989/Phrunner/actions/runs/47487105802), runtime commit fd32fc085ab57f391f1bf97ad3d71b0acfccae58: classic hot deploy, host allowlist, 4,240 concurrent lifecycle checks, TLS, classic SAPI/streaming, inline persistent callback, direct PostgreSQL PDO/pgsql, native PostgreSQL pool, MySQL native transport all passed.
+- [32-worker public Laravel job](https://github.com/StefanoV1989/Phrunner/actions/runs/47529647811/job/145703746491) passed all 216 measurements. The 8/16-worker FPM keepalive arms timed out in post-load validation; full sweep is being corrected. README labels this completed subset and preserves provenance.
+- v0.2.0-rc.1 is published. v0.3 publication requires exact verified runtime artifact and checksum.
 
-Remaining: transparent PostgreSQL PDO/libpq integration; native multi-domain edge/supervisor and live reload; full persistent application isolation (sessions, uploads, streaming and arbitrary state); hardening for public network exposure and independent security review. Trusted loopback only, no production-ready guarantee.
+Remaining scope: transparent PostgreSQL PDO/libpq integration, native multi-domain routing/supervisor and live reload, arbitrary persistent application isolation and public-network security review. Trusted loopback only; no production-ready guarantee.

@@ -36,7 +36,7 @@ entrypoints = ["/index.php"]
 
 ## Isolated site instances
 
-The v0.3 candidate adds `server.hosts = ["example.com"]` (in the `[server]` table) to reject requests for unknown hosts before PHP/static dispatch, and `phrunner --check-config /etc/phrunner/site.toml` for schema/path validation. This is not a full runtime or certificate check. Use one non-root service per site with a separate loopback port, PHP ini and credentials. See [deployment](deployment/README.md) for an example edge with multiple domains. The host check and extended lifecycle tests are pending CI.
+The v0.3 candidate adds `server.hosts = ["example.com"]` (in the `[server]` table) to reject requests for unknown hosts before PHP/static dispatch, and `phrunner --check-config /etc/phrunner/site.toml` for schema/path validation. This is not a full runtime or certificate check. Use one non-root service per site with a separate loopback port, PHP ini and credentials. See [deployment](deployment/README.md) for an example edge with multiple domains. The host check and extended lifecycle tests passed in CI 47487105802.
 
 ## Development workflow and hot deployment
 
@@ -82,26 +82,26 @@ The same index runs under normal PHP/FPM using the portable fallback. In PHrunne
 
 ### Laravel example
 
-[Single-index Laravel example](examples/laravel/index.php) uses the standard Laravel HTTP kernel with the compatibility helper. It is for the stateless synthetic benchmark only, not a generic production adapter. The original measured [historical adapter](benchmark-preflight/php/phrunner.php) and workflow remain available for reproducibility. The numbers below were measured using the previous separate-bootstrap adapter, not the new native registration API; no speedup from that API is claimed yet.
+[Single-index Laravel example](examples/laravel/index.php) uses the standard Laravel HTTP kernel with the compatibility helper. It is for the stateless synthetic benchmark only, not a generic production adapter. The original measured [historical adapter](benchmark-preflight/php/phrunner.php) and workflow remain available for reproducibility. The benchmark below uses the native registration API.
 
-## Verified benchmark — Laravel 12.75.0
+## Verified benchmark — Laravel 12.75.0 (v0.3, 32 workers)
 
-A new comparison using the native single-index callbacks and an optimized FPM keepalive control is running in the [public benchmark workflow](https://github.com/StefanoV1989/Phrunner/actions/workflows/laravel-inline.yml). The historical table below remains separately labeled until new results are verified.
+[Public benchmark run 47529647811, successful 32-worker job](https://github.com/StefanoV1989/Phrunner/actions/runs/47529647811/job/145703746491). Exact v0.3 candidate binary from [green CI](https://github.com/StefanoV1989/Phrunner/actions/runs/47487105802), four shared logical CPUs, 32 PHP workers per runtime, PHrunner native MySQL pool 32, C25/C50/C100, two opposite-order rounds, tracing JIT verified, no response cache. Ordinary Laravel, native single-index API, identical application and DB. The native MySQL pool is used only by PHrunner. The 32-worker job completed all 216 samples. The other two worker-budget jobs failed post-load validation in FPM keepalive arms; the complete sweep is not yet validated. This table reports the best observed persistent result for each endpoint **within the successful 32-worker job**, with all other columns matched at that same concurrency. This is not a universal maximum or a claim that 32 workers are optimal.
 
-[Successful public run 47456557442](https://github.com/StefanoV1989/Phrunner/actions/runs/47456557442), 4 shared logical CPUs, C25, 5,000 fixture routes, median of two opposite-order rounds. Same ordinary Laravel app and dependency lock for all PHP arms. Tracing JIT enabled and checked via HTTP, immutable OPcache, no response cache. Exact response/body and DB checks passed. Rust uses a separate implementation of the synthetic workload, not identical framework internals. Results are not capacity or security guarantees.
-
-| Endpoint | FPM | FrankenPHP classic | PHrunner classic | PHrunner persistent | Laravel Rust | Persistent / FPM |
+| Endpoint | C | FPM keepalive | PHrunner classic | PHrunner persistent | Persistent / FPM | Persistent RAM MiB |
 |---|---:|---:|---:|---:|---:|---:|
-| Ping | 2,269 | 2,140 | 2,696 | 12,101 | 95,788 | 5.33x |
-| Route | 2,243 | 2,138 | 2,632 | 11,158 | 98,226 | 4.97x |
-| Middleware | 2,204 | 2,099 | 2,636 | 11,026 | 86,450 | 5.00x |
-| User | 867 | 787 | 1,019 | 2,254 | 13,363 | 2.60x |
-| Search | 738 | 634 | 792 | 1,362 | 7,359 | 1.84x |
-| CRUD | 967 | 891 | 1,082 | 1,909 | 2,798 | 1.97x |
+| Ping | 100 | 2,520.28 | 2,604.91 | 12,246.10 | 4.859x | 260.5 |
+| Route | 100 | 2,448.71 | 2,547.34 | 11,718.94 | 4.786x | 372.2 |
+| Middleware | 100 | 2,447.35 | 2,520.01 | 11,682.94 | 4.774x | 213.5 |
+| User | 100 | 943.37 | 979.10 | 2,277.09 | 2.414x | 375.1 |
+| Search | 50 | 762.32 | 745.68 | 1,329.63 | 1.744x | 391.4 |
+| CRUD | 100 | 988.88 | 1,134.78 | 2,139.78 | 2.164x | 453.6 |
 
-Ping memory (raw container cgroup usage): FPM 55.7 MiB, FrankenPHP 73.8, PHrunner classic 58.3, PHrunner persistent 140.4, Rust 35.7. Persistent mode is faster but retains application memory. PHP cannot be expected to match native Rust merely because the server is written in Rust.
+RAM is raw container cgroup usage (including cache), not peak PHP heap. Full results and benchmark sources: [saturation experiment](https://github.com/StefanoV1989/Phrunner/tree/172ad7cd46684868b6c8b340ec0efce7695a71aa/benchmark-preflight). The initial FPM upstream keepalive policy is under correction, so treat the matched 32-worker comparison as a completed individual job, not a finalized tuning study.
 
-## Optional native TLS (v0.2 candidate)
+Earlier [v0.2 native inline benchmark](https://github.com/StefanoV1989/Phrunner/actions/runs/47486831819), eight workers/C25, and [historical separate-bootstrap benchmark](https://github.com/StefanoV1989/Phrunner/actions/runs/47456557442) remain available. Do not compare across runner jobs as if they were matched.
+
+## Optional native TLS
 
 Configure PEM files outside the application root:
 
