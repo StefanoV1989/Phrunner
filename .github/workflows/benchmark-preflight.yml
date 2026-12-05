@@ -1,13 +1,13 @@
-name: Public matched Laravel and Octane comparison
+name: Public standard Laravel persistent JIT comparison
 on:
   push:
-    branches: [ci/benchmark-octane]
+    branches: [ci/benchmark-laravel-direct]
   workflow_dispatch:
 permissions:
   contents: read
   actions: read
 concurrency:
-  group: public-laravel-octane
+  group: public-laravel-direct
   cancel-in-progress: false
 jobs:
   compare:
@@ -43,7 +43,7 @@ jobs:
           restore-keys: |
             public-octane-v1-
             public-laravel-preflight-v2-
-      - name: Prepare six benchmark configurations
+      - name: Prepare five standard Laravel benchmark configurations
         env:
           GH_TOKEN: ${{ github.token }}
           ALLOW_SOURCE_BUILD: "false"
@@ -51,7 +51,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y wrk unzip
           bash scripts/prepare.sh
-      - name: Preflight and compare all six configurations
+      - name: Preflight and compare all five configurations
         env:
           MODE: quick
         run: python3 -u scripts/compare.py
@@ -59,7 +59,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: laravel-octane-comparison
+          name: laravel-direct-jit-comparison
           path: benchmark-preflight/results/
           if-no-files-found: warn
       - name: Clean up

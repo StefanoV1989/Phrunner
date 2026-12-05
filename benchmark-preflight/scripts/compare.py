@@ -11,7 +11,7 @@ VALIDATION_ONLY=os.environ.get('BENCH_VALIDATE_ONLY')=='1'
 # Exact same two logical CPUs on public and private runners. DB, app and
 # load generator share them, rather than assuming four dedicated CPUs.
 CPU_SET='0,1,2,3'
-RUNTIMES=('fpm','franken','octane','rust','phrunner','phrunner-persistent')
+RUNTIMES=('fpm','franken','rust','phrunner','phrunner-persistent')
 ORDER=(tuple(range(len(RUNTIMES))),tuple(reversed(range(len(RUNTIMES)))))
 EXPECTED={'ping':b'{"ok":true}','route':b'999999','middleware':b'{"ok":true}','user':b'{"ok":true,"id":1}','search':b'{"ok":true,"count":25}','crud':b'{"ok":true}'}
 METHOD={s:('POST' if s=='crud' else 'GET') for s in EXPECTED}
@@ -30,12 +30,9 @@ def start(runtime,native=True,profile=False):
     mount=['-v',str(ROOT/'app')+':/app']
     if runtime in ('fpm','franken'):
         args=mount+['bench-'+runtime]
-    elif runtime=='octane':
-        args=['-v',str(ROOT/'app-octane')+':/app','-w','/app','bench-franken','php','artisan','octane:start','--server=frankenphp','--host=127.0.0.1','--port=18080','--admin-port=2019','--workers=8','--max-requests=1000000','--log-level=warn','--no-interaction']
     elif runtime in ('phrunner','phrunner-persistent'):
         env={'PHRUNNER_NATIVE_MYSQL':'1','PHRUNNER_NATIVE_BATCH_RESET':'1','PHRUNNER_PROXY_UPSTREAM':'127.0.0.1:13306','PHRUNNER_PROXY_USER':'bench','PHRUNNER_PROXY_DB':'bench','PHRUNNER_PROXY_PASSWORD':'bench-ci-only','PHRUNNER_PROXY_UPSTREAM_PASSWORD':'bench-ci-only','PHRUNNER_PROXY_MAX':'8'}
         if runtime=='phrunner-persistent':
-            mount=['-v',str(ROOT/'app-octane')+':/app']
             env['PHRUNNER_EXPERIMENTAL_PERSISTENT_BOOTSTRAP']='bootstrap/phrunner.php'
         if not native:env={}
         if profile:env['PHRUNNER_SAPI_PROFILE']='1'
@@ -125,6 +122,11 @@ def persistent_isolation():
     assert reused,'no persistent worker reuse observed'
     print('LARAVEL_PHRUNNER_ISOLATION_OK auth query body SQL session and rollback',flush=True)
 def preflight():
+    if runtime!='rust':
+        with urllib.request.urlopen('http://127.0.0.1:18080/__jit_status',timeout=10) as r:
+            jit=json.loads(r.read())
+        print('JIT_STATUS',runtime,json.dumps(jit),flush=True)
+        assert jit['enabled'] and jit['on'] and jit['buffer_size']>0, (runtime,jit)
     if runtime=='phrunner-persistent':persistent_isolation()
     for s in EXPECTED:
         validate(s)
@@ -166,7 +168,7 @@ if __name__=='__main__':
         # Exercise CSV, report construction and aggregation without publishing
         # comparative values in public logs or artifacts.
         print('ALL_TIMED_PATH_SAMPLES_OK',len(rows),flush=True)
-    report=['# Matched Laravel runtime benchmark','',f'Mode: {MODE}; two opposite-order rounds; medians. All endpoint/body checks passed. CPU % is Docker cumulative CPU delta / monotonic wall time between snapshots; memory is raw cgroup usage at end (includes cache); peak optional if exposed by Docker. App, DB and generator share four logical CPUs; four wrk threads at C25. PHP arms use immutable OPcache (timestamp checks disabled), Octane is a distinct persistent application arm. PHrunner classic and persistent use the same verified candidate 13a8793c, with TCP_NODELAY fixed. The persistent arm shares Octane application files and dependency lock with FrankenPHP Octane, uses upstream Octane lifecycle and releases PDO leases per request; Octane baseline retains its default PDO behavior. Unsupported multipart/cookies/streaming are not production-ready. PHP patch and dependency versions in artifacts.','',
+    report=['# Matched Laravel runtime benchmark','',f'Mode: {MODE}; two opposite-order rounds; medians. All endpoint/body checks passed. CPU % is Docker cumulative CPU delta / monotonic wall time between snapshots; memory is raw cgroup usage at end (includes cache); peak optional if exposed by Docker. App, DB and generator share four logical CPUs; four wrk threads at C25. PHP arms use immutable OPcache (timestamp checks disabled), All PHP arms use tracing JIT with a 64 MiB buffer, checked via HTTP preflight. PHrunner classic and persistent use verified candidate 9a82927e with TCP_NODELAY and worker FFI scratch optimizations. Both use the identical ordinary Laravel app, as do FPM and FrankenPHP. The persistent arm calls Laravel's original HTTP kernel without Octane, using benchmark-specific cleanup. Unsupported multipart/cookies/streaming and arbitrary mutable application state are not production-ready. PHP patch and dependency versions in artifacts.','',
             '| Endpoint | C | Runtime | RPS | p95 ms | p99 ms | CPU % | RAM MiB | PHrunner/Rust |','|---|---:|---|---:|---:|---:|---:|---:|---:|']
     for s,c in cases:
         grouped={rt:[r for r in rows if (r['scenario'],r['concurrency'],r['runtime'])==(s,c,rt)] for rt in RUNTIMES}

@@ -8,7 +8,8 @@ bash -n scripts/get-phrunner.sh
 bash scripts/get-phrunner.sh
 unset GH_TOKEN
 # Immutable files for every PHP arm; edit only the verified disposable ini.
-sed -i 's/^opcache.validate_timestamps=.*/opcache.validate_timestamps=0/' phrunner-bin/php.ini
+sed -i 's/^opcache.validate_timestamps=.*/opcache.validate_timestamps=0/; s/^opcache.jit=.*/opcache.jit=tracing/' phrunner-bin/php.ini
+printf '\nopcache.jit_buffer_size=64M\n' >> phrunner-bin/php.ini
 sha256sum phrunner-bin/php.ini > results/phrunner-test-ini-sha256.txt
 grep -qx 'opcache.validate_timestamps=0' phrunner-bin/php.ini
 docker build -t bench-native -f docker/native.Dockerfile .
@@ -62,27 +63,10 @@ runphp php artisan route:cache
 runphp php artisan --version | tee results/laravel-version.txt
 chmod -R a+rwX app/storage app/bootstrap/cache
 cp app/composer.lock results/composer.lock
-# Separate copy: ordinary Laravel remains free of the additional Octane provider.
-cp -a app app-octane
-runcomposer_octane() { docker run --rm --network host --user "$(id -u):$(id -g)" -e HOME=/tmp -e COMPOSER_HOME=/composer -v "$PWD/.cache/composer:/composer" -v "$PWD/app-octane:/app" -w /app bench-fpm "$@"; }
-runcomposer_octane composer require 'laravel/octane:^2.0' --update-no-dev --prefer-dist --no-interaction --no-scripts --optimize-autoloader
-runoctane() { docker run --rm --network host --user "$(id -u):$(id -g)" -e HOME=/tmp -v "$PWD/app-octane:/app" -w /app bench-franken "$@"; }
-# Use the already installed FrankenPHP from the same image, not a downloaded binary.
-runoctane sh -ec 'command -v frankenphp; frankenphp version; php artisan optimize:clear; php artisan package:discover; php artisan octane:install --server=frankenphp --no-interaction; test -f public/frankenphp-worker.php; test ! -e frankenphp; php artisan config:cache; php artisan route:cache; php artisan octane:start --help' > results/octane-setup.txt 2>&1 || { cat results/octane-setup.txt; exit 1; }
-chmod -R a+rwX app-octane/storage app-octane/bootstrap/cache
-cp app-octane/composer.lock results/octane-composer.lock
-# Exactly the same Octane app and dependencies for both persistent servers.
-cp php/phrunner.php app-octane/bootstrap/phrunner.php
-printf 'initial\n' > app-octane/.phrunner-generation
-python3 - <<'PYLOCK'
-import json
-from pathlib import Path
-base={p['name']:p['version'] for p in json.loads(Path('app/composer.lock').read_text())['packages']}
-oct={p['name']:p['version'] for p in json.loads(Path('app-octane/composer.lock').read_text())['packages']}
-changed={k:[v,oct.get(k)] for k,v in base.items() if oct.get(k)!=v}
-assert not changed,('Octane changed baseline dependencies',changed)
-print('OCTANE_SHARED_DEPENDENCIES_MATCH',oct['laravel/octane'])
-PYLOCK
+# Ordinary Laravel only; all PHP arms share the same app/vendor and lock.
+cp php/phrunner.php app/bootstrap/phrunner.php
+printf 'initial\n' > app/.phrunner-generation
+! grep -q '"name": "laravel/octane"' app/composer.lock
 cp -r docker results/runtime-config
 docker run --rm bench-fpm php -v > results/php-fpm-version.txt
 docker run --rm bench-franken php -v > results/franken-php-version.txt

@@ -43,6 +43,10 @@ Route::match(['GET','POST'],'/__phrunner_probe', static function (\Illuminate\Ht
     }
     return response()->json($result);
 });
-for($i=0;$i<4993;$i++){
+Route::get('/__jit_status', static function () {
+    $status = opcache_get_status(false);
+    return response()->json($status['jit'] ?? ['enabled'=>false,'on'=>false,'buffer_size'=>0]);
+});
+for($i=0;$i<4992;$i++){
     Route::get('/fixture-'.$i,static fn()=>response()->json(['ok'=>true]));
 }
