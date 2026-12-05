@@ -1,7 +1,7 @@
 name: Build, smoke test and benchmark PHrunner
 on:
   push:
-    branches: [main, release/v0.1-candidate, release/v0.2-candidate, release/v0.3-candidate, release/v0.4-candidate]
+    branches: [main, release/v0.1-candidate, release/v0.2-candidate, release/v0.3-candidate, release/v0.4-candidate, ci/pgsql-libpq-probe]
   pull_request:
   workflow_dispatch:
     inputs:
@@ -115,6 +115,7 @@ jobs:
           set -o pipefail
           python3 -u tests/postgres.py | tee benchmark-results/postgres/result.log
           grep -q '^POSTGRES_PDO_PGSQL_OK' benchmark-results/postgres/result.log
+          grep -q '^POSTGRES_LIBPQ_BOUNDARY_OK' benchmark-results/postgres/result.log
           PHP_CONFIG="$PWD/.build/php/bin/php-config" cargo test --release --test postgres_pool -- --ignored --nocapture | tee benchmark-results/postgres/pool.log
           grep -q '^POSTGRES_NATIVE_POOL_OK' benchmark-results/postgres/pool.log
           python3 -u tests/postgres_pgbouncer.py | tee benchmark-results/postgres/pgbouncer.log
