@@ -3,6 +3,7 @@ use crate::{handoff,cgroup,observer,sakerfile_state};
 use serde::Deserialize;
 use std::{collections::HashMap,io,net::SocketAddr,os::{fd::AsRawFd,unix::{fs::MetadataExt,net::{UnixDatagram,UnixStream},process::CommandExt}},path::{Path,PathBuf},process::{Child,Command},sync::{Arc,RwLock,atomic::{AtomicBool,Ordering}},time::{Duration,Instant}};
 type Result<T>=std::result::Result<T,Box<dyn std::error::Error>>;
+type Catalog=HashMap<String,(PathBuf,String)>;
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Config{listen:SocketAddr,sites:Vec<Site>,#[serde(default)] tls:bool,#[serde(default)] isolate_users:bool,#[serde(default)] restart_workers:bool,cgroup_parent:Option<PathBuf>,#[serde(default)] runtimes:HashMap<String,Runtime>}
@@ -131,6 +132,7 @@ pub fn serve(path:&Path)->Result<()>{
             Some(watch)
         }else{None};
         validate_worker(&site,&site.config,cfg.listen,cfg.tls)?;
+        resolve_runtime(&site,&site.config,&runtimes)?;
         sites.push((site,watch));
 
     }
@@ -148,7 +150,7 @@ pub fn serve(path:&Path)->Result<()>{
             parent.prepare_generations()?;
             Some(parent.generation(0,d.generation_memory_mib,d.generation_pids_max)?)
         }else{None};
-        let (mut child,channel)=launch(&site,&site.config,&stop,generation.as_ref().or(group.as_ref()))?;
+        let (mut child,channel)=launch(&site,&site.config,&runtimes,&stop,generation.as_ref().or(group.as_ref()))?;
         if let Some(w)=watch.as_ref(){
             if let Err(e)=w.commit(&site.config){terminate(&mut child);return Err(e.into())}
         }
@@ -176,7 +178,7 @@ pub fn serve(path:&Path)->Result<()>{
                             if m.retired.is_none(){
                                 if let Some(next)=m.watch.as_mut().and_then(|w|w.changed()){
                                     if next!=m.site.config{
-                                        if let Err(e)=deploy(m,next,&stop_worker,listen,tls){
+                                        if let Err(e)=deploy(m,next,&runtimes,&stop_worker,listen,tls){
                                             eprintln!("PHRUNNER_DEPLOY_REJECTED host={} error={e}",m.site.hosts[0]);
                                         }
                                     }
@@ -199,7 +201,7 @@ pub fn serve(path:&Path)->Result<()>{
                 }
                 if !restart||m.attempts>=5||Instant::now()<m.retry_at{continue}
                 m.attempts+=1;
-                match launch(&m.site,&m.site.config,&stop_worker,m.generation.as_ref().or(m.group.as_ref())){
+                match launch(&m.site,&m.site.config,&runtimes,&stop_worker,m.generation.as_ref().or(m.group.as_ref())){
                     Ok((child,channel))=>{
                         let pid=child.id();m.child=Some(child);m.started=Instant::now();
                         if let Ok(mut slot)=m.slot.write(){*slot=Some(channel);}
@@ -233,13 +235,27 @@ pub fn serve(path:&Path)->Result<()>{
     Ok(())
 }
 
-fn launch(site:&Site,config:&Path,stop:&AtomicBool,group:Option<&cgroup::Group>)->Result<(Child,Arc<UnixDatagram>)>{
+fn resolve_runtime(site:&Site,config:&Path,catalog:&Catalog)->Result<(PathBuf,Option<String>)>{
+    if site.uid.is_some(){protected(config,false)?;}
+    let worker:toml::Value=toml::from_str(&read_toml(config)?)?;
+    let requested=worker.get("php").and_then(|p|p.get("runtime_id"));
+    if let Some(value)=requested{
+        if site.runtime_id.is_none()||site.deploy.is_none(){return Err("revision runtime_id requires a catalog-managed deploy site".into())}
+        let id=value.as_str().ok_or("invalid revision runtime_id")?;
+        let (binary,version)=catalog.get(id).ok_or("unknown revision PHP runtime id")?;
+        if site.uid.is_some(){protected(binary,false)?;}
+        return Ok((binary.clone(),Some(version.clone())))
+    }
+    Ok((site.runtime.clone(),site.expected_php.clone()))
+}
+fn launch(site:&Site,config:&Path,catalog:&Catalog,stop:&AtomicBool,group:Option<&cgroup::Group>)->Result<(Child,Arc<UnixDatagram>)>{
     let parent=std::process::id() as i32;
     if stop.load(Ordering::Acquire){return Err("shutdown requested".into())}
     // All descendants of the old generation must be gone before a replacement
     // starts in the same resource envelope.
     let attach=if let Some(g)=group{g.clear()?;Some(g.attach_file()?)}else{None};
-    if site.uid.is_some(){protected(&site.runtime,false)?;protected(config,false)?;}
+    let (runtime,expected_php)=resolve_runtime(site,config,catalog)?;
+    if site.uid.is_some(){protected(&runtime,false)?;protected(config,false)?;}
         let state=if site.persist_sakerfile{
             if group.is_none(){return Err("missing state broker cgroup".into())}
             let state=sakerfile_state::State::open(config,site.uid.ok_or("missing site uid")?)?;
@@ -250,11 +266,11 @@ fn launch(site:&Site,config:&Path,stop:&AtomicBool,group:Option<&cgroup::Group>)
         let (master,worker)=UnixDatagram::pair()?;
         let fd=worker.as_raw_fd();
         let identity=site.uid.zip(site.gid);
-        let mut cmd=Command::new(&site.runtime);
+        let mut cmd=Command::new(&runtime);
         cmd.arg("--handoff-fd").arg(fd.to_string()).arg("--config").arg(config)
             .env_clear().envs(&site.env).env("PHRUNNER_HANDOFF_READY_ACK","1");
         if let Some(state_fd)=state_fd{cmd.env("PHRUNNER_SAKERFILE_STATE_FD",state_fd.to_string());}
-        if let Some(version)=&site.expected_php{cmd.env("PHRUNNER_EXPECTED_PHP_VERSION",version);}
+        if let Some(version)=&expected_php{cmd.env("PHRUNNER_EXPECTED_PHP_VERSION",version);}
         // Only async-signal-safe system calls between fork and exec.
         unsafe{cmd.pre_exec(move||{
             // Enter the cgroup before dropping credentials and before exec.
@@ -347,13 +363,14 @@ fn validate_worker(site:&Site,config:&Path,master_listen:SocketAddr,tls:bool)->R
 
     Ok(())
 }
-fn deploy(m:&mut Managed,next:PathBuf,stop:&AtomicBool,listen:SocketAddr,tls:bool)->Result<()>{
+fn deploy(m:&mut Managed,next:PathBuf,catalog:&Catalog,stop:&AtomicBool,listen:SocketAddr,tls:bool)->Result<()>{
     validate_worker(&m.site,&next,listen,tls)?;
+    let (_,version)=resolve_runtime(&m.site,&next,catalog)?;
     let d=m.site.deploy.as_ref().ok_or("missing deploy config")?;
     let parent=m.group.as_ref().ok_or("missing site cgroup")?;
     m.sequence=m.sequence.checked_add(1).ok_or("generation overflow")?;
     let leaf=parent.generation(m.sequence,d.generation_memory_mib,d.generation_pids_max)?;
-    let (mut child,channel)=launch(&m.site,&next,stop,Some(&leaf))?;
+    let (mut child,channel)=launch(&m.site,&next,catalog,stop,Some(&leaf))?;
     if stop.load(Ordering::Acquire)||!matches!(child.try_wait(),Ok(None)){terminate(&mut child);return Err("candidate exited or shutdown".into())}
     let pid=child.id();
     if let Some(w)=m.watch.as_ref(){
@@ -371,6 +388,6 @@ fn deploy(m:&mut Managed,next:PathBuf,stop:&AtomicBool,listen:SocketAddr,tls:boo
     m.started=Instant::now();m.attempts=0;
     unsafe{libc::kill(old.id() as i32,libc::SIGTERM);}
     m.retired=Some(Retired{child:old,group:old_group,deadline:Instant::now()+Duration::from_secs(10)});
-    println!("PHRUNNER_DEPLOY_ACTIVATED host={} pid={pid} generation={}",m.site.hosts[0],m.sequence);
+    println!("PHRUNNER_DEPLOY_ACTIVATED host={} pid={pid} generation={} php={}",m.site.hosts[0],m.sequence,version.as_deref().unwrap_or("unregistered"));
     Ok(())
 }
