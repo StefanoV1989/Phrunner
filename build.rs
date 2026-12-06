@@ -28,7 +28,7 @@ fn main() {
     let lib = [prefix.join("lib/libphp.a"), prefix.join("lib64/libphp.a")].into_iter()
         .find(|p| p.is_file()).expect("static libphp.a missing");
     println!("cargo:rustc-link-arg-bin=phrunner=-Wl,--export-dynamic");
-    for symbol in ["PQconnectdb","PQconnectdbParams","PQconnectStart","PQconnectStartParams","PQfinish","PQreset","PQsetNoticeProcessor","PQsetNoticeReceiver"] {
+    for symbol in ["PQconnectdb","PQconnectdbParams","PQconnectStart","PQconnectStartParams","PQfinish","PQreset","PQresetStart","PQtrace","PQsetNoticeProcessor","PQsetNoticeReceiver"] {
         println!("cargo:rustc-link-arg-bin=phrunner=-Wl,--wrap={symbol}");
     }
     println!("cargo:rustc-link-arg-bin=phrunner=-Wl,--start-group");
