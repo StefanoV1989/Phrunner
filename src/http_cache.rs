@@ -117,11 +117,31 @@ pub fn request_mode(method:&Method,h:&HeaderMap)->RequestMode{
 /// A first deliberately narrow response contract: no cookies, Vary, encoding,
 /// trailers, partial content or non-200. Explicit rules require an anonymous
 /// route; Headers mode additionally requires explicit public freshness.
+// Only a narrow, explicitly keyed request-header subset is eligible.
+// Unknown headers may carry application-specific authentication or routing.
+pub fn request_variant(h:&HeaderMap,protocol:&str)->Option<String>{
+    let mut out=String::from(protocol);
+    for n in h.keys(){
+        if !matches!(n.as_str(),"host"|"connection"|"cache-control"|"pragma"|"content-length"|"accept"|"accept-language"|"accept-encoding"|"user-agent"){return None}
+    }
+    for n in ["accept","accept-language","accept-encoding","user-agent"]{
+        for v in h.get_all(n){
+            let v=v.to_str().ok()?;
+            if v.len()>2048{return None}
+            out.push_str(n);out.push(':');out.push_str(&v.len().to_string());out.push(':');out.push_str(v);out.push(';');
+            if out.len()>4096{return None}
+        }
+    }
+    Some(out)
+}
 pub fn response_ttl(eligibility:Eligibility,status:StatusCode,h:&HeaderMap)->Option<Duration>{
     if status!=StatusCode::OK||["set-cookie","set-cookie2","vary","content-encoding","content-range","trailer","age","expires","pragma","www-authenticate"].iter().any(|n|h.contains_key(*n)){return None}
     if h.iter().map(|(k,v)|k.as_str().len()+v.as_bytes().len()+32).sum::<usize>()>MAX_HEADER_BYTES{return None}
     let c=directives(h)?;
     if c.private||c.no_store||c.no_cache{return None}
+    // Require explicit public intent even for a path allowlist in this first
+    // live implementation. An incorrectly selected private route is not safe.
+    if !c.public{return None}
     let ttl=match eligibility{
         Eligibility::Explicit(n)=>n.min(c.shared_age.or(c.max_age).unwrap_or(n)),
         Eligibility::Headers if c.public=>c.shared_age.or(c.max_age)?.min(MAX_TTL),
@@ -130,14 +150,19 @@ pub fn response_ttl(eligibility:Eligibility,status:StatusCode,h:&HeaderMap)->Opt
     (ttl>0).then(||Duration::from_secs(ttl))
 }
 #[derive(Hash,Eq,PartialEq,Clone,Debug)]
-pub struct Key{authority:String,raw:String,effective:String,query:Option<String>}
+pub struct Key{authority:String,raw:String,effective:String,query:Option<String>,original_query:Option<String>,variant:String}
 impl Key{
     pub fn new(authority:&str,raw:&str,effective:&str,query:Option<&str>)->Option<Self>{
         if authority.is_empty()||authority.len()>300||raw.len()+effective.len()+query.map_or(0,str::len)+authority.len()>MAX_KEY{return None}
-        Some(Self{authority:authority.to_owned(),raw:raw.into(),effective:effective.into(),query:query.map(str::to_owned)})
+        Some(Self{authority:authority.to_owned(),raw:raw.into(),effective:effective.into(),query:query.map(str::to_owned),original_query:None,variant:String::new()})
     }
-    fn charge(&self)->usize{self.authority.len()+self.raw.len()+self.effective.len()+self.query.as_ref().map_or(0,String::len)+256}
+    pub fn with_request(mut self,original_query:Option<&str>,variant:String)->Option<Self>{
+        self.original_query=original_query.map(str::to_owned);self.variant=variant;
+        (self.charge()<=MAX_KEY).then_some(self)
+    }
+    fn charge(&self)->usize{self.authority.len()+self.raw.len()+self.effective.len()+self.query.as_ref().map_or(0,String::len)+self.original_query.as_ref().map_or(0,String::len)+self.variant.len()+256}
 }
+pub struct Ticket{pub cache:Arc<Cache>,pub key:Key,pub epoch:u64,pub eligibility:Eligibility}
 pub struct Value{pub headers:HeaderMap,pub body:Arc<[u8]>,stored:Instant,expiry:Instant,charge:usize}
 impl Value{pub fn age(&self,now:Instant)->u64{now.saturating_duration_since(self.stored).as_secs()}}
 struct Inner{epoch:u64,bytes:usize,items:HashMap<Key,Arc<Value>>}
@@ -153,6 +178,13 @@ impl Cache{
         let value=i.items.get(key)?.clone();
         if now>=value.expiry{i.items.remove(key);i.bytes-=value.charge;return None}
         Some(value)
+    }
+    pub fn refresh(&self,key:&Key,epoch:u64)->Option<u64>{
+        let mut i=self.inner.lock().ok()?;
+        if i.epoch!=epoch{return None}
+        i.epoch=i.epoch.checked_add(1)?;
+        if let Some(old)=i.items.remove(key){i.bytes-=old.charge;}
+        Some(i.epoch)
     }
     pub fn clear(&self)->bool{
         let Ok(mut i)=self.inner.lock()else{return false};
