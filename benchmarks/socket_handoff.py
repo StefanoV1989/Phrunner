@@ -6,6 +6,7 @@ import json, os, pathlib, re, shutil, signal, socket, statistics, subprocess, sy
 
 ROOT=pathlib.Path(__file__).resolve().parents[1]
 BIN=ROOT/'target/release/phrunner'
+MASTER=ROOT/'target/master/release/phrunner-master'
 PHP=ROOT/'.build/php/bin/php'
 OUT=ROOT/'benchmark-results/socket-handoff'
 OUT.mkdir(parents=True,exist_ok=True)
@@ -30,9 +31,9 @@ def env_for(engine,w):
         env.update(PHRUNNER_BENCH_DSN='pgsql:host=127.0.0.1;port=15432;dbname=phrunner_ci;sslmode=disable',
             PHRUNNER_PG_POOL_DSN='host=127.0.0.1 port=15432 dbname=phrunner_ci user=phrunner_ci password='+PASSWORD+' sslmode=disable connect_timeout=5',PHRUNNER_PG_POOL_SIZE=str(w))
     return env
-def spawn(args,env,log,pass_fds=()):
+def spawn(args,env,log,pass_fds=(),binary=BIN):
     with log.open('wb') as f:
-        return subprocess.Popen([str(BIN),*args],env=env,cwd=ROOT,stdout=f,stderr=subprocess.STDOUT,pass_fds=pass_fds)
+        return subprocess.Popen([str(binary),*args],env=env,cwd=ROOT,stdout=f,stderr=subprocess.STDOUT,pass_fds=pass_fds)
 def stop(p):
     if p.poll() is None:p.send_signal(signal.SIGTERM)
     try:p.wait(timeout=35)
@@ -93,7 +94,7 @@ with tempfile.TemporaryDirectory(prefix='phrunner-edge-bench-') as tmp:
                                 if 'PHRUNNER_HANDOFF_WORKER_READY' in (dest/'origin.log').read_text():break
                                 time.sleep(.05)
                             else:raise RuntimeError('worker readiness')
-                            edge=spawn(['handoff-dispatch',f'127.0.0.1:{ORIGIN}',f'127.0.0.1={a.fileno()}'],clean,dest/'edge.log',(a.fileno(),))
+                            edge=spawn(['handoff-dispatch',f'127.0.0.1:{ORIGIN}',f'127.0.0.1={a.fileno()}'],clean,dest/'edge.log',(a.fileno(),),binary=MASTER)
                             a.close()
                             ready(ORIGIN,edge)
                         else:
@@ -124,7 +125,7 @@ with tempfile.TemporaryDirectory(prefix='phrunner-edge-bench-') as tmp:
                     pool_gate(engine,dest/'origin.log')
 assert len(rows)==180,len(rows)
 lines=['# Socket handoff: direct vs HTTP edge vs connection transfer','',
-       'Same binary and runner, 16 PHP workers, two opposite-order passes. Handoff transfers original TCP descriptor using private inherited Unix datagram pairs, only on connection establishment. Ping-close requests use Connection: close; other cases use keepalive. No response cache, real SQL, plaintext loopback. CPU/RSS include edge and origin. No TLS, public traffic, different PHP versions, supervisor or cross-UID claims.','',
+       'Same PHP worker binary and runner; handoff uses independent PHP-free master, 16 PHP workers, two opposite-order passes. Handoff transfers original TCP descriptor using private inherited Unix datagram pairs, only on connection establishment. Ping-close requests use Connection: close; other cases use keepalive. No response cache, real SQL, plaintext loopback. CPU/RSS include edge and origin. No TLS, public traffic, different PHP versions, supervisor or cross-UID claims.','',
        '| DB | C | Endpoint | Direct RPS | Baseline RPS | Handoff RPS | Handoff vs direct % | Direct p95 ms | Baseline p95 ms | Handoff p95 ms | Baseline p99 ms | Handoff p99 ms | Baseline CPU | Handoff CPU | Baseline RSS MiB | Handoff RSS MiB |','|---|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|']
 for engine in ('mysql','postgres'):
     for c in (1,25,50):
