@@ -121,3 +121,8 @@ Each HTTP-path change must have matched prior/candidate feature-off measurement 
 ## Public CLI naming
 
 Use `saker` as the public server command. Retain internal phrunner names temporarily for existing builds, tests and historical benchmark attribution. Package the direct alias without a wrapper process; separate management alias `saker-master` is transitional until the unified management CLI is implemented. No repository rename or approved logo replacement.
+
+
+## Installer command collision guard
+
+First-install preflight must detect pre-existing `saker`/`saker-master` names in PATH and standard installation directories, including non-executable and dangling links, without running unknown binaries or overwriting files. Future verified ownership manifest and atomic no-clobber installation required; upgrades/uninstall remove only owned files. Explicit private absolute path fallback; no automatic rename or replacement. Separate trademark clearance and package namespace verification before release.

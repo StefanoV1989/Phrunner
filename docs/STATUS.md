@@ -46,3 +46,6 @@ Owner confirmed hybrid packaging: default native embedded PHP with optional inst
 
 
 - Public command naming follow-up: package aliases `saker` and `saker-master` point directly to the existing binaries. No server code or request path change. Packaging/alias CI pending; earlier native inventory and direct performance run 47715142391 remains independent. No full rebrand or release promotion.
+
+
+- CLI alias package smoke test 47715354545 passed. Native inventory/performance run 47715142391 was still in progress at this checkpoint; no promotion or performance claim. Independent first-install CLI collision preflight candidate added (read-only, no request-path changes), pending its focused CI. Full installer ownership/atomic publication remains future work.

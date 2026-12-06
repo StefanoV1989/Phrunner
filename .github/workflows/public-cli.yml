@@ -1,7 +1,7 @@
 name: Saker public CLI package aliases
 on:
   push:
-    branches: [feat/saker-cli-names]
+    branches: [feat/saker-cli-names, feat/cli-conflict-preflight]
   workflow_dispatch:
 permissions:
   contents: read
@@ -31,3 +31,9 @@ jobs:
           test "$(readlink /tmp/saker-alias-test/phrunner-master-linux-x86_64/saker-master)" = phrunner-master
           test "$(/tmp/saker-alias-test/phrunner-linux-x86_64/saker)" = native-runtime
           test "$(/tmp/saker-alias-test/phrunner-master-linux-x86_64/saker-master)" = native-master
+
+      - name: Verify read-only CLI collision preflight
+        if: github.ref_name == 'feat/cli-conflict-preflight'
+        run: |
+          bash -n deployment/check-cli-conflicts.sh tests/cli_conflict_preflight.sh
+          bash tests/cli_conflict_preflight.sh
