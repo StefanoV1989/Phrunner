@@ -207,6 +207,8 @@ pub fn serve(path:&Path)->Result<()>{
         sites.push((site,watch));
 
     }
+    // Commit catalog before any site revision referencing it can be committed.
+    if let (Some(w),Some(initial))=(&catalog_watch,&catalog_initial){w.commit(initial)?;}
     let stop=Arc::new(AtomicBool::new(false));
     let mut routes=HashMap::new();
     let mut managed=Vec::new();
@@ -229,7 +231,6 @@ pub fn serve(path:&Path)->Result<()>{
         for h in &site.hosts{routes.insert(h.clone(),slot.clone());}
         managed.push(Managed{site,slot,child:Some(child),generation,retired:None,group,watch,sequence:0,started:Instant::now(),retry_at:Instant::now(),attempts:0});
     }
-    if let (Some(w),Some(initial))=(&catalog_watch,&catalog_initial){w.commit(initial)?;}
     println!("PHRUNNER_MASTER_WORKERS_READY count={}",managed.len());
     let rt=tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
     let stop_worker=stop.clone();
