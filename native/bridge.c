@@ -220,6 +220,19 @@ int pr_init(const char *ini, const char *binary, int inline_persistent) {
     pr_mysqlnd_install();
     return 0;
 }
+/* PHP startup may succeed despite a failed shared module load.
+ * Require the actual registered PHP modules before readiness publication.
+ * Ordinary PHP modules only; Zend extension identities need separate handling.
+ */
+int pr_require_extensions(const char *const *names,size_t count) {
+    for (size_t i=0;i<count;i++) {
+        if (!zend_hash_str_exists(&module_registry,names[i],strlen(names[i]))) {
+            fprintf(stderr,"PHRUNNER_REQUIRED_EXTENSION_MISSING: %s\n",names[i]);
+            return -1;
+        }
+    }
+    return 0;
+}
 void pr_shutdown(void) {
     pr_mysqlnd_uninstall();
     php_module_shutdown();
