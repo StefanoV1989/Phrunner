@@ -1,12 +1,12 @@
-name: Real simultaneous PHP 8.4 and 8.5 satellites
+name: Live PHP runtime switching and hosting regression
 on:
   push:
-    branches: [feat/multi-php-build]
+    branches: [feat/php-hot-switch]
   workflow_dispatch:
 permissions:
   contents: read
 concurrency:
-  group: multi-php-${{ github.ref }}
+  group: php-hot-switch-${{ github.ref }}
   cancel-in-progress: true
 jobs:
   linux-x86_64:
@@ -101,3 +101,5 @@ jobs:
           test "$(target/release/phrunner --php-version)" = 8.5.13
       - name: Verify both native PHP versions under one master
         run: python3 -u tests/multi_php.py
+      - name: Verify scoped PHP version hot switch, rollback and recovery
+        run: sudo python3 -u tests/php_hot_switch.py
