@@ -51,3 +51,47 @@ After path-policy CI passes, unified static/PHP nested entrypoints and authoriza
 
 ## Coexistence and migration topologies (latest clarification)
 One standard virtual-host server configuration in all deployments; listener addresses/ports and per-site routing determine role, not a hosting/standalone switch. (1) Existing panel stack: Nginx owns public :80/:443, forwards selected domains to PHrunner private 127.0.0.1:8081, others continue to Apache/FPM. Multiple PHrunner vhosts can share one private listener; preserve Host and original URI/query, default Authorization forwarding, trusted proxy-derived scheme/client IP only from configured peers, do not expose backend publicly. Edge directly facing Internet should overwrite X-Forwarded-For with remote_addr (or carefully construct validated chain with trusted upstreams); never trust arbitrary inbound forwarding headers. TLS at Nginx or explicit backend TLS. SSE/WebSocket/streaming buffering/timeouts require dedicated verified configuration. Use panel-supported per-domain configuration/templates and verify no overwrite; no automatic aaPanel/cPanel compatibility. (2) Clean host: PHrunner owns public :80/:443 after TLS/security gates, handles vhosts/static/PHP/approved reverse proxy. (3) Dedicated address: PHrunner may own :80/:443 on separate IP only when other listeners do not overlap (including wildcards/IPv6); DNS A/AAAA must point correctly; no hostname-based socket sharing. (4) Docker or local one-app: same vhost config and mounted arbitrary root, listener/port appropriate to container/local network; no mandatory applications subfolder. Keep current direct CLI for internal regression and benchmark comparisons while migrating existing tests, not a second official deployment interface. Do not delete it prematurely or force unsafe multi-tenant optimization. Test migration behind Nginx (Host, TLS scheme, client IP, Authorization, request bodies, streaming and unknown-host rejection), clean-host routing, distinct listeners, local one-site and Compose on same config schema. Measure direct-vs-vhost and proxy path RPS/p95/p99/CPU/RSS with matched resources; no promise of zero overhead. Current path gate 47328879961 completed successfully; subsequent docs commits do not change tested code. All deployment extensions remain planned.
+
+
+## Approved Linux filesystem layout — SakerPHP
+
+For fresh managed hosting installations, default to /var/www/<site-id>/www as public document root and /var/www/<site-id> as private application root. This is the default provisioning convention, not a mandatory migration of existing applications. Do not add a redundant htdocs layer. The site ID is stable, admin-validated and independent of domain aliases; never interpolate an arbitrary HTTP Host into a filesystem path. Allow explicit application root and public subdirectory overrides, including Laravel's public, existing public_html and mounted container paths. Existing runtime default public remains unchanged until installer and migration gates pass. Private application code/config outside www must never be served by HTTP. Installer and site provisioning must not overwrite existing directories or change permissions recursively without approval.
+
+```text
+/var/www/
+  example-site/
+    www/                     # only document root exposed
+      index.php
+      assets/
+    app/                     # example private code
+    vendor/
+    storage/
+    .env
+    SakerFile                # private routing/cache rules
+  another-site/
+    www/
+/etc/saker/
+  saker.toml                 # administrator-controlled master
+  sites.d/
+    example-site.toml        # host aliases, identity, root, limits
+  sites/
+    example-site/
+      php.ini                # controlled per-site overrides
+  certs/
+    example-site/            # protected chain and key
+/opt/saker/runtimes/         # immutable versioned workers and PHP CLI
+/var/lib/saker/              # protected runtime state, ACME, generations
+/var/log/saker/              # scoped service/site logs
+/run/saker/                  # private administrative IPC
+```
+
+Example existing worker config syntax (validated loopback feature):
+```toml
+[application]
+root = "/var/www/example-site"
+public = "www"
+```
+
+The managed installer will create sites with distinct UID/GID and least privilege, root-controlled configuration separate from tenant-writable code, no cross-site permissions, explicit public root and confined path opening. Code ownership/deploy write privileges and writable storage are separate; prefer immutable releases for safe hot deploy. Do not expose dotfiles/secrets or permit symlink escape; real OS-level access and PHP script/include policies still need validation for hostile tenants. PHP frameworks need correct document root, not moving all private files into www. Domain/IP bindings are administrator-controlled and checked against site routing, never direct path lookup. Multi-IP/public listeners and alias support must pass dedicated gates. An IP-only TLS site needs explicit certificate and routing policy, not an insecure default tenant for missing SNI.
+
+Fresh install, create site, configure, start, stop, scoped restart, reload, remove (explicit non-destructive defaults), backup and rollback must work headless without SakerPanel. Do not claim the proposed installer, commands, public listener or provisioning exists yet. The current runtime already accepts a strict configurable public subdirectory, including www, and explicit private application root.
