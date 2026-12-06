@@ -304,6 +304,18 @@ fn validate_worker(site:&Site,config:&Path,master_listen:SocketAddr,tls:bool)->R
         if Some(m.gid())!=site.gid||m.mode()&0o007!=0{return Err("worker config must be private to site group".into())}
     }
         let worker:toml::Value=toml::from_str(&read_toml(config)?)?;
+        if site.uid.is_some(){
+            let ini=worker.get("php").and_then(|p|p.get("ini")).and_then(|v|v.as_str()).unwrap_or("php.ini");
+            let ini=config.parent().ok_or("missing worker config directory")?.join(ini);
+            // PHP configuration is administrator-controlled, not tenant code.
+            // The runtime independently requires it for every PHP entrypoint.
+            // Missing ini is permitted here only for static-only configurations.
+            match std::fs::symlink_metadata(&ini){
+                Ok(_)=>{protected(&ini,false)?;},
+                Err(e) if e.kind()==io::ErrorKind::NotFound=>{},
+                Err(e)=>return Err(e.into()),
+            }
+        }
         let server=worker.get("server").ok_or("worker server required")?;
         let listen:SocketAddr=server.get("listen").and_then(|v|v.as_str()).ok_or("worker listen required")?.parse()?;
         if listen!=master_listen||server.get("tls").is_some()!=tls{return Err("worker must share master address and TLS mode".into())}
