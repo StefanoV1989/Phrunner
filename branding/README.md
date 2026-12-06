@@ -1,0 +1,14 @@
+# SakerPHP — approved future brand (2026-12-06)
+
+Owner approved the original geometric falcon mark and colors exactly as shown in the conversation. Preserve [saker-mark.svg](saker-mark.svg) as the canonical vector source; do not redraw, recolor, rotate, simplify or replace it. Transparent background. The original presentation used the mark next to the word SakerPHP, with subtitle "The Rust-powered PHP web server." and the separate tagline "Native PHP. Rust performance. No recompilation." No particular wordmark font was fixed by the original UI; keep the approved symbol unchanged.
+
+| Color | Hex |
+|---|---|
+| Main blue | #3389AA |
+| Gold | #E3A14C |
+| Light blue | #77B9D0 |
+| Eye / dark blue | #182B37 |
+
+Public name: **SakerPHP**. Short name: Saker. Mascot: saker falcon. Proposed command: saker. Application-private config filename: **SakerFile** (capital S and F; no extension). The project remains PHrunner during development. The mark and brand documents are preparation only, not a launch or runtime rename. Do not replace PHrunnerFile or existing PHP API names yet.
+
+Before the official release, perform an explicit rebranding migration: rename repository only after owner approval and collision/trademark/package checks; preserve Git history and release references; migrate executable/package/service/config paths, PHP API names and environment variables with documented compatibility where practical; update CI, install guides, URLs, tests, licensing and release checksums. Retain historical benchmark attribution to their original commits and binaries. Avoid implying PHP endorsement or an unverified performance/zero-downtime guarantee. PHP-only application source changes do not require rebuilding the server; runtime version upgrades do.
