@@ -45,3 +45,14 @@ No explicit static mode required. Existing allowed public static files served di
 ## Future SakerFile name and restart-safe diagnostics (owner reconfirmed)
 
 Retain PHrunnerFile during development; future public name SakerFile (exact casing), and SakerFile.errors.log in the private application root after the official rebrand. Invalid syntax never turns a functioning static or PHP site into an automatic blanket 500. Retain validated last-good routing, or safe default static/front-controller if no valid revision exists; cache off during uncertain policy. Protected last-good state across restart, strict independent admin boundaries, error logging and future panel integration specified in [hosting control plane](HOSTING-CONTROL-PLANE.md). No parser implemented yet.
+
+
+## SakerFile v0 compiler checkpoint (2026-12-06)
+
+Branch feat/sakerfile-core adds a pure bounded compiler/evaluator, not live HTTP integration. Public filename SakerFile and SakerFile.errors.log are protected by shared routing normalization along with historical PHrunnerFile names. Supported initial grammar only:
+```
+Deny ^/private(?:/|$)
+Rewrite ^/products/([0-9]+)$ /index.php?id=$1 [L,QSA]
+Redirect ^/old$ /new [R=301,L]
+```
+Title-case directives, blank and full-line # comments, whitespace-delimited arguments, double-quoted tokens with escaped quote support. Rust regex patterns, 16 KiB file, 64 rules, 1024-byte pattern, bounded regex compilation/DFA and nesting. Deny absolute before and after rewrite regardless of order; first matching Rewrite/Redirect is terminal (L or END optional equivalent in this initial single-pass subset). NC optional; QSA/QSD mutually exclusive; explicit query replaces original unless QSA; no explicit query preserves original unless QSD. Redirect status default 302, allowed 301/302/303/307/308, local absolute path only. Numeric captures $1..$9 and literal $$; captures encoded for query, path captures revalidated by shared path policy. No shell, external redirects, proxy destinations, arbitrary PHP execution or multipass rewriting. Reject unknown directives/flags, invalid pattern or target as whole-file error. Initial diagnostics line plus bounded stable code. Conditions, Return, additional flags, watcher/atomic active snapshot, last-good persistence, diagnostic file writer, actual HTTP dispatch and PHP query/SCRIPT_NAME integration remain pending. No assertion of live support or completed CI at this checkpoint.
