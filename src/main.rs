@@ -316,7 +316,7 @@ async fn handle(State(app):State<Arc<App>>,ConnectInfo(peer):ConnectInfo<SocketA
         ("HTTP_COOKIE".into(),cookie.clone()),
     ];
     if app.tls{vars.push(("HTTPS".into(),"on".into()));}
-    if forward_authorization{vars.push(("HTTP_AUTHORIZATION".into(),authorization.clone()));}
+    if forward_authorization&&!authorization.is_empty(){vars.push(("HTTP_AUTHORIZATION".into(),authorization.clone()));}
     // HeaderMap keys are unique; combine repeated field values in wire order.
     // Underscores would collide with CGI's dash-to-underscore conversion.
     // Proxy/connection fields must not become HTTP_PROXY or hop-by-hop CGI vars.
