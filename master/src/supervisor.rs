@@ -53,8 +53,9 @@ fn protected(path:&Path,private:bool)->Result<()>{
 pub fn serve(path:&Path)->Result<()>{
     let path=std::fs::canonicalize(path)?;
     let base=path.parent().ok_or("missing config directory")?;
-    let cfg:Config=toml::from_str(&read_toml(&path)?)?;
     let root=unsafe{libc::geteuid()}==0;
+    if root{protected(&path,true)?;}
+    let cfg:Config=toml::from_str(&read_toml(&path)?)?;
     if root!=cfg.isolate_users{return Err("root requires isolate_users=true; isolated mode requires root launcher".into())}
     if cfg.isolate_users{protected(&path,true)?;}
     let cgroup_parent=match cfg.cgroup_parent.as_ref(){
@@ -137,6 +138,7 @@ pub fn serve(path:&Path)->Result<()>{
                 if stop_worker.load(Ordering::Acquire){break}
                 if let Some(r)=m.retired.as_mut(){
                     let done=matches!(r.child.try_wait(),Ok(Some(_)));
+                    if !done&&Instant::now()>=r.deadline{let _=r.child.kill();let _=r.child.wait();}
                     if done||Instant::now()>=r.deadline{m.retired.take();}
                 }
                 if let Some(child)=m.child.as_mut(){
@@ -291,12 +293,12 @@ fn deploy(m:&mut Managed,next:PathBuf,stop:&AtomicBool,listen:SocketAddr,tls:boo
     m.sequence=m.sequence.checked_add(1).ok_or("generation overflow")?;
     let leaf=parent.generation(m.sequence,d.generation_memory_mib,d.generation_pids_max)?;
     let (mut child,channel)=launch(&m.site,&next,stop,Some(&leaf))?;
-    if stop.load(Ordering::Acquire)||child.try_wait()?.is_some(){terminate(&mut child);return Err("candidate exited or shutdown".into())}
+    if stop.load(Ordering::Acquire)||!matches!(child.try_wait(),Ok(None)){terminate(&mut child);return Err("candidate exited or shutdown".into())}
     let pid=child.id();
     // Old channel remains usable until candidate is ready. All aliases share
     // the same slot, so publication is atomic for every hostname of this site.
     {
-        let mut slot=m.slot.write().map_err(|_|"route lock poisoned")?;
+        let mut slot=match m.slot.write(){Ok(s)=>s,Err(_)=>{terminate(&mut child);return Err("route lock poisoned".into())}};
         *slot=Some(channel);
     }
     let old=m.child.replace(child).ok_or("missing previous worker")?;
