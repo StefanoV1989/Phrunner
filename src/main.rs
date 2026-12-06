@@ -453,6 +453,26 @@ impl Persistent {
 fn main()->Result<(),Box<dyn std::error::Error>>{
     let mut args:Vec<String>=std::env::args().collect();
     let php_version=unsafe{std::ffi::CStr::from_ptr(pr_php_version())}.to_str()?;
+    // Disposable compatibility check, never run native extension code as root.
+    if args.get(1).map(String::as_str)==Some("--probe-extension"){
+        if args.len()!=6{return Err("usage: phrunner --probe-extension PHP_VERSION NAME VERSION PATH".into())}
+        if unsafe{libc::geteuid()}==0||unsafe{libc::getuid()}==0{return Err("extension probe must be unprivileged".into())}
+        if args[2]!=php_version{return Err("probe PHP version mismatch".into())}
+        let path=&args[5];
+        if path.len()>512||!path.starts_with('/')||!path.ends_with(".so")||!path.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'/'|b'_'|b'-'|b'.')){return Err("invalid probe module path".into())}
+        let extra=CString::new(format!("extension={path}\n"))?;
+        let name=CString::new(args[3].as_str())?;
+        let version=CString::new(args[4].as_str())?;
+        let module=CString::new(path.as_str())?;
+        let binary=CString::new(std::env::current_exe()?.to_str().ok_or("invalid binary path")?)?;
+        std::env::set_var("PHP_INI_SCAN_DIR","");
+        if unsafe{pr_init(c("/dev/null").as_ptr(),binary.as_ptr(),0,extra.as_ptr())}!=0{return Err("probe PHP startup failed".into())}
+        let ok=unsafe{pr_verify_managed_extension(name.as_ptr(),version.as_ptr(),module.as_ptr())}==0;
+        unsafe{pr_shutdown()};
+        if !ok{return Err("probe extension identity or ABI mismatch".into())}
+        println!("PHRUNNER_EXTENSION_PROBE_OK");
+        return Ok(())
+    }
     if args.len()==2&&args[1]=="--php-version"{println!("{php_version}");return Ok(())}
     if args.get(1).map(String::as_str)==Some("handoff-dispatch"){
         if args.len()<4{return Err("usage: phrunner handoff-dispatch LOOPBACK:PORT HOST=FD ...".into())}
