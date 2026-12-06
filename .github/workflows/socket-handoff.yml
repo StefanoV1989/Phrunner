@@ -1,12 +1,12 @@
-name: Explicit URL cache and hosting regression
+name: PHP runtime catalog and hosting regression
 on:
   push:
-    branches: [feat/cache-explicit-only]
+    branches: [feat/runtime-catalog]
   workflow_dispatch:
 permissions:
   contents: read
 concurrency:
-  group: cache-explicit-only-${{ github.ref }}
+  group: runtime-catalog-${{ github.ref }}
   cancel-in-progress: true
 jobs:
   linux-x86_64:
