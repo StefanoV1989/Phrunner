@@ -11,6 +11,9 @@ mod routing;
 #[allow(dead_code)]
 #[path="../../src/sakerfile.rs"]
 mod sakerfile;
+#[allow(dead_code)]
+#[path="../../src/http_cache.rs"]
+mod http_cache;
 mod sakerfile_state;
 use std::net::SocketAddr;
 fn main()->Result<(),Box<dyn std::error::Error>>{
