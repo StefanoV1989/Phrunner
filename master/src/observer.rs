@@ -17,7 +17,7 @@ pub fn check_dir(dir:&Path)->io::Result<()>{
     }
     Ok(())
 }
-fn revision(marker:&Path)->io::Result<PathBuf>{
+pub(crate) fn revision(marker:&Path)->io::Result<PathBuf>{
     let mut f=OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW|libc::O_NONBLOCK).open(marker)?;
     let m=f.metadata()?;
     if !m.is_file()||m.uid()!=0||m.mode()&0o077!=0||m.len()>256{return Err(invalid("invalid private deploy marker"))}
