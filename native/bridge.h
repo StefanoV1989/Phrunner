@@ -19,7 +19,7 @@ typedef struct {
     int status, failed;
     uint64_t startup_ns, execute_ns, shutdown_ns;
 } pr_response;
-int pr_init(const char *ini, const char *binary, int inline_persistent);
+int pr_init(const char *ini, const char *binary, int inline_persistent, const char *extra_ini);
 void pr_shutdown(void);
 void pr_thread_init(void);
 void pr_thread_shutdown(void);
