@@ -1,12 +1,12 @@
-name: Inotify hot deployment and hosting regression
+name: Durable deploy recovery and hosting regression
 on:
   push:
-    branches: [perf/hot-deploy]
+    branches: [perf/deploy-recovery]
   workflow_dispatch:
 permissions:
   contents: read
 concurrency:
-  group: hot-deploy-${{ github.ref }}
+  group: deploy-recovery-${{ github.ref }}
   cancel-in-progress: true
 jobs:
   linux-x86_64:
