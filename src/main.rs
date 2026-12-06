@@ -1,4 +1,5 @@
 mod shutdown;
+mod handoff;
 mod edge;
 mod libpq_pool;
 mod config;
@@ -330,7 +331,20 @@ impl Persistent {
     }
 }
 fn main()->Result<(),Box<dyn std::error::Error>>{
-    let args:Vec<String>=std::env::args().collect();
+    let mut args:Vec<String>=std::env::args().collect();
+    if args.get(1).map(String::as_str)==Some("handoff-dispatch"){
+        if args.len()<4{return Err("usage: phrunner handoff-dispatch LOOPBACK:PORT HOST=FD ...".into())}
+        let listen=args[2].parse::<SocketAddr>()?;
+        let routes=handoff::routes(&args[3..])?;
+        return Ok(tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?.block_on(handoff::dispatch(listen,routes))?)
+    }
+    let handoff_sock=if args.get(1).map(String::as_str)==Some("--handoff-fd"){
+        if args.len()!=5||args[3]!="--config"{return Err("usage: phrunner --handoff-fd FD --config PATH".into())}
+        let fd=args[2].parse::<std::os::fd::RawFd>()?;
+        let sock=handoff::inherited(fd)?;
+        args.drain(1..3);
+        Some(sock)
+    }else{None};
     if matches!(args.get(1).map(String::as_str),Some("serve"|"check-sites")){
         if args.len()!=4 || args[2]!="--config"{return Err("usage: phrunner serve|check-sites --config PATH".into())}
         let path=std::fs::canonicalize(&args[3])?;
@@ -361,6 +375,7 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
         println!("Usage: phrunner serve --config PATH (virtual hosts)\n       phrunner check-sites --config PATH\n       phrunner --config PATH\n       phrunner [application directory] [port] [PHP threads] [max in-flight PHP requests]\nDefault: applications/demo 8080 available CPU threads, max(128, threads*4) in-flight");return Ok(())
     }
     let config::Config{listen:local,threads,inflight,root,public,entrypoints,ini,forward_authorization,persistent_bootstrap,persistent: inline_persistent,tls,hosts}=config::load(&args[1..])?;
+    if handoff_sock.is_some()&&(tls.is_some()||hosts.is_empty()){return Err("experimental handoff requires plaintext and explicit site hosts".into())}
     let public_fd=Arc::new(std::fs::File::open(&public)?);
     if !public_fd.metadata()?.is_dir(){return Err("public root must be directory".into())}
     let scripts:HashMap<_,_>=entrypoints.into_iter().map(|(name,path)|{
@@ -454,6 +469,14 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
                 .serve(Router::new().fallback(handle).with_state(app).into_make_service_with_connect_info::<SocketAddr>()).await;
             signal_task.abort();
             return result;
+        }
+        if let Some(sock)=handoff_sock{
+            let listener=handoff::HandoffListener::new(sock,local)?;
+            println!("PHRUNNER_HANDOFF_WORKER_READY {local}");
+            return axum::serve(listener,Router::new().fallback(handle).with_state(app).into_make_service_with_connect_info::<SocketAddr>())
+                .with_graceful_shutdown(async move{
+                    if shutdown::wait(shutdown_fd).await.is_err(){std::process::abort()}
+                }).await
         }
         // Small streamed HTTP responses must not wait for a delayed TCP ACK.
         use axum::serve::ListenerExt;
