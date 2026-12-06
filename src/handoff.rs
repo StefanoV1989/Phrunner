@@ -2,7 +2,7 @@
 //! The trusted launcher creates private inherited Unix datagram socket pairs.
 //! No public bind, TLS, automatic supervisor or cross-UID deployment yet.
 use axum::{http::{header::HeaderName,uri::Authority},serve::Listener};
-use std::{collections::HashMap,io,net::SocketAddr,os::{fd::{AsRawFd,FromRawFd,OwnedFd,RawFd},unix::net::UnixDatagram},sync::Arc,time::Duration};
+use std::{collections::HashMap,io,net::SocketAddr,os::{fd::{AsRawFd,FromRawFd,OwnedFd,RawFd},unix::net::UnixDatagram},sync::{Arc,RwLock},time::Duration};
 use tokio::{io::unix::AsyncFd,net::{TcpListener,TcpStream},sync::Semaphore,time::{timeout,sleep}};
 const HEADER_LIMIT:usize=16384;
 const CLIENT_HELLO_LIMIT:usize=65536;
@@ -96,7 +96,16 @@ fn classify(buf:&[u8])->io::Result<Option<String>>{
 }
 // The accept loop tries a single nonblocking peek before allocating/spawning a task.
  // An incomplete initial header always follows the same bounded asynchronous path.
-fn try_route_now(stream:&TcpStream,routes:&HashMap<String,Arc<UnixDatagram>>)->io::Result<bool>{
+// Stable host slots: a generation is published only after readiness.
+pub type RouteSlot=Arc<RwLock<Option<Arc<UnixDatagram>>>>;
+pub type LiveRoutes=HashMap<String,RouteSlot>;
+fn transfer(routes:&LiveRoutes,host:&str,fd:RawFd)->io::Result<()>{
+    let slot=routes.get(host).ok_or_else(||invalid("unknown host"))?;
+    let guard=slot.read().map_err(|_|invalid("route state poisoned"))?;
+    let sock=guard.as_ref().ok_or_else(||invalid("worker unavailable"))?;
+    send_fd(sock,fd)
+}
+fn try_route_now(stream:&TcpStream,routes:&LiveRoutes)->io::Result<bool>{
     let mut buf=[0u8;HEADER_LIMIT];
     let n=unsafe{libc::recv(stream.as_raw_fd(),buf.as_mut_ptr().cast(),buf.len(),libc::MSG_PEEK|libc::MSG_DONTWAIT)};
     if n<0{
@@ -107,8 +116,7 @@ fn try_route_now(stream:&TcpStream,routes:&HashMap<String,Arc<UnixDatagram>>)->i
     let Some(host)=classify(&buf[..n as usize])?else{
         return if n as usize==HEADER_LIMIT{Err(invalid("header limit"))}else{Ok(false)}
     };
-    let sock=routes.get(&host).ok_or_else(||invalid("unknown host"))?;
-    send_fd(sock,stream.as_raw_fd())?;
+    transfer(routes,&host,stream.as_raw_fd())?;
     Ok(true)
 }
 // Rustls parses only the public ClientHello copied from MSG_PEEK; the
@@ -127,7 +135,7 @@ fn classify_tls(buf:&[u8])->io::Result<Option<String>>{
     }
     Ok(None)
 }
-async fn route(stream:TcpStream,routes:Arc<HashMap<String,Arc<UnixDatagram>>>,tls:bool)->io::Result<()>{
+async fn route(stream:TcpStream,routes:Arc<LiveRoutes>,tls:bool)->io::Result<()>{
     let host=timeout(CLASSIFY_TIMEOUT,async{
         let limit=if tls{CLIENT_HELLO_LIMIT}else{HEADER_LIMIT};
         let mut buf=vec![0u8;limit];
@@ -140,13 +148,16 @@ async fn route(stream:TcpStream,routes:Arc<HashMap<String,Arc<UnixDatagram>>>,tl
             sleep(Duration::from_millis(1)).await;
         }
     }).await.map_err(|_|invalid("classification timeout"))??;
-    let sock=routes.get(&host).ok_or_else(||invalid("unknown host"))?;
     // One successful transfer only. No retry, no second HTTP connection.
-    send_fd(sock,stream.as_raw_fd())?;
+    transfer(&routes,&host,stream.as_raw_fd())?;
     Ok(())
 }
 pub async fn dispatch(listen:SocketAddr,routes:HashMap<String,Arc<UnixDatagram>>)->io::Result<()>{dispatch_mode(listen,routes,false).await}
 pub async fn dispatch_mode(listen:SocketAddr,routes:HashMap<String,Arc<UnixDatagram>>,tls:bool)->io::Result<()>{
+    let routes=routes.into_iter().map(|(host,sock)|(host,Arc::new(RwLock::new(Some(sock))))).collect();
+    dispatch_live(listen,routes,tls).await
+}
+pub async fn dispatch_live(listen:SocketAddr,routes:LiveRoutes,tls:bool)->io::Result<()>{
     if !listen.ip().is_loopback()||listen.port()==0||routes.is_empty()||routes.len()>256{return Err(invalid("loopback handoff config required"))}
     let listener=TcpListener::bind(listen).await?;
     let routes=Arc::new(routes);let slots=Arc::new(Semaphore::new(MAX_CLASSIFY));
