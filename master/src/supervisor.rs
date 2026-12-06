@@ -6,9 +6,30 @@ type Result<T>=std::result::Result<T,Box<dyn std::error::Error>>;
 type Catalog=HashMap<String,Runtime>;
 #[derive(Deserialize,Serialize,Clone,PartialEq,Eq)]
 #[serde(deny_unknown_fields)]
-struct Extension{path:PathBuf,version:String,sha256:String}
+struct Extension{path:PathBuf,version:String,sha256:String,#[serde(default)] requires:Vec<String>}
 fn safe_module_name(s:&str)->bool{!s.is_empty()&&s.len()<=128&&s.bytes().all(|b|b.is_ascii_lowercase()||b.is_ascii_digit()||b==b'_')}
 fn safe_module_version(s:&str)->bool{!s.is_empty()&&s.len()<=64&&s.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'.'|b'-'|b'_'|b'+'))}
+// Resolve a deterministic transitive closure in dependency-first order.
+fn extension_order(runtime:&Runtime,roots:&[String])->Result<Vec<String>>{
+    fn visit(runtime:&Runtime,name:&str,visiting:&mut std::collections::HashSet<String>,done:&mut std::collections::HashSet<String>,ordered:&mut Vec<String>)->Result<()>{
+        if done.contains(name){return Ok(())}
+        if !visiting.insert(name.to_owned()){return Err("extension dependency cycle".into())}
+        let module=runtime.extensions.get(name).ok_or("extension not approved for selected PHP runtime")?;
+        for dep in &module.requires{visit(runtime,dep,visiting,done,ordered)?;}
+        visiting.remove(name);done.insert(name.to_owned());ordered.push(name.to_owned());Ok(())
+    }
+    let mut visiting=std::collections::HashSet::new();let mut done=std::collections::HashSet::new();let mut ordered=Vec::new();
+    for name in roots{visit(runtime,name,&mut visiting,&mut done,&mut ordered)?;}
+    Ok(ordered)
+}
+fn validate_dependencies(runtime:&Runtime)->Result<()>{
+    for (name,e) in &runtime.extensions{
+        let mut seen=std::collections::HashSet::new();
+        if e.requires.len()>128||e.requires.iter().any(|d|!safe_module_name(d)||!seen.insert(d)||d==name){return Err("invalid extension dependencies".into())}
+    }
+    let mut roots:Vec<_>=runtime.extensions.keys().cloned().collect();roots.sort();
+    extension_order(runtime,&roots)?;Ok(())
+}
 fn verify_extension(e:&Extension)->Result<()>{
     use sha2::{Sha256,Digest};
     use std::io::Read;
@@ -114,6 +135,7 @@ fn load_catalog_revision(path:&Path,base:&Catalog)->Result<Catalog>{
         }else{combined.insert(id,entry);}
     }
     if combined.len()>64{return Err("too many registered PHP runtimes".into())}
+    for entry in combined.values(){validate_dependencies(entry)?;}
     Ok(combined)
 }
 // Additive-only revisions: old runtime/extension identities are retained
@@ -140,6 +162,7 @@ pub fn serve(path:&Path)->Result<()>{
     let mut markers=std::collections::HashSet::new();
     let mut uids=std::collections::HashSet::new();let mut gids=std::collections::HashSet::new();
     let base_catalog=validate_catalog(cfg.runtimes,base,cfg.isolate_users)?;
+    for entry in base_catalog.values(){validate_dependencies(entry)?;}
     let mut runtimes=base_catalog.clone();
     let mut catalog_watch=None;
     let mut catalog_initial=None;
@@ -338,13 +361,18 @@ fn resolve_runtime(site:&Site,config:&Path,catalog:&Catalog)->Result<(PathBuf,Op
     if let Some(value)=php.and_then(|p|p.get("extensions")){
         let names=value.as_array().ok_or("extensions must be an array")?;
         if names.len()>128{return Err("too many selected extensions".into())}
-        let mut seen=std::collections::HashSet::new();
+        let mut seen=std::collections::HashSet::new();let mut roots=Vec::new();
         for v in names{
             let name=v.as_str().filter(|n|safe_module_name(n)).ok_or("invalid extension selection")?;
             if !seen.insert(name){return Err("duplicate selected extension".into())}
-            let ext=entry.and_then(|e|e.extensions.get(name)).ok_or("extension not approved for selected PHP runtime")?;
-            verify_extension(ext)?;
-            selected.push_str(&format!("{}\t{}\t{}\n",name,ext.version,ext.path.to_str().ok_or("invalid extension path")?));
+            roots.push(name.to_owned());
+        }
+        if !roots.is_empty(){
+            let runtime=entry.ok_or("extension not approved for selected PHP runtime")?;
+            for name in extension_order(runtime,&roots)?{
+                let ext=&runtime.extensions[&name];verify_extension(ext)?;
+                selected.push_str(&format!("{}\t{}\t{}\n",name,ext.version,ext.path.to_str().ok_or("invalid extension path")?));
+            }
         }
     }
     Ok((binary,version,selected))
@@ -502,7 +530,7 @@ pub fn import_extension(args:&[String])->Result<()>{
     use std::{fs::{self,File,OpenOptions},io::{Read,Write},os::unix::fs::OpenOptionsExt};
     use sha2::{Digest,Sha256};
     if unsafe{libc::geteuid()}!=0{return Err("extension import requires root administrator".into())}
-    if args.len()!=7{return Err("usage: phrunner-master extension-import MASTER_TOML RUNTIME_ID MODULE VERSION SOURCE_SO STORE_DIR SHA256".into())}
+    if !(7..=135).contains(&args.len()){return Err("usage: phrunner-master extension-import MASTER_TOML RUNTIME_ID MODULE VERSION SOURCE_SO STORE_DIR SHA256 [DEPENDENCY ...]".into())}
     let (master,id,name,version,source,store,digest)=(&args[0],&args[1],&args[2],&args[3],&args[4],&args[5],&args[6]);
     if !safe_module_name(name)||!safe_module_version(version)||digest.len()!=64||!digest.bytes().all(|b|b.is_ascii_digit()||matches!(b,b'a'..=b'f')){return Err("invalid extension import metadata".into())}
     let master=Path::new(master);
@@ -552,11 +580,12 @@ pub fn import_extension(args:&[String])->Result<()>{
     let mut out=OpenOptions::new().write(true).create_new(true).mode(0o644).custom_flags(libc::O_NOFOLLOW).open(&tmp)?;
     let result=(||->Result<()>{out.write_all(&data)?;out.sync_all()?;match fs::hard_link(&tmp,&artifact){Ok(())=>{},Err(e) if e.kind()==io::ErrorKind::AlreadyExists=>{},Err(e)=>return Err(e.into())}Ok(())})();
     drop(out);let _=fs::remove_file(&tmp);result?;
-    let module=Extension{path:artifact,version:version.clone(),sha256:digest.clone()};
+    let module=Extension{path:artifact,version:version.clone(),sha256:digest.clone(),requires:args[7..].to_vec()};
     verify_extension(&module)?;
     File::open(&store)?.sync_all()?;
-    probe_extension(runtime,name,&module)?;
     runtime.extensions.insert(name.clone(),module);
+    validate_dependencies(runtime)?;
+    probe_extension(runtime,name)?;
     let serialized=toml::to_string(&CatalogRevision{runtimes:catalog})?;
     if serialized.len()>1024*1024{return Err("catalog revision too large".into())}
     let revision_name=format!("catalog-import-{}-{stamp}.toml",std::process::id());
@@ -576,13 +605,17 @@ pub fn import_extension(args:&[String])->Result<()>{
     Ok(())
 }
 
-fn probe_extension(runtime:&Runtime,name:&str,module:&Extension)->Result<()>{
+fn probe_extension(runtime:&Runtime,name:&str)->Result<()>{
     use std::process::Stdio;
     // Dedicated reserved identity, never a tenant's UID. Trusted artifacts
     // only: this is a bounded compatibility check, not a malware sandbox.
     let mut cmd=Command::new(&runtime.binary);
-    cmd.arg("--probe-extension").arg(&runtime.php_version).arg(name).arg(&module.version).arg(&module.path)
-        .env_clear().current_dir("/").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    cmd.arg("--probe-extension").arg(&runtime.php_version);
+    for name in extension_order(runtime,&[name.to_owned()])?{
+        let module=&runtime.extensions[&name];verify_extension(module)?;
+        cmd.arg(name).arg(&module.version).arg(&module.path);
+    }
+    cmd.env_clear().current_dir("/").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
     let parent=std::process::id() as i32;
     unsafe{cmd.pre_exec(move||{
         if libc::setpgid(0,0)!=0||libc::setgroups(0,std::ptr::null())!=0||
