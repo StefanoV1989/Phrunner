@@ -1,0 +1,19 @@
+//! PHP-independent experimental dispatcher. No PHP headers, Zend or build.rs.
+#[allow(dead_code)]
+#[path = "../../src/handoff.rs"]
+mod handoff;
+mod supervisor;
+use std::net::SocketAddr;
+fn main()->Result<(),Box<dyn std::error::Error>>{
+    let args:Vec<String>=std::env::args().collect();
+    if args.len()==3&&args[1]=="--config"{
+        return supervisor::serve(std::path::Path::new(&args[2]))
+    }
+    if args.len()<4||args[1]!="handoff-dispatch"{
+        return Err("usage: phrunner-master --config PATH | handoff-dispatch LOOPBACK:PORT HOST=FD ...".into())
+    }
+    let listen=args[2].parse::<SocketAddr>()?;
+    let routes=handoff::routes(&args[3..])?;
+    tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?.block_on(handoff::dispatch(listen,routes))?;
+    Ok(())
+}
