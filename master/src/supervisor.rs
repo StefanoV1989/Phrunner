@@ -75,7 +75,7 @@ struct CatalogRevision{runtimes:Catalog}
 fn validate_catalog(entries:Catalog,base:&Path,isolated:bool)->Result<Catalog>{
     let mut runtimes=HashMap::new();
     if entries.len()>64{return Err("too many registered PHP runtimes".into())}
-    for (id,mut entry) in cfg.runtimes{
+    for (id,mut entry) in entries{
         if id.is_empty()||id.len()>64||!id.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'-'|b'_'|b'.')){return Err("invalid runtime id".into())}
         let parts:Vec<_>=entry.php_version.split('.').collect();
         if parts.len()!=3||parts.iter().any(|p|p.is_empty()||p.len()>3||!p.bytes().all(|b|b.is_ascii_digit())){return Err("runtime requires exact numeric PHP version".into())}
@@ -84,7 +84,7 @@ fn validate_catalog(entries:Catalog,base:&Path,isolated:bool)->Result<Catalog>{
         if isolated{protected(&binary,false)?;}
         entry.binary=binary;
         if entry.extensions.len()>128{return Err("too many registered extensions".into())}
-        if !entry.extensions.is_empty()&&!cfg.isolate_users{return Err("managed extensions require isolated root launcher".into())}
+        if !entry.extensions.is_empty()&&!isolated{return Err("managed extensions require isolated root launcher".into())}
         for (name,e) in &mut entry.extensions{
             if !safe_module_name(name)||!safe_module_version(&e.version)||e.sha256.len()!=64||!e.sha256.bytes().all(|b|b.is_ascii_digit()||matches!(b,b'a'..=b'f')){return Err("invalid extension catalog metadata".into())}
             let path=base.join(&e.path);
