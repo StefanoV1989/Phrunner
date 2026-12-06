@@ -19,7 +19,7 @@ impl Match{
 }
 struct Rule{matcher:Match,ttl:Option<u64>}
 #[derive(Default)]
-pub struct Rules{enabled:bool,headers:bool,rules:Vec<Rule>,seen_on:bool,seen_headers:bool,header_veto:Option<Arc<Vec<HeaderName>>>}
+pub struct Rules{enabled:bool,rules:Vec<Rule>,seen_on:bool,header_veto:Option<Arc<Vec<HeaderName>>>}
 impl Rules{
     pub fn add(&mut self,t:&[String])->Result<(), &'static str>{
         if t.first().is_some_and(|s|s=="Cache"){
@@ -27,10 +27,7 @@ impl Rules{
                 if self.seen_on{return Err("E_CACHE_DUPLICATE")}
                 self.seen_on=true;self.enabled=t[1]=="On";return Ok(())
             }
-            if t.len()==3&&t[1]=="Headers"&&matches!(t[2].as_str(),"On"|"Off"){
-                if self.seen_headers{return Err("E_CACHE_DUPLICATE")}
-                self.seen_headers=true;self.headers=t[2]=="On";return Ok(())
-            }
+            if t.get(1).is_some_and(|s|s=="Headers"){return Err("E_CACHE_HEADERS_REMOVED")}
         }
         let deny=t.first().is_some_and(|s|s=="NoCache");
         if deny&&t.get(1).is_some_and(|s|s=="Header"){
@@ -58,7 +55,7 @@ impl Rules{
         let ttl=if deny{None}else{Some(t[3].strip_prefix("TTL=").and_then(|v|v.parse::<u64>().ok()).filter(|v|(1..=MAX_TTL).contains(v)).ok_or("E_CACHE_TTL")?)};
         self.rules.push(Rule{matcher,ttl});Ok(())
     }
-    pub fn active(&self)->bool{self.enabled&&(self.headers||self.rules.iter().any(|r|r.ttl.is_some()))}
+    pub fn active(&self)->bool{self.enabled&&self.rules.iter().any(|r|r.ttl.is_some())}
     pub fn header_denied(&self,h:&HeaderMap)->bool{
         self.header_veto.as_ref().is_some_and(|names|names.iter().any(|n|h.contains_key(n)))
     }
@@ -83,11 +80,11 @@ impl Rules{
         }
         if ambiguous{return None}
         if let Some((_,ttl))=best{return Some(Eligibility::Explicit(ttl))}
-        self.headers.then_some(Eligibility::Headers)
+        None
     }
 }
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-pub enum Eligibility{Explicit(u64),Headers}
+pub enum Eligibility{Explicit(u64)}
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub enum RequestMode{Bypass,Refresh,Normal}
 fn directives(headers:&HeaderMap)->Option<Control>{
@@ -128,7 +125,7 @@ pub fn request_mode(method:&Method,h:&HeaderMap)->RequestMode{
 }
 /// A first deliberately narrow response contract: no cookies, Vary, encoding,
 /// trailers, partial content or non-200. Explicit rules require an anonymous
-/// route; Headers mode additionally requires explicit public freshness.
+/// route and explicit public response intent.
 // Only a narrow, explicitly keyed request-header subset is eligible.
 // Unknown headers may carry application-specific authentication or routing.
 pub fn request_variant(h:&HeaderMap,protocol:&str)->Option<String>{
@@ -156,8 +153,6 @@ pub fn response_ttl(eligibility:Eligibility,status:StatusCode,h:&HeaderMap)->Opt
     if !c.public{return None}
     let ttl=match eligibility{
         Eligibility::Explicit(n)=>n.min(c.shared_age.or(c.max_age).unwrap_or(n)),
-        Eligibility::Headers if c.public=>c.shared_age.or(c.max_age)?.min(MAX_TTL),
-        Eligibility::Headers=>return None,
     };
     (ttl>0).then(||Duration::from_secs(ttl))
 }
@@ -265,10 +260,9 @@ mod tests{
         h.clear();h.insert(header::CACHE_CONTROL,"no-cache".parse().unwrap());assert_eq!(request_mode(&Method::GET,&h),RequestMode::Refresh);
         h.insert(header::CACHE_CONTROL,"no-store".parse().unwrap());assert_eq!(request_mode(&Method::GET,&h),RequestMode::Bypass);
         assert_eq!(response_ttl(Eligibility::Explicit(60),StatusCode::OK,&h),None);
-        h.clear();assert_eq!(response_ttl(Eligibility::Headers,StatusCode::OK,&h),None);
+        h.clear();assert_eq!(response_ttl(Eligibility::Explicit(60),StatusCode::OK,&h),None);
         h.insert(header::CACHE_CONTROL,"public, max-age=90, s-maxage=20".parse().unwrap());
         assert_eq!(response_ttl(Eligibility::Explicit(60),StatusCode::OK,&h),Some(Duration::from_secs(20)));
-        assert_eq!(response_ttl(Eligibility::Headers,StatusCode::OK,&h),Some(Duration::from_secs(20)));
         h.insert(header::SET_COOKIE,"session=secret".parse().unwrap());assert_eq!(response_ttl(Eligibility::Explicit(60),StatusCode::OK,&h),None);
     }
     #[test]fn epoch_expiry_budget_and_isolation(){
@@ -308,20 +302,35 @@ mod tests{
     }
 
     #[test]fn explicit_header_veto(){
-        let mut r=Rules::default();add(&mut r,"Cache On");add(&mut r,"Cache Headers On");
+        let mut r=Rules::default();add(&mut r,"Cache On");add(&mut r,"Cache Exact /public TTL=60");
         add(&mut r,"NoCache Header X-JWT");add(&mut r,"NoCache Header Accept-Language");
         let mut h=HeaderMap::new();
         assert!(!r.header_denied(&h));
         h.insert("x-jwt","fixture".parse().unwrap());assert!(r.header_denied(&h));
         h.clear();h.insert("accept-language","".parse().unwrap());assert!(r.header_denied(&h));
-        assert_eq!(r.select("/public","/index.php"),Some(Eligibility::Headers));
-        let t=Ticket{cache:Arc::new(Cache::new(4096,2,512)),key:Key::new("a.test","/public","/index.php",None).unwrap(),epoch:0,eligibility:Eligibility::Headers,response_veto:r.response_veto()};
+        assert_eq!(r.select("/public","/index.php"),Some(Eligibility::Explicit(60)));
+        let t=Ticket{cache:Arc::new(Cache::new(4096,2,512)),key:Key::new("a.test","/public","/index.php",None).unwrap(),epoch:0,eligibility:Eligibility::Explicit(60),response_veto:r.response_veto()};
         assert!(t.response_denied(&h));h.clear();assert!(!t.response_denied(&h));
         for bad in ["NoCache Header x-jwt","NoCache Header X-JWT extra","NoCache Header X:JWT","NoCache Header"]{
             assert!(r.add(&bad.split_whitespace().map(str::to_owned).collect::<Vec<_>>()).is_err(),"{bad}");
         }
         h.insert(header::CACHE_CONTROL,"public, s-maxage=60".parse().unwrap());
         h.insert(header::AUTHORIZATION,"Bearer fixture".parse().unwrap());
-        assert_eq!(response_ttl(Eligibility::Headers,StatusCode::OK,&h),None);
+        assert_eq!(response_ttl(Eligibility::Explicit(60),StatusCode::OK,&h),None);
+    }
+
+    #[test]fn explicit_routes_only(){
+        let mut r=Rules::default();add(&mut r,"Cache On");
+        assert!(!r.active());
+        assert_eq!(r.select("/unconfigured","/index.php"),None);
+        add(&mut r,"Cache Prefix /products TTL=60");
+        assert!(r.active());
+        assert_eq!(r.select("/products/1","/index.php"),Some(Eligibility::Explicit(60)));
+        assert_eq!(r.select("/unconfigured","/index.php"),None);
+        add(&mut r,"NoCache Exact /products/availability");
+        assert_eq!(r.select("/products/availability","/index.php"),None);
+        for directive in ["Cache Headers On","Cache Headers Off"]{
+            assert_eq!(r.add(&directive.split_whitespace().map(str::to_owned).collect::<Vec<_>>()),Err("E_CACHE_HEADERS_REMOVED"));
+        }
     }
 }
