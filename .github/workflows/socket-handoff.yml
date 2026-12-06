@@ -1,12 +1,12 @@
-name: SakerFile conditions and hosting regression
+name: Protected SakerFile state and hosting regression
 on:
   push:
-    branches: [feat/sakerfile-conditions]
+    branches: [feat/sakerfile-durable]
   workflow_dispatch:
 permissions:
   contents: read
 concurrency:
-  group: sakerfile-conditions-${{ github.ref }}
+  group: sakerfile-durable-${{ github.ref }}
   cancel-in-progress: true
 jobs:
   linux-x86_64:
@@ -64,6 +64,7 @@ jobs:
           python3 -u tests/php_free_master.py
           python3 -u tests/supervisor_recovery.py
           sudo python3 -u tests/hosting_uid.py
+          sudo python3 -u tests/sakerfile_durable.py
           sudo python3 -u tests/hosting_cgroups.py
           sudo python3 -u tests/hot_deploy.py
           python3 -u tests/vhost_edge.py
