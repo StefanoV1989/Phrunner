@@ -61,3 +61,22 @@ Clear invalidates every response entry for the calling application/site only; pu
 Call after successful database commit, not before a transaction commits; in Laravel use DB::afterCommit or equivalent. Purge acknowledgement establishes the new epoch; requests starting after it must not see old cache entries. Slow in-flight fills from an older epoch must not repopulate the cache. A hit already in flight cannot be recalled. A DB commit and purge are separate operations; on failure handle retry/disable policy, and never rely on this mechanism for transactionally fresh availability, bookings, balances or authorization. Critical data remains NoCache. An eventual invalidation mechanism is not an atomic DB/cache transaction.
 
 File observer triggers cache namespace invalidation when a validated new source/release or PHrunnerFile policy is activated; in-place changes that may affect output must invalidate before serving new generation, and uncertain/missed events disable cache until reconciliation. Never let an old generation insert into the new one. TTL expiration always applies independently. Runtime logs/uploads/sessions excluded from automatic source monitoring do not automatically imply content invalidation: use PHP purge after relevant changes. No arbitrary SQL inference. Test clear/purge across workers and hosts, variants, purge racing with fill, commit/rollback, failure acknowledgement, disabled cache behavior, frontend no-store/no-cache, cache-on-with-no-rules, header mode opt-in and explicit NoCache precedence. Expose HIT/MISS/BYPASS metrics only without secrets.
+
+
+## Web-server path selectors (supersedes framework-style placeholders)
+
+Do not infer parameter types from Laravel-style {id}, {lang}, :id or variable names. The server cannot inspect arbitrary framework router constraints reliably. Use title-case explicit Exact, Prefix and Match selectors in the private PHrunnerFile; syntax below is a proposal, not an implemented parser.
+
+    Cache On
+    Cache Exact /products TTL=60
+    Cache Match "^/products/[0-9]+$" TTL=120
+    Cache Match "^/products/[a-z]{2}$" TTL=300
+    Cache Prefix /assets/ TTL=3600
+    NoCache Prefix /api/booking/
+    NoCache Exact /products/availability
+
+Exact matches the entire validated path; Prefix matches a literal path prefix with an explicit segment boundary (e.g. /assets/ not /assets-private); Match uses a bounded Rust regex compiled once per validated immutable policy snapshot, whole-path anchored by design. The query remains in the cache key, not the path selector. Match the validated request identity and enforce exclusions across internal rewrite destinations too; reject/bypass ambiguous encoded or normalized paths rather than accidentally broaden an allowlist. Cache identity remains per actual request URL, not per selector: /products/123 and /products/124 never share a response merely because they match one rule.
+
+NoCache always wins. Exact takes priority over prefix, longest segment prefix is preferred; ambiguous competing allow matches (including regex overlaps) should conservatively bypass rather than infer framework route priority. Test all cases, including numeric vs alphabetic paths, conflicting selectors, path encoding, rewriting and query variants. No unbounded per-request regex compilation, backtracking or scans. First invalid policy stays disabled; invalid reload never broadens caching.
+
+PHP purge API remains site-scoped. Exact purge covers all query/representation variants for a concrete path. Prefix and pattern purge are proposed extensions; prefer identifiers of predeclared compiled rules (or bounded, validated selectors) to arbitrary caller-supplied regex and unbounded scans. Epoch fencing applies to all matching entries, including concurrent fills. Do not implement this before cache safety and resource limits are validated.
