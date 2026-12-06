@@ -1,6 +1,6 @@
 //! Privileged persistence broker. A worker can propose only its own bounded
 //! SakerFile source, never a filename, command or another site's identity.
-use std::{fs::{self,File,OpenOptions},io::{self,Read,Write},os::unix::{fs::{MetadataExt,OpenOptionsExt},net::UnixStream},path::{Path,PathBuf},sync::atomic::{AtomicU64,Ordering},time::Duration};
+use std::{fs::{self,File,OpenOptions},io::{self,Read,Write},os::{fd::AsRawFd,unix::{fs::{MetadataExt,OpenOptionsExt},net::UnixStream}},path::{Path,PathBuf},sync::atomic::{AtomicU64,Ordering},time::Duration};
 const MAX:usize=16*1024;
 const MISSING:u32=u32::MAX;
 static SEQ:AtomicU64=AtomicU64::new(0);
@@ -10,13 +10,20 @@ fn validate(bytes:&[u8])->io::Result<()>{
     crate::sakerfile::Policy::compile(std::str::from_utf8(bytes).map_err(|_|invalid())?).map_err(|_|invalid())?;
     Ok(())
 }
-pub struct State{path:PathBuf,initial:Option<Vec<u8>>}
+pub struct State{path:PathBuf,initial:Option<Vec<u8>>,_lock:File}
 impl State{
     pub fn open(config:&Path,uid:u32)->io::Result<Self>{
         let dir=config.parent().ok_or_else(invalid)?;
         let name=config.file_name().and_then(|s|s.to_str()).ok_or_else(invalid)?;
         if name.len()>128{return Err(invalid())}
         let path=dir.join(format!(".{name}.{uid}.sakerfile-state"));
+        // Lock the revision namespace for the lifetime of its broker. A
+        // previous generation with a pending write cannot overwrite a newer
+        // generation's committed state after the new broker reads it.
+        let lock=OpenOptions::new().read(true).write(true).create(true).mode(0o600).custom_flags(libc::O_NOFOLLOW|libc::O_NONBLOCK).open(dir.join(format!(".{name}.{uid}.sakerfile-lock")))?;
+        let m=lock.metadata()?;
+        if !m.is_file()||m.uid()!=0||m.nlink()!=1||m.mode()&0o077!=0{return Err(invalid())}
+        if unsafe{libc::flock(lock.as_raw_fd(),libc::LOCK_EX|libc::LOCK_NB)}!=0{return Err(io::Error::last_os_error())}
         let initial=match OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW|libc::O_NONBLOCK).open(&path){
             Ok(f)=>{
                 let m=f.metadata()?;
@@ -27,7 +34,7 @@ impl State{
             Err(e) if e.kind()==io::ErrorKind::NotFound=>None,
             Err(e)=>return Err(e),
         };
-        Ok(Self{path,initial})
+        Ok(Self{path,initial,_lock:lock})
     }
     fn commit(&self,bytes:&[u8])->io::Result<()>{
         validate(bytes)?;
