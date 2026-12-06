@@ -121,6 +121,14 @@ try:
                 # Execute a copy from a traversable directory as a nonprivileged user.
                 cli=base/'master-cli';shutil.copy2(MASTER,cli);cli.chmod(0o755)
                 reject([str(cli)]+args[1:],b'requires root administrator',user=23303,group=23303,extra_groups=[])
+                # Real PHP module startup must reject incorrect ABI and version before publication.
+                wrong_digest=hashlib.sha256(modules['8.5.13'].read_bytes()).hexdigest()
+                reject(args[:6]+[str(modules['8.5.13']),str(store),wrong_digest],b'compatibility probe rejected')
+                reject(args[:5]+['9.9.9']+args[6:],b'compatibility probe rejected')
+                assert catalog_marker.read_text().strip()==initial_catalog.name
+                assert (base/'.catalog.marker.last-good').read_text().strip()==initial_catalog.name
+                # Failed probes may leave immutable, unreferenced artifacts.
+                (store/(wrong_digest+'.so')).unlink()
                 imported=subprocess.run(args,capture_output=True,timeout=15)
                 assert imported.returncode==0 and b'PHRUNNER_EXTENSION_IMPORT_PUBLISHED' in imported.stdout,(imported.stdout,imported.stderr)
                 valid_catalog=base/catalog_marker.read_text().strip()
