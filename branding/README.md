@@ -12,3 +12,7 @@ Owner approved the original geometric falcon mark and colors exactly as shown in
 Public name: **SakerPHP**. Short name: Saker. Mascot: saker falcon. Proposed command: saker. Application-private config filename: **SakerFile** (capital S and F; no extension). The project remains PHrunner during development. The mark and brand documents are preparation only, not a launch or runtime rename. Do not replace PHrunnerFile or existing PHP API names yet.
 
 Before the official release, perform an explicit rebranding migration: rename repository only after owner approval and collision/trademark/package checks; preserve Git history and release references; migrate executable/package/service/config paths, PHP API names and environment variables with documented compatibility where practical; update CI, install guides, URLs, tests, licensing and release checksums. Retain historical benchmark attribution to their original commits and binaries. Avoid implying PHP endorsement or an unverified performance/zero-downtime guarantee. PHP-only application source changes do not require rebuilding the server; runtime version upgrades do.
+
+## Meaning and pronunciation
+
+English saker /ˈseɪkə(r)/ (first syllable like "say") refers to the saker falcon, Falco cherrug (Italian falco sacro). English via Old French sacre from Arabic ṣaqr, falcon. Source: https://www.collinsdictionary.com/dictionary/english/saker. Symbolizes speed, agility, precision and power; not a literal acronym or assertion of benchmark supremacy. Original mark geometry/colors unchanged.
