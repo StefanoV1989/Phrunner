@@ -41,3 +41,7 @@ The new routing.rs normalizer will be shared by PHrunnerFile before and after re
 
 ## Unified static/PHP integration (planned)
 No explicit static mode required. Existing allowed public static files served directly; approved nested PHP entrypoints (e.g. /api/index.php) executable even without root index.php. Rewrite may select approved script and effective query; preserve original REQUEST_URI, actual SCRIPT_FILENAME/SCRIPT_NAME/PHP_SELF and documented query semantics. No PHP controller means no PHP fallback; explicit SPA index.html rewrite possible. Tenant rules cannot authorize arbitrary executable/uploaded scripts, native Rust/WASM, arbitrary upstreams or bypass admin file boundaries. See STATIC-SITES.md.
+
+## Future SakerFile name and restart-safe diagnostics (owner reconfirmed)
+
+Retain PHrunnerFile during development; future public name SakerFile (exact casing), and SakerFile.errors.log in the private application root after the official rebrand. Invalid syntax never turns a functioning static or PHP site into an automatic blanket 500. Retain validated last-good routing, or safe default static/front-controller if no valid revision exists; cache off during uncertain policy. Protected last-good state across restart, strict independent admin boundaries, error logging and future panel integration specified in [hosting control plane](HOSTING-CONTROL-PLANE.md). No parser implemented yet.
