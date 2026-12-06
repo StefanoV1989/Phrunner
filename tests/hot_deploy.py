@@ -83,6 +83,21 @@ try:
                 rollback=get('a.test')
                 assert rollback['version']=='v1' and rollback['pid']!=current['pid']
                 assert get('b.test')==other
+                state=base/'.deploy.marker.last-good'
+                assert state.read_text().strip()==a.name
+                assert state.stat().st_mode&0o777==0o600 and state.stat().st_uid==0
+                # Keep a malformed desired revision across a complete master restart.
+                publish('../invalid.toml')
+                wait_for(lambda:'PHRUNNER_DEPLOY_MARKER_INVALID' in logfile.read_text())
+                p.send_signal(signal.SIGTERM);p.wait(timeout=30)
+                assert p.returncode==0
+                assert not list(parent.glob('saker-site-*'))
+                p=subprocess.Popen([str(MASTER),'--config',str(cfg)],cwd='/',stdout=log,stderr=subprocess.STDOUT)
+                wait_for(lambda:logfile.read_text().count('PHRUNNER_HANDOFF_READY')==2)
+                restored=get('a.test')
+                assert restored['version']=='v1' and restored['pid']!=rollback['pid']
+                assert get('b.test')['version']=='b'
+                assert state.read_text().strip()==a.name
             finally:
                 if p.poll() is None:p.send_signal(signal.SIGTERM)
                 try:p.wait(timeout=30)
@@ -90,6 +105,13 @@ try:
                 started.unlink(missing_ok=True)
             assert p.returncode==0,logfile.read_text()
             assert not list(parent.glob('saker-site-*')),list(parent.iterdir())
+        # Corrupt committed state must not silently activate a new candidate.
+        publish(new.name)
+        state.write_text('../invalid.toml\n')
+        rejected=subprocess.run([str(MASTER),'--config',str(cfg)],cwd='/',capture_output=True,timeout=10)
+        assert rejected.returncode!=0,rejected.stdout
+        assert not list(parent.glob('saker-site-*'))
+        print('PHRUNNER_DEPLOY_RECOVERY_OK protected last-ready state survives master restart and corrupt state fails closed',flush=True)
         print('PHRUNNER_HOT_DEPLOY_OK inotify atomic revision swap drain active request candidate rejection rollback unchanged other site and aggregate cgroup',flush=True)
 finally:
     for group in parent.glob('saker-site-*'):
