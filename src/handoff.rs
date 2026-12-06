@@ -5,6 +5,7 @@ use axum::{http::{header::HeaderName,uri::Authority},serve::Listener};
 use std::{collections::HashMap,io,net::SocketAddr,os::{fd::{AsRawFd,FromRawFd,OwnedFd,RawFd},unix::net::UnixDatagram},sync::Arc,time::Duration};
 use tokio::{io::unix::AsyncFd,net::{TcpListener,TcpStream},sync::Semaphore,time::{timeout,sleep}};
 const HEADER_LIMIT:usize=16384;
+const CLIENT_HELLO_LIMIT:usize=65536;
 const CLASSIFY_TIMEOUT:Duration=Duration::from_secs(2);
 const MAX_CLASSIFY:usize=128;
 fn invalid(msg:&'static str)->io::Error{io::Error::new(io::ErrorKind::InvalidData,msg)}
@@ -110,14 +111,31 @@ fn try_route_now(stream:&TcpStream,routes:&HashMap<String,Arc<UnixDatagram>>)->i
     send_fd(sock,stream.as_raw_fd())?;
     Ok(true)
 }
-async fn route(stream:TcpStream,routes:Arc<HashMap<String,Arc<UnixDatagram>>>)->io::Result<()>{
+// Rustls parses only the public ClientHello copied from MSG_PEEK; the
+// original bytes stay in the TCP socket and all key/handshake work stays in worker.
+fn classify_tls(buf:&[u8])->io::Result<Option<String>>{
+    let mut acceptor=rustls::server::Acceptor::default();
+    let mut input=io::Cursor::new(buf);
+    while (input.position() as usize)<buf.len(){
+        if acceptor.read_tls(&mut input)?==0{break}
+        if let Some(hello)=acceptor.accept().map_err(|_|invalid("invalid TLS ClientHello"))?{
+            let info=hello.client_hello();
+            let host=info.server_name().ok_or_else(||invalid("TLS SNI required"))?;
+            if !valid_host(host){return Err(invalid("invalid TLS server name"))}
+            return Ok(Some(host.to_ascii_lowercase()))
+        }
+    }
+    Ok(None)
+}
+async fn route(stream:TcpStream,routes:Arc<HashMap<String,Arc<UnixDatagram>>>,tls:bool)->io::Result<()>{
     let host=timeout(CLASSIFY_TIMEOUT,async{
-        let mut buf=vec![0u8;HEADER_LIMIT];
+        let limit=if tls{CLIENT_HELLO_LIMIT}else{HEADER_LIMIT};
+        let mut buf=vec![0u8;limit];
         loop{
             let n=stream.peek(&mut buf).await?;
             if n==0{return Err(invalid("closed before header"))}
-            if let Some(host)=classify(&buf[..n])?{return Ok(host)}
-            if n==HEADER_LIMIT{return Err(invalid("header limit"))}
+            if let Some(host)=if tls{classify_tls(&buf[..n])?}else{classify(&buf[..n])?}{return Ok(host)}
+            if n==limit{return Err(invalid("header limit"))}
             // Existing unread bytes remain readable; avoid a busy-spin on fragmentation.
             sleep(Duration::from_millis(1)).await;
         }
@@ -127,11 +145,12 @@ async fn route(stream:TcpStream,routes:Arc<HashMap<String,Arc<UnixDatagram>>>)->
     send_fd(sock,stream.as_raw_fd())?;
     Ok(())
 }
-pub async fn dispatch(listen:SocketAddr,routes:HashMap<String,Arc<UnixDatagram>>)->io::Result<()>{
+pub async fn dispatch(listen:SocketAddr,routes:HashMap<String,Arc<UnixDatagram>>)->io::Result<()>{dispatch_mode(listen,routes,false).await}
+pub async fn dispatch_mode(listen:SocketAddr,routes:HashMap<String,Arc<UnixDatagram>>,tls:bool)->io::Result<()>{
     if !listen.ip().is_loopback()||listen.port()==0||routes.is_empty()||routes.len()>256{return Err(invalid("loopback handoff config required"))}
     let listener=TcpListener::bind(listen).await?;
     let routes=Arc::new(routes);let slots=Arc::new(Semaphore::new(MAX_CLASSIFY));
-    let fast=std::env::var("PHRUNNER_HANDOFF_FAST").as_deref()!=Ok("0");
+    let fast=!tls&&std::env::var("PHRUNNER_HANDOFF_FAST").as_deref()!=Ok("0");
     println!("PHRUNNER_HANDOFF_READY {listen}");
     let mut term=tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let mut intr=tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
@@ -144,7 +163,7 @@ pub async fn dispatch(listen:SocketAddr,routes:HashMap<String,Arc<UnixDatagram>>
                 if fast{match try_route_now(&stream,&routes){Ok(false)=>{},Ok(true)|Err(_)=>continue}}
                 let Ok(permit)=slots.clone().try_acquire_owned()else{continue};
                 let routes=routes.clone();
-                tokio::spawn(async move{let _permit=permit;let _=route(stream,routes).await;});
+                tokio::spawn(async move{let _permit=permit;let _=route(stream,routes,tls).await;});
             }
         }
     }
