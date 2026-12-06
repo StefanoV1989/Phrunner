@@ -1,7 +1,7 @@
 //! Tenant-identity file observer. The pinned private root is never opened as
 //! a privileged master. Request handlers read a compiled immutable snapshot.
 use crate::sakerfile::Policy;
-use std::{ffi::{CString,CStr},fs::File,io::{self,Read,Write},os::{fd::{AsRawFd,FromRawFd},unix::fs::MetadataExt},path::Path,sync::{Arc,RwLock,atomic::{AtomicBool,Ordering}},thread::{self,JoinHandle},time::{Duration,Instant,SystemTime,UNIX_EPOCH}};
+use std::{ffi::{CString,CStr},fs::File,io::{self,Read,Write},os::{fd::{AsRawFd,FromRawFd},unix::{fs::MetadataExt,net::UnixDatagram}},path::Path,sync::{Arc,RwLock,atomic::{AtomicBool,Ordering}},thread::{self,JoinHandle},time::{Duration,Instant,SystemTime,UNIX_EPOCH}};
 const LIMIT:usize=16*1024;
 const LOG_LIMIT:u64=1024*1024;
 pub type Snapshot=Arc<RwLock<Option<Arc<Policy>>>>;
@@ -43,9 +43,68 @@ fn diagnostic(root:&File,line:usize,code:&str,had_valid:bool){
     })();
     if result.is_err(){eprintln!("PHRUNNER_SAKERFILE_DIAGNOSTIC_UNAVAILABLE code={code} action={action}");}
 }
-struct Loader{root:File,snapshot:Snapshot,last:Option<Source>,valid:bool}
+
+pub struct StateClient{sock:UnixDatagram,broken:bool}
+impl StateClient{
+    pub fn new(sock:UnixDatagram)->io::Result<Self>{
+        sock.set_nonblocking(false)?;
+        sock.set_read_timeout(Some(Duration::from_secs(3)))?;
+        sock.set_write_timeout(Some(Duration::from_secs(3)))?;
+        Ok(Self{sock,broken:false})
+    }
+    fn exchange(&mut self,request:&[u8])->io::Result<Vec<u8>>{
+        if self.broken{return Err(io::Error::other("policy state channel unavailable"))}
+        let result=(||->io::Result<Vec<u8>>{
+            if self.sock.send(request)?!=request.len(){return Err(io::Error::other("short policy state request"))}
+            let mut buf=vec![0;LIMIT+2];let n=self.sock.recv(&mut buf)?;
+            if n==0||n>LIMIT+1{return Err(io::Error::other("invalid policy state reply"))}
+            buf.truncate(n);Ok(buf)
+        })();
+        // Never consume a stale ACK following a timeout on this channel.
+        if result.is_err(){self.broken=true}
+        result
+    }
+    fn load(&mut self)->io::Result<Option<Vec<u8>>>{
+        let response=self.exchange(b"G")?;
+        match response.as_slice(){
+            b"M"=>Ok(None),
+            [b'S',bytes @ ..]=>Ok(Some(bytes.to_vec())),
+            _=>Err(io::Error::other("invalid policy state response")),
+        }
+    }
+    fn commit(&mut self,bytes:&[u8])->io::Result<()>{
+        let mut request=Vec::with_capacity(bytes.len()+1);request.push(b'P');request.extend_from_slice(bytes);
+        match self.exchange(&request)?.as_slice(){
+            b"A"=>Ok(()),
+            b"R"=>Err(io::Error::from(io::ErrorKind::WouldBlock)),
+            b"E"=>Err(io::Error::other("policy state save rejected")),
+            _=>{self.broken=true;Err(io::Error::other("invalid policy state acknowledgment"))}
+        }
+    }
+}
+
+struct Loader{root:File,snapshot:Snapshot,last:Option<Source>,valid:bool,state:Option<StateClient>,retry_after:Option<Instant>,save_reported:bool}
 impl Loader{
+    fn restore(&mut self)->io::Result<()>{
+        if let Some(state)=self.state.as_mut(){
+            if let Some(bytes)=state.load()?{
+                let source=std::str::from_utf8(&bytes).map_err(|_|io::Error::other("invalid protected policy UTF8"))?;
+                let policy=Policy::compile(source).map_err(|_|io::Error::other("invalid protected policy grammar"))?;
+                self.publish(policy)?;
+                self.last=Some(Source::Bytes(bytes));
+                eprintln!("PHRUNNER_SAKERFILE_STATE_RESTORED");
+            }
+        }
+        Ok(())
+    }
+    fn publish(&mut self,p:Policy)->io::Result<()>{
+        let empty=p.is_empty();
+        let mut slot=self.snapshot.write().map_err(|_|io::Error::other("routing snapshot poisoned"))?;
+        *slot=if empty{None}else{Some(Arc::new(p))};
+        self.valid=true;Ok(())
+    }
     fn update(&mut self){
+        if self.retry_after.is_some_and(|t|Instant::now()<t){return}
         let next=source(&self.root);
         if self.last.as_ref()==Some(&next){return}
         match &next{
@@ -57,11 +116,16 @@ impl Loader{
                 Ok(s)=>match Policy::compile(s){
                     Err(e)=>diagnostic(&self.root,e.line,e.code,self.valid),
                     Ok(p)=>{
-                        let empty=p.is_empty();
-                        match self.snapshot.write(){
-                            Ok(mut slot)=>{*slot=if empty{None}else{Some(Arc::new(p))};self.valid=true;}
-                            Err(_)=>{eprintln!("PHRUNNER_SAKERFILE_SNAPSHOT_POISONED");}
+                        if let Some(state)=self.state.as_mut(){
+                            if let Err(e)=state.commit(bytes){
+                                if !self.save_reported&&e.kind()!=io::ErrorKind::WouldBlock{
+                                    diagnostic(&self.root,0,"E_STATE_SAVE",self.valid);self.save_reported=true;
+                                }
+                                self.retry_after=Some(Instant::now()+Duration::from_secs(1));return
+                            }
                         }
+                        self.retry_after=None;self.save_reported=false;
+                        if self.publish(p).is_err(){eprintln!("PHRUNNER_SAKERFILE_SNAPSHOT_POISONED");}
                     }
                 }
             }
@@ -80,12 +144,13 @@ fn watch(root:&File)->io::Result<File>{
 }
 pub struct Watcher{pub snapshot:Snapshot,stop:Arc<AtomicBool>,thread:Option<JoinHandle<()>>}
 impl Watcher{
-    pub fn start(root:&Path)->io::Result<Self>{
+    pub fn start(root:&Path,state:Option<StateClient>)->io::Result<Self>{
         let root=File::open(root)?;
         if !root.metadata()?.is_dir(){return Err(io::Error::other("invalid private root"))}
         let mut fd=match watch(&root){Ok(f)=>Some(f),Err(_)=>{eprintln!("PHRUNNER_SAKERFILE_WATCH_FALLBACK");None}};
         let snapshot=Arc::new(RwLock::new(None));
-        let mut loader=Loader{root,snapshot:snapshot.clone(),last:None,valid:false};
+        let mut loader=Loader{root,snapshot:snapshot.clone(),last:None,valid:false,state,retry_after:None,save_reported:false};
+        loader.restore()?;
         loader.update();
         let stop=Arc::new(AtomicBool::new(false));
         let signal=stop.clone();
