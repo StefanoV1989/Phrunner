@@ -1,12 +1,12 @@
-name: Live SakerFile routing and hosting regression
+name: SakerFile conditions and hosting regression
 on:
   push:
-    branches: [feat/sakerfile-live]
+    branches: [feat/sakerfile-conditions]
   workflow_dispatch:
 permissions:
   contents: read
 concurrency:
-  group: sakerfile-live-${{ github.ref }}
+  group: sakerfile-conditions-${{ github.ref }}
   cancel-in-progress: true
 jobs:
   linux-x86_64:
