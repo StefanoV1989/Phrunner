@@ -115,6 +115,7 @@ fn expand(parts:&[Piece],caps:&Captures<'_>,path:bool)->Option<String>{
     Some(out)
 }
 impl Policy{
+    pub fn is_empty(&self)->bool{self.rules.is_empty()}
     pub fn compile(source:&str)->Result<Self>{
         if source.len()>MAX_FILE{return Err(err(0,"E_SIZE"))}
         if source.bytes().any(|b|b<32&&!matches!(b,b'\t'|b'\r'|b'\n')||b==127){return Err(err(0,"E_CONTROL"))}
