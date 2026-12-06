@@ -455,19 +455,23 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
     let php_version=unsafe{std::ffi::CStr::from_ptr(pr_php_version())}.to_str()?;
     // Disposable compatibility check, never run native extension code as root.
     if args.get(1).map(String::as_str)==Some("--probe-extension"){
-        if args.len()!=6{return Err("usage: phrunner --probe-extension PHP_VERSION NAME VERSION PATH".into())}
+        if args.len()<6||args.len()>387||(args.len()-3)%3!=0{return Err("usage: phrunner --probe-extension PHP_VERSION NAME VERSION PATH [NAME VERSION PATH ...]".into())}
         if unsafe{libc::geteuid()}==0||unsafe{libc::getuid()}==0{return Err("extension probe must be unprivileged".into())}
         if args[2]!=php_version{return Err("probe PHP version mismatch".into())}
-        let path=&args[5];
-        if path.len()>512||!path.starts_with('/')||!path.ends_with(".so")||!path.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'/'|b'_'|b'-'|b'.')){return Err("invalid probe module path".into())}
-        let extra=CString::new(format!("extension={path}\n"))?;
-        let name=CString::new(args[3].as_str())?;
-        let version=CString::new(args[4].as_str())?;
-        let module=CString::new(path.as_str())?;
+        let mut extra=String::new();let mut modules=Vec::new();let mut seen=std::collections::HashSet::new();
+        for fields in args[3..].chunks_exact(3){
+            let path=&fields[2];
+            if path.len()>512||!path.starts_with('/')||!path.ends_with(".so")||!path.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'/'|b'_'|b'-'|b'.')){return Err("invalid probe module path".into())}
+            if !seen.insert(&fields[0]){return Err("duplicate probe module".into())}
+            extra.push_str(&format!("extension={path}\n"));
+            modules.push((CString::new(fields[0].as_str())?,CString::new(fields[1].as_str())?,CString::new(path.as_str())?));
+        }
+        let extra=CString::new(extra)?;
         let binary=CString::new(std::env::current_exe()?.to_str().ok_or("invalid binary path")?)?;
+        let ini=c("/dev/null");
         std::env::set_var("PHP_INI_SCAN_DIR","");
-        if unsafe{pr_init(c("/dev/null").as_ptr(),binary.as_ptr(),0,extra.as_ptr())}!=0{return Err("probe PHP startup failed".into())}
-        let ok=unsafe{pr_verify_managed_extension(name.as_ptr(),version.as_ptr(),module.as_ptr())}==0;
+        if unsafe{pr_init(ini.as_ptr(),binary.as_ptr(),0,extra.as_ptr())}!=0{return Err("probe PHP startup failed".into())}
+        let ok=modules.iter().all(|(name,version,module)|unsafe{pr_verify_managed_extension(name.as_ptr(),version.as_ptr(),module.as_ptr())}==0);
         unsafe{pr_shutdown()};
         if !ok{return Err("probe extension identity or ABI mismatch".into())}
         println!("PHRUNNER_EXTENSION_PROBE_OK");
@@ -556,15 +560,15 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
     let manifest=std::env::var("PHRUNNER_MANAGED_EXTENSIONS").unwrap_or_default();
     std::env::remove_var("PHRUNNER_MANAGED_EXTENSIONS");
     if manifest.len()>100*1024{return Err("managed extension manifest too large".into())}
-    let mut managed=Vec::new();let mut extra_ini=String::new();
+    let mut managed=Vec::new();let mut extra_ini=String::new();let mut selected=std::collections::HashSet::new();
     for line in manifest.lines(){
         let fields:Vec<_>=line.split('\t').collect();
         if fields.len()!=3||fields[2].len()>512||!fields[2].starts_with('/')||!fields[2].ends_with(".so")||!fields[2].bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'/'|b'_'|b'-'|b'.')){return Err("invalid managed extension manifest".into())}
-        if extensions.get(managed.len()).map(String::as_str)!=Some(fields[0]){return Err("managed extension selection mismatch".into())}
+        if fields[0].is_empty()||fields[0].len()>128||!fields[0].bytes().all(|b|b.is_ascii_lowercase()||b.is_ascii_digit()||b==b'_')||!selected.insert(fields[0])||selected.len()>128{return Err("invalid or duplicate managed extension manifest name".into())}
         extra_ini.push_str(&format!("extension={}\n",fields[2]));
         managed.push((CString::new(fields[0])?,CString::new(fields[1])?,CString::new(fields[2])?));
     }
-    if managed.len()!=extensions.len()||(!managed.is_empty()&&handoff_sock.is_none()){return Err("managed extensions require approved master selection".into())}
+    if extensions.iter().any(|n|!selected.contains(n.as_str()))||(!managed.is_empty()&&(handoff_sock.is_none()||extensions.is_empty())){return Err("managed extensions require approved master selection".into())}
     let extra_ini=CString::new(extra_ini)?;
     let php_enabled=ini.is_some();
     if php_enabled && unsafe{pr_pg_pool_init()}==0{return Err("invalid experimental PostgreSQL pool configuration".into())}
