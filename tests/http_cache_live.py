@@ -5,7 +5,7 @@ ROOT=pathlib.Path(__file__).resolve().parents[1]
 BIN=ROOT/'target/release/phrunner'
 with tempfile.TemporaryDirectory(prefix='saker-cache-') as td:
     base=pathlib.Path(td)
-    policy='Cache On\nCache Prefix /public TTL=60\nCache Exact /short TTL=1\nNoCache Exact /public/excluded\nCache Headers On\n'
+    policy='Cache On\nCache Prefix /public TTL=60\nCache Exact /short TTL=1\nNoCache Exact /public/excluded\n'
     workers=[];logs=[]
     def publish(app,source):
         tmp=app/'rules.tmp';tmp.write_text(source);tmp.replace(app/'SakerFile')
@@ -92,6 +92,7 @@ echo json_encode(["nonce"=>bin2hex(random_bytes(8)),"uri"=>$_SERVER["REQUEST_URI
         publish(a,policy+'NoCache Header X-JWT\nNoCache Header Accept-Language\n')
         wait_for(lambda:get(18159,'/public/jwt')[0]!=cached)
         miss('/public/jwt')
+        miss('/unconfigured-public')
         miss('/public/auth-response')
         miss('/public/item',{'Accept-Language':'it'})
         hit(18159,'/public/item')
@@ -103,8 +104,8 @@ echo json_encode(["nonce"=>bin2hex(random_bytes(8)),"uri"=>$_SERVER["REQUEST_URI
             assert response.status==200 and response.getheader('X-JWT')=='fixture-token' and response.getheader('Age') is None
         finally:conn.close()
         print('PHRUNNER_CACHE_HEADER_VETO_OK case-insensitive request response header presence preserves original header policy epoch built-in credential response veto',flush=True)
-        publish(a,'Cache Off\n')
-        wait_for(lambda:get(18159,'/public/item?x=1')[1] is None)
+        publish(a,'Cache Off\nAuthorization Off\n')
+        wait_for(lambda:get(18159,'/public/item?x=1',{'Authorization':'Bearer reload-probe'})[0]['auth'] is None)
         miss('/public/item?x=1')
     finally:
         for p in workers:
