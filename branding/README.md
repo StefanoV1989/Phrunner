@@ -21,3 +21,8 @@ English saker /ˈseɪkə(r)/ (first syllable like "say") refers to the saker fal
 ## 2026-12-07 naming reconsideration (latest owner decision)
 
 The product is general-purpose HTTP/static/reverse proxy with optional native PHP. SakerPHP remains the temporary name; the owner does not approve plain Saker or Saker Server as the final name and is considering a more distinctive neutral name associated with flight, speed, agility or direct execution. Preserve the approved falcon vector and palette; no replacement or rename is authorized. Any candidate requires software/project/package/domain and relevant trademark clearance before adoption. The previous naming/CLI proposals are provisional.
+
+
+## 2026-12-07 command naming confirmation
+
+Owner confirms SakerPHP remains the project name and `saker` is the public server command. Use it in all new user-facing documentation; internal Cargo executable and repository names remain temporarily unchanged for regression compatibility. Package adds relative symlink `saker -> phrunner` (no wrapper or request overhead) and `saker-master -> phrunner-master` for the separate PHP-free administrative process. The future unified CLI must route management subcommands appropriately; do not imply the satellite currently handles master-only commands. Existing packaging archive names remain transitional. Owner suggests a thin stylized gold halo as a possible visual pun on Italian *falco sacro*; this is not a literal English translation of Saker. Preserve canonical original mark until the halo variant is approved. Spell Saker, pronounced /ˈseɪkər/, not Seeker (/ˈsiːkər/).

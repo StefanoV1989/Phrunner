@@ -1,0 +1,33 @@
+name: Saker public CLI package aliases
+on:
+  push:
+    branches: [feat/saker-cli-names]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  package-aliases:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test packaging aliases without changing runtime code
+        run: |
+          set -euo pipefail
+          bash -n scripts/build.sh scripts/build-master.sh
+          # Extract the exact packaging commands and exercise them on mock binaries.
+          mkdir -p target/release target/master/release dist/phrunner-linux-x86_64 dist/phrunner-master-linux-x86_64
+          printf '#!/bin/sh\necho native-runtime\n' > target/release/phrunner
+          printf '#!/bin/sh\necho native-master\n' > target/master/release/phrunner-master
+          chmod +x target/release/phrunner target/master/release/phrunner-master
+          cp target/release/phrunner dist/phrunner-linux-x86_64/
+          cp target/master/release/phrunner-master dist/phrunner-master-linux-x86_64/
+          bash -c "$(grep '^ln -sfn phrunner ' scripts/build.sh)"
+          bash -c "$(grep '^ln -sfn phrunner-master ' scripts/build-master.sh)"
+          tar -C dist -czf /tmp/saker-alias-test.tar.gz phrunner-linux-x86_64 phrunner-master-linux-x86_64
+          mkdir /tmp/saker-alias-test
+          tar -C /tmp/saker-alias-test -xzf /tmp/saker-alias-test.tar.gz
+          test "$(readlink /tmp/saker-alias-test/phrunner-linux-x86_64/saker)" = phrunner
+          test "$(readlink /tmp/saker-alias-test/phrunner-master-linux-x86_64/saker-master)" = phrunner-master
+          test "$(/tmp/saker-alias-test/phrunner-linux-x86_64/saker)" = native-runtime
+          test "$(/tmp/saker-alias-test/phrunner-master-linux-x86_64/saker-master)" = native-master

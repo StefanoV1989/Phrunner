@@ -54,3 +54,8 @@ The master exposes `php-config-plan full|overrides OLD_DEFAULTS SITE_INI TARGET_
 ## Native inventory and portable startup defaults (candidate)
 
 The exact PHP satellite now supports `--ini-inventory` (newline-delimited directive names) and `--ini-defaults` (restricted portable scalar startup defaults as flat INI). Run as an unprivileged account from the exact verified binary. The management-only mode starts Zend with /dev/null, disables INI scanning, ignores application configuration, never opens an HTTP listener and exits. These are built-in startup values, not a complete effective runtime configuration: the shipped Saker default template, admin locks and managed dynamic extensions remain separate. Do not substitute the portable snapshot for a full old template or discard security settings. Test both PHP 8.4/8.5; automatic catalog-driven subprocess execution, approved extension inventories, semantic validation and protected deployment integration remain open. No request path modifications.
+
+
+## Public command names
+
+Packaged runtime: `saker --ini-inventory`, `saker --ini-defaults`. The management planner is currently `saker-master php-config-plan ...`. Internal build/test paths may still use phrunner and phrunner-master; those are transitional compatibility names, not the public CLI. This does not change the existing inventory/planner semantics.

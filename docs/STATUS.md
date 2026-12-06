@@ -43,3 +43,6 @@ Owner confirmed hybrid packaging: default native embedded PHP with optional inst
 
 
 - Next candidate: native unprivileged INI inventory and portable compiled startup defaults for PHP 8.4/8.5. No HTTP request-path changes. New paired direct PHP benchmark screen against verified 4f446dc on the same runner (alternating order, 32 workers, uncached ping C25/C100 and route C25). Results pending. This is an initial screening gate, not a full Laravel/DB benchmark or proof of zero overhead.
+
+
+- Public command naming follow-up: package aliases `saker` and `saker-master` point directly to the existing binaries. No server code or request path change. Packaging/alias CI pending; earlier native inventory and direct performance run 47715142391 remains independent. No full rebrand or release promotion.
