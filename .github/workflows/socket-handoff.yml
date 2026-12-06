@@ -1,12 +1,12 @@
-name: PHP shared extensions and hosting regression
+name: Approved PHP extension catalog and hosting regression
 on:
   push:
-    branches: [feat/php-extension-gate]
+    branches: [feat/extension-catalog]
   workflow_dispatch:
 permissions:
   contents: read
 concurrency:
-  group: php-extension-gate-${{ github.ref }}
+  group: extension-catalog-${{ github.ref }}
   cancel-in-progress: true
 jobs:
   linux-x86_64:
@@ -107,3 +107,5 @@ jobs:
         run: bash scripts/build-test-extensions.sh
       - name: Verify per-site extension enablement ABI mismatch and rollback
         run: sudo python3 -u tests/php_extensions.py
+      - name: Verify checksum protected per-runtime extension catalog
+        run: sudo python3 -u tests/extension_catalog.py
