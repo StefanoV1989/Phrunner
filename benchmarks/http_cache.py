@@ -6,7 +6,9 @@ import json,os,pathlib,re,signal,sqlite3,statistics,subprocess,tempfile,time,htt
 ROOT=pathlib.Path(__file__).resolve().parents[1]
 OUT=ROOT/'benchmark-results'/'http-cache';OUT.mkdir(parents=True,exist_ok=True)
 PORT=18161
-CASES=('cheap','search','auth','mixed','unique')
+CASES=('cheap','search','auth','mixed','unique','nocache')
+ARMS=(('baseline','off'),('optimized','on'),('baseline','on'),('optimized','off'))
+BINARIES={'baseline':ROOT/'target/cache-baseline/phrunner','optimized':ROOT/'target/release/phrunner'}
 COUNTS={16:(1,25,100),32:(25,100)}
 rows=[]
 def proc(pid):
@@ -59,14 +61,14 @@ echo json_encode(["ok"=>true,"items"=>$s->fetchAll(PDO::FETCH_ASSOC)]);
 ''')
     cfg=base/'worker.toml';rules=app/'SakerFile'
     for workers,concurrencies in COUNTS.items():
-        for pass_number,order in enumerate((('off','on'),('on','off')),1):
-            for mode in order:
+        for pass_number,order in enumerate((ARMS,tuple(reversed(ARMS))),1):
+            for version,mode in order:
                 # Keep policy snapshot nonempty in both arms and match routing rules.
-                rules.write_text('Authorization On\nCache '+('On' if mode=='on' else 'Off')+'\nCache Prefix /bench TTL=3600\nDeny ^/never$\n')
+                rules.write_text('Authorization On\nCache '+('On' if mode=='on' else 'Off')+'\nCache Prefix /bench TTL=3600\nNoCache Exact /bench/excluded\nDeny ^/never$\n')
                 cfg.write_text(f'[server]\nlisten="127.0.0.1:{PORT}"\nphp_threads={workers}\nmax_inflight=256\n[application]\nroot={json.dumps(str(app))}\n[php]\nini={json.dumps(str(ROOT/"php.ini"))}\n')
-                tag=f'w{workers}-p{pass_number}-{mode}'
+                tag=f'w{workers}-p{pass_number}-{version}-{mode}'
                 with (OUT/(tag+'-server.log')).open('wb') as log:
-                    p=subprocess.Popen([str(ROOT/'target/release/phrunner'),'--config',str(cfg)],cwd=ROOT,stdout=log,stderr=subprocess.STDOUT)
+                    p=subprocess.Popen([str(BINARIES[version]),'--config',str(cfg)],cwd=ROOT,stdout=log,stderr=subprocess.STDOUT)
                     try:
                         ready(p)
                         a,_=get('/bench/search');b,age=get('/bench/search')
@@ -78,11 +80,11 @@ echo json_encode(["ok"=>true,"items"=>$s->fetchAll(PDO::FETCH_ASSOC)]);
                                 load(case,c,1,prefix+'-warm',p.pid)
                                 result=load(case,c,4,prefix,p.pid)
                                 h=result['hit_pct']
-                                if mode=='off' or case=='auth':assert h==0,(prefix,result)
+                                if mode=='off' or case in ('auth','nocache'):assert h==0,(prefix,result)
                                 elif case in ('cheap','search'):assert h>=99,(prefix,result)
                                 elif case=='mixed':assert 85<=h<=95,(prefix,result)
                                 elif case=='unique':assert h<1,(prefix,result)
-                                result.update(workers=workers,pass_number=pass_number,mode=mode,c=c,case=case)
+                                result.update(workers=workers,pass_number=pass_number,version=version,mode=mode,c=c,case=case)
                                 rows.append(result)
                                 (OUT/'samples.json').write_text(json.dumps(rows,indent=2))
                                 print('CACHE_SAMPLE '+json.dumps(result),flush=True)
@@ -91,21 +93,22 @@ echo json_encode(["ok"=>true,"items"=>$s->fetchAll(PDO::FETCH_ASSOC)]);
                         try:p.wait(timeout=20)
                         except subprocess.TimeoutExpired:p.kill();p.wait()
                     assert p.returncode==0,tag
-assert len(rows)==100,len(rows)
-lines=['# Native HTTP cache matched benchmark','','Same release binary, classic PHP, same SQLite read-only fixture (10,000 posts, indexed join, 25 records), loopback HTTP/1.1, four-second measures, one-second warmups, two reversed-order passes. Load generator response hook validates status and body marker and counts actual Age headers. No external DB network, no framework. CPU/RSS for worker only. Unique URLs force misses and bounded eviction. Auth/mixed use incoming Bearer fixture solely to exercise bypass, not real app authentication.','','| PHP threads | C | Case | Off RPS | On RPS | Ratio | On hit % | Off p95 ms | On p95 ms | Off p99 ms | On p99 ms | Off CPU cores | On CPU cores | Off RSS MiB | On RSS MiB |','|---:|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|']
+assert len(rows)==240,len(rows)
+lines=['# Matched cache optimization benchmark','','Two versions of the same runtime, baseline 2c4d876503c4385f3de2cec4a74162c2519c9138 and optimized current commit, built with identical SDK and release profile. Same runner, SQLite read-only fixture (10,000 posts, indexed join, 25 records), classic PHP, HTTP/1.1, four-second measures, one-second warmups, opposite-order passes. Age headers count hits; status/body markers verified. NoCache excludes a unique-URL workload with identical database work to unique. CPU/RSS are worker only.','','| PHP threads | C | Case | Base OFF RPS | Opt OFF RPS | Base ON RPS | Opt ON RPS | Opt/Base ON | Opt ON/OFF | Opt hit % | Base ON p95 ms | Opt ON p95 ms | Base ON p99 ms | Opt ON p99 ms | Base ON CPU | Opt ON CPU | Base ON RSS MiB | Opt ON RSS MiB |','|---:|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|']
 for w,cs in COUNTS.items():
     for c in cs:
         for case in CASES:
-            groups=[[s for s in rows if (s['workers'],s['c'],s['case'],s['mode'])==(w,c,case,m)] for m in ('off','on')]
+            arms=(('baseline','off'),('optimized','off'),('baseline','on'),('optimized','on'))
+            groups=[[s for s in rows if (s['workers'],s['c'],s['case'],s['version'],s['mode'])==(w,c,case,v,m)] for v,m in arms]
             assert all(len(g)==2 for g in groups)
             def med(i,k):return statistics.median(s[k] for s in groups[i])
-            a,b=med(0,'rps'),med(1,'rps')
-            vals=[f'{w}',f'{c}',case,f'{a:.2f}',f'{b:.2f}',f'{b/a:.3f}x',f'{med(1,"hit_pct"):.2f}']
+            a,b,d,e=[med(i,'rps') for i in range(4)]
+            vals=[str(w),str(c),case,f'{a:.2f}',f'{b:.2f}',f'{d:.2f}',f'{e:.2f}',f'{e/d:.3f}x',f'{e/b:.3f}x',f'{med(3,"hit_pct"):.2f}']
             for k in ('p95_us','p99_us','cpu_cores','rss_mib_end'):
                 scale=1000 if k.endswith('_us') else 1
-                vals.extend(f'{med(i,k)/scale:.3f}' for i in (0,1))
+                vals.extend(f'{med(i,k)/scale:.3f}' for i in (2,3))
             lines.append('| '+' | '.join(vals)+' |')
 report='\n'.join(lines)+'\n'
 (OUT/'report.md').write_text(report)
 print(report,flush=True)
-print('PHRUNNER_HTTP_CACHE_BENCH_OK samples='+str(len(rows)),flush=True)
+print('PHRUNNER_HTTP_CACHE_OPTIMIZATION_BENCH_OK samples='+str(len(rows)),flush=True)
