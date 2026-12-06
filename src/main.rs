@@ -40,6 +40,7 @@ struct NativeResponse {
     startup_ns:u64, execute_ns:u64, shutdown_ns:u64,
 }
 extern "C" {
+    fn pr_php_version() -> *const c_char;
     fn pr_init(ini: *const c_char, binary: *const c_char, inline_persistent:c_int) -> c_int;
     fn pr_shutdown();
     fn pr_set_ini_locks(names:*const *const c_char,count:usize)->c_int;
@@ -449,6 +450,8 @@ impl Persistent {
 }
 fn main()->Result<(),Box<dyn std::error::Error>>{
     let mut args:Vec<String>=std::env::args().collect();
+    let php_version=unsafe{std::ffi::CStr::from_ptr(pr_php_version())}.to_str()?;
+    if args.len()==2&&args[1]=="--php-version"{println!("{php_version}");return Ok(())}
     if args.get(1).map(String::as_str)==Some("handoff-dispatch"){
         if args.len()<4{return Err("usage: phrunner handoff-dispatch LOOPBACK:PORT HOST=FD ...".into())}
         let listen=args[2].parse::<SocketAddr>()?;
@@ -462,6 +465,10 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
         args.drain(1..3);
         Some(sock)
     }else{None};
+    if let Some(expected)=std::env::var_os("PHRUNNER_EXPECTED_PHP_VERSION"){
+        if handoff_sock.is_none()||expected.to_str()!=Some(php_version){return Err("embedded PHP version does not match registered runtime".into())}
+        std::env::remove_var("PHRUNNER_EXPECTED_PHP_VERSION");
+    }
     if matches!(args.get(1).map(String::as_str),Some("serve"|"check-sites")){
         if args.len()!=4 || args[2]!="--config"{return Err("usage: phrunner serve|check-sites --config PATH".into())}
         let path=std::fs::canonicalize(&args[3])?;
