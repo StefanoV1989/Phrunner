@@ -121,7 +121,7 @@ fn execute(job:&Job, stream:&mut streaming::State, profile:Option<&mut sapi_prof
     let body_len=body.len();
     let mut res=response_headers(status,&headers,Body::empty());
     if let Some(t)=&job.cache{
-        if !stream.committed()&&body_len<=1024*1024&&cache_response_safe(&headers){
+        if !stream.committed()&&body_len<=1024*1024&&!t.response_denied(res.headers())&&cache_response_safe(&headers){
             if let Some(ttl)=http_cache::response_ttl(t.eligibility,status,res.headers()){
                 let _=t.cache.insert(t.key.clone(),t.epoch,res.headers().clone(),Arc::from(body.as_slice()),ttl,Instant::now());
             }
@@ -349,7 +349,7 @@ async fn handle(State(app):State<Arc<App>>,ConnectInfo(peer):ConnectInfo<SocketA
     if cache_epoch.is_some()&&nominated.is_empty()&&req.body().size_hint().exact()==Some(0){
         if let (Some(p),Some(epoch),Some(authority))=(&policy,cache_epoch,authority.as_ref()){
             let mode=http_cache::request_mode(req.method(),req.headers());
-            if mode!=http_cache::RequestMode::Bypass{
+            if mode!=http_cache::RequestMode::Bypass&&!p.cache().header_denied(req.headers()){
                 if let Some(original)=if rewritten_path{routing::normalize(req.uri().path())}else{Some(std::borrow::Cow::Borrowed(path.as_ref()))}{
                     if let Some(eligibility)=p.cache().select(&original,&path){
                         if let Some(variant)=(!p.cache().denied(&[script.name.as_str()])).then(||http_cache::request_variant(req.headers(),protocol)).flatten(){
@@ -368,7 +368,7 @@ async fn handle(State(app):State<Arc<App>>,ConnectInfo(peer):ConnectInfo<SocketA
                                             return response
                                         }
                                     }
-                                    ticket=Some(http_cache::Ticket{cache:app.cache.clone(),key,epoch,eligibility});
+                                    ticket=Some(http_cache::Ticket{cache:app.cache.clone(),key,epoch,eligibility,response_veto:p.cache().response_veto()});
                                 }
                             }
                         }
