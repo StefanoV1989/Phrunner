@@ -5,16 +5,16 @@ User-confirmed requirement 2026-12-04. Implement only after core MySQL measureme
 ## Proposed CLI
 Examples (syntax to be implemented; arguments after -- are passed verbatim):
 ```sh
-phrunner process start --name ariel-queue --cwd /srv/ariel -- php ariel queue run start
+phrunner process start --name ariel-sync --cwd /srv/ariel -- php ariel sync:run
 phrunner process start --name laravel-queue --cwd /srv/laravel -- php artisan queue:work
 phrunner process start --name laravel-scheduler --cwd /srv/laravel -- php artisan schedule:work
 phrunner process start --name websocket --cwd /srv/app -- php server.php start
 phrunner process start --name socket --cwd /srv/app -- php socket.php
 phrunner process list
-phrunner process status ariel-queue
-phrunner process logs ariel-queue
-phrunner process restart ariel-queue
-phrunner process stop ariel-queue
+phrunner process status ariel-sync
+phrunner process logs ariel-sync
+phrunner process restart ariel-sync
+phrunner process stop ariel-sync
 ```
 Ariel example reflects owner's command; verify actual argv in the PRIVATE repository before claiming compatibility. PHrunner should not append or strip arbitrary command flags automatically. Optional auto-name may be generated, but persistent identity must be stable.
 
