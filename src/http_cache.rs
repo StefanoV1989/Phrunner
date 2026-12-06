@@ -1,7 +1,7 @@
 //! Conservative per-process public HTTP cache. No request buffering or PHP
 //! integration in this module; callers supply only complete bounded responses.
 use axum::http::{HeaderMap,Method,StatusCode,header};
-use std::{collections::HashMap,sync::{Arc,Mutex},time::{Duration,Instant}};
+use std::{collections::{HashMap,BTreeMap},sync::{Arc,Mutex,atomic::{AtomicU64,Ordering}},time::{Duration,Instant}};
 use regex::{Regex,RegexBuilder};
 const MAX_KEY:usize=8192;
 const MAX_TTL:u64=86400;
@@ -163,33 +163,37 @@ impl Key{
     fn charge(&self)->usize{self.authority.len()+self.raw.len()+self.effective.len()+self.query.as_ref().map_or(0,String::len)+self.original_query.as_ref().map_or(0,String::len)+self.variant.len()+256}
 }
 pub struct Ticket{pub cache:Arc<Cache>,pub key:Key,pub epoch:u64,pub eligibility:Eligibility}
-pub struct Value{pub headers:HeaderMap,pub body:Arc<[u8]>,stored:Instant,expiry:Instant,charge:usize}
+pub struct Value{pub headers:HeaderMap,pub body:Arc<[u8]>,stored:Instant,expiry:Instant,charge:usize,sequence:u64}
 impl Value{pub fn age(&self,now:Instant)->u64{now.saturating_duration_since(self.stored).as_secs()}}
-struct Inner{epoch:u64,bytes:usize,items:HashMap<Key,Arc<Value>>}
-pub struct Cache{inner:Mutex<Inner>,max_bytes:usize,max_entries:usize,max_body:usize}
+struct Inner{epoch:u64,bytes:usize,items:HashMap<Key,Arc<Value>>,order:BTreeMap<u64,Key>,sequence:u64}
+impl Inner{
+    fn remove(&mut self,key:&Key){if let Some(v)=self.items.remove(key){self.bytes-=v.charge;self.order.remove(&v.sequence);}}
+}
+pub struct Cache{epoch:AtomicU64,inner:Mutex<Inner>,max_bytes:usize,max_entries:usize,max_body:usize}
 impl Cache{
     pub fn new(max_bytes:usize,max_entries:usize,max_body:usize)->Self{
-        Self{inner:Mutex::new(Inner{epoch:0,bytes:0,items:HashMap::new()}),max_bytes,max_entries,max_body}
+        Self{epoch:AtomicU64::new(0),inner:Mutex::new(Inner{epoch:0,bytes:0,items:HashMap::new(),order:BTreeMap::new(),sequence:0}),max_bytes,max_entries,max_body}
     }
-    pub fn epoch(&self)->Option<u64>{Some(self.inner.lock().ok()?.epoch)}
+    pub fn epoch(&self)->Option<u64>{Some(self.epoch.load(Ordering::Acquire))}
     pub fn get(&self,key:&Key,epoch:u64,now:Instant)->Option<Arc<Value>>{
         let mut i=self.inner.lock().ok()?;
         if i.epoch!=epoch{return None}
         let value=i.items.get(key)?.clone();
-        if now>=value.expiry{i.items.remove(key);i.bytes-=value.charge;return None}
+        if now>=value.expiry{i.remove(key);return None}
         Some(value)
     }
     pub fn refresh(&self,key:&Key,epoch:u64)->Option<u64>{
         let mut i=self.inner.lock().ok()?;
         if i.epoch!=epoch{return None}
         i.epoch=i.epoch.checked_add(1)?;
-        if let Some(old)=i.items.remove(key){i.bytes-=old.charge;}
+        self.epoch.store(i.epoch,Ordering::Release);
+        i.remove(key);
         Some(i.epoch)
     }
     pub fn clear(&self)->bool{
         let Ok(mut i)=self.inner.lock()else{return false};
         let Some(next)=i.epoch.checked_add(1)else{return false};
-        i.epoch=next;i.items.clear();i.bytes=0;true
+        i.epoch=next;self.epoch.store(next,Ordering::Release);i.items.clear();i.order.clear();i.bytes=0;true
     }
     /// All raw/effective variants of one normalized concrete path. Global
     /// epoch fences in-flight fills even when only a single URL was purged.
@@ -197,24 +201,29 @@ impl Cache{
         if crate::routing::normalize(path).as_deref()!=Some(path){return false}
         let Ok(mut i)=self.inner.lock()else{return false};
         let Some(next)=i.epoch.checked_add(1)else{return false};
-        i.epoch=next;
-        i.items.retain(|k,_|crate::routing::normalize(&k.raw).as_deref()!=Some(path)&&k.effective!=path);
-        i.bytes=i.items.values().map(|v|v.charge).sum();true
+        i.epoch=next;self.epoch.store(next,Ordering::Release);
+        let removed:Vec<_>=i.items.keys().filter(|k|crate::routing::normalize(&k.raw).as_deref()==Some(path)||k.effective==path).cloned().collect();
+        for key in removed{i.remove(&key);}
+        true
     }
     pub fn insert(&self,key:Key,epoch:u64,headers:HeaderMap,body:Arc<[u8]>,ttl:Duration,now:Instant)->bool{
         if body.len()>self.max_body||ttl.is_zero()||ttl.as_secs()>MAX_TTL{return false}
-        let charge=key.charge()+body.len()+headers.iter().map(|(k,v)|k.as_str().len()+v.as_bytes().len()+64).sum::<usize>();
+        let charge=key.charge().saturating_mul(2)+body.len()+headers.iter().map(|(k,v)|k.as_str().len()+v.as_bytes().len()+64).sum::<usize>();
         if charge>self.max_bytes||self.max_entries==0{return false}
         let Some(expiry)=now.checked_add(ttl)else{return false};
         let Ok(mut i)=self.inner.lock()else{return false};
         if i.epoch!=epoch{return false}
-        if let Some(old)=i.items.remove(&key){i.bytes-=old.charge;}
-        // Bounded FIFO-like oldest insertion eviction; no unbounded LRU log.
+        let Some(sequence)=i.sequence.checked_add(1)else{return false};
+        i.sequence=sequence;
+        i.remove(&key);
+        // One index record per live entry, no tombstones. O(log n) eviction
+        // instead of searching every entry under the request-path mutex.
         while i.bytes+charge>self.max_bytes||i.items.len()>=self.max_entries{
-            let Some(old)=i.items.iter().min_by_key(|(_,v)|v.stored).map(|(k,_)|k.clone())else{return false};
-            if let Some(v)=i.items.remove(&old){i.bytes-=v.charge;}
+            let Some(old)=i.order.first_key_value().map(|(_,k)|k.clone())else{return false};
+            i.remove(&old);
         }
-        i.items.insert(key,Arc::new(Value{headers,body,stored:now,expiry,charge}));i.bytes+=charge;true
+        i.order.insert(sequence,key.clone());
+        i.items.insert(key,Arc::new(Value{headers,body,stored:now,expiry,charge,sequence}));i.bytes+=charge;true
     }
 }
 #[cfg(test)]
@@ -263,5 +272,23 @@ mod tests{
         assert!(a.get(&key,1,now+ttl).is_none());
         assert!(!a.insert(key,1,HeaderMap::new(),Arc::from(vec![0;513]),ttl,now));
         assert!(a.clear());assert_eq!(a.epoch(),Some(2));
+    }
+
+    #[test]fn eviction_index_stays_bounded(){
+        let cache=Cache::new(1024*1024,2,512);
+        let now=Instant::now();let ttl=Duration::from_secs(60);
+        let key=|n:u32|Key::new("a.test","/items","/index.php",Some(&n.to_string())).unwrap();
+        for n in 0..1000{
+            assert!(cache.insert(key(n),0,HeaderMap::new(),Arc::from(&b"x"[..]),ttl,now));
+            let i=cache.inner.lock().unwrap();
+            assert_eq!(i.order.len(),i.items.len());assert!(i.items.len()<=2);
+            assert_eq!(i.bytes,i.items.values().map(|v|v.charge).sum::<usize>());
+        }
+        assert!(cache.get(&key(997),0,now).is_none());
+        assert!(cache.get(&key(998),0,now).is_some());
+        assert!(cache.refresh(&key(998),0).is_some());
+        assert!(cache.get(&key(998),1,now).is_none());
+        assert!(cache.purge("/items"));
+        let i=cache.inner.lock().unwrap();assert!(i.order.is_empty()&&i.items.is_empty()&&i.bytes==0);
     }
 }
