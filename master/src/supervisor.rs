@@ -1,10 +1,10 @@
 //! Trusted loopback-only prototype supervisor. Optional distinct Linux UID/GID, no public bind or hot reload yet.
 use crate::{handoff,cgroup,observer,sakerfile_state};
-use serde::Deserialize;
+use serde::{Deserialize,Serialize};
 use std::{collections::HashMap,io,net::SocketAddr,os::{fd::AsRawFd,unix::{fs::MetadataExt,net::{UnixDatagram,UnixStream},process::CommandExt}},path::{Path,PathBuf},process::{Child,Command},sync::{Arc,RwLock,atomic::{AtomicBool,Ordering}},time::{Duration,Instant}};
 type Result<T>=std::result::Result<T,Box<dyn std::error::Error>>;
 type Catalog=HashMap<String,Runtime>;
-#[derive(Deserialize,Clone,PartialEq,Eq)]
+#[derive(Deserialize,Serialize,Clone,PartialEq,Eq)]
 #[serde(deny_unknown_fields)]
 struct Extension{path:PathBuf,version:String,sha256:String}
 fn safe_module_name(s:&str)->bool{!s.is_empty()&&s.len()<=128&&s.bytes().all(|b|b.is_ascii_lowercase()||b.is_ascii_digit()||b==b'_')}
@@ -22,7 +22,7 @@ fn verify_extension(e:&Extension)->Result<()>{
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Config{listen:SocketAddr,sites:Vec<Site>,#[serde(default)] tls:bool,#[serde(default)] isolate_users:bool,#[serde(default)] restart_workers:bool,cgroup_parent:Option<PathBuf>,#[serde(default)] runtimes:HashMap<String,Runtime>,catalog_marker:Option<PathBuf>}
-#[derive(Deserialize,Clone,PartialEq,Eq)]
+#[derive(Deserialize,Serialize,Clone,PartialEq,Eq)]
 #[serde(deny_unknown_fields)]
 struct Runtime{binary:PathBuf,php_version:String,#[serde(default)] extensions:HashMap<String,Extension>}
 #[derive(Deserialize)]
@@ -69,7 +69,7 @@ fn protected(path:&Path,private:bool)->Result<()>{
     }
     Ok(())
 }
-#[derive(Deserialize)]
+#[derive(Deserialize,Serialize)]
 #[serde(deny_unknown_fields)]
 struct CatalogRevision{runtimes:Catalog}
 fn validate_catalog(entries:Catalog,base:&Path,isolated:bool)->Result<Catalog>{
@@ -491,5 +491,86 @@ fn deploy(m:&mut Managed,next:PathBuf,catalog:&Catalog,stop:&AtomicBool,listen:S
     unsafe{libc::kill(old.id() as i32,libc::SIGTERM);}
     m.retired=Some(Retired{child:old,group:old_group,deadline:Instant::now()+Duration::from_secs(10)});
     println!("PHRUNNER_DEPLOY_ACTIVATED host={} pid={pid} generation={} php={}",m.site.hosts[0],m.sequence,version.as_deref().unwrap_or("unregistered"));
+    Ok(())
+}
+
+/* Trusted administrator import: never dlopen a module as root. The selected
+ * unprivileged satellite checks PHP/ZTS ABI and loaded identity on activation.
+ * All catalog publishers must serialize on the same lock.
+ */
+pub fn import_extension(args:&[String])->Result<()>{
+    use std::{fs::{self,File,OpenOptions},io::{Read,Write},os::unix::fs::OpenOptionsExt};
+    use sha2::{Digest,Sha256};
+    if unsafe{libc::geteuid()}!=0{return Err("extension import requires root administrator".into())}
+    if args.len()!=7{return Err("usage: phrunner-master extension-import MASTER_TOML RUNTIME_ID MODULE VERSION SOURCE_SO STORE_DIR SHA256".into())}
+    let (master,id,name,version,source,store,digest)=(&args[0],&args[1],&args[2],&args[3],&args[4],&args[5],&args[6]);
+    if !safe_module_name(name)||!safe_module_version(version)||digest.len()!=64||!digest.bytes().all(|b|b.is_ascii_digit()||matches!(b,b'a'..=b'f')){return Err("invalid extension import metadata".into())}
+    let master=Path::new(master);
+    if !master.is_absolute(){return Err("master config must be absolute".into())}
+    protected(master,true)?;
+    let base=master.parent().ok_or("missing master directory")?;
+    let cfg:Config=toml::from_str(&read_toml(master)?)?;
+    if !cfg.isolate_users{return Err("extension import requires isolated hosting".into())}
+    let marker=base.join(cfg.catalog_marker.ok_or("live catalog marker required")?);
+    let dir=marker.parent().ok_or("missing catalog directory")?;
+    observer::check_dir(dir)?;
+    let marker_name=marker.file_name().and_then(|n|n.to_str()).ok_or("invalid catalog marker name")?;
+    if marker_name.is_empty()||marker_name.len()>128||marker_name.starts_with('.')||!marker_name.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'-'|b'_'|b'.')){return Err("invalid catalog marker name".into())}
+    let lock_path=dir.join(format!(".{marker_name}.publish-lock"));
+    let lock=OpenOptions::new().read(true).write(true).create(true).mode(0o600).custom_flags(libc::O_NOFOLLOW|libc::O_NONBLOCK).open(&lock_path)?;
+    let m=lock.metadata()?;
+    if !m.is_file()||m.uid()!=0||m.mode()&0o077!=0||m.nlink()!=1{return Err("invalid catalog publication lock".into())}
+    if unsafe{libc::flock(lock.as_raw_fd(),libc::LOCK_EX|libc::LOCK_NB)}!=0{return Err("catalog publication busy".into())}
+    let accepted=observer::revision(&dir.join(format!(".{marker_name}.last-good")))?;
+    if observer::revision(&marker)?!=accepted{return Err("catalog publication pending or rejected; restore accepted marker first".into())}
+    let base_catalog=validate_catalog(cfg.runtimes,base,true)?;
+    let mut catalog=load_catalog_revision(&accepted,&base_catalog)?;
+    let runtime=catalog.get_mut(id).ok_or("unknown import runtime id")?;
+    if runtime.extensions.contains_key(name){return Err("extension already registered; use new runtime identity for upgrade".into())}
+    if runtime.extensions.len()>=128{return Err("too many registered extensions".into())}
+    let source=Path::new(source);
+    let store=Path::new(store);
+    if !source.is_absolute()||!store.is_absolute(){return Err("source and store must be absolute".into())}
+    protected(source,false)?;
+    observer::check_dir(store)?;
+    let store=fs::canonicalize(store)?;
+    let artifact=store.join(format!("{digest}.so"));
+    let artifact_text=artifact.to_str().ok_or("invalid store path")?;
+    if artifact_text.len()>512||!artifact_text.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'/'|b'_'|b'-'|b'.')){return Err("invalid store path".into())}
+    let mut input=OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW|libc::O_NONBLOCK).open(source)?;
+    let m=input.metadata()?;
+    if !m.is_file()||m.uid()!=0||m.mode()&0o022!=0||m.len()>128*1024*1024{return Err("invalid extension source".into())}
+    let mut data=Vec::new();
+    (&mut input).take(128*1024*1024+1).read_to_end(&mut data)?;
+    if data.len()>128*1024*1024{return Err("extension artifact too large".into())}
+    let machine=if cfg!(target_arch="x86_64"){62}else if cfg!(target_arch="aarch64"){183}else{return Err("unsupported import architecture".into())};
+    if data.len()<64||&data[..4]!=b"\x7fELF"||data[4]!=2||data[5]!=1||data[6]!=1||u16::from_le_bytes([data[16],data[17]])!=3||u16::from_le_bytes([data[18],data[19]])!=machine{return Err("extension must be a native ELF shared object for this architecture".into())}
+    if format!("{:x}",Sha256::digest(&data))!=*digest{return Err("extension source checksum mismatch".into())}
+    // Publish immutable bytes without replacing any existing artifact.
+    let stamp=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos();
+    let tmp=store.join(format!(".import-{}-{stamp}",std::process::id()));
+    let mut out=OpenOptions::new().write(true).create_new(true).mode(0o644).custom_flags(libc::O_NOFOLLOW).open(&tmp)?;
+    let result=(||->Result<()>{out.write_all(&data)?;out.sync_all()?;match fs::hard_link(&tmp,&artifact){Ok(())=>{},Err(e) if e.kind()==io::ErrorKind::AlreadyExists=>{},Err(e)=>return Err(e.into())}Ok(())})();
+    drop(out);let _=fs::remove_file(&tmp);result?;
+    let module=Extension{path:artifact,version:version.clone(),sha256:digest.clone()};
+    verify_extension(&module)?;
+    File::open(&store)?.sync_all()?;
+    runtime.extensions.insert(name.clone(),module);
+    let serialized=toml::to_string(&CatalogRevision{runtimes:catalog})?;
+    if serialized.len()>1024*1024{return Err("catalog revision too large".into())}
+    let revision_name=format!("catalog-import-{}-{stamp}.toml",std::process::id());
+    let revision=dir.join(&revision_name);
+    let mut file=OpenOptions::new().write(true).create_new(true).mode(0o600).custom_flags(libc::O_NOFOLLOW).open(&revision)?;
+    file.write_all(serialized.as_bytes())?;file.sync_all()?;drop(file);
+    load_catalog_revision(&revision,&base_catalog)?;
+    File::open(dir)?.sync_all()?;
+    // A rejected or pending revision must not be overwritten by another import.
+    if observer::revision(&marker)?!=accepted||observer::revision(&dir.join(format!(".{marker_name}.last-good")))?!=accepted{return Err("catalog publication changed during import".into())}
+    let tmp=dir.join(format!(".catalog-publish-{}-{stamp}",std::process::id()));
+    let mut file=OpenOptions::new().write(true).create_new(true).mode(0o600).custom_flags(libc::O_NOFOLLOW).open(&tmp)?;
+    let result=(||->Result<()>{writeln!(file,"{revision_name}")?;file.sync_all()?;fs::rename(&tmp,&marker)?;Ok(())})();
+    if result.is_err(){let _=fs::remove_file(&tmp);}result?;
+    if let Err(e)=File::open(dir).and_then(|f|f.sync_all()){eprintln!("PHRUNNER_CATALOG_IMPORT_DURABILITY_WARNING: {e}");}
+    println!("PHRUNNER_EXTENSION_IMPORT_PUBLISHED revision={revision_name} runtime={id} module={name} version={version}");
     Ok(())
 }
