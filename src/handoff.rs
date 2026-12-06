@@ -8,7 +8,7 @@ const HEADER_LIMIT:usize=16384;
 const CLASSIFY_TIMEOUT:Duration=Duration::from_secs(2);
 const MAX_CLASSIFY:usize=128;
 fn invalid(msg:&'static str)->io::Error{io::Error::new(io::ErrorKind::InvalidData,msg)}
-fn valid_host(s:&str)->bool{!s.is_empty()&&s.len()<=253&&s.split('.').all(|p|!p.is_empty()&&p.len()<=63&&!p.starts_with('-')&&!p.ends_with('-')&&p.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'-'))}
+pub(crate) fn valid_host(s:&str)->bool{!s.is_empty()&&s.len()<=253&&s.split('.').all(|p|!p.is_empty()&&p.len()<=63&&!p.starts_with('-')&&!p.ends_with('-')&&p.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'-'))}
 // Only a private launcher-supplied, connected Unix datagram descriptor is accepted.
 // Ownership is transferred once from the launcher, never taken from HTTP input.
 pub fn inherited(raw:RawFd)->io::Result<UnixDatagram>{
@@ -139,7 +139,14 @@ impl axum::extract::connect_info::Connected<axum::serve::IncomingStream<'_,Hando
 }
 pub struct HandoffListener{sock:AsyncFd<UnixDatagram>,local:SocketAddr}
 impl HandoffListener{
-    pub fn new(sock:UnixDatagram,local:SocketAddr)->io::Result<Self>{Ok(Self{sock:AsyncFd::new(sock)?,local})}
+    pub fn new(sock:UnixDatagram,local:SocketAddr)->io::Result<Self>{
+        let listener=Self{sock:AsyncFd::new(sock)?,local};
+        if std::env::var("PHRUNNER_HANDOFF_READY_ACK").as_deref()==Ok("1"){
+            let n=listener.sock.get_ref().send(b"PHRUNNER-HANDOFF/1 READY")?;
+            if n!=b"PHRUNNER-HANDOFF/1 READY".len(){return Err(invalid("short worker readiness message"))}
+        }
+        Ok(listener)
+    }
 }
 impl Listener for HandoffListener{
     type Io=TcpStream;type Addr=SocketAddr;
