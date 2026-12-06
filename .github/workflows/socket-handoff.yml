@@ -1,12 +1,12 @@
-name: Per-site cgroup v2 and hosting regression
+name: Inotify hot deployment and hosting regression
 on:
   push:
-    branches: [perf/hosting-cgroups]
+    branches: [perf/hot-deploy]
   workflow_dispatch:
 permissions:
   contents: read
 concurrency:
-  group: hosting-cgroups-${{ github.ref }}
+  group: hot-deploy-${{ github.ref }}
   cancel-in-progress: true
 jobs:
   linux-x86_64:
@@ -62,6 +62,7 @@ jobs:
           python3 -u tests/supervisor_recovery.py
           sudo python3 -u tests/hosting_uid.py
           sudo python3 -u tests/hosting_cgroups.py
+          sudo python3 -u tests/hot_deploy.py
           python3 -u tests/vhost_edge.py
           python3 -u tests/direct_buffer_admission.py
       - name: Verify TLS SNI and HTTP2 handoff
