@@ -66,6 +66,7 @@ pub fn serve(path:&Path)->Result<()>{
     if !cfg.listen.ip().is_loopback()||cfg.listen.port()==0||cfg.sites.is_empty()||cfg.sites.len()>64{return Err("loopback and 1..64 sites required".into())}
     let mut known=std::collections::HashSet::new();
     let mut sites=Vec::new();
+    let mut markers=std::collections::HashSet::new();
     let mut uids=std::collections::HashSet::new();let mut gids=std::collections::HashSet::new();
     // Validate the entire configuration before starting any worker.
     for mut site in cfg.sites{
@@ -99,7 +100,10 @@ pub fn serve(path:&Path)->Result<()>{
                 d.generation_pids_max<16||d.generation_pids_max>lim.pids_max/2{
                 return Err("reserve resource capacity for two generations".into())
             }
-            d.marker=base.join(&d.marker);
+            let marker=base.join(&d.marker);
+            let dir=std::fs::canonicalize(marker.parent().ok_or("missing marker directory")?)?;
+            d.marker=dir.join(marker.file_name().ok_or("missing marker name")?);
+            if !markers.insert(d.marker.clone()){return Err("duplicate deployment marker".into())}
             let (watch,initial)=observer::Observer::new(d.marker.clone())?;
             site.config=initial;
             Some(watch)
@@ -122,7 +126,10 @@ pub fn serve(path:&Path)->Result<()>{
             parent.prepare_generations()?;
             Some(parent.generation(0,d.generation_memory_mib,d.generation_pids_max)?)
         }else{None};
-        let (child,channel)=launch(&site,&site.config,&stop,generation.as_ref().or(group.as_ref()))?;
+        let (mut child,channel)=launch(&site,&site.config,&stop,generation.as_ref().or(group.as_ref()))?;
+        if let Some(w)=watch.as_ref(){
+            if let Err(e)=w.commit(&site.config){terminate(&mut child);return Err(e.into())}
+        }
         *slot.write().map_err(|_|"route lock poisoned")?=Some(channel);
         for h in &site.hosts{routes.insert(h.clone(),slot.clone());}
         managed.push(Managed{site,slot,child:Some(child),generation,retired:None,group,watch,sequence:0,started:Instant::now(),retry_at:Instant::now(),attempts:0});
@@ -295,6 +302,9 @@ fn deploy(m:&mut Managed,next:PathBuf,stop:&AtomicBool,listen:SocketAddr,tls:boo
     let (mut child,channel)=launch(&m.site,&next,stop,Some(&leaf))?;
     if stop.load(Ordering::Acquire)||!matches!(child.try_wait(),Ok(None)){terminate(&mut child);return Err("candidate exited or shutdown".into())}
     let pid=child.id();
+    if let Some(w)=m.watch.as_ref(){
+        if let Err(e)=w.commit(&next){terminate(&mut child);return Err(e.into())}
+    }
     // Old channel remains usable until candidate is ready. All aliases share
     // the same slot, so publication is atomic for every hostname of this site.
     {
