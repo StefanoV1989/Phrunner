@@ -22,3 +22,21 @@ The release candidate CI starts disposable PostgreSQL and checks extension prese
 ## Application-accessible session pooling (v0.4 candidate)
 
 Use [deployment/pgbouncer.ini.example](../deployment/pgbouncer.ini.example) with a separately installed PgBouncer, a dedicated PostgreSQL account, protected auth file (readable only by the pooler), and a private loopback listener. Store real credentials outside the repository. Change the application DSN port to 6432 (Laravel DB_PORT=6432); standard PDO and pgsql drivers stay unchanged. The candidate CI exercises actual pooled backend reuse, abandoned transaction rollback, temporary tables, prepared statements, advisory locks, wrong-password rejection and concurrency through embedded PHP. Session pooling preserves session semantics until disconnect; do not use persistent PDO client connections if you expect release at each PHP request. This is external PgBouncer, not an in-process Rust/libpq adapter. No private DB or credentials are used. See https://www.pgbouncer.org/config for authentication and deployment options. Avoid cross-tenant credential sharing and validate TLS separately for non-loopback DB links.
+
+
+## Experimental in-process libpq session pool (pending candidate CI)
+
+An alternative to external PgBouncer: Rust owns a bounded registry of exclusive physical libpq handles; the original embedded PDO_PGSQL/pgsql drivers still execute all queries. This is distinct from the tokio-postgres internal service above. No PHP wrapper, DSN alias, SQL replay or libpq protocol emulation. Only synchronous PQconnectdb with a matching parsed connection profile is pooled; asynchronous connect APIs and unrelated DSNs continue to use stock libpq. Requires trusted loopback PostgreSQL with UTF8 and explicit plaintext opt-in. No remote/TLS pooling claim.
+
+Configure at process startup using a protected service environment (the password below is a placeholder, not a command-line credential):
+
+```text
+PHRUNNER_PG_POOL_DSN=host=127.0.0.1 port=5432 dbname=myapp user=myapp password=<secret> sslmode=disable connect_timeout=5
+PHRUNNER_PG_POOL_SIZE=16
+```
+
+The application uses its ordinary PDO DSN with sslmode=disable and PDO::ATTR_TIMEOUT=5 and the same credentials. All parsed connection options must match exactly; the initial scope is one explicit profile per process. Invalid opt-in configuration rejects PHP server startup. Never use PHP persistent PDO/pg_pconnect together with this experiment: a physical lease remains checked out until libpq finish. Nonmatching profiles are direct connections, not subject to the pool cap, and direct DB access remains an OS/admin policy. Pool exhaustion fails connection creation after a bounded wait; no fallback on matching acquisition failure. Configuration and credentials are fixed until process restart; rotate/revoke via restart and drain. No secrets or SQL in pool stats. Keep environment and app code trusted, no runtime mutations to libpq defaults. Dynamically loaded extensions are outside the verified interception scope.
+
+On finish, detach the application notice processor, reject uncertain/pipeline/active states, roll back if required, issue DISCARD ALL separately with a bounded deadline, restore client settings and verify healthy idle state. Drop uncertain, traced, explicitly reconnected or custom-receiver handles. Idle handles are exclusive and expire on checkout after 60 seconds. No guarantee against arbitrary extension/FFI activity or external cancellation handles; review before production. Pool size is per process, not a global DB connection limit.
+
+Candidate CI adds a real PDO/pgsql regression (physical PID reuse, prepared statements, rollback, temporary tables, advisory locks, LISTEN cleanup, separate handles, bad password, saturation, direct nonmatching profile, terminated backend and drain), followed by matched direct/pooled MySQL and PostgreSQL benchmarks using the same fixture (100 authors, 10000 posts, user/search/CRUD; 4/8/16/32 worker budgets, 336 measured samples, same runner). PostgreSQL uses INSERT RETURNING to obtain the generated ID in the insert operation. Engine defaults differ; compare within each DB before interpreting cross-engine throughput. No performance numbers or production claim before logs pass.
