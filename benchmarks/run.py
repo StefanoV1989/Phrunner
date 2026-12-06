@@ -12,6 +12,7 @@ p.add_argument('--pid',type=int,action='append',default=[],help='server process 
 p.add_argument('--db-port',type=int,help='optional TCP socket-state diagnostics for the disposable DB')
 p.add_argument('--method',choices=('GET','POST'),default='GET')
 p.add_argument('--expected-file',type=pathlib.Path,help='exact expected HTTP body (default: {"ok":true})')
+p.add_argument('--connection-close',action='store_true',help='force fresh HTTP connection per request')
 a=p.parse_args()
 assert 1<=a.rounds<=20
 expected=a.expected_file.read_bytes() if a.expected_file else b'{"ok":true}'
@@ -58,6 +59,7 @@ validate()
 for c in concurrencies:
     for rnd in range(1,a.rounds+1):
         base=['wrk','-t'+str(min(c,4)),'-c'+str(c)]
+        if a.connection_close:base+=['-H','Connection: close']
         socket_snapshot('before_warmup',c,rnd)
         warm=subprocess.run(base+['-d1s','-s',str(lua),a.url],check=True,capture_output=True,text=True,env=wrk_env).stdout
         (out/f'{a.label}-c{c}-r{rnd}-warmup.txt').write_text(warm)
