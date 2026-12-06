@@ -1,7 +1,7 @@
 name: Build, smoke test and benchmark PHrunner
 on:
   push:
-    branches: [main, release/v0.1-candidate, release/v0.2-candidate, release/v0.3-candidate, release/v0.4-candidate, ci/pgsql-libpq-probe]
+    branches: [main, release/v0.1-candidate, release/v0.2-candidate, release/v0.3-candidate, release/v0.4-candidate, ci/pgsql-libpq-probe, audit/response-admission]
   pull_request:
   workflow_dispatch:
     inputs:
@@ -85,6 +85,7 @@ jobs:
           python3 tests/tls.py
           python3 -u tests/release_gates.py
           python3 -u tests/vhost_edge.py
+          python3 -u tests/direct_buffer_admission.py
           set -o pipefail
           mkdir -p benchmark-results/sapi-compat
           python3 -u tests/sapi_compat.py | tee benchmark-results/sapi-compat/result.log
