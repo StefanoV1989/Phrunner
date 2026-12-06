@@ -126,3 +126,8 @@ Use `saker` as the public server command. Retain internal phrunner names tempora
 ## Installer command collision guard
 
 First-install preflight must detect pre-existing `saker`/`saker-master` names in PATH and standard installation directories, including non-executable and dangling links, without running unknown binaries or overwriting files. Future verified ownership manifest and atomic no-clobber installation required; upgrades/uninstall remove only owned files. Explicit private absolute path fallback; no automatic rename or replacement. Separate trademark clearance and package namespace verification before release.
+
+
+## INI source preservation checkpoint
+
+Keep explicit site overrides in a stable private file instead of treating each generated effective PHP.ini as the next source. Legacy full-template capture, repeated upgrade tests, offline administrator-policy overlay/conflict rejection and atomic exclusive output are the next management-only candidate (see PHP-CONFIG-MIGRATION.md). Actual runtime validation/locked policy enforcement, managed version activation and rollback integration still required. Wait for native inventory and performance gate before advancing the runtime-dependent path.

@@ -1,6 +1,6 @@
 //! Offline PHP INI migration planner. Never executes PHP or changes active files.
 use serde::Serialize;
-use std::{collections::{BTreeMap,BTreeSet},fs::{OpenOptions},io::{Read,Write},os::unix::fs::OpenOptionsExt,path::Path};
+use std::{collections::{BTreeMap,BTreeSet},fs::{self,File,OpenOptions},io::{Read,Write},os::unix::fs::OpenOptionsExt,path::Path};
 type Result<T> = std::result::Result<T,Box<dyn std::error::Error>>;
 type Ini = BTreeMap<String,String>;
 
@@ -117,25 +117,83 @@ fn plan(mode:&str,old:&Ini,site:&Ini,target:&Ini,inventory:&BTreeSet<String>)->R
     }
     Ok((report,result))
 }
+// Keep the source of truth independent of the effective generation.
+// Preserve even unreviewed/removed values in the private override archive;
+// the migration planner, not capture, decides whether activation is safe.
+fn capture(old:&Ini,site:&Ini)->Result<Ini>{
+    if old.keys().any(|k|!site.contains_key(k)){
+        return Err("edited full template omits an original directive; review deletion before capture".into())
+    }
+    Ok(site.iter().filter(|(k,v)|old.get(*k)!=Some(*v)).map(|(k,v)|(k.clone(),v.clone())).collect())
+}
+fn apply_policy(report:&mut Report,ini:&mut Ini,policy:&Ini,inventory:&BTreeSet<String>){
+    // Trusted administrator policy only. A conflict is not silently resolved.
+    for (k,v) in policy{
+        let explicit=report.entries.iter().any(|e|e.directive==*k && e.status=="preserved");
+        let status=if !inventory.contains(k)||matches!(k.as_str(),"extension"|"zend_extension"|"extension_dir")||
+            (portable(k)&&!valid(k,v)){
+            report.blocked=true;"invalid-locked-policy"
+        }else if explicit&&ini.get(k)!=Some(v){
+            report.blocked=true;"locked-policy-conflict"
+        }else{
+            ini.insert(k.clone(),v.clone());"locked-policy"
+        };
+        report.entries.push(Entry{directive:k.clone(),status});
+    }
+}
 fn write_candidate(path:&Path,ini:&Ini)->Result<()>{
-    // Exclusive creation only; never overwrite any existing config or symlink.
-    let mut f=OpenOptions::new().write(true).create_new(true).mode(0o600).custom_flags(libc::O_NOFOLLOW).open(path)?;
+    // Trusted administrator-owned destination directory. Publish a complete
+    // private file via an exclusive hard link; never overwrite a destination.
+    let parent=path.parent().filter(|p|!p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    if path.file_name().is_none(){return Err("missing output filename".into())}
+    let mut temp=None;
+    for n in 0..128{
+        let name=parent.join(format!(".saker-ini-{}-{n}.tmp",std::process::id()));
+        match OpenOptions::new().write(true).create_new(true).mode(0o600).custom_flags(libc::O_NOFOLLOW).open(&name){
+            Ok(f)=>{temp=Some((name,f));break},
+            Err(e) if e.kind()==std::io::ErrorKind::AlreadyExists=>continue,
+            Err(e)=>return Err(e.into())
+        }
+    }
+    let (name,mut f)=temp.ok_or("cannot allocate private INI staging file")?;
     let result=(||->Result<()>{
-        writeln!(f,"; SakerPHP migration candidate. Review before activation.\n[PHP]")?;
+        writeln!(f,"; SakerPHP private INI. Review before activation.\n[PHP]")?;
         for (k,v) in ini{writeln!(f,"{k}={v}")?;}
-        f.sync_all()?;Ok(())
+        f.sync_all()?;
+        fs::hard_link(&name,path)?;
+        Ok(())
     })();
-    // On failure leave a private, unactivated partial file for inspection;
-    // never remove a path that may have been replaced by another process.
+    drop(f);
+    let cleanup=fs::remove_file(&name);
+    if result.is_ok(){
+        // Output is already complete if directory sync/cleanup later fails.
+        cleanup?;
+        File::open(parent)?.sync_all()?;
+    }
     result
 }
+pub fn capture_run(args:&[String])->Result<()>{
+    if args.len()!=3{return Err("usage: saker-master php-config-capture OLD_DEFAULTS EDITED_INI NEW_OVERRIDES".into())}
+    let old=parse(&read(Path::new(&args[0]))?)?;
+    let site=parse(&read(Path::new(&args[1]))?)?;
+    let overrides=capture(&old,&site)?;
+    write_candidate(Path::new(&args[2]),&overrides)?;
+    println!("schema = 1\ncaptured_directives = {}",overrides.len());
+    Ok(())
+}
 pub fn run(args:&[String])->Result<()>{
-    if args.len()!=6{return Err("usage: phrunner-master php-config-plan full|overrides OLD_DEFAULTS SITE_INI TARGET_DEFAULTS TARGET_INVENTORY NEW_CANDIDATE".into())}
+    if args.len()!=6&&!(args.len()==8&&args[6]=="--locked-policy"){
+        return Err("usage: saker-master php-config-plan full|overrides OLD_DEFAULTS SITE_INI TARGET_DEFAULTS TARGET_INVENTORY NEW_CANDIDATE [--locked-policy ADMIN_INI]".into())
+    }
     let old=parse(&read(Path::new(&args[1]))?)?;
     let site=parse(&read(Path::new(&args[2]))?)?;
     let target=parse(&read(Path::new(&args[3]))?)?;
     let inventory=catalog(&read(Path::new(&args[4]))?)?;
-    let (mut report,ini)=plan(&args[0],&old,&site,&target,&inventory)?;
+    let (mut report,mut ini)=plan(&args[0],&old,&site,&target,&inventory)?;
+    if args.len()==8{
+        let policy=parse(&read(Path::new(&args[7]))?)?;
+        apply_policy(&mut report,&mut ini,&policy,&inventory);
+    }
     if !report.blocked{
         write_candidate(Path::new(&args[5]),&ini)?;
         report.candidate_written=true;

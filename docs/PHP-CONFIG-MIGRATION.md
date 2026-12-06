@@ -59,3 +59,12 @@ The exact PHP satellite now supports `--ini-inventory` (newline-delimited direct
 ## Public command names
 
 Packaged runtime: `saker --ini-inventory`, `saker --ini-defaults`. The management planner is currently `saker-master php-config-plan ...`. Internal build/test paths may still use phrunner and phrunner-master; those are transitional compatibility names, not the public CLI. This does not change the existing inventory/planner semantics.
+
+
+## Stable override capture and offline administrator policy (candidate)
+
+`saker-master php-config-capture OLD_DEFAULTS EDITED_INI NEW_OVERRIDES` compares a legacy full template with its exact original baseline and writes only differing explicit assignments to a new private override file. Preserve the original files and keep this override source independent of every generated effective INI. Unknown/removed values are retained in the archive, not silently discarded; the planner still blocks or reports them. Missing original keys are ambiguous and block capture. Lexically equal explicit legacy choices cannot be inferred as intentional; use explicit overrides to record that intent. Restricted flat grammar remains unchanged.
+
+The plan command optionally accepts `--locked-policy ADMIN_INI` (trusted administrator-owned input) after the output argument. Apply administrator assignments last, reject conflicts with explicit preserved overrides, unknown directives and native extension-loading settings; report classifications without values. This is offline composition only: actual Zend semantic validation, resource ceilings, `locked_ini` enforcement on workers, catalog identity and activation still require integration. Do not treat this as tenant authorization or arbitrary policy validation.
+
+Output now stages a complete mode-0600 file in the trusted destination directory, syncs it, publishes via an exclusive hard link and syncs the directory. Never overwrites a destination, including symlinks. A filesystem failure after successful publication may leave a complete candidate; inspect it before retry. No active config is changed. Hard-link-capable local filesystem required. Focused PHP-free CI covers successive default changes, preserved overrides, policy conflicts, redaction, archive preservation, and no-clobber behavior. Does not rely on the native inventory/performance run currently in progress.

@@ -49,3 +49,6 @@ Owner confirmed hybrid packaging: default native embedded PHP with optional inst
 
 
 - CLI alias package smoke test 47715354545 passed. Native inventory/performance run 47715142391 was still in progress at this checkpoint; no promotion or performance claim. Independent first-install CLI collision preflight candidate added (read-only, no request-path changes), pending its focused CI. Full installer ownership/atomic publication remains future work.
+
+
+- CLI conflict preflight [47715688823](https://github.com/StefanoV1989/Phrunner/actions/runs/47715688823) passed; prior alias CI also green. Native inventory/performance [47715142391](https://github.com/StefanoV1989/Phrunner/actions/runs/47715142391) still running at check, no observed errors; HTTP gateway/TLS regression steps passed. Independently advance offline INI capture, repeat upgrades, admin policy conflict reporting and atomic no-clobber candidate publication on a separate branch; focused PHP-free CI pending. No runtime or HTTP path changes and no stable promotion.
