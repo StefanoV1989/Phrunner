@@ -100,10 +100,20 @@ static int clear_notifies(PGconn *conn){
     for(int i=0;i<1024;i++){PGnotify *n=PQnotifies(conn);if(!n)return 1;PQfreemem(n);}
     return 0;
 }
+// An idle backend has no expected wire traffic after acknowledged reset.
+// A readable socket may contain a FATAL message followed by EOF; libpq can
+// retain CONNECTION_OK until that message is parsed. Do not consume and
+// accidentally hide the evidence of a dead idle backend. Quarantine ANY
+// unexpected readiness (including benign asynchronous notices).
+static int socket_quiet(PGconn *conn){
+    int fd=PQsocket(conn);if(fd<0)return 0;
+    struct pollfd p={.fd=fd,.events=POLLIN};
+    return poll(&p,1,0)==0;
+}
 static int idle_healthy(PGconn *conn){
     return PQstatus(conn)==CONNECTION_OK&&PQpipelineStatus(conn)==PQ_PIPELINE_OFF&&
-        PQconsumeInput(conn)&&PQstatus(conn)==CONNECTION_OK&&!PQisBusy(conn)&&
-        PQtransactionStatus(conn)==PQTRANS_IDLE&&clear_notifies(conn)&&utf8(conn);
+        !PQisBusy(conn)&&PQtransactionStatus(conn)==PQTRANS_IDLE&&
+        clear_notifies(conn)&&utf8(conn)&&socket_quiet(conn);
 }
 static int64_t monotonic_ms(void){
     struct timespec ts;if(clock_gettime(CLOCK_MONOTONIC,&ts))return -1;
