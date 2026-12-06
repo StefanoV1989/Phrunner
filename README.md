@@ -44,11 +44,13 @@ The v0.3 candidate adds `server.hosts = ["example.com"]` (in the `[server]` tabl
 
 ## Development workflow and hot deployment
 
+**Deploy PHP application code, not a newly compiled server.** Classic mode supports atomic source updates with timestamp revalidation; persistent mode supports worker generation recycling and can use externally orchestrated rolling deployment without recompiling PHrunner. Native zero-downtime multi-file deployment across both modes is a target, not yet a verified turnkey capability. See [hot deployment contract and CI/CD guidance](docs/HOT-DEPLOY.md).
+
 PHrunner is not PHP-FPM internally: it embeds the PHP/Zend runtime in Rust instead of forwarding FastCGI requests. Classic mode deliberately preserves the familiar full-request PHP lifecycle. Each PHP request starts and shuts down independently; the next request sees newly deployed PHP source when OPcache timestamp revalidation is enabled (the supplied php.ini uses `opcache.validate_timestamps=1` and `opcache.revalidate_freq=0`). Use atomic file replacement or an atomic deployment procedure. Immutable OPcache settings require a restart/cache invalidation. Native resources, extensions and process-wide state still require normal operational monitoring.
 
 Persistent mode is explicitly different. Put only stable worker initialization (Composer autoload, framework boot and immutable configuration) in `phrunner_run_once`. Put request construction, authentication, middleware, routing, controllers, models, response generation **and the necessary per-request cleanup** inside `phrunner_on_request`. Framework-specific cleanup belongs in a `finally` block after dispatch, including rollback/disconnection of outstanding database leases and clearing mutable request-scoped state. Returning a response does not automatically reset arbitrary application globals, singletons or static properties. No second entrypoint or changes to framework vendor code are required for the documented synthetic Laravel example. The compatibility helper runs the same callbacks once per request on ordinary PHP/FPM.
 
-A live worker cannot safely replace already loaded PHP classes/functions or its bootstrapped objects merely because a file changed on disk. Restart the instance after persistent-mode source/vendor/config deployment. The generation marker recycles worker state, not necessarily the process-wide OPcache. Normal file-based hot deployment applies to classic mode, not arbitrary persistent application changes. Never assume persistent mode has FPM's isolation or leak characteristics. Use classic mode when the application cannot implement and validate request cleanup.
+Adding the optional callback adapter to an application is not sufficient to activate persistent mode: set `php.persistent = true`, create the private generation marker and restart/replace the instance. The portable helper keeps the same entrypoint compatible with classic PHP. A live worker cannot safely replace already loaded PHP classes/functions or its bootstrapped objects merely because a file changed on disk. Restart the instance after persistent-mode source/vendor/config deployment. The generation marker recycles worker state, not necessarily the process-wide OPcache. Normal file-based hot deployment applies to classic mode, not arbitrary persistent application changes. Never assume persistent mode has FPM's isolation or leak characteristics. Use classic mode when the application cannot implement and validate request cleanup.
 
 ## Optional persistent bootstrap — one entrypoint
 
@@ -130,6 +132,8 @@ The same instance accepts HTTPS directly, using rustls. The classic PHP SAPI rep
 MIT licensed. Developed with AI assistance and developer supervision. No private framework source is included. Security and compatibility claims are limited to tests actually performed.
 
 ## Matched MySQL / PostgreSQL benchmark (experimental libpq pool)
+
+**All four arms use classic PHP request mode**, not the persistent application callback, not PDO persistent connections and not an HTTP response cache. Only native database connections are reused in the pooled arms. OPcache is enabled; JIT is disabled by the supplied ini. Benchmark runs on four available logical CPUs, not 16 or 32 physical cores. [Full methodology, reproduction links and all 42 median result rows](docs/DATABASE-BENCHMARK.md).
 
 [CI #50](https://github.com/StefanoV1989/Phrunner/actions/runs/47597272732/job/145917096281), commit `8578348d6cc9bcdb1933005e11b1c32abf495767`: same runner, classic PHP, native prepared statements, 100 authors and 10,000 posts, two opposite-order passes, 336 measured samples. At 16 PHP workers and C50:
 
