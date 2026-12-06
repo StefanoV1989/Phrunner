@@ -13,6 +13,8 @@
 #include <string.h>
 #include <signal.h>
 #include <time.h>
+#include <dlfcn.h>
+#include <link.h>
 
 #ifndef ZTS
 #error PHrunner requires PHP ZTS
@@ -197,7 +199,7 @@ static const zend_function_entry pr_inline_functions[] = {
 extern void pr_mysqlnd_install(void);
 extern void pr_mysqlnd_uninstall(void);
 const char *pr_php_version(void) { return PHP_VERSION; }
-int pr_init(const char *ini, const char *binary, int inline_persistent) {
+int pr_init(const char *ini, const char *binary, int inline_persistent, const char *extra_ini) {
     pr_inline_mode=inline_persistent;
     signal(SIGPIPE,SIG_IGN);
     php_tsrm_startup();
@@ -214,6 +216,7 @@ int pr_init(const char *ini, const char *binary, int inline_persistent) {
     php_embed_module.php_ini_path_override=(char *)ini;
     php_embed_module.executable_location=(char *)binary;
     php_embed_module.php_ini_ignore_cwd=1;
+    if (extra_ini) php_embed_module.ini_entries=(char *)extra_ini;
     php_embed_module.additional_functions=pr_inline_mode?pr_inline_functions:pr_classic_functions;
     sapi_startup(&php_embed_module);
     if (php_embed_module.startup(&php_embed_module)!=SUCCESS) return -1;
@@ -230,6 +233,16 @@ int pr_require_extensions(const char *const *names,size_t count) {
             fprintf(stderr,"PHRUNNER_REQUIRED_EXTENSION_MISSING: %s\n",names[i]);
             return -1;
         }
+    }
+    return 0;
+}
+int pr_verify_managed_extension(const char *name,const char *version,const char *path) {
+    zend_module_entry *m=zend_hash_str_find_ptr(&module_registry,name,strlen(name));
+    struct link_map *map=NULL;
+    if (!m || !m->handle || !m->version || strcmp(m->version,version) ||
+        dlinfo(m->handle,RTLD_DI_LINKMAP,&map)!=0 || !map || !map->l_name || strcmp(map->l_name,path)) {
+        fprintf(stderr,"PHRUNNER_MANAGED_EXTENSION_MISMATCH: %s\n",name);
+        return -1;
     }
     return 0;
 }
