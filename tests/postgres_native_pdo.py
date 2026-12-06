@@ -25,7 +25,7 @@ if($path==='/pgsql'){
 if($path==='/kill'){
     $admin=db(';application_name=independent');
     $target=(int)($_GET['pid']??0);
-    $q=$admin->prepare('SELECT pg_terminate_backend(?)');$q->execute([$target]);
+    $q=$admin->prepare('SELECT pg_terminate_backend(?, 5000)');$q->execute([$target]);
     echo json_encode(['ok'=>$q->fetchColumn()]);return;
 }
 $p=db();
@@ -89,11 +89,14 @@ $row['pid']=(int)$row['pid'];echo json_encode($row);
                 seen=set(executor.map(clean,range(200)))
             assert len(seen)<=2 and dirty in seen,seen
             old=clean();assert request('/kill?pid='+str(old))=={'ok':True}
-            time.sleep(.2);assert clean()!=old,'dead backend was reused'
+            assert clean()!=old,'dead backend was reused'
+            print('POSTGRES_LIBPQ_IDLE_RECOVERY_OK',flush=True)
         finally:
             if p.poll() is None:p.send_signal(signal.SIGINT)
             try:p.wait(timeout=25)
             except subprocess.TimeoutExpired:p.kill();p.wait()
+            f.flush()
+            print(log.read_text(errors='replace')[-3000:],flush=True)
         assert p.returncode==0,p.returncode
     data=log.read_text(errors='replace')
     m=re.search(r'POSTGRES_LIBPQ_POOL_STATS created=(\d+) reused=(\d+) reset=(\d+) discarded=(\d+) saturated=(\d+) drained=true',data)
