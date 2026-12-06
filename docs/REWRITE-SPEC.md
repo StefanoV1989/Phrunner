@@ -45,3 +45,15 @@ No explicit static mode required. Existing allowed public static files served di
 ## Future SakerFile name and restart-safe diagnostics (owner reconfirmed)
 
 Retain PHrunnerFile during development; future public name SakerFile (exact casing), and SakerFile.errors.log in the private application root after the official rebrand. Invalid syntax never turns a functioning static or PHP site into an automatic blanket 500. Retain validated last-good routing, or safe default static/front-controller if no valid revision exists; cache off during uncertain policy. Protected last-good state across restart, strict independent admin boundaries, error logging and future panel integration specified in [hosting control plane](HOSTING-CONTROL-PLANE.md). No parser implemented yet.
+
+
+## Explicit header cache exclusions
+
+```
+Cache On
+Cache Headers On
+NoCache Header X-JWT
+NoCache Header X-Session-Token
+```
+
+Cache Headers On means opt-in using public response freshness directives, not indiscriminate caching of headers. NoCache Header NAME is a global absolute presence veto for both incoming request and origin response; names are case-insensitive valid HTTP field names, max 128 bytes, combined route/header rules max 64. Duplicate/invalid declarations reject the complete policy; values are not matched. The whole response bypasses cache lookup on a request veto and is not stored on a response veto. Headers themselves are not removed or changed. Existing built-in credential exclusions and public-response requirement cannot be overridden; unknown request headers continue to bypass under the current conservative request allowlist. New response vetoes additionally cover Authorization, Proxy-Authorization, X-API-Key and X-Auth-Token. Policy reload fences existing entries and in-flight fills. A cache hit cannot predict a changed origin response without executing PHP; use NoCache for all sensitive endpoints and purge after data changes. No automatic recognition of JWT strings in arbitrary response bodies. Validation pending on feat/cache-header-veto, derived from the optimization candidate; keep header veto changes if the optimization itself is reverted.
