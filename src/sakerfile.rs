@@ -351,7 +351,7 @@ mod tests{
         assert!(!p.is_empty());
         assert_eq!(p.cache().select("/products/1","/index.php"),Some(Eligibility::Explicit(60)));
         assert_eq!(p.cache().select("/products/availability","/index.php"),None);
-        for text in ["Cache On\nCache Off","Cache Exact /x TTL=0","Cache Exact /.env TTL=60","When File {\nCache On\n}","NoCache Exact /x TTL=60"]{assert!(Policy::compile(text).is_err(),"{text}");}
+        for text in ["Cache Headers On","Cache Headers Off","Cache On\nCache Off","Cache Exact /x TTL=0","Cache Exact /.env TTL=60","When File {\nCache On\n}","NoCache Exact /x TTL=60"]{assert!(Policy::compile(text).is_err(),"{text}");}
     }
 
     #[test]fn authorization_policy(){
