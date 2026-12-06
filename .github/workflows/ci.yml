@@ -17,7 +17,7 @@ concurrency:
 jobs:
   linux-x86_64:
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 85
     steps:
       - uses: actions/checkout@v4
       - name: Install build dependencies
@@ -120,6 +120,15 @@ jobs:
           grep -q '^POSTGRES_NATIVE_POOL_OK' benchmark-results/postgres/pool.log
           python3 -u tests/postgres_pgbouncer.py | tee benchmark-results/postgres/pgbouncer.log
           grep -q '^POSTGRES_PGBOUNCER_PDO_OK' benchmark-results/postgres/pgbouncer.log
+          python3 -u tests/postgres_native_pdo.py | tee benchmark-results/postgres/native-pdo.log
+          grep -q '^POSTGRES_LIBPQ_NATIVE_PDO_OK' benchmark-results/postgres/native-pdo.log
+      - name: Matched MySQL and PostgreSQL direct/native benchmark
+        run: |
+          set -o pipefail
+          mkdir -p benchmark-results/db-matched
+          python3 -u benchmarks/db_matched.py | tee benchmark-results/db-matched/run.log
+          grep -q '^POSTGRES_MYSQL_MATCHED_BENCH_OK samples=336' benchmark-results/db-matched/run.log
+          cat benchmark-results/db-matched/report.md >> "$GITHUB_STEP_SUMMARY"
       - name: Stop disposable PostgreSQL
         if: always()
         run: docker rm -f phrunner-ci-postgres || true
