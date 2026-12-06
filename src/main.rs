@@ -120,8 +120,8 @@ fn execute(job:&Job, stream:&mut streaming::State, profile:Option<&mut sapi_prof
     if rc!=0 {if let Some(p)=profile{p.failed+=1;}return plain(StatusCode::INTERNAL_SERVER_ERROR,"PHP response exceeded limit");}
     let body_len=body.len();
     let mut res=response_headers(status,&headers,Body::empty());
-    if !stream.committed()&&body_len<=1024*1024&&cache_response_safe(&headers){
-        if let Some(t)=&job.cache{
+    if let Some(t)=&job.cache{
+        if !stream.committed()&&body_len<=1024*1024&&cache_response_safe(&headers){
             if let Some(ttl)=http_cache::response_ttl(t.eligibility,status,res.headers()){
                 let _=t.cache.insert(t.key.clone(),t.epoch,res.headers().clone(),Arc::from(body.as_slice()),ttl,Instant::now());
             }
@@ -232,6 +232,7 @@ async fn handle(State(app):State<Arc<App>>,ConnectInfo(peer):ConnectInfo<SocketA
     };
     let forward_authorization=app.forward_authorization&&policy.as_ref().is_none_or(|p|p.forward_authorization());
     let mut rewritten_query=None;
+    let mut rewritten_path=false;
     if let Some(policy)=policy.as_ref(){
         let decision=if policy.needs_fs(){
             let permit=match app.admission.clone().try_acquire_owned(){
@@ -260,7 +261,7 @@ async fn handle(State(app):State<Arc<App>>,ConnectInfo(peer):ConnectInfo<SocketA
                 return Response::builder().status(StatusCode::from_u16(status).expect("validated redirect")).header(header::LOCATION,location).body(Body::empty()).unwrap()
             }
             sakerfile::Decision::Rewrite{path:target,query}=>{
-                path=std::borrow::Cow::Owned(target);rewritten_query=Some(query);
+                path=std::borrow::Cow::Owned(target);rewritten_query=Some(query);rewritten_path=true;
             }
         }
     }
@@ -345,13 +346,13 @@ async fn handle(State(app):State<Arc<App>>,ConnectInfo(peer):ConnectInfo<SocketA
     // checks. This first integration caches only complete PHP responses.
     use axum::body::HttpBody as _;
     let mut ticket=None;
-    if nominated.is_empty()&&req.body().size_hint().exact()==Some(0){
+    if cache_epoch.is_some()&&nominated.is_empty()&&req.body().size_hint().exact()==Some(0){
         if let (Some(p),Some(epoch),Some(authority))=(&policy,cache_epoch,authority.as_ref()){
             let mode=http_cache::request_mode(req.method(),req.headers());
             if mode!=http_cache::RequestMode::Bypass{
-                if let Some(original)=routing::normalize(req.uri().path()){
-                    if let (Some(eligibility),Some(variant))=(p.cache().select(&original,&path),http_cache::request_variant(req.headers(),protocol)){
-                        if !p.cache().denied(&[script.name.as_str()]){
+                if let Some(original)=if rewritten_path{routing::normalize(req.uri().path())}else{Some(std::borrow::Cow::Borrowed(path.as_ref()))}{
+                    if let Some(eligibility)=p.cache().select(&original,&path){
+                        if let Some(variant)=(!p.cache().denied(&[script.name.as_str()])).then(||http_cache::request_variant(req.headers(),protocol)).flatten(){
                             if let Some(key)=http_cache::Key::new(authority.as_str(),req.uri().path(),&path,Some(&query)).and_then(|k|k.with_request(req.uri().query(),variant)){
                                 let epoch=if mode==http_cache::RequestMode::Refresh{app.cache.refresh(&key,epoch)}else{Some(epoch)};
                                 if let Some(epoch)=epoch{
