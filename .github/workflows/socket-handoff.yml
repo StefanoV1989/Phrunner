@@ -1,12 +1,12 @@
-name: Matched HTTP cache optimization benchmark and safety gates
+name: Cache header veto and hosting regression
 on:
   push:
-    branches: [perf/http-cache]
+    branches: [feat/cache-header-veto]
   workflow_dispatch:
 permissions:
   contents: read
 concurrency:
-  group: cache-optimization-${{ github.ref }}
+  group: cache-header-veto-${{ github.ref }}
   cancel-in-progress: true
 jobs:
   linux-x86_64:
@@ -80,31 +80,3 @@ jobs:
           /usr/bin/curl -V
           /usr/bin/curl -V | grep -q HTTP2
           PATH=/usr/bin:/bin:$PATH python3 -u tests/handoff_tls.py
-      - name: Record benchmark hardware and PHP capabilities
-        run: |
-          mkdir -p benchmark-results/http-cache
-          { lscpu; nproc; free -h; .build/php/bin/php -v; .build/php/bin/php -m; } | tee benchmark-results/http-cache/environment.txt
-          .build/php/bin/php -r 'exit(in_array("sqlite", PDO::getAvailableDrivers(), true) ? 0 : 1);'
-      - name: Build exact previous cache binary using same SDK
-        run: |
-          base=2c4d876503c4385f3de2cec4a74162c2519c9138
-          git diff --exit-code "$base" HEAD -- Cargo.toml Cargo.lock build.rs native scripts src ':!src/main.rs' ':!src/http_cache.rs'
-          mkdir -p target/cache-baseline
-          cp target/release/phrunner target/cache-baseline/optimized
-          tmp=$(mktemp -d)
-          cp src/main.rs src/http_cache.rs "$tmp/"
-          trap 'cp "$tmp/main.rs" "$tmp/http_cache.rs" src/; rm -rf "$tmp"' EXIT
-          git show "$base:src/main.rs" > src/main.rs
-          git show "$base:src/http_cache.rs" > src/http_cache.rs
-          PHP_CONFIG="$PWD/.build/php/bin/php-config" cargo build --release
-          cp target/release/phrunner target/cache-baseline/phrunner
-          cp target/cache-baseline/optimized target/release/phrunner
-          sha256sum target/cache-baseline/phrunner target/release/phrunner | tee benchmark-results/http-cache/binary-sha256.txt
-      - name: Matched cache on off benchmark
-        run: python3 -u benchmarks/http_cache.py
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: http-cache-benchmark
-          path: benchmark-results/http-cache/
-          if-no-files-found: warn
