@@ -5,6 +5,7 @@ edition = "2021"
 license = "MIT"
 
 [dependencies]
+regex = "1"
 rustls = { version = "0.23", default-features = false, features = ["std", "tls12"] }
 axum = "0.8"
 libc = "0.2"
