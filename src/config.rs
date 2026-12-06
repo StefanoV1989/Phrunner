@@ -29,8 +29,8 @@ struct Tls { certificate:PathBuf, private_key:PathBuf }
 struct Application { root:PathBuf, #[serde(default="default_public")] public:PathBuf }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Php { #[serde(default="default_ini")] ini:PathBuf, #[serde(default)] entrypoints:Option<Vec<String>>, #[serde(default="default_true")] forward_authorization:bool, #[serde(default)] persistent_bootstrap:Option<PathBuf>, #[serde(default)] persistent:bool }
-impl Default for Php { fn default()->Self { Self { ini:default_ini(),entrypoints:None,forward_authorization:true,persistent_bootstrap:None,persistent:false } } }
+struct Php { #[serde(default)] locked_ini:Vec<String>, #[serde(default="default_ini")] ini:PathBuf, #[serde(default)] entrypoints:Option<Vec<String>>, #[serde(default="default_true")] forward_authorization:bool, #[serde(default)] persistent_bootstrap:Option<PathBuf>, #[serde(default)] persistent:bool }
+impl Default for Php { fn default()->Self { Self { locked_ini:Vec::new(),ini:default_ini(),entrypoints:None,forward_authorization:true,persistent_bootstrap:None,persistent:false } } }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct FileConfig {
@@ -47,6 +47,7 @@ pub struct Config {
     pub entrypoints:Vec<(String,PathBuf)>,
     pub ini:Option<PathBuf>,
     pub forward_authorization:bool,
+    pub locked_ini:Vec<String>,
     pub persistent_bootstrap:Option<PathBuf>,
     pub persistent:bool,
     pub tls:Option<(PathBuf,PathBuf)>,
@@ -92,6 +93,11 @@ fn finish(base:&Path, raw:FileConfig)->Result<Config> {
         if script.to_str().is_none(){return Err("non-UTF8 script path".into())}
         scripts.push((name,script));
     }
+    let mut names=std::collections::HashSet::new();
+    if raw.php.locked_ini.len()>128||raw.php.locked_ini.iter().any(|name|name.is_empty()||name.len()>128||!name.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'_'|b'.'))||!names.insert(name)){
+        return Err("invalid or duplicate locked_ini directive".into())
+    }
+    if scripts.is_empty()&&!raw.php.locked_ini.is_empty(){return Err("locked_ini requires PHP entrypoints".into())}
     let ini=if scripts.is_empty(){None}else{
         let ini=std::fs::canonicalize(base.join(raw.php.ini))?;
         if !ini.is_file() || ini.starts_with(&root){return Err("PHP ini must be a file outside application root".into())}
@@ -105,7 +111,7 @@ fn finish(base:&Path, raw:FileConfig)->Result<Config> {
         }
         Some((certificate,key))
     }else{None};
-    Ok(Config{listen,threads,inflight,root,public,entrypoints:scripts,ini,forward_authorization:raw.php.forward_authorization,persistent_bootstrap:raw.php.persistent_bootstrap,persistent:raw.php.persistent,tls,hosts})
+    Ok(Config{listen,threads,inflight,root,public,entrypoints:scripts,ini,locked_ini:raw.php.locked_ini,forward_authorization:raw.php.forward_authorization,persistent_bootstrap:raw.php.persistent_bootstrap,persistent:raw.php.persistent,tls,hosts})
 }
 pub fn load(args:&[String])->Result<Config> {
     if args.first().map(String::as_str)==Some("--config") {
