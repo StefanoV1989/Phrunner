@@ -135,7 +135,9 @@ try:
                 artifact=store/(digest+'.so')
                 assert hashlib.sha256(artifact.read_bytes()).hexdigest()==digest and artifact.stat().st_uid==0
                 assert artifact.stat().st_mode&0o022==0
-                wait_for(lambda:'PHRUNNER_CATALOG_ACTIVATED' in logfile.read_text())
+                # Restoring the initial marker can itself emit ACTIVATED. Wait for
+                # the exact durable revision produced by this import, not an old log.
+                wait_for(lambda:(base/'.catalog.marker.last-good').read_text().strip()==valid_catalog.name)
                 reject(args,b'extension already registered')
                 assert catalog_marker.read_text().strip()==valid_catalog.name
                 assert list(store.iterdir())==[artifact]
