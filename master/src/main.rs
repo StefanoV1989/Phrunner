@@ -4,6 +4,7 @@
 mod handoff;
 mod supervisor;
 mod cgroup;
+mod observer;
 use std::net::SocketAddr;
 fn main()->Result<(),Box<dyn std::error::Error>>{
     let args:Vec<String>=std::env::args().collect();
