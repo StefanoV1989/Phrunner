@@ -1,5 +1,5 @@
 //! Trusted loopback-only prototype supervisor. Optional distinct Linux UID/GID, no public bind or hot reload yet.
-use crate::{handoff,cgroup};
+use crate::{handoff,cgroup,observer};
 use serde::Deserialize;
 use std::{collections::HashMap,io,net::SocketAddr,os::{fd::AsRawFd,unix::{fs::MetadataExt,net::UnixDatagram,process::CommandExt}},path::{Path,PathBuf},process::{Child,Command},sync::{Arc,RwLock,atomic::{AtomicBool,Ordering}},time::{Duration,Instant}};
 type Result<T>=std::result::Result<T,Box<dyn std::error::Error>>;
@@ -8,11 +8,13 @@ type Result<T>=std::result::Result<T,Box<dyn std::error::Error>>;
 struct Config{listen:SocketAddr,sites:Vec<Site>,#[serde(default)] tls:bool,#[serde(default)] isolate_users:bool,#[serde(default)] restart_workers:bool,cgroup_parent:Option<PathBuf>}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Site{hosts:Vec<String>,runtime:PathBuf,config:PathBuf,#[serde(default)] env:HashMap<String,String>,uid:Option<u32>,gid:Option<u32>,limits:Option<cgroup::Limits>}
+struct Site{hosts:Vec<String>,runtime:PathBuf,config:PathBuf,#[serde(default)] env:HashMap<String,String>,uid:Option<u32>,gid:Option<u32>,limits:Option<cgroup::Limits>,deploy:Option<observer::DeployConfig>}
 struct Managed {
-    site:Site, slot:handoff::RouteSlot, child:Option<Child>,group:Option<cgroup::Group>,
+    site:Site, slot:handoff::RouteSlot, child:Option<Child>,generation:Option<cgroup::Group>,retired:Option<Retired>,group:Option<cgroup::Group>,watch:Option<observer::Observer>,sequence:u64,
     started:Instant, retry_at:Instant, attempts:u32,
 }
+struct Retired{child:Child,group:Option<cgroup::Group>,deadline:Instant}
+impl Drop for Retired{fn drop(&mut self){terminate(&mut self.child);self.group.take();}}
 fn terminate(child:&mut Child){
     if matches!(child.try_wait(),Ok(None)){
         unsafe{libc::kill(child.id() as i32,libc::SIGTERM);}
@@ -27,6 +29,7 @@ impl Drop for Managed {
     fn drop(&mut self){
         if let Ok(mut slot)=self.slot.write(){*slot=None;}
         if let Some(mut child)=self.child.take(){terminate(&mut child);}
+        self.retired.take();self.generation.take();
     }
 }
 fn read_toml(path:&Path)->Result<String>{
@@ -88,46 +91,73 @@ pub fn serve(path:&Path)->Result<()>{
             _=>return Err("cgroup parent and every site resource limit must be configured together".into()),
         }
         if site.env.keys().any(|k|!k.starts_with("PHRUNNER_")||k=="PHRUNNER_HANDOFF_READY_ACK"){return Err("invalid worker env key".into())}
-        let worker:toml::Value=toml::from_str(&read_toml(&site.config)?)?;
-        let server=worker.get("server").ok_or("worker server required")?;
-        let listen:SocketAddr=server.get("listen").and_then(|v|v.as_str()).ok_or("worker listen required")?.parse()?;
-        if listen!=cfg.listen||server.get("tls").is_some()!=cfg.tls{return Err("worker must share master address and TLS mode".into())}
-        let mut hosts=server.get("hosts").and_then(|v|v.as_array()).ok_or("worker hosts required")?.iter().map(|v|v.as_str().map(str::to_ascii_lowercase).ok_or("invalid worker host")).collect::<std::result::Result<Vec<_>,_>>()?;
-        hosts.sort();site.hosts.sort();
-        if hosts!=site.hosts{return Err("worker/master host allowlist mismatch".into())}
-        sites.push(site);
+        site.hosts.sort();
+        let watch=if let Some(d)=site.deploy.as_mut(){
+            let lim=site.limits.as_ref().ok_or("hot deploy requires cgroup limits")?;
+            if d.generation_memory_mib<64||d.generation_memory_mib>lim.memory_mib/2||
+                d.generation_pids_max<16||d.generation_pids_max>lim.pids_max/2{
+                return Err("reserve resource capacity for two generations".into())
+            }
+            d.marker=base.join(&d.marker);
+            let (watch,initial)=observer::Observer::new(d.marker.clone())?;
+            site.config=initial;
+            Some(watch)
+        }else{None};
+        validate_worker(&site,&site.config,cfg.listen,cfg.tls)?;
+        sites.push((site,watch));
+
     }
     let stop=Arc::new(AtomicBool::new(false));
     let mut routes=HashMap::new();
     let mut managed=Vec::new();
-    for site in sites{
+    for (site,watch) in sites{
         let slot=Arc::new(RwLock::new(None));
         let group=match (&cgroup_parent,&site.limits){
             (Some(parent),Some(limits))=>Some(cgroup::Group::create(parent,site.uid.ok_or("site uid required")?,limits)?),
             _=>None,
         };
-        let (child,channel)=launch(&site,&stop,group.as_ref())?;
+        let generation=if let Some(d)=site.deploy.as_ref(){
+            let parent=group.as_ref().ok_or("missing deployment cgroup")?;
+            parent.prepare_generations()?;
+            Some(parent.generation(0,d.generation_memory_mib,d.generation_pids_max)?)
+        }else{None};
+        let (child,channel)=launch(&site,&site.config,&stop,generation.as_ref().or(group.as_ref()))?;
         *slot.write().map_err(|_|"route lock poisoned")?=Some(channel);
         for h in &site.hosts{routes.insert(h.clone(),slot.clone());}
-        managed.push(Managed{site,slot,child:Some(child),group,started:Instant::now(),retry_at:Instant::now(),attempts:0});
+        managed.push(Managed{site,slot,child:Some(child),generation,retired:None,group,watch,sequence:0,started:Instant::now(),retry_at:Instant::now(),attempts:0});
     }
     println!("PHRUNNER_MASTER_WORKERS_READY count={}",managed.len());
     let rt=tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
     let stop_worker=stop.clone();
-    let restart=cfg.restart_workers;
+    let restart=cfg.restart_workers;let listen=cfg.listen;let tls=cfg.tls;
     // Dedicated monitoring thread: readiness waits never block listener I/O.
     let monitor=std::thread::Builder::new().name("saker-supervisor".into()).spawn(move||{
         while !stop_worker.load(Ordering::Acquire){
             for m in &mut managed{
                 if stop_worker.load(Ordering::Acquire){break}
+                if let Some(r)=m.retired.as_mut(){
+                    let done=matches!(r.child.try_wait(),Ok(Some(_)));
+                    if done||Instant::now()>=r.deadline{m.retired.take();}
+                }
                 if let Some(child)=m.child.as_mut(){
                     match child.try_wait(){
-                        Ok(None)=>continue,
+                        Ok(None)=>{
+                            if m.retired.is_none(){
+                                if let Some(next)=m.watch.as_mut().and_then(|w|w.changed()){
+                                    if next!=m.site.config{
+                                        if let Err(e)=deploy(m,next,&stop_worker,listen,tls){
+                                            eprintln!("PHRUNNER_DEPLOY_REJECTED host={} error={e}",m.site.hosts[0]);
+                                        }
+                                    }
+                                }
+                            }
+                            continue
+                        },
                         Ok(Some(_))=>{
                             eprintln!("PHRUNNER_WORKER_EXIT pid={} (other sites remain active)",child.id());
                             if let Ok(mut slot)=m.slot.write(){*slot=None;}
                             m.child.take();
-                            if let Some(g)=m.group.as_ref(){
+                            if let Some(g)=m.generation.as_ref().or(m.group.as_ref()){
                                 if let Err(e)=g.clear(){eprintln!("PHRUNNER_CGROUP_CLEAR_FAILED: {e}");}
                             }
                             if m.started.elapsed()>=Duration::from_secs(60){m.attempts=0;}
@@ -138,7 +168,7 @@ pub fn serve(path:&Path)->Result<()>{
                 }
                 if !restart||m.attempts>=5||Instant::now()<m.retry_at{continue}
                 m.attempts+=1;
-                match launch(&m.site,&stop_worker,m.group.as_ref()){
+                match launch(&m.site,&m.site.config,&stop_worker,m.generation.as_ref().or(m.group.as_ref())){
                     Ok((child,channel))=>{
                         let pid=child.id();m.child=Some(child);m.started=Instant::now();
                         if let Ok(mut slot)=m.slot.write(){*slot=Some(channel);}
@@ -172,18 +202,18 @@ pub fn serve(path:&Path)->Result<()>{
     Ok(())
 }
 
-fn launch(site:&Site,stop:&AtomicBool,group:Option<&cgroup::Group>)->Result<(Child,Arc<UnixDatagram>)>{
+fn launch(site:&Site,config:&Path,stop:&AtomicBool,group:Option<&cgroup::Group>)->Result<(Child,Arc<UnixDatagram>)>{
     let parent=std::process::id() as i32;
     if stop.load(Ordering::Acquire){return Err("shutdown requested".into())}
     // All descendants of the old generation must be gone before a replacement
     // starts in the same resource envelope.
     let attach=if let Some(g)=group{g.clear()?;Some(g.attach_file()?)}else{None};
-    if site.uid.is_some(){protected(&site.runtime,false)?;protected(&site.config,false)?;}
+    if site.uid.is_some(){protected(&site.runtime,false)?;protected(config,false)?;}
         let (master,worker)=UnixDatagram::pair()?;
         let fd=worker.as_raw_fd();
         let identity=site.uid.zip(site.gid);
         let mut cmd=Command::new(&site.runtime);
-        cmd.arg("--handoff-fd").arg(fd.to_string()).arg("--config").arg(&site.config)
+        cmd.arg("--handoff-fd").arg(fd.to_string()).arg("--config").arg(config)
             .env_clear().envs(&site.env).env("PHRUNNER_HANDOFF_READY_ACK","1");
         // Only async-signal-safe system calls between fork and exec.
         unsafe{cmd.pre_exec(move||{
@@ -236,4 +266,45 @@ fn launch(site:&Site,stop:&AtomicBool,group:Option<&cgroup::Group>)->Result<(Chi
         Ok(())})();
         if let Err(e)=ready{terminate(&mut child);if let Some(g)=group{g.clear()?;}return Err(e)}
     Ok((child,Arc::new(master)))
+}
+
+fn validate_worker(site:&Site,config:&Path,master_listen:SocketAddr,tls:bool)->Result<()>{
+    if site.uid.is_some(){
+        protected(config,false)?;
+        let m=std::fs::metadata(config)?;
+        if Some(m.gid())!=site.gid||m.mode()&0o007!=0{return Err("worker config must be private to site group".into())}
+    }
+        let worker:toml::Value=toml::from_str(&read_toml(config)?)?;
+        let server=worker.get("server").ok_or("worker server required")?;
+        let listen:SocketAddr=server.get("listen").and_then(|v|v.as_str()).ok_or("worker listen required")?.parse()?;
+        if listen!=master_listen||server.get("tls").is_some()!=tls{return Err("worker must share master address and TLS mode".into())}
+        let mut hosts=server.get("hosts").and_then(|v|v.as_array()).ok_or("worker hosts required")?.iter().map(|v|v.as_str().map(str::to_ascii_lowercase).ok_or("invalid worker host")).collect::<std::result::Result<Vec<_>,_>>()?;
+        hosts.sort();
+        if hosts!=site.hosts{return Err("worker/master host allowlist mismatch".into())}
+
+    Ok(())
+}
+fn deploy(m:&mut Managed,next:PathBuf,stop:&AtomicBool,listen:SocketAddr,tls:bool)->Result<()>{
+    validate_worker(&m.site,&next,listen,tls)?;
+    let d=m.site.deploy.as_ref().ok_or("missing deploy config")?;
+    let parent=m.group.as_ref().ok_or("missing site cgroup")?;
+    m.sequence=m.sequence.checked_add(1).ok_or("generation overflow")?;
+    let leaf=parent.generation(m.sequence,d.generation_memory_mib,d.generation_pids_max)?;
+    let (mut child,channel)=launch(&m.site,&next,stop,Some(&leaf))?;
+    if stop.load(Ordering::Acquire)||child.try_wait()?.is_some(){terminate(&mut child);return Err("candidate exited or shutdown".into())}
+    let pid=child.id();
+    // Old channel remains usable until candidate is ready. All aliases share
+    // the same slot, so publication is atomic for every hostname of this site.
+    {
+        let mut slot=m.slot.write().map_err(|_|"route lock poisoned")?;
+        *slot=Some(channel);
+    }
+    let old=m.child.replace(child).ok_or("missing previous worker")?;
+    let old_group=m.generation.replace(leaf);
+    m.site.config=next;
+    m.started=Instant::now();m.attempts=0;
+    unsafe{libc::kill(old.id() as i32,libc::SIGTERM);}
+    m.retired=Some(Retired{child:old,group:old_group,deadline:Instant::now()+Duration::from_secs(10)});
+    println!("PHRUNNER_DEPLOY_ACTIVATED host={} pid={pid} generation={}",m.site.hosts[0],m.sequence);
+    Ok(())
 }
