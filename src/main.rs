@@ -42,7 +42,8 @@ struct NativeResponse {
 extern "C" {
     fn pr_require_extensions(names:*const *const c_char,count:usize)->c_int;
     fn pr_php_version() -> *const c_char;
-    fn pr_init(ini: *const c_char, binary: *const c_char, inline_persistent:c_int) -> c_int;
+    fn pr_init(ini: *const c_char, binary: *const c_char, inline_persistent:c_int, extra_ini:*const c_char) -> c_int;
+    fn pr_verify_managed_extension(name:*const c_char,version:*const c_char,path:*const c_char)->c_int;
     fn pr_shutdown();
     fn pr_set_ini_locks(names:*const *const c_char,count:usize)->c_int;
     fn pr_pg_pool_init()->c_int;
@@ -499,7 +500,7 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
     if args.iter().any(|x|x=="--help"||x=="-h"){
         println!("Usage: phrunner serve --config PATH (virtual hosts)\n       phrunner check-sites --config PATH\n       phrunner --config PATH\n       phrunner [application directory] [port] [PHP threads] [max in-flight PHP requests]\nDefault: applications/demo 8080 available CPU threads, max(128, threads*4) in-flight");return Ok(())
     }
-    let config::Config{listen:local,threads,inflight,root,public,entrypoints,ini,locked_ini,required_extensions,forward_authorization,persistent_bootstrap,persistent: inline_persistent,tls,hosts}=config::load(&args[1..])?;
+    let config::Config{listen:local,threads,inflight,root,public,entrypoints,ini,locked_ini,required_extensions,extensions,forward_authorization,persistent_bootstrap,persistent: inline_persistent,tls,hosts}=config::load(&args[1..])?;
     if handoff_sock.is_some()&&hosts.is_empty(){return Err("experimental handoff requires explicit site hosts".into())}
     let handoff_hosts=hosts.clone();
     let public_fd=Arc::new(std::fs::File::open(&public)?);
@@ -532,6 +533,19 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
         println!("PHRUNNER_PERSISTENT_EXPERIMENTAL mode={}, recycle=10000",if inline_persistent{"index"}else{"legacy"});
         Some(Arc::new(p))
     }else{None};
+    let manifest=std::env::var("PHRUNNER_MANAGED_EXTENSIONS").unwrap_or_default();
+    std::env::remove_var("PHRUNNER_MANAGED_EXTENSIONS");
+    if manifest.len()>100*1024{return Err("managed extension manifest too large".into())}
+    let mut managed=Vec::new();let mut extra_ini=String::new();
+    for line in manifest.lines(){
+        let fields:Vec<_>=line.split('\t').collect();
+        if fields.len()!=3||fields[2].len()>512||!fields[2].starts_with('/')||!fields[2].ends_with(".so")||!fields[2].bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'/'|b'_'|b'-'|b'.')){return Err("invalid managed extension manifest".into())}
+        if extensions.get(managed.len()).map(String::as_str)!=Some(fields[0]){return Err("managed extension selection mismatch".into())}
+        extra_ini.push_str(&format!("extension={}\n",fields[2]));
+        managed.push((CString::new(fields[0])?,CString::new(fields[1])?,CString::new(fields[2])?));
+    }
+    if managed.len()!=extensions.len()||(!managed.is_empty()&&handoff_sock.is_none()){return Err("managed extensions require approved master selection".into())}
+    let extra_ini=CString::new(extra_ini)?;
     let php_enabled=ini.is_some();
     if php_enabled && unsafe{pr_pg_pool_init()}==0{return Err("invalid experimental PostgreSQL pool configuration".into())}
     let threads=if php_enabled{threads}else{0};
@@ -554,7 +568,13 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
     if let Some(ini_c)=ini_c.as_ref(){
         phrunner::mysql_wire::start_native_from_env()?;
         // PHP module startup must precede PHP worker creation.
-        if unsafe{pr_init(ini_c.as_ptr(),binary_c.as_ptr(),i32::from(inline_persistent))}!=0{return Err("PHP module startup failed".into())}
+        if unsafe{pr_init(ini_c.as_ptr(),binary_c.as_ptr(),i32::from(inline_persistent),if managed.is_empty(){std::ptr::null()}else{extra_ini.as_ptr()})}!=0{return Err("PHP module startup failed".into())}
+        for (name,version,path) in &managed{
+            if unsafe{pr_verify_managed_extension(name.as_ptr(),version.as_ptr(),path.as_ptr())}!=0{
+                unsafe{pr_shutdown()};phrunner::mysql_wire::stop_native();libpq_pool::shutdown();
+                return Err("managed PHP extension identity mismatch".into())
+            }
+        }
         let required:Vec<CString>=required_extensions.iter().map(|name|c(name)).collect();
         let required_ptrs:Vec<*const c_char>=required.iter().map(|name|name.as_ptr()).collect();
         if unsafe{pr_require_extensions(required_ptrs.as_ptr(),required_ptrs.len())}!=0{
