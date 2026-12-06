@@ -4,7 +4,7 @@ use serde::Deserialize;
 use std::{collections::HashMap,io,net::SocketAddr,os::{fd::AsRawFd,unix::{fs::MetadataExt,net::{UnixDatagram,UnixStream},process::CommandExt}},path::{Path,PathBuf},process::{Child,Command},sync::{Arc,RwLock,atomic::{AtomicBool,Ordering}},time::{Duration,Instant}};
 type Result<T>=std::result::Result<T,Box<dyn std::error::Error>>;
 type Catalog=HashMap<String,Runtime>;
-#[derive(Deserialize)]
+#[derive(Deserialize,Clone,PartialEq,Eq)]
 #[serde(deny_unknown_fields)]
 struct Extension{path:PathBuf,version:String,sha256:String}
 fn safe_module_name(s:&str)->bool{!s.is_empty()&&s.len()<=128&&s.bytes().all(|b|b.is_ascii_lowercase()||b.is_ascii_digit()||b==b'_')}
@@ -21,8 +21,8 @@ fn verify_extension(e:&Extension)->Result<()>{
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Config{listen:SocketAddr,sites:Vec<Site>,#[serde(default)] tls:bool,#[serde(default)] isolate_users:bool,#[serde(default)] restart_workers:bool,cgroup_parent:Option<PathBuf>,#[serde(default)] runtimes:HashMap<String,Runtime>}
-#[derive(Deserialize)]
+struct Config{listen:SocketAddr,sites:Vec<Site>,#[serde(default)] tls:bool,#[serde(default)] isolate_users:bool,#[serde(default)] restart_workers:bool,cgroup_parent:Option<PathBuf>,#[serde(default)] runtimes:HashMap<String,Runtime>,catalog_marker:Option<PathBuf>}
+#[derive(Deserialize,Clone,PartialEq,Eq)]
 #[serde(deny_unknown_fields)]
 struct Runtime{binary:PathBuf,php_version:String,#[serde(default)] extensions:HashMap<String,Extension>}
 #[derive(Deserialize)]
@@ -69,6 +69,58 @@ fn protected(path:&Path,private:bool)->Result<()>{
     }
     Ok(())
 }
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CatalogRevision{runtimes:Catalog}
+fn validate_catalog(entries:Catalog,base:&Path,isolated:bool)->Result<Catalog>{
+    let mut runtimes=HashMap::new();
+    if entries.len()>64{return Err("too many registered PHP runtimes".into())}
+    for (id,mut entry) in cfg.runtimes{
+        if id.is_empty()||id.len()>64||!id.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'-'|b'_'|b'.')){return Err("invalid runtime id".into())}
+        let parts:Vec<_>=entry.php_version.split('.').collect();
+        if parts.len()!=3||parts.iter().any(|p|p.is_empty()||p.len()>3||!p.bytes().all(|b|b.is_ascii_digit())){return Err("runtime requires exact numeric PHP version".into())}
+        let binary=std::fs::canonicalize(base.join(&entry.binary))?;
+        if !binary.is_file()||std::fs::metadata(&binary)?.mode()&0o111==0{return Err("invalid registered runtime executable".into())}
+        if isolated{protected(&binary,false)?;}
+        entry.binary=binary;
+        if entry.extensions.len()>128{return Err("too many registered extensions".into())}
+        if !entry.extensions.is_empty()&&!cfg.isolate_users{return Err("managed extensions require isolated root launcher".into())}
+        for (name,e) in &mut entry.extensions{
+            if !safe_module_name(name)||!safe_module_version(&e.version)||e.sha256.len()!=64||!e.sha256.bytes().all(|b|b.is_ascii_digit()||matches!(b,b'a'..=b'f')){return Err("invalid extension catalog metadata".into())}
+            let path=base.join(&e.path);
+            protected(&path,false)?;
+            e.path=std::fs::canonicalize(path)?;
+            let p=e.path.to_str().ok_or("invalid extension path")?;
+            if p.len()>512||!p.ends_with(".so")||!p.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'/'|b'_'|b'-'|b'.')){return Err("invalid extension path".into())}
+            verify_extension(e)?;
+        }
+        runtimes.insert(id,entry);
+    }
+    Ok(runtimes)
+}
+fn load_catalog_revision(path:&Path,base:&Catalog)->Result<Catalog>{
+    protected(path,true)?;
+    let revision:CatalogRevision=toml::from_str(&read_toml(path)?)?;
+    let additions=validate_catalog(revision.runtimes,path.parent().ok_or("missing catalog parent")?,true)?;
+    let mut combined=base.clone();
+    for (id,entry) in additions{
+        if let Some(old)=combined.get_mut(&id){
+            if old.binary!=entry.binary||old.php_version!=entry.php_version{return Err("catalog runtime identity cannot change".into())}
+            for (name,module) in entry.extensions{
+                if old.extensions.get(&name).is_some_and(|existing|existing!=&module){return Err("catalog extension identity cannot change".into())}
+                old.extensions.insert(name,module);
+            }
+            if old.extensions.len()>128{return Err("too many registered extensions".into())}
+        }else{combined.insert(id,entry);}
+    }
+    if combined.len()>64{return Err("too many registered PHP runtimes".into())}
+    Ok(combined)
+}
+// Additive-only revisions: old runtime/extension identities are retained
+// so committed site revisions can always restart and roll back.
+fn retains_catalog(old:&Catalog,new:&Catalog)->bool{
+    old.iter().all(|(id,e)|new.get(id).is_some_and(|n|n.binary==e.binary&&n.php_version==e.php_version&&e.extensions.iter().all(|(name,x)|n.extensions.get(name)==Some(x))))
+}
 pub fn serve(path:&Path)->Result<()>{
     let path=std::fs::canonicalize(path)?;
     let base=path.parent().ok_or("missing config directory")?;
@@ -87,28 +139,20 @@ pub fn serve(path:&Path)->Result<()>{
     let mut sites=Vec::new();
     let mut markers=std::collections::HashSet::new();
     let mut uids=std::collections::HashSet::new();let mut gids=std::collections::HashSet::new();
-    let mut runtimes=HashMap::new();
-    if cfg.runtimes.len()>64{return Err("too many registered PHP runtimes".into())}
-    for (id,mut entry) in cfg.runtimes{
-        if id.is_empty()||id.len()>64||!id.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'-'|b'_'|b'.')){return Err("invalid runtime id".into())}
-        let parts:Vec<_>=entry.php_version.split('.').collect();
-        if parts.len()!=3||parts.iter().any(|p|p.is_empty()||p.len()>3||!p.bytes().all(|b|b.is_ascii_digit())){return Err("runtime requires exact numeric PHP version".into())}
-        let binary=std::fs::canonicalize(base.join(&entry.binary))?;
-        if !binary.is_file()||std::fs::metadata(&binary)?.mode()&0o111==0{return Err("invalid registered runtime executable".into())}
-        if cfg.isolate_users{protected(&binary,false)?;}
-        entry.binary=binary;
-        if entry.extensions.len()>128{return Err("too many registered extensions".into())}
-        if !entry.extensions.is_empty()&&!cfg.isolate_users{return Err("managed extensions require isolated root launcher".into())}
-        for (name,e) in &mut entry.extensions{
-            if !safe_module_name(name)||!safe_module_version(&e.version)||e.sha256.len()!=64||!e.sha256.bytes().all(|b|b.is_ascii_digit()||matches!(b,b'a'..=b'f')){return Err("invalid extension catalog metadata".into())}
-            let path=base.join(&e.path);
-            protected(&path,false)?;
-            e.path=std::fs::canonicalize(path)?;
-            let p=e.path.to_str().ok_or("invalid extension path")?;
-            if p.len()>512||!p.ends_with(".so")||!p.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'/'|b'_'|b'-'|b'.')){return Err("invalid extension path".into())}
-            verify_extension(e)?;
-        }
-        runtimes.insert(id,entry);
+    let base_catalog=validate_catalog(cfg.runtimes,base,cfg.isolate_users)?;
+    let mut runtimes=base_catalog.clone();
+    let mut catalog_watch=None;
+    let mut catalog_initial=None;
+    if let Some(marker)=cfg.catalog_marker.as_ref(){
+        if !cfg.isolate_users{return Err("live catalog requires isolated root launcher".into())}
+        let marker=base.join(marker);
+        let dir=std::fs::canonicalize(marker.parent().ok_or("missing catalog directory")?)?;
+        let marker=dir.join(marker.file_name().ok_or("missing catalog marker name")?);
+        markers.insert(marker.clone());
+        let (watch,initial)=observer::Observer::new(marker)?;
+        runtimes=load_catalog_revision(&initial,&base_catalog)?;
+        catalog_initial=Some(initial);
+        catalog_watch=Some(watch);
     }
     // Validate the entire configuration before starting any worker.
     for mut site in cfg.sites{
@@ -185,6 +229,7 @@ pub fn serve(path:&Path)->Result<()>{
         for h in &site.hosts{routes.insert(h.clone(),slot.clone());}
         managed.push(Managed{site,slot,child:Some(child),generation,retired:None,group,watch,sequence:0,started:Instant::now(),retry_at:Instant::now(),attempts:0});
     }
+    if let (Some(w),Some(initial))=(&catalog_watch,&catalog_initial){w.commit(initial)?;}
     println!("PHRUNNER_MASTER_WORKERS_READY count={}",managed.len());
     let rt=tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
     let stop_worker=stop.clone();
@@ -192,6 +237,20 @@ pub fn serve(path:&Path)->Result<()>{
     // Dedicated monitoring thread: readiness waits never block listener I/O.
     let monitor=std::thread::Builder::new().name("saker-supervisor".into()).spawn(move||{
         while !stop_worker.load(Ordering::Acquire){
+            if let Some(w)=catalog_watch.as_mut(){
+                if let Some(next)=w.changed(){
+                    let result=(||->Result<Catalog>{
+                        let candidate=load_catalog_revision(&next,&base_catalog)?;
+                        if !retains_catalog(&runtimes,&candidate){return Err("live catalog must retain all previous identities".into())}
+                        w.commit(&next)?;
+                        Ok(candidate)
+                    })();
+                    match result{
+                        Ok(candidate)=>{runtimes=candidate;println!("PHRUNNER_CATALOG_ACTIVATED runtimes={}",runtimes.len());},
+                        Err(e)=>eprintln!("PHRUNNER_CATALOG_REJECTED: {e}"),
+                    }
+                }
+            }
             for m in &mut managed{
                 if stop_worker.load(Ordering::Acquire){break}
                 if let Some(r)=m.retired.as_mut(){
