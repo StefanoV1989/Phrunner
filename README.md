@@ -144,3 +144,18 @@ MIT licensed. Developed with AI assistance and developer supervision. No private
 | CRUD | 2776.78 | 2973.97 | 368.33 | 6004.17 | 16.301x | 2.019x |
 
 These are fixture-specific medians, not Laravel application throughput or universal database rankings. PostgreSQL uses INSERT RETURNING; engines retain distinct cache, durability and authentication defaults. Direct PostgreSQL reconnects and authenticates on every request; its low baseline is not an engine-only comparison. Both pools use standard PHP query APIs. The measured revision predates the combined edge integration. See [benchmark source](benchmarks/db_matched.py) and run artifacts for all worker/concurrency combinations, latency, CPU and RSS. No public deployment claim.
+
+
+## Verified native HTTP cache benchmark (experimental SakerPHP cache)
+
+The [100-sample matched CI run #21](https://github.com/StefanoV1989/Phrunner/actions/runs/47638188042/job/146046165400) compared cache enabled and disabled on the same release binary ([source](https://github.com/StefanoV1989/Phrunner/tree/2c4d876503c4385f3de2cec4a74162c2519c9138)). PHP 8.5.13 ZTS classic request lifecycle, AMD EPYC 7763 hosted runner with **4 available logical CPUs**, 32 configured PHP threads and 100 concurrent HTTP/1.1 loopback connections for the following subset. SQLite read-only fixture: 10,000 posts, indexed join returning 25 records. Median of two opposite-order passes, four-second measurements after one-second warmup. Hit rate measured from actual Age headers; response status and body markers validated.
+
+| Workload | Cache OFF RPS | Cache ON RPS | Ratio | Measured hits | OFF p95 | ON p95 |
+|---|---:|---:|---:|---:|---:|---:|
+| Minimal PHP response | 25,944.42 | 73,850.96 | 2.847x | 100% | 7.524 ms | 2.810 ms |
+| Database search | 8,998.48 | 72,591.82 | 8.067x | 100% | 17.505 ms | 2.850 ms |
+| Mixed anonymous/authenticated | 9,032.90 | 40,601.22 | 4.495x | 90.01% | 17.543 ms | 5.686 ms |
+| Authorization bypass | 9,008.36 | 8,927.18 | 0.991x | 0% | 17.548 ms | 17.463 ms |
+| Unique URL / cache churn | 8,984.18 | 8,185.93 | 0.911x | 0% | 17.687 ms | 18.336 ms |
+
+Database search runtime CPU consumption: 3.715 versus 2.440 core-equivalents. RSS at measurement end: 76.176 versus 75.865 MiB; not peak memory or a bound on RSS. Cache churn is a real cost; exclude high-cardinality or freshness-critical endpoints using NoCache. Cache defaults off and requires explicitly public responses. These are native PHP/SQLite fixture results, not Laravel, Laravel Rust, remote database, production network or 32-core results. No claim of superiority to another framework or of zero overhead. Safety CI independently verified original credential veto, private response veto, TTL, invalidation epochs, invalid policy and process isolation. See raw samples and environment in run artifact http-cache-benchmark. Optimization candidate [CI #22](https://github.com/StefanoV1989/Phrunner/actions/runs/47640321245) is a separate same-runner A/B comparison against this baseline; results pending and not included in this table.
