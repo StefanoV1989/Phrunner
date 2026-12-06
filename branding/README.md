@@ -16,3 +16,8 @@ Before the official release, perform an explicit rebranding migration: rename re
 ## Meaning and pronunciation
 
 English saker /ˈseɪkə(r)/ (first syllable like "say") refers to the saker falcon, Falco cherrug (Italian falco sacro). English via Old French sacre from Arabic ṣaqr, falcon. Source: https://www.collinsdictionary.com/dictionary/english/saker. Symbolizes speed, agility, precision and power; not a literal acronym or assertion of benchmark supremacy. Original mark geometry/colors unchanged.
+
+
+## 2026-12-07 naming reconsideration (latest owner decision)
+
+The product is general-purpose HTTP/static/reverse proxy with optional native PHP. SakerPHP remains the temporary name; the owner does not approve plain Saker or Saker Server as the final name and is considering a more distinctive neutral name associated with flight, speed, agility or direct execution. Preserve the approved falcon vector and palette; no replacement or rename is authorized. Any candidate requires software/project/package/domain and relevant trademark clearance before adoption. The previous naming/CLI proposals are provisional.

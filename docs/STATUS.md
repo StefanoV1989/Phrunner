@@ -37,3 +37,6 @@ Owner confirmed hybrid packaging: default native embedded PHP with optional inst
 
 - [Local extension package CI #37](https://github.com/StefanoV1989/Phrunner/actions/runs/47709543100), commit `2907a880765cd25b7c718021ec70f7ac166f8bc6`: full hosting and real native package/dependency regression passed. No stable promotion.
 - Next branch: offline PHP INI migration planner (see PHP-CONFIG-MIGRATION.md). Strict portable subset, full-template versus explicit override semantics, private candidate and redacted report. Exact embedded PHP 8.4/8.5 integration CI pending; automatic inventory/default discovery, admin policy and deployment integration remain subsequent work.
+
+
+- [PHP INI migration CI](https://github.com/StefanoV1989/Phrunner/actions/runs/47713247852), runtime commit `4f446dc7006d7b8d6c10e1817e3bbeecc186c3db`: workflow completed successfully. Offline planner scope remains unchanged; automatic default/inventory discovery, semantic validation and activation integration still pending. Owner approved the complete HTTP parity queue including load balancing and HTTP/3, explicitly excluded FastCGI proxy and WAF. Documentation-only checkpoint; no new runtime changes or stable promotion.

@@ -104,3 +104,8 @@ These supplement/supersede earlier design assumptions, not implemented features:
 ## 2026-12-07 — general-purpose web server scope
 
 See [HTTP-FEATURE-ROADMAP.md](docs/HTTP-FEATURE-ROADMAP.md) for the owner's clarified goal: compete with Apache and Nginx for static, PHP and non-PHP reverse-proxy workloads, without building a cPanel monolith. Approved additions and recommended protocol/security features are distinguished from deferred proposals. No mandatory external proxy, DNS, mail, database or PHP initialization on static-only sites. Product naming remains open; do not rename the repository or executable without explicit approval. This documentation-only checkpoint does not modify the PHP INI migration candidate tested by run 47713247852.
+
+
+## Owner scope confirmation — 2026-12-07
+
+All HTTP features in HTTP-FEATURE-ROADMAP.md are approved implementation deliverables, including native load balancing and HTTP/3/QUIC. Explicitly exclude FastCGI proxy and WAF (not deferred work). DNS, mail, FTP and database servers remain independent services, not built into this web server. Preserve baseline security protections. Keep optional features inactive unless configured. Product name is provisional: owner is considering a neutral alternative to SakerPHP/Saker, wants to retain the original falcon mark and palette if possible; no rename authorized. See branding/README.md.
