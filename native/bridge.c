@@ -225,6 +225,45 @@ int pr_init(const char *ini, const char *binary, int inline_persistent, const ch
     pr_mysqlnd_install();
     return 0;
 }
+/* Management-only inventory, after module startup and before request workers.
+ * No app/config/environment values: caller forces an empty INI and scan dir.
+ * Only known portable scalar defaults are exported; all names are discoverable.
+ */
+int pr_ini_inventory(int defaults) {
+    static const char *portable[]={"memory_limit","max_execution_time","max_input_time",
+        "max_input_vars","post_max_size","upload_max_filesize","max_file_uploads",
+        "date.timezone","precision","serialize_precision","display_errors","log_errors"};
+    zend_string *key;
+    if (!EG(ini_directives)) return -1;
+    if (!defaults) {
+        ZEND_HASH_FOREACH_STR_KEY(EG(ini_directives),key) {
+            if (!key) continue;
+            const char *s=ZSTR_VAL(key);
+            size_t n=ZSTR_LEN(key);
+            if (!n || n>128) return -1;
+            for(size_t i=0;i<n;i++){
+                unsigned char c=(unsigned char)s[i];
+                if(!((c>='a'&&c<='z')||(c>='A'&&c<='Z')||(c>='0'&&c<='9')||c=='_'||c=='.'||c=='-')) return -1;
+            }
+            if(fwrite(s,1,n,stdout)!=n||fputc('\n',stdout)==EOF) return -1;
+        } ZEND_HASH_FOREACH_END();
+    } else {
+        for(size_t i=0;i<sizeof(portable)/sizeof(portable[0]);i++){
+            const char *name=portable[i];
+            zend_ini_entry *e=zend_hash_str_find_ptr(EG(ini_directives),name,strlen(name));
+            if(!e) continue;
+            const char *v=e->value?ZSTR_VAL(e->value):"";
+            size_t n=e->value?ZSTR_LEN(e->value):0;
+            if(n>4096) return -1;
+            for(size_t j=0;j<n;j++){
+                unsigned char c=(unsigned char)v[j];
+                if(!((c>='a'&&c<='z')||(c>='A'&&c<='Z')||(c>='0'&&c<='9')||c==' '||c=='_'||c=='.'||c=='-'||c=='+'||c=='/'||c==':'||c==','||c=='@')) return -1;
+            }
+            if(fprintf(stdout,"%s=",name)<0||fwrite(v,1,n,stdout)!=n||fputc('\n',stdout)==EOF) return -1;
+        }
+    }
+    return fflush(stdout)==0?0:-1;
+}
 /* PHP startup may succeed despite a failed shared module load.
  * Require the actual registered PHP modules before readiness publication.
  * Ordinary PHP modules only; Zend extension identities need separate handling.

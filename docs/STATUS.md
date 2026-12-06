@@ -40,3 +40,6 @@ Owner confirmed hybrid packaging: default native embedded PHP with optional inst
 
 
 - [PHP INI migration CI](https://github.com/StefanoV1989/Phrunner/actions/runs/47713247852), runtime commit `4f446dc7006d7b8d6c10e1817e3bbeecc186c3db`: workflow completed successfully. Offline planner scope remains unchanged; automatic default/inventory discovery, semantic validation and activation integration still pending. Owner approved the complete HTTP parity queue including load balancing and HTTP/3, explicitly excluded FastCGI proxy and WAF. Documentation-only checkpoint; no new runtime changes or stable promotion.
+
+
+- Next candidate: native unprivileged INI inventory and portable compiled startup defaults for PHP 8.4/8.5. No HTTP request-path changes. New paired direct PHP benchmark screen against verified 4f446dc on the same runner (alternating order, 32 workers, uncached ping C25/C100 and route C25). Results pending. This is an initial screening gate, not a full Laravel/DB benchmark or proof of zero overhead.

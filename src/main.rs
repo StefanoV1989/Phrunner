@@ -42,6 +42,7 @@ struct NativeResponse {
 extern "C" {
     fn pr_require_extensions(names:*const *const c_char,count:usize)->c_int;
     fn pr_php_version() -> *const c_char;
+    fn pr_ini_inventory(defaults: c_int) -> c_int;
     fn pr_init(ini: *const c_char, binary: *const c_char, inline_persistent:c_int, extra_ini:*const c_char) -> c_int;
     fn pr_verify_managed_extension(name:*const c_char,version:*const c_char,path:*const c_char)->c_int;
     fn pr_shutdown();
@@ -453,6 +454,20 @@ impl Persistent {
 fn main()->Result<(),Box<dyn std::error::Error>>{
     let mut args:Vec<String>=std::env::args().collect();
     let php_version=unsafe{std::ffi::CStr::from_ptr(pr_php_version())}.to_str()?;
+    // Management-only mode: no listener, PHP workers, database pools or app code.
+    if matches!(args.get(1).map(String::as_str),Some("--ini-inventory"|"--ini-defaults")){
+        if args.len()!=2{return Err("usage: phrunner --ini-inventory | --ini-defaults".into())}
+        if unsafe{libc::geteuid()}==0||unsafe{libc::getuid()}==0{return Err("INI inventory must be unprivileged".into())}
+        let binary=CString::new(std::env::current_exe()?.to_str().ok_or("invalid binary path")?)?;
+        let ini=c("/dev/null");
+        std::env::set_var("PHP_INI_SCAN_DIR","");
+        std::env::set_current_dir("/")?;
+        if unsafe{pr_init(ini.as_ptr(),binary.as_ptr(),0,std::ptr::null())}!=0{return Err("INI inventory PHP startup failed".into())}
+        let result=unsafe{pr_ini_inventory(i32::from(args[1]=="--ini-defaults"))};
+        unsafe{pr_shutdown()};
+        if result!=0{return Err("INI inventory generation failed".into())}
+        return Ok(())
+    }
     // Disposable compatibility check, never run native extension code as root.
     if args.get(1).map(String::as_str)==Some("--probe-extension"){
         if args.len()<6||args.len()>387||(args.len()-3)%3!=0{return Err("usage: phrunner --probe-extension PHP_VERSION NAME VERSION PATH [NAME VERSION PATH ...]".into())}

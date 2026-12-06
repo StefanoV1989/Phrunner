@@ -1,7 +1,7 @@
-name: PHP INI migration and hosting regression
+name: Native INI inventory and direct PHP performance gate
 on:
   push:
-    branches: [feat/php-ini-migration]
+    branches: [feat/php-ini-inventory]
   workflow_dispatch:
 permissions:
   contents: read
@@ -120,3 +120,23 @@ jobs:
 
       - name: Verify PHP INI migration against both embedded runtimes
         run: python3 -u tests/php_ini_migration.py
+
+      - name: Verify native INI inventory on both PHP builds
+        run: python3 -u tests/php_ini_inventory.py
+      - name: Build exact prior native baseline and run paired uncached screen
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/saker-perf"
+          cp target/release/phrunner "$RUNNER_TEMP/saker-perf/candidate"
+          git worktree add --detach "$RUNNER_TEMP/saker-baseline" 4f446dc7006d7b8d6c10e1817e3bbeecc186c3db
+          PHP_CONFIG="$PWD/.build/php/bin/php-config" CARGO_TARGET_DIR="$PWD/target" cargo build --release --manifest-path "$RUNNER_TEMP/saker-baseline/Cargo.toml"
+          cp target/release/phrunner "$RUNNER_TEMP/saker-perf/baseline"
+          cp "$RUNNER_TEMP/saker-perf/candidate" target/release/phrunner
+          python3 -u benchmarks/performance_gate.py --baseline "$RUNNER_TEMP/saker-perf/baseline" --candidate "$RUNNER_TEMP/saker-perf/candidate" --output performance-gate-results
+      - name: Archive paired performance screening data
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: direct-php-performance-gate
+          path: performance-gate-results
+          if-no-files-found: warn
