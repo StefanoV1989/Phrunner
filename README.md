@@ -2,7 +2,7 @@
 
 PHrunner embeds PHP 8.5 ZTS (Zend Engine) in a Rust/Tokio/Axum HTTP server. Run existing PHP applications in classic request mode without PHP-FPM, or explicitly opt into a persistent application adapter. PHP code still executes in Zend; it is not translated into Rust.
 
-**Release candidate, experimental / trusted loopback deployments only.** Public Internet exposure, arbitrary application-state isolation in persistent mode, full multi-tenant virtual hosting, transparent PostgreSQL pooling and security review are not complete. Do not use it as a production Nginx replacement yet.
+**Release candidate, experimental / trusted loopback deployments only.** Public Internet exposure, arbitrary application-state isolation in persistent mode, full multi-tenant virtual hosting, production-grade transparent PostgreSQL pooling and security review are not complete. Do not use it as a production Nginx replacement yet.
 
 ## Quick start
 
@@ -40,7 +40,7 @@ The v0.3 candidate adds `server.hosts = ["example.com"]` (in the `[server]` tabl
 
 ## Native virtual host edge (v0.4 candidate)
 
-`phrunner serve --config /etc/phrunner/phrunner.toml` starts the Rust host router without loading Zend. Use [example global configuration](deployment/phrunner-edge.toml) and [systemd unit](deployment/phrunner-edge.service); each backend remains a separate PHrunner service, preferably a separate Unix account. `phrunner check-sites --config PATH` validates routing config; SIGHUP replaces only the host map atomically and retains last-good routes on invalid input. Listener/TLS/limit changes require restart. The next hardening checkpoint introduces `max_buffered_mib` (default 512, range 24–4096): each admitted request reserves 24 MiB (8 MiB request + 16 MiB response maxima) and retains its reservation while the owned request/response payload remains referenced. Effective admitted concurrency is at most min(max_inflight, floor(max_buffered_mib/24)); excess work receives 503. This is a conservative payload budget, not a bound on total process RSS or HTTP/TLS/kernel buffers. Slow-client regression pending CI. Unknown hosts are rejected. Both upstream and listener are loopback-only. The current edge buffers request/response, does not support WebSocket upgrades, CONNECT or SSE, and is not a public production gateway. [v0.4 CI 47543018616](https://github.com/StefanoV1989/Phrunner/actions/runs/47543018616) passed routing, isolated backend processes, forwarding, unknown host rejection, invalid/valid route reload and upstream failure checks. Backend service lifecycle is administered by systemd, not automatically spawned by the edge.
+`phrunner serve --config /etc/phrunner/phrunner.toml` starts the Rust host router without loading Zend. Use [example global configuration](deployment/phrunner-edge.toml) and [systemd unit](deployment/phrunner-edge.service); each backend remains a separate PHrunner service, preferably a separate Unix account. `phrunner check-sites --config PATH` validates routing config; SIGHUP replaces only the host map atomically and retains last-good routes on invalid input. Listener/TLS/limit changes require restart. The edge implements `max_buffered_mib` (default 512, range 24–4096): each admitted request reserves 24 MiB (8 MiB request + 16 MiB response maxima) and retains its reservation while the owned request/response payload remains referenced. Effective admitted concurrency is at most min(max_inflight, floor(max_buffered_mib/24)); excess work receives 503. This is a conservative payload budget, not a bound on total process RSS or HTTP/TLS/kernel buffers. Slow-client admission, disconnect recovery, full response and aggregate budget passed in [CI #47](https://github.com/StefanoV1989/Phrunner/actions/runs/47547083774). Unknown hosts are rejected. Both upstream and listener are loopback-only. The current edge buffers request/response, does not support WebSocket upgrades, CONNECT or SSE, and is not a public production gateway. [v0.4 CI 47543018616](https://github.com/StefanoV1989/Phrunner/actions/runs/47543018616) passed routing, isolated backend processes, forwarding, unknown host rejection, invalid/valid route reload and upstream failure checks. Backend service lifecycle is administered by systemd, not automatically spawned by the edge.
 
 ## Development workflow and hot deployment
 
@@ -120,7 +120,7 @@ The same instance accepts HTTPS directly, using rustls. The classic PHP SAPI rep
 ## Databases
 
 - MySQL: stock PDO/MySQLi; experimental opt-in native Rust/mysqlnd pool, with physical session reset, discard on uncertainty and no write replay. See [protocol and constraints](docs/MYSQL-PROTOCOL.md).
-- PostgreSQL: embedded stock `pdo_pgsql` and `pgsql` extensions, using libpq. Direct PDO DSNs are unchanged. The release candidate adds real PostgreSQL integration tests; the v0.2 candidate adds a bounded Rust-native session pool with explicit ROLLBACK/DISCARD ALL; the v0.4 candidate provides an optional PgBouncer session-pooling configuration for ordinary PDO/pgsql; the separate native Rust pool is not transparently wired to libpq. All three PostgreSQL integration gates passed in [v0.4 CI](https://github.com/StefanoV1989/Phrunner/actions/runs/47543018616). See [PostgreSQL](docs/POSTGRESQL.md).
+- PostgreSQL: embedded stock `pdo_pgsql` and `pgsql` extensions, using libpq. Direct PDO DSNs are unchanged. The release candidate adds real PostgreSQL integration tests; the v0.2 candidate adds a bounded Rust-native session pool with explicit ROLLBACK/DISCARD ALL; the v0.4 candidate provides an optional PgBouncer session-pooling configuration for ordinary PDO/pgsql; the separate tokio-postgres service is not wired to libpq. An additional opt-in, in-process libpq session pool uses a Rust exclusive-lease registry with ordinary PDO/pgsql calls for one exact loopback connection profile; [CI #50](https://github.com/StefanoV1989/Phrunner/actions/runs/47597272732) passed authentication, reset/isolation, saturation, backend failure recovery and 336 matched database samples on experimental commit `8578348`. Combined v0.4 integration validation and final security review are pending. See [PostgreSQL](docs/POSTGRESQL.md).
 - SQLite: stock PHP extensions. Other trusted ABI-matched ZTS extensions may be configured explicitly; no arbitrary extension auto-loading.
 
 ## Release scope
@@ -128,3 +128,15 @@ The same instance accepts HTTPS directly, using rustls. The classic PHP SAPI rep
 [Current status](docs/STATUS.md) · [Roadmap](ROADMAP.md) · [SAPI](docs/SAPI-COMPATIBILITY.md) · [Architecture](docs/PERSISTENT-RUNTIME-DESIGN.md).
 
 MIT licensed. Developed with AI assistance and developer supervision. No private framework source is included. Security and compatibility claims are limited to tests actually performed.
+
+## Matched MySQL / PostgreSQL benchmark (experimental libpq pool)
+
+[CI #50](https://github.com/StefanoV1989/Phrunner/actions/runs/47597272732/job/145917096281), commit `8578348d6cc9bcdb1933005e11b1c32abf495767`: same runner, classic PHP, native prepared statements, 100 authors and 10,000 posts, two opposite-order passes, 336 measured samples. At 16 PHP workers and C50:
+
+| Endpoint | MySQL direct RPS | MySQL pooled RPS | PostgreSQL direct RPS | PostgreSQL pooled RPS | PG pool/direct | PG/MySQL pooled |
+|---|---:|---:|---:|---:|---:|---:|
+| User | 8933.69 | 13824.29 | 392.71 | 17915.22 | 45.619x | 1.296x |
+| Search | 6732.84 | 9787.43 | 366.62 | 9995.59 | 27.264x | 1.021x |
+| CRUD | 2776.78 | 2973.97 | 368.33 | 6004.17 | 16.301x | 2.019x |
+
+These are fixture-specific medians, not Laravel application throughput or universal database rankings. PostgreSQL uses INSERT RETURNING; engines retain distinct cache, durability and authentication defaults. Direct PostgreSQL reconnects and authenticates on every request; its low baseline is not an engine-only comparison. Both pools use standard PHP query APIs. The measured revision predates the combined edge integration. See [benchmark source](benchmarks/db_matched.py) and run artifacts for all worker/concurrency combinations, latency, CPU and RSS. No public deployment claim.
