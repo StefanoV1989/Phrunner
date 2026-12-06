@@ -40,6 +40,7 @@ struct NativeResponse {
     startup_ns:u64, execute_ns:u64, shutdown_ns:u64,
 }
 extern "C" {
+    fn pr_require_extensions(names:*const *const c_char,count:usize)->c_int;
     fn pr_php_version() -> *const c_char;
     fn pr_init(ini: *const c_char, binary: *const c_char, inline_persistent:c_int) -> c_int;
     fn pr_shutdown();
@@ -498,7 +499,7 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
     if args.iter().any(|x|x=="--help"||x=="-h"){
         println!("Usage: phrunner serve --config PATH (virtual hosts)\n       phrunner check-sites --config PATH\n       phrunner --config PATH\n       phrunner [application directory] [port] [PHP threads] [max in-flight PHP requests]\nDefault: applications/demo 8080 available CPU threads, max(128, threads*4) in-flight");return Ok(())
     }
-    let config::Config{listen:local,threads,inflight,root,public,entrypoints,ini,locked_ini,forward_authorization,persistent_bootstrap,persistent: inline_persistent,tls,hosts}=config::load(&args[1..])?;
+    let config::Config{listen:local,threads,inflight,root,public,entrypoints,ini,locked_ini,required_extensions,forward_authorization,persistent_bootstrap,persistent: inline_persistent,tls,hosts}=config::load(&args[1..])?;
     if handoff_sock.is_some()&&hosts.is_empty(){return Err("experimental handoff requires explicit site hosts".into())}
     let handoff_hosts=hosts.clone();
     let public_fd=Arc::new(std::fs::File::open(&public)?);
@@ -554,6 +555,12 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
         phrunner::mysql_wire::start_native_from_env()?;
         // PHP module startup must precede PHP worker creation.
         if unsafe{pr_init(ini_c.as_ptr(),binary_c.as_ptr(),i32::from(inline_persistent))}!=0{return Err("PHP module startup failed".into())}
+        let required:Vec<CString>=required_extensions.iter().map(|name|c(name)).collect();
+        let required_ptrs:Vec<*const c_char>=required.iter().map(|name|name.as_ptr()).collect();
+        if unsafe{pr_require_extensions(required_ptrs.as_ptr(),required_ptrs.len())}!=0{
+            unsafe{pr_shutdown()};phrunner::mysql_wire::stop_native();libpq_pool::shutdown();
+            return Err("required PHP extension not loaded".into())
+        }
         if unsafe{pr_set_ini_locks(locked_ptrs.as_ptr(),locked_ptrs.len())}!=0{
             unsafe{pr_shutdown()};phrunner::mysql_wire::stop_native();libpq_pool::shutdown();
             return Err("invalid PHP locked_ini policy".into())
