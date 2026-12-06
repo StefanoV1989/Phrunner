@@ -1,5 +1,6 @@
 mod shutdown;
 mod edge;
+mod libpq_pool;
 mod config;
 mod sapi_profile;
 mod routing;
@@ -461,7 +462,7 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
     });
     drop(rt);drop(tx);
     for w in workers { let _=w.join(); }
-    if php_enabled{unsafe{pr_shutdown()};phrunner::mysql_wire::stop_native();}
+    if php_enabled{unsafe{pr_shutdown()};phrunner::mysql_wire::stop_native();libpq_pool::shutdown();}
     result?;
     Ok(())
 }
