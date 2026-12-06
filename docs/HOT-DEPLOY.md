@@ -22,3 +22,24 @@ An application pipeline may run tests and Composer install in a build/staging en
 ## Target: native generation-aware hot deploy in both modes (not implemented)
 
 Keep the same PHrunner binary and edge listener. Prepare a new release directory and independent PHP worker process generation (new OPcache state), validate it, route new requests atomically to the new generation, let prior requests drain with a deadline, retire old workers, preserve rollback. Make classic/persistent mode transitions explicit and optional, pin each request to exactly one release, and isolate response-cache namespaces by release. Test multi-file/vendor/class changes, failed startup, concurrent requests, rollback, database pool drain and bounded overlap. Do not claim this is implemented based on the current generation marker test alone.
+
+
+## Experimental managed deployment checkpoint (2026-12-06)
+
+Branch perf/hot-deploy, CI run 47630296333, initial implementation pending CI. Builds on the validated cgroup/recovery branch. Opt-in site deploy marker in a root-owned protected directory (mode 0600 marker, root-owned site-group 0640 revision TOML). Administrator publishes a new immutable configuration revision filename using atomic rename of the marker. Native Linux inotify watches its parent, with bounded 5s reconciliation for lost events; no per-request filesystem polling. Example master site addition:
+
+```toml
+[sites.limits]
+cpu_millis = 2000
+memory_mib = 1024
+pids_max = 128
+
+[sites.deploy]
+marker = "/etc/saker/sites/example/deploy.marker"
+generation_memory_mib = 512
+generation_pids_max = 64
+```
+
+Marker contents: e.g. revision-002.toml (local filename in the same protected directory). Each revision points to its own application tree and PHP ini; immutable release publishing is an administrator contract, not enforced for every tenant source file. CPU shared across the aggregate site envelope; explicit per-generation memory/PID caps <= half parent reserve overlap capacity. Two generation leaves maximum, separate cleanup with cgroup.kill, one readiness-gated candidate, atomic replacement of the site channel shared by its aliases. Send SIGTERM to old worker, allow bounded 10s drain, then terminate and clear old generation descendants. Other sites' channel/PID/config untouched. Candidate with mismatched host or startup failure rejected; current in-memory revision kept. Rollback by republishing previous revision marker. Native readiness ACK is not a full application HTTP health probe. The test covers actual root cgroups, slow in-flight request, alternate release, invalid candidate, wrong host, rollback, unchanged second site and cleanup. No claim of successful tests until CI reports green.
+
+Known limits: loopback only, root-owned deployment marker (tenant-facing authenticated API not implemented); no arbitrary recursive file watcher, no automatic PHP class-detection/restart on raw source changes, no durable last-good recovery when the master itself restarts with an invalid marker, no application-specific health check or automatic post-activation rollback, no independent parallel readiness monitor per site yet, no public deploy commands, no managed cron/service coexistence. A worker crash while another candidate is starting can delay that site's recovery, though HTTP routing to existing workers is independent. Cgroup limits must be dimensioned for concurrent generations and application needs. Keep old release immutable until drain completes. Future explicit deployment API must persist validated revision and desired state, independently validate ownership/paths and credentials, health-probe before publish, protect against OOM and resource contention, test concurrent updates, TLS and long-lived streams, and provide safe restart recovery. Continue keeping direct mode as internal benchmark control.
