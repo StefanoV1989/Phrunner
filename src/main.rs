@@ -7,7 +7,6 @@ mod config;
 mod sapi_profile;
 mod routing;
 mod sakerfile;
-#[allow(dead_code)]
 mod http_cache;
 mod sakerfile_live;
 mod streaming;
@@ -53,6 +52,7 @@ extern "C" {
     fn pr_persistent_shutdown();
 }
 struct Job {
+    cache:Option<http_cache::Ticket>,
     method: String, uri: String, query: String, content_type: String, cookie: String,
     authorization: String, body: Bytes, vars: Vec<(String, String)>, proto_num:c_int, script:Arc<Script>,
     queued_at:Option<Instant>,
@@ -61,7 +61,7 @@ struct Job {
     _admission: Arc<OwnedSemaphorePermit>,
 }
 struct Script { name:String, filename:String, native:CString }
-struct App { rules:sakerfile_live::Snapshot, tx: crossbeam_channel::Sender<Job>, admission: Arc<Semaphore>, public: PathBuf, public_fd: Arc<std::fs::File>, scripts:HashMap<String,Arc<Script>>, default_script:Option<Arc<Script>>, forward_authorization:bool, local: SocketAddr, profile:bool, tls:bool, hosts:Vec<String> }
+struct App { cache:Arc<http_cache::Cache>,rules:sakerfile_live::Snapshot, tx: crossbeam_channel::Sender<Job>, admission: Arc<Semaphore>, public: PathBuf, public_fd: Arc<std::fs::File>, scripts:HashMap<String,Arc<Script>>, default_script:Option<Arc<Script>>, forward_authorization:bool, local: SocketAddr, profile:bool, tls:bool, hosts:Vec<String> }
 fn plain(status: StatusCode, msg: &'static str) -> Reply {
     Response::builder().status(status).header(header::CONTENT_TYPE,"text/plain; charset=utf-8")
         .body(Body::from(msg)).unwrap()
@@ -119,7 +119,15 @@ fn execute(job:&Job, stream:&mut streaming::State, profile:Option<&mut sapi_prof
     if stream.committed(){stream.finish(rc!=0);}
     if rc!=0 {if let Some(p)=profile{p.failed+=1;}return plain(StatusCode::INTERNAL_SERVER_ERROR,"PHP response exceeded limit");}
     let body_len=body.len();
-    let mut res=response_headers(status,&headers,admitted_body(body,job._admission.clone()));
+    let mut res=response_headers(status,&headers,Body::empty());
+    if !stream.committed()&&body_len<=1024*1024&&cache_response_safe(&headers){
+        if let Some(t)=&job.cache{
+            if let Some(ttl)=http_cache::response_ttl(t.eligibility,status,res.headers()){
+                let _=t.cache.insert(t.key.clone(),t.epoch,res.headers().clone(),Arc::from(body.as_slice()),ttl,Instant::now());
+            }
+        }
+    }
+    *res.body_mut()=admitted_body(body,job._admission.clone());
     if job.method=="HEAD" && !status.is_informational() && status!=StatusCode::NO_CONTENT && status!=StatusCode::NOT_MODIFIED {
         if let Ok(v)=HeaderValue::from_bytes(body_len.to_string().as_bytes()){res.headers_mut().insert(header::CONTENT_LENGTH,v);}
     }
@@ -127,6 +135,30 @@ fn execute(job:&Job, stream:&mut streaming::State, profile:Option<&mut sapi_prof
         p.record([sapi_profile::ns(start.saturating_duration_since(queued)),sapi_profile::ns(entered.duration_since(start)),timings[0],timings[1],timings[2],sapi_profile::ns(returned.duration_since(entered)),sapi_profile::ns(returned.elapsed())],job.body.len());
     }
     res
+}
+// Reject ambiguous native response metadata before caching the sanitized
+// response. Do not let header filtering hide a cache veto.
+fn cache_response_safe(raw:&[u8])->bool{
+    raw.split(|b|*b==b'\n').filter(|l|!l.is_empty()).all(|line|{
+        let Some(i)=line.iter().position(|b|*b==b':')else{return false};
+        let Ok(n)=HeaderName::from_bytes(&line[..i])else{return false};
+        !hop_by_hop(n.as_str())&&HeaderValue::from_bytes(&line[i+1..]).is_ok()
+    })
+}
+struct CachedBody{value:Arc<http_cache::Value>,_permit:OwnedSemaphorePermit}
+impl AsRef<[u8]> for CachedBody{fn as_ref(&self)->&[u8]{&self.value.body}}
+static SITE_CACHE:std::sync::OnceLock<Arc<http_cache::Cache>>=std::sync::OnceLock::new();
+#[no_mangle]
+pub extern "C" fn pr_cache_clear()->c_int{
+    i32::from(std::panic::catch_unwind(||SITE_CACHE.get().is_some_and(|c|c.clear())).unwrap_or(false))
+}
+#[no_mangle]
+pub extern "C" fn pr_cache_purge(path:*const u8,len:usize)->c_int{
+    if path.is_null()||len==0||len>8192{return 0}
+    i32::from(std::panic::catch_unwind(||{
+        let bytes=unsafe{std::slice::from_raw_parts(path,len)};
+        std::str::from_utf8(bytes).ok().is_some_and(|p|SITE_CACHE.get().is_some_and(|c|c.purge(p)))
+    }).unwrap_or(false))
 }
 fn response_headers(status:StatusCode,headers:&[u8],body:Body)->Reply{
     let mut res=Response::new(body);
@@ -194,15 +226,19 @@ async fn handle(State(app):State<Arc<App>>,ConnectInfo(peer):ConnectInfo<SocketA
     let Some(mut path)=routing::normalize(req.uri().path()) else {return plain(StatusCode::NOT_FOUND,"Not found");};
     // Pin only the compiled snapshot. No lock is held during evaluation, I/O,
     // PHP execution, or a response's lifetime.
-    let policy=match app.rules.read(){Ok(slot)=>slot.clone(),Err(_)=>return plain(StatusCode::SERVICE_UNAVAILABLE,"Routing unavailable")};
+    let (policy,cache_epoch)=match app.rules.read(){
+        Ok(slot)=>(slot.policy.clone(),if slot.cache_allowed&&slot.policy.as_ref().is_some_and(|p|p.cache().active()){app.cache.epoch()}else{None}),
+        Err(_)=>return plain(StatusCode::SERVICE_UNAVAILABLE,"Routing unavailable")
+    };
     let forward_authorization=app.forward_authorization&&policy.as_ref().is_none_or(|p|p.forward_authorization());
     let mut rewritten_query=None;
-    if let Some(policy)=policy{
+    if let Some(policy)=policy.as_ref(){
         let decision=if policy.needs_fs(){
             let permit=match app.admission.clone().try_acquire_owned(){
                 Ok(p)=>p,Err(_)=>return plain(StatusCode::SERVICE_UNAVAILABLE,"Routing admission limit reached")
             };
             let root=app.public_fd.clone();
+            let policy=policy.clone();
             let raw=req.uri().path().to_owned();
             let query=req.uri().query().map(str::to_owned);
             let method=req.method().as_str().to_owned();
@@ -305,6 +341,41 @@ async fn handle(State(app):State<Arc<App>>,ConnectInfo(peer):ConnectInfo<SocketA
     if nominated.iter().any(|n|matches!(n.as_str(),"host"|"cookie"|"authorization"|"content-type"|"content-length")){
         return plain(StatusCode::BAD_REQUEST,"Invalid connection headers");
     }
+    // A hit never bypasses host/path/conditional routing or approved script
+    // checks. This first integration caches only complete PHP responses.
+    use axum::body::HttpBody as _;
+    let mut ticket=None;
+    if req.body().size_hint().exact()==Some(0){
+        if let (Some(p),Some(epoch),Some(authority))=(&policy,cache_epoch,authority.as_ref()){
+            let mode=http_cache::request_mode(req.method(),req.headers());
+            if mode!=http_cache::RequestMode::Bypass{
+                if let Some(original)=routing::normalize(req.uri().path()){
+                    if let (Some(eligibility),Some(variant))=(p.cache().select(&original,&path),http_cache::request_variant(req.headers(),protocol)){
+                        if !p.cache().denied(&[script.name.as_str()]){
+                            if let Some(key)=http_cache::Key::new(authority.as_str(),req.uri().path(),&path,Some(&query)).and_then(|k|k.with_request(req.uri().query(),variant)){
+                                let epoch=if mode==http_cache::RequestMode::Refresh{app.cache.refresh(&key,epoch)}else{Some(epoch)};
+                                if let Some(epoch)=epoch{
+                                    if mode==http_cache::RequestMode::Normal{
+                                        if let Some(value)=app.cache.get(&key,epoch,Instant::now()){
+                                            let permit=match app.admission.clone().try_acquire_owned(){
+                                                Ok(p)=>p,Err(_)=>return plain(StatusCode::SERVICE_UNAVAILABLE,"Cache admission limit reached")
+                                            };
+                                            let mut headers=value.headers.clone();
+                                            headers.insert(header::AGE,HeaderValue::from_str(&value.age(Instant::now()).to_string()).expect("numeric Age"));
+                                            let mut response=Response::new(Body::from(Bytes::from_owner(CachedBody{value,_permit:permit})));
+                                            *response.headers_mut()=headers;
+                                            return response
+                                        }
+                                    }
+                                    ticket=Some(http_cache::Ticket{cache:app.cache.clone(),key,epoch,eligibility});
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
     let mut vars=vec![
         ("REQUEST_METHOD".into(),method.clone()),("REQUEST_URI".into(),uri.clone()),("QUERY_STRING".into(),query.clone()),
         ("SCRIPT_FILENAME".into(),script.filename.clone()),("SCRIPT_NAME".into(),script.name.clone()),
@@ -344,7 +415,7 @@ async fn handle(State(app):State<Arc<App>>,ConnectInfo(peer):ConnectInfo<SocketA
     };
     vars.push(("CONTENT_LENGTH".into(),body.len().to_string()));
     let (tx,rx)=oneshot::channel();
-    if app.tx.try_send(Job{method:method.clone(),uri,query,content_type,cookie,authorization,body,vars,proto_num,script,queued_at:app.profile.then(Instant::now),reply:Some(tx),_admission:Arc::new(permit)}).is_err(){
+    if app.tx.try_send(Job{cache:if body.is_empty(){ticket}else{None},method:method.clone(),uri,query,content_type,cookie,authorization,body,vars,proto_num,script,queued_at:app.profile.then(Instant::now),reply:Some(tx),_admission:Arc::new(permit)}).is_err(){
         return plain(StatusCode::SERVICE_UNAVAILABLE,"PHP queue full");
     }
     match tokio::time::timeout(Duration::from_secs(60),rx).await{
@@ -465,7 +536,9 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
     // Linux signalfd consumes them synchronously, irrespective of Zend's
     // process-wide sigaction registrations. Other signals are untouched.
     let shutdown_fd=shutdown::reserve()?;
-    let rules=sakerfile_live::Watcher::start(&root,handoff_sock.is_some())?;
+    let cache=Arc::new(http_cache::Cache::new(32*1024*1024,1024,1024*1024));
+    SITE_CACHE.set(cache.clone()).map_err(|_|"cache already initialized")?;
+    let rules=sakerfile_live::Watcher::start(&root,handoff_sock.is_some(),cache.clone())?;
     let rt=tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
     // Native MySQL transport owns only Rust sockets/tasks. Initialize it before
     // installing mysqlnd hooks; PHP worker threads are still created later.
@@ -504,7 +577,7 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
         })?);
     }
     drop(rx);
-    let app=Arc::new(App{rules:rules.snapshot.clone(),tx:tx.clone(),admission,public_fd,public,scripts,default_script,forward_authorization,local,profile,tls:tls.is_some(),hosts});
+    let app=Arc::new(App{cache,rules:rules.snapshot.clone(),tx:tx.clone(),admission,public_fd,public,scripts,default_script,forward_authorization,local,profile,tls:tls.is_some(),hosts});
     let result=rt.block_on(async move{
         let shutdown_fd=tokio::io::unix::AsyncFd::new(shutdown_fd)?;
         if let Some(sock)=handoff_sock{
