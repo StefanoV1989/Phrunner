@@ -6,8 +6,8 @@ mod libpq_pool;
 mod config;
 mod sapi_profile;
 mod routing;
-#[allow(dead_code)]
 mod sakerfile;
+mod sakerfile_live;
 mod streaming;
 use axum::{body::{Body, Bytes, to_bytes}, extract::{Request, State, ConnectInfo}, http::{header, HeaderName, HeaderValue, Method, Response, StatusCode}, Router};
 use std::{collections::HashMap, ffi::{CString, c_char, c_int}, net::SocketAddr, path::{Path, PathBuf}, sync::Arc, time::{Duration,Instant}};
@@ -58,7 +58,7 @@ struct Job {
     _admission: Arc<OwnedSemaphorePermit>,
 }
 struct Script { name:String, filename:String, native:CString }
-struct App { tx: crossbeam_channel::Sender<Job>, admission: Arc<Semaphore>, public: PathBuf, public_fd: Arc<std::fs::File>, scripts:HashMap<String,Arc<Script>>, default_script:Option<Arc<Script>>, forward_authorization:bool, local: SocketAddr, profile:bool, tls:bool, hosts:Vec<String> }
+struct App { rules:sakerfile_live::Snapshot, tx: crossbeam_channel::Sender<Job>, admission: Arc<Semaphore>, public: PathBuf, public_fd: Arc<std::fs::File>, scripts:HashMap<String,Arc<Script>>, default_script:Option<Arc<Script>>, forward_authorization:bool, local: SocketAddr, profile:bool, tls:bool, hosts:Vec<String> }
 fn plain(status: StatusCode, msg: &'static str) -> Reply {
     Response::builder().status(status).header(header::CONTENT_TYPE,"text/plain; charset=utf-8")
         .body(Body::from(msg)).unwrap()
@@ -188,7 +188,24 @@ async fn handle(State(app):State<Arc<App>>,ConnectInfo(peer):ConnectInfo<SocketA
             return plain(StatusCode::MISDIRECTED_REQUEST,"Unknown host")
         }
     }
-    let Some(path)=routing::normalize(req.uri().path()) else {return plain(StatusCode::NOT_FOUND,"Not found");};
+    let Some(mut path)=routing::normalize(req.uri().path()) else {return plain(StatusCode::NOT_FOUND,"Not found");};
+    // Pin only the compiled snapshot. No lock is held during evaluation, I/O,
+    // PHP execution, or a response's lifetime.
+    let policy=match app.rules.read(){Ok(slot)=>slot.clone(),Err(_)=>return plain(StatusCode::SERVICE_UNAVAILABLE,"Routing unavailable")};
+    let mut rewritten_query=None;
+    if let Some(policy)=policy{
+        match policy.evaluate(req.uri().path(),req.uri().query()){
+            sakerfile::Decision::Pass=>{},
+            sakerfile::Decision::Deny=>return plain(StatusCode::FORBIDDEN,"Forbidden"),
+            sakerfile::Decision::Redirect{location,status}=>{
+                let Ok(location)=HeaderValue::from_str(&location)else{return plain(StatusCode::FORBIDDEN,"Forbidden")};
+                return Response::builder().status(StatusCode::from_u16(status).expect("validated redirect")).header(header::LOCATION,location).body(Body::empty()).unwrap()
+            }
+            sakerfile::Decision::Rewrite{path:target,query}=>{
+                path=std::borrow::Cow::Owned(target);rewritten_query=Some(query);
+            }
+        }
+    }
     // Static resources bypass PHP dispatch. Directory indexes are explicit
     // candidates; a missing index may proceed to the approved PHP controller.
     let index_candidate=path.ends_with('/');
@@ -245,7 +262,7 @@ async fn handle(State(app):State<Arc<App>>,ConnectInfo(peer):ConnectInfo<SocketA
     }
     let method=req.method().to_string();
     let uri=req.uri().path_and_query().map(|v|v.as_str()).unwrap_or("/").to_owned();
-    let query=req.uri().query().unwrap_or("").to_owned();
+    let query=match rewritten_query{Some(query)=>query.unwrap_or_default(),None=>req.uri().query().unwrap_or("").to_owned()};
     let content_type=value(&req,"content-type");
     let mut auth_values=req.headers().get_all(header::AUTHORIZATION).iter();
     let authorization=match auth_values.next(){
@@ -424,6 +441,7 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
     // Linux signalfd consumes them synchronously, irrespective of Zend's
     // process-wide sigaction registrations. Other signals are untouched.
     let shutdown_fd=shutdown::reserve()?;
+    let rules=sakerfile_live::Watcher::start(&root)?;
     let rt=tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
     // Native MySQL transport owns only Rust sockets/tasks. Initialize it before
     // installing mysqlnd hooks; PHP worker threads are still created later.
@@ -458,7 +476,7 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
         })?);
     }
     drop(rx);
-    let app=Arc::new(App{tx:tx.clone(),admission,public_fd,public,scripts,default_script,forward_authorization,local,profile,tls:tls.is_some(),hosts});
+    let app=Arc::new(App{rules:rules.snapshot.clone(),tx:tx.clone(),admission,public_fd,public,scripts,default_script,forward_authorization,local,profile,tls:tls.is_some(),hosts});
     let result=rt.block_on(async move{
         let shutdown_fd=tokio::io::unix::AsyncFd::new(shutdown_fd)?;
         if let Some(sock)=handoff_sock{
@@ -515,7 +533,7 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
                 }
             }).await
     });
-    drop(rt);drop(tx);
+    drop(rules);drop(rt);drop(tx);
     for w in workers { let _=w.join(); }
     if php_enabled{unsafe{pr_shutdown()};phrunner::mysql_wire::stop_native();libpq_pool::shutdown();}
     result?;
