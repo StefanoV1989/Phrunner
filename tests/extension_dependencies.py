@@ -150,7 +150,35 @@ try:
                 reject(dep_args+['saker_test_dep'],b'invalid extension dependencies')
                 reject(dep_args+['saker_test_ext','saker_test_ext'],b'invalid extension dependencies')
                 assert catalog_marker.read_text().strip()==valid_catalog.name
-                imported=subprocess.run(dep_args+['saker_test_ext'],capture_output=True,timeout=15)
+                # Install the dependency through the checksum-pinned package entrypoint.
+                package=base/'verified-package'
+                package.mkdir(mode=0o755)
+                module=package/'module.so'
+                module.write_bytes(dependency.read_bytes())
+                manifest=package/'manifest.toml'
+                contents=(
+                    'schema = 1\n'
+                    'runtime_id = "php84"\n'
+                    'php_version = "8.4.28"\n'
+                    'module = "saker_test_dep"\n'
+                    'version = "1.0.0"\n'
+                    f'sha256 = "{dep_digest}"\n'
+                    'requires = ["saker_test_ext"]\n'
+                )
+                def package_args(text):
+                    manifest.write_text(text)
+                    return [str(MASTER),'extension-install',str(cfg),str(manifest),str(store),
+                            hashlib.sha256(manifest.read_bytes()).hexdigest()]
+                original=package_args(contents)
+                reject(original[:-1]+['0'*64],b'manifest checksum mismatch')
+                reject(package_args(contents.replace('8.4.28','8.5.13')),b'PHP version mismatch')
+                reject(package_args(contents.replace('schema = 1','schema = 2')),b'unsupported extension package schema')
+                reject(package_args(contents+'artifact = "../outside.so"\n'),b'unknown field')
+                reject(package_args(contents.replace(dep_digest,'0'*64)),b'extension source checksum mismatch')
+                reject(package_args(contents.replace('["saker_test_ext"]','["missing"]')),b'extension not approved')
+                assert catalog_marker.read_text().strip()==valid_catalog.name
+                original=package_args(contents)
+                imported=subprocess.run(original,capture_output=True,timeout=15)
                 assert imported.returncode==0 and b'PHRUNNER_EXTENSION_IMPORT_PUBLISHED' in imported.stdout,(imported.stdout,imported.stderr)
                 valid_catalog=base/catalog_marker.read_text().strip()
                 wait_for(lambda:(base/'.catalog.marker.last-good').read_text().strip()==valid_catalog.name)

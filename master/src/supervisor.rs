@@ -526,7 +526,70 @@ fn deploy(m:&mut Managed,next:PathBuf,catalog:&Catalog,stop:&AtomicBool,listen:S
  * unprivileged satellite checks PHP/ZTS ABI and loaded identity on activation.
  * All catalog publishers must serialize on the same lock.
  */
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ExtensionPackage {
+    schema: u32,
+    runtime_id: String,
+    php_version: String,
+    module: String,
+    version: String,
+    sha256: String,
+    #[serde(default)]
+    requires: Vec<String>,
+}
+
+// A local, administrator-staged package is exactly manifest.toml + module.so.
+// The manifest digest must arrive via a separately trusted channel.
+pub fn install_extension_package(args: &[String]) -> Result<()> {
+    use sha2::{Digest, Sha256};
+    use std::{fs::OpenOptions, io::Read, os::unix::fs::OpenOptionsExt};
+    if unsafe { libc::geteuid() } != 0 {
+        return Err("extension package install requires root administrator".into());
+    }
+    if args.len() != 4 {
+        return Err("usage: phrunner-master extension-install MASTER_TOML MANIFEST STORE_DIR MANIFEST_SHA256".into());
+    }
+    let manifest = Path::new(&args[1]);
+    if !manifest.is_absolute() || manifest.file_name().and_then(|s| s.to_str()) != Some("manifest.toml") {
+        return Err("package manifest must be an absolute manifest.toml path".into());
+    }
+    protected(manifest, false)?;
+    if std::fs::canonicalize(manifest)? != manifest {
+        return Err("package manifest path must be canonical".into());
+    }
+    let mut input = OpenOptions::new().read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(manifest)?;
+    let m = input.metadata()?;
+    const LIMIT: u64 = 64 * 1024;
+    if !m.is_file() || m.uid() != 0 || m.mode() & 0o022 != 0 || m.len() > LIMIT {
+        return Err("invalid extension package manifest".into());
+    }
+    let mut bytes = Vec::new();
+    (&mut input).take(LIMIT + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > LIMIT {
+        return Err("extension package manifest too large".into());
+    }
+    if format!("{:x}", Sha256::digest(&bytes)) != args[3] {
+        return Err("extension package manifest checksum mismatch".into());
+    }
+    let package: ExtensionPackage = toml::from_str(std::str::from_utf8(&bytes)?)?;
+    if package.schema != 1 || package.requires.len() > 128 {
+        return Err("unsupported extension package schema or dependency count".into());
+    }
+    let artifact = manifest.with_file_name("module.so");
+    let source = artifact.to_str().ok_or("invalid package artifact path")?;
+    let mut import_args = vec![args[0].clone(), package.runtime_id, package.module,
+        package.version, source.to_owned(), args[2].clone(), package.sha256];
+    import_args.extend(package.requires);
+    import_extension_checked(&import_args, Some(&package.php_version))
+}
+
 pub fn import_extension(args:&[String])->Result<()>{
+    import_extension_checked(args, None)
+}
+
+fn import_extension_checked(args:&[String], expected_php:Option<&str>)->Result<()>{
     use std::{fs::{self,File,OpenOptions},io::{Read,Write},os::unix::fs::OpenOptionsExt};
     use sha2::{Digest,Sha256};
     if unsafe{libc::geteuid()}!=0{return Err("extension import requires root administrator".into())}
@@ -554,6 +617,11 @@ pub fn import_extension(args:&[String])->Result<()>{
     let base_catalog=validate_catalog(cfg.runtimes,base,true)?;
     let mut catalog=load_catalog_revision(&accepted,&base_catalog)?;
     let runtime=catalog.get_mut(id).ok_or("unknown import runtime id")?;
+    if let Some(expected) = expected_php {
+        if runtime.php_version != expected {
+            return Err("extension package PHP version mismatch".into());
+        }
+    }
     if runtime.extensions.contains_key(name){return Err("extension already registered; use new runtime identity for upgrade".into())}
     if runtime.extensions.len()>=128{return Err("too many registered extensions".into())}
     let source=Path::new(source);

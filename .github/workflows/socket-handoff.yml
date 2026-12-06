@@ -1,7 +1,7 @@
-name: PHP extension dependency regression
+name: Verified local PHP extension package regression
 on:
   push:
-    branches: [feat/extension-dependencies]
+    branches: [feat/extension-packages]
   workflow_dispatch:
 permissions:
   contents: read
@@ -115,5 +115,5 @@ jobs:
         run: sudo python3 -u tests/extension_import.py
       - name: Build native dependent ZTS module
         run: bash scripts/build-test-dependency.sh
-      - name: Verify managed extension dependency resolution and probe
+      - name: Verify managed dependency resolution and verified package installation
         run: sudo python3 -u tests/extension_dependencies.py

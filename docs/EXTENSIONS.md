@@ -104,3 +104,20 @@ The local import now starts the exact embedded runtime with an empty INI and the
 A catalog entry can declare `requires = ["other_module"]` for ordinary managed shared modules belonging to the same exact runtime ID. Existing entries without requires remain valid. The local administrator import command accepts optional dependency IDs after the SHA256 argument; all dependencies must already be approved for that runtime. Graph validation rejects missing, repeated, self-referential and cyclic edges. A deterministic dependency-first transitive closure deduplicates shared dependencies, and the same closure is used by the unprivileged pre-publication probe and satellite startup. All loaded managed modules must have completed startup and match the catalog version and dynamic loader path. Selecting only a dependent extension in a site revision activates its required closure; explicitly selecting the same dependency as another root does not load it twice. No new processing is added to the HTTP request path. Disabling a root does not disable a module still needed by another root.
 
 Dependencies are trusted package metadata, not inferred automatically from arbitrary ELF or PECL sources. Built-in modules need not be declared as managed dependencies; PHP independently validates native dependencies. Automatic package download, system libraries and version-range resolution remain separate work. This graph does not yet support Zend extensions. Existing immutable runtime/module identity semantics also apply to requires. CI tests graph cycles and a real ZTS dependent fixture on PHP 8.4, missing metadata/dependency rejection, probe, per-site activation, rollback and restart recovery.
+
+
+## Checksum-pinned local extension package (implementation candidate)
+
+A package is a root-owned protected directory containing `manifest.toml` and `module.so`. Example manifest:
+
+```toml
+schema = 1
+runtime_id = "php84"
+php_version = "8.4.28"
+module = "saker_test_dep"
+version = "1.0.0"
+sha256 = "<actual SHA-256 of module.so>"
+requires = ["saker_test_ext"]
+```
+
+Install with `sudo phrunner-master extension-install MASTER_TOML /absolute/package/manifest.toml STORE_DIR MANIFEST_SHA256`. The expected manifest digest must be obtained independently from a trusted administrator or distributor; a digest supplied by the untrusted package itself does not authenticate it. The installer validates the bounded strict manifest, exact registered PHP version inside the existing publication lock, and module digest, then delegates to the existing native ELF validation, immutable storage, dependency closure, unprivileged compatibility probe and atomic catalog publication. Installation does not enable a module for a site; site activation and rollback are unchanged. This is offline, single-module packaging only. Signed distribution, trust-root/key lifecycle, automatic download, archive extraction, runtime package installation and automatic dependency acquisition remain unimplemented. No new HTTP request-path work. Integration tests on the new branch are pending.
