@@ -1,5 +1,6 @@
 mod shutdown;
 mod handoff;
+mod handoff_tls;
 mod edge;
 mod libpq_pool;
 mod config;
@@ -378,7 +379,8 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
         println!("Usage: phrunner serve --config PATH (virtual hosts)\n       phrunner check-sites --config PATH\n       phrunner --config PATH\n       phrunner [application directory] [port] [PHP threads] [max in-flight PHP requests]\nDefault: applications/demo 8080 available CPU threads, max(128, threads*4) in-flight");return Ok(())
     }
     let config::Config{listen:local,threads,inflight,root,public,entrypoints,ini,forward_authorization,persistent_bootstrap,persistent: inline_persistent,tls,hosts}=config::load(&args[1..])?;
-    if handoff_sock.is_some()&&(tls.is_some()||hosts.is_empty()){return Err("experimental handoff requires plaintext and explicit site hosts".into())}
+    if handoff_sock.is_some()&&hosts.is_empty(){return Err("experimental handoff requires explicit site hosts".into())}
+    let handoff_hosts=hosts.clone();
     let public_fd=Arc::new(std::fs::File::open(&public)?);
     if !public_fd.metadata()?.is_dir(){return Err("public root must be directory".into())}
     let scripts:HashMap<_,_>=entrypoints.into_iter().map(|(name,path)|{
@@ -457,6 +459,28 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
     let app=Arc::new(App{tx:tx.clone(),admission,public_fd,public,scripts,default_script,forward_authorization,local,profile,tls:tls.is_some(),hosts});
     let result=rt.block_on(async move{
         let shutdown_fd=tokio::io::unix::AsyncFd::new(shutdown_fd)?;
+        if let Some(sock)=handoff_sock{
+            if let Some((certificate,key))=tls{
+                let config=axum_server::tls_rustls::RustlsConfig::from_pem_file(certificate,key).await?;
+                let mut config=(*config.get_inner()).clone();
+                config.alpn_protocols=vec![b"h2".to_vec(),b"http/1.1".to_vec()];
+                config.max_early_data_size=0;
+                // Readiness acknowledgement follows successful TLS config load.
+                let inner=handoff::HandoffListener::new(sock,local)?;
+                let listener=handoff_tls::TlsHandoffListener::new(inner,Arc::new(config),handoff_hosts);
+                println!("PHRUNNER_HANDOFF_TLS_WORKER_READY {local}");
+                return axum::serve(listener,Router::new().fallback(handle_handoff).with_state(app).into_make_service_with_connect_info::<handoff::HandoffPeer>())
+                    .with_graceful_shutdown(async move{
+                        if shutdown::wait(shutdown_fd).await.is_err(){std::process::abort()}
+                    }).await
+            }
+            let listener=handoff::HandoffListener::new(sock,local)?;
+            println!("PHRUNNER_HANDOFF_WORKER_READY {local}");
+            return axum::serve(listener,Router::new().fallback(handle_handoff).with_state(app).into_make_service_with_connect_info::<handoff::HandoffPeer>())
+                .with_graceful_shutdown(async move{
+                    if shutdown::wait(shutdown_fd).await.is_err(){std::process::abort()}
+                }).await
+        }
         if let Some((certificate,key))=tls{
             let config=axum_server::tls_rustls::RustlsConfig::from_pem_file(certificate,key).await?;
             let control=axum_server::Handle::new();
@@ -472,14 +496,6 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
                 .serve(Router::new().fallback(handle).with_state(app).into_make_service_with_connect_info::<SocketAddr>()).await;
             signal_task.abort();
             return result;
-        }
-        if let Some(sock)=handoff_sock{
-            let listener=handoff::HandoffListener::new(sock,local)?;
-            println!("PHRUNNER_HANDOFF_WORKER_READY {local}");
-            return axum::serve(listener,Router::new().fallback(handle_handoff).with_state(app).into_make_service_with_connect_info::<handoff::HandoffPeer>())
-                .with_graceful_shutdown(async move{
-                    if shutdown::wait(shutdown_fd).await.is_err(){std::process::abort()}
-                }).await
         }
         // Small streamed HTTP responses must not wait for a delayed TCP ACK.
         use axum::serve::ListenerExt;
