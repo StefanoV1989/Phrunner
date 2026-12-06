@@ -243,6 +243,7 @@ int pr_verify_managed_extension(const char *name,const char *version,const char 
     struct link_map *map=NULL;
     const char *reason=NULL;
     if (!m) reason="module absent";
+    else if (!m->module_started) reason="module not started";
     else if (!m->handle) reason="not a shared module";
     else if (!m->version || strcmp(m->version,version)) reason="version mismatch";
     else if (dlinfo(m->handle,RTLD_DI_LINKMAP,&map)!=0 || !map || !map->l_name) reason="loader identity unavailable";
