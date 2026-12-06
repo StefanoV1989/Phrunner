@@ -94,3 +94,8 @@ PHrunner must be a standalone, independently useful open-source web server/runti
 
 ## Unified dispatch verified; explicit PHP flush streaming pending
 Run 47332824809 green; new SAPI and MySQL checks passed. EPYC 7763 C25 5053.96/3886.26/1047.27 RPS, runner variance and lower CRUD vs earlier same CPU model warrant matched regression measurements before speed claims. Next explicit flush streaming, bounded channel/backpressure/error semantics, no Zend lifecycle bypass; pending CI. After green review streaming/failure paths, static bounded streaming/range, then PHrunnerFile. Framework-neutral scope unchanged.
+
+
+## 2026-12-06 owner-approved additions (current handoff)
+
+These supplement/supersede earlier design assumptions, not implemented features: [verified status](docs/STATUS.md), [automatic persistence/event-driven deploy/opt-in cache](docs/NEXT-RUNTIME-DESIGN.md), [multi-PHP 7.4 and all 8.x compatibility target, direct native path and performance gates, artifact matrix and Docker](docs/MULTI-PHP.md), [hosting, SakerFile last-good fallback, TLS/ACME and panel-ready management](docs/HOSTING-CONTROL-PLANE.md), [future SakerPHP identity and exact saved vector](branding/README.md). Do not rename repository/runtime or publish new brand yet. Core audit, focused fixes and measured performance gates precede release. Maintain direct in-process Zend path, no forced edge hop for single-site; EOL legacy compatibility never equivalent to security support. No mandatory FPM or external web server for target. All configs use shared validated management core suitable for future SakerPanel.
