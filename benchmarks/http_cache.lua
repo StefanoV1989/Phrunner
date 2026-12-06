@@ -19,6 +19,7 @@ function request()
   elseif case=="auth" then headers["Authorization"]="Bearer benchmark-fixture"
   elseif case=="mixed" and sequence%10==0 then headers["Authorization"]="Bearer benchmark-fixture"
   elseif case=="unique" then path=path.."?key="..nonce.."-"..worker_id.."-"..sequence
+  elseif case=="nocache" then path="/bench/excluded?key="..nonce.."-"..worker_id.."-"..sequence
   end
   return wrk.format("GET",path,headers)
 end
