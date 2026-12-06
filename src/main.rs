@@ -7,6 +7,8 @@ mod config;
 mod sapi_profile;
 mod routing;
 mod sakerfile;
+#[allow(dead_code)]
+mod http_cache;
 mod sakerfile_live;
 mod streaming;
 use axum::{body::{Body, Bytes, to_bytes}, extract::{Request, State, ConnectInfo}, http::{header, HeaderName, HeaderValue, Method, Response, StatusCode}, Router};
