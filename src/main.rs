@@ -194,6 +194,7 @@ async fn handle(State(app):State<Arc<App>>,ConnectInfo(peer):ConnectInfo<SocketA
     // Pin only the compiled snapshot. No lock is held during evaluation, I/O,
     // PHP execution, or a response's lifetime.
     let policy=match app.rules.read(){Ok(slot)=>slot.clone(),Err(_)=>return plain(StatusCode::SERVICE_UNAVAILABLE,"Routing unavailable")};
+    let forward_authorization=app.forward_authorization&&policy.as_ref().is_none_or(|p|p.forward_authorization());
     let mut rewritten_query=None;
     if let Some(policy)=policy{
         let decision=if policy.needs_fs(){
@@ -287,7 +288,7 @@ async fn handle(State(app):State<Arc<App>>,ConnectInfo(peer):ConnectInfo<SocketA
     let mut auth_values=req.headers().get_all(header::AUTHORIZATION).iter();
     let authorization=match auth_values.next(){
         Some(value) if auth_values.next().is_none()=>match value.to_str(){
-            Ok(v)=>if app.forward_authorization{v.to_owned()}else{String::new()},
+            Ok(v)=>if forward_authorization{v.to_owned()}else{String::new()},
             Err(_)=>return plain(StatusCode::BAD_REQUEST,"Invalid authorization header"),
         },
         Some(_)=>return plain(StatusCode::BAD_REQUEST,"Duplicate authorization header"),
@@ -314,7 +315,7 @@ async fn handle(State(app):State<Arc<App>>,ConnectInfo(peer):ConnectInfo<SocketA
         ("HTTP_COOKIE".into(),cookie.clone()),
     ];
     if app.tls{vars.push(("HTTPS".into(),"on".into()));}
-    if app.forward_authorization{vars.push(("HTTP_AUTHORIZATION".into(),authorization.clone()));}
+    if forward_authorization{vars.push(("HTTP_AUTHORIZATION".into(),authorization.clone()));}
     // HeaderMap keys are unique; combine repeated field values in wire order.
     // Underscores would collide with CGI's dash-to-underscore conversion.
     // Proxy/connection fields must not become HTTP_PROXY or hop-by-hop CGI vars.
