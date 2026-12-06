@@ -9,6 +9,7 @@ with tempfile.TemporaryDirectory(prefix='phrunner-isolation-',dir='/var/lib') as
     base=pathlib.Path(td);base.chmod(0o755)
     runtime=base/'runtime';shutil.copy2(ROOT/'target/release/phrunner',runtime);runtime.chmod(0o755)
     ini=base/'php.ini';shutil.copy2(ROOT/'php.ini',ini);ini.chmod(0o644)
+    ini.write_text(ini.read_text()+'\n[PHP]\ndisable_functions=shell_exec,exec,system,passthru,proc_open,popen\nmemory_limit=128M\ndisplay_errors=Off\n')
     master_secret=base/'master-secret';master_secret.write_text('master-only');master_secret.chmod(0o600)
     text=f'listen="127.0.0.1:{PORT}"\nisolate_users=true\n'
     sites=[('a.test',23101,23101),('b.test',23102,23102)]
@@ -16,10 +17,10 @@ with tempfile.TemporaryDirectory(prefix='phrunner-isolation-',dir='/var/lib') as
         app=base/host;(app/'public').mkdir(parents=True)
         secret=app/'secret';secret.write_text(host);secret.chmod(0o600);os.chown(secret,uid,gid)
         other=base/sites[1-i][0]/'secret'
-        (app/'public/index.php').write_text('<?php echo json_encode(["pid"=>getmypid(),"own"=>file_get_contents('+json.dumps(str(secret))+'),"other"=>@file_get_contents('+json.dumps(str(other))+'),"master"=>@file_get_contents('+json.dumps(str(master_secret))+')]);')
+        (app/'public/index.php').write_text('<?php echo json_encode(["pid"=>getmypid(),"own"=>file_get_contents('+json.dumps(str(secret))+'),"other"=>@file_get_contents('+json.dumps(str(other))+'),"master"=>@file_get_contents('+json.dumps(str(master_secret))+'),"shell"=>function_exists("shell_exec"),"exec"=>function_exists("exec"),"mem_before"=>ini_get("memory_limit"),"mem_change"=>ini_set("memory_limit","256M"),"mem_after"=>ini_get("memory_limit"),"display_change"=>ini_set("display_errors","1"),"unlocked"=>ini_set("precision","12")!==false]);')
         for p in (app,app/'public',app/'public/index.php'):os.chown(p,uid,gid)
         app.chmod(0o700);(app/'public').chmod(0o700);(app/'public/index.php').chmod(0o600)
-        cfg=base/f'{host}.toml';cfg.write_text(f'[server]\nlisten="127.0.0.1:{PORT}"\nphp_threads=2\nmax_inflight=16\nhosts=["{host}"]\n[application]\nroot={json.dumps(str(app))}\n[php]\nini={json.dumps(str(ini))}\n')
+        cfg=base/f'{host}.toml';cfg.write_text(f'[server]\nlisten="127.0.0.1:{PORT}"\nphp_threads=2\nmax_inflight=16\nhosts=["{host}"]\n[application]\nroot={json.dumps(str(app))}\n[php]\nini={json.dumps(str(ini))}\nlocked_ini=["memory_limit","display_errors"]\n')
         os.chown(cfg,0,gid);cfg.chmod(0o640)
         text+=f'[[sites]]\nhosts=["{host}"]\nruntime={json.dumps(str(runtime))}\nconfig={json.dumps(str(cfg))}\nuid={uid}\ngid={gid}\n'
     cfg=base/'master.toml';cfg.write_text(text);cfg.chmod(0o600)
@@ -49,6 +50,7 @@ with tempfile.TemporaryDirectory(prefix='phrunner-isolation-',dir='/var/lib') as
             else:raise RuntimeError('readiness timeout')
             for host,uid,gid in sites:
                 d=get(host);assert d['own']==host and d['other'] is False and d['master'] is False,d
+                assert d['shell'] is False and d['exec'] is False and d['mem_before']=='128M' and d['mem_change'] is False and d['mem_after']=='128M' and d['display_change'] is False and d['unlocked'] is True,d
                 pid=d['pid'];pids.append(pid)
                 status=dict(line.split(':',1) for line in pathlib.Path(f'/proc/{pid}/status').read_text().splitlines() if ':' in line)
                 assert list(map(int,status['Uid'].split()))==[uid]*4,status['Uid']
