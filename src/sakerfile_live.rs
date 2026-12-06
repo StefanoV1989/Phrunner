@@ -1,7 +1,7 @@
 //! Tenant-identity file observer. The pinned private root is never opened as
 //! a privileged master. Request handlers read a compiled immutable snapshot.
 use crate::sakerfile::Policy;
-use std::{ffi::{CString,CStr},fs::File,io::{self,Read,Write},os::{fd::{AsRawFd,FromRawFd},unix::fs::MetadataExt},path::Path,sync::{Arc,RwLock,atomic::{AtomicBool,Ordering}},thread::{self,JoinHandle},time::{Duration,Instant,SystemTime,UNIX_EPOCH}};
+use std::{ffi::{CString,CStr},fs::File,io::{self,Read,Write},os::{fd::{AsRawFd,FromRawFd},unix::{fs::MetadataExt,net::UnixStream}},path::Path,sync::{Arc,RwLock,atomic::{AtomicBool,Ordering}},thread::{self,JoinHandle},time::{Duration,Instant,SystemTime,UNIX_EPOCH}};
 const LIMIT:usize=16*1024;
 const LOG_LIMIT:u64=1024*1024;
 pub type Snapshot=Arc<RwLock<Option<Arc<Policy>>>>;
@@ -43,11 +43,40 @@ fn diagnostic(root:&File,line:usize,code:&str,had_valid:bool){
     })();
     if result.is_err(){eprintln!("PHRUNNER_SAKERFILE_DIAGNOSTIC_UNAVAILABLE code={code} action={action}");}
 }
-struct Loader{root:File,snapshot:Snapshot,last:Option<Source>,valid:bool}
+struct Broker{socket:UnixStream}
+impl Broker{
+    fn connect(managed:bool)->io::Result<Option<(Self,Option<Vec<u8>>)>>{
+        let Some(value)=std::env::var_os("PHRUNNER_SAKERFILE_STATE_FD")else{return Ok(None)};
+        std::env::remove_var("PHRUNNER_SAKERFILE_STATE_FD");
+        if !managed{return Err(io::Error::other("SakerFile state requires supervised worker"))}
+        let fd=value.to_str().and_then(|v|v.parse::<i32>().ok()).filter(|fd|*fd>=3).ok_or_else(||io::Error::other("invalid state channel"))?;
+        if unsafe{libc::fcntl(fd,libc::F_GETFD)}<0{return Err(io::Error::last_os_error())}
+        if unsafe{libc::fcntl(fd,libc::F_SETFD,libc::FD_CLOEXEC)}<0{return Err(io::Error::last_os_error())}
+        let mut socket=unsafe{UnixStream::from_raw_fd(fd)};
+        socket.peer_addr()?;
+        socket.set_read_timeout(Some(Duration::from_secs(5)))?;
+        socket.set_write_timeout(Some(Duration::from_secs(5)))?;
+        let mut h=[0u8;4];socket.read_exact(&mut h)?;
+        let n=u32::from_be_bytes(h);
+        let initial=if n==u32::MAX{None}else{
+            if n as usize>LIMIT{return Err(io::Error::other("invalid state length"))}
+            let mut bytes=vec![0;n as usize];socket.read_exact(&mut bytes)?;Some(bytes)
+        };
+        Ok(Some((Self{socket},initial)))
+    }
+    fn commit(&mut self,bytes:&[u8])->io::Result<()>{
+        self.socket.write_all(&(bytes.len() as u32).to_be_bytes())?;
+        self.socket.write_all(bytes)?;
+        let mut ack=[0];self.socket.read_exact(&mut ack)?;
+        if ack[0]!=1{return Err(io::Error::other("state commit refused"))}
+        Ok(())
+    }
+}
+struct Loader{root:File,snapshot:Snapshot,last:Option<Source>,valid:bool,broker:Option<Broker>,durable:bool,commit_failed:bool}
 impl Loader{
-    fn update(&mut self){
+    fn update(&mut self)->io::Result<()>{
         let next=source(&self.root);
-        if self.last.as_ref()==Some(&next){return}
+        if self.last.as_ref()==Some(&next){return Ok(())}
         match &next{
             Source::Missing if !self.valid=>{},
             Source::Missing=>diagnostic(&self.root,0,"E_REMOVED",true),
@@ -57,6 +86,17 @@ impl Loader{
                 Ok(s)=>match Policy::compile(s){
                     Err(e)=>diagnostic(&self.root,e.line,e.code,self.valid),
                     Ok(p)=>{
+                        if self.durable{
+                            // An acknowledgement is required before publication.
+                            // A broken channel is never treated as volatile mode.
+                            let result=self.broker.as_mut().ok_or_else(||io::Error::other("state broker unavailable")).and_then(|b|b.commit(bytes));
+                            if let Err(e)=result{
+                                self.broker.take();
+                                if !self.commit_failed{diagnostic(&self.root,0,"E_STATE_COMMIT",self.valid);self.commit_failed=true;}
+                                return Err(e)
+                            }
+                        }
+                        self.commit_failed=false;
                         let empty=p.is_empty();
                         match self.snapshot.write(){
                             Ok(mut slot)=>{*slot=if empty{None}else{Some(Arc::new(p))};self.valid=true;}
@@ -66,7 +106,7 @@ impl Loader{
                 }
             }
         }
-        self.last=Some(next);
+        self.last=Some(next);Ok(())
     }
 }
 fn watch(root:&File)->io::Result<File>{
@@ -80,13 +120,21 @@ fn watch(root:&File)->io::Result<File>{
 }
 pub struct Watcher{pub snapshot:Snapshot,stop:Arc<AtomicBool>,thread:Option<JoinHandle<()>>}
 impl Watcher{
-    pub fn start(root:&Path)->io::Result<Self>{
+    pub fn start(root:&Path,managed:bool)->io::Result<Self>{
         let root=File::open(root)?;
         if !root.metadata()?.is_dir(){return Err(io::Error::other("invalid private root"))}
         let mut fd=match watch(&root){Ok(f)=>Some(f),Err(_)=>{eprintln!("PHRUNNER_SAKERFILE_WATCH_FALLBACK");None}};
         let snapshot=Arc::new(RwLock::new(None));
-        let mut loader=Loader{root,snapshot:snapshot.clone(),last:None,valid:false};
-        loader.update();
+        let (broker,initial)=match Broker::connect(managed)?{Some((b,initial))=>(Some(b),initial),None=>(None,None)};
+        let durable=broker.is_some();
+        let mut loader=Loader{root,snapshot:snapshot.clone(),last:None,valid:false,broker,durable,commit_failed:false};
+        if let Some(bytes)=initial{
+            let policy=Policy::compile(std::str::from_utf8(&bytes).map_err(|_|io::Error::other("invalid committed SakerFile"))?).map_err(|_|io::Error::other("invalid committed SakerFile"))?;
+            if !policy.is_empty(){*snapshot.write().map_err(|_|io::Error::other("routing state poisoned"))?=Some(Arc::new(policy));}
+            loader.valid=true;
+            loader.last=Some(Source::Bytes(bytes));
+        }
+        if let Err(e)=loader.update(){if !loader.valid{return Err(e)}}
         let stop=Arc::new(AtomicBool::new(false));
         let signal=stop.clone();
         let thread=thread::Builder::new().name("sakerfile-watch".into()).spawn(move||{
@@ -106,7 +154,7 @@ impl Watcher{
                 if broken{fd=None;}
                 // Periodic reconciliation covers overflow/lost watch and
                 // unsupported filesystems; no filesystem access per request.
-                if dirty||last.elapsed()>=Duration::from_secs(5){loader.update();last=Instant::now();}
+                if dirty||last.elapsed()>=Duration::from_secs(5){let _=loader.update();last=Instant::now();}
             }
         })?;
         Ok(Self{snapshot,stop,thread:Some(thread)})
