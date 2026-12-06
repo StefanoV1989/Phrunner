@@ -1,17 +1,17 @@
-name: PHP-free master and socket handoff benchmark
+name: Hosting isolation and socket handoff optimization
 on:
   push:
-    branches: [perf/php-free-master]
+    branches: [perf/handoff-hosting]
   workflow_dispatch:
 permissions:
   contents: read
 concurrency:
-  group: php-free-master-${{ github.ref }}
+  group: handoff-hosting-${{ github.ref }}
   cancel-in-progress: true
 jobs:
   linux-x86_64:
     runs-on: ubuntu-24.04
-    timeout-minutes: 65
+    timeout-minutes: 80
     steps:
       - uses: actions/checkout@v4
       - name: Build PHP-free Rust master before PHP SDK setup
@@ -88,17 +88,18 @@ jobs:
           PHP_CONFIG="$PWD/.build/php/bin/php-config" cargo test --release --bin phrunner handoff::tests::
           python3 -u tests/socket_handoff.py
           python3 -u tests/php_free_master.py
+          sudo python3 -u tests/hosting_uid.py
           python3 -u tests/vhost_edge.py
           python3 -u tests/direct_buffer_admission.py
       - name: Record exact benchmark environment
         run: |
           mkdir -p benchmark-results/socket-handoff
           (git rev-parse HEAD; sha256sum target/release/phrunner target/master/release/phrunner-master; lscpu; free -h; rustc --version; .build/php/bin/php -v) | tee benchmark-results/socket-handoff/environment.txt
-      - name: Measure direct vs HTTP proxy vs socket handoff (180 samples)
+      - name: Measure direct vs HTTP proxy vs socket handoff (240 samples)
         run: |
           set -o pipefail
           python3 -u benchmarks/socket_handoff.py | tee benchmark-results/socket-handoff/run.log
-          grep -q '^PHRUNNER_HANDOFF_BENCH_OK samples=180' benchmark-results/socket-handoff/run.log
+          grep -q '^PHRUNNER_HANDOFF_BENCH_OK samples=240' benchmark-results/socket-handoff/run.log
           cat benchmark-results/socket-handoff/report.md >> "$GITHUB_STEP_SUMMARY"
       - name: Upload raw samples and report
         if: always()
