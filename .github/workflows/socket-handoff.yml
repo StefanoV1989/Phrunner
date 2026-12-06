@@ -1,12 +1,12 @@
-name: TLS SNI and HTTP2 socket handoff
+name: Satellite recovery and hosting regression
 on:
   push:
-    branches: [perf/handoff-tls]
+    branches: [perf/supervisor-recovery]
   workflow_dispatch:
 permissions:
   contents: read
 concurrency:
-  group: handoff-tls-${{ github.ref }}
+  group: supervisor-recovery-${{ github.ref }}
   cancel-in-progress: true
 jobs:
   linux-x86_64:
@@ -59,6 +59,7 @@ jobs:
           PHP_CONFIG="$PWD/.build/php/bin/php-config" cargo test --release --bin phrunner handoff::tests::
           python3 -u tests/socket_handoff.py
           python3 -u tests/php_free_master.py
+          python3 -u tests/supervisor_recovery.py
           sudo python3 -u tests/hosting_uid.py
           python3 -u tests/vhost_edge.py
           python3 -u tests/direct_buffer_admission.py
