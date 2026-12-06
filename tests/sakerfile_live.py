@@ -17,10 +17,10 @@ with tempfile.TemporaryDirectory(prefix='sakerfile-live-') as td:
     rules=app/'SakerFile';diag=app/'SakerFile.errors.log'
     def publish(source):
         tmp=app/'rules.tmp';tmp.write_text(source);tmp.replace(rules)
-    def get(path):
+    def get(path,method='GET'):
         conn=http.client.HTTPConnection('127.0.0.1',PORT,timeout=2)
         try:
-            conn.request('GET',path,headers={'Host':'a.test'});r=conn.getresponse()
+            conn.request(method,path,headers={'Host':'a.test'});r=conn.getresponse()
             return r.status,r.read(),r.getheader('Location')
         finally:conn.close()
     def wait_for(fn):
@@ -67,9 +67,34 @@ with tempfile.TemporaryDirectory(prefix='sakerfile-live-') as td:
             publish('Deny ^/secret\\.txt$')
             wait_for(lambda:get('/secret.txt')[0]==403)
             assert json.loads(get('/')[1])['pid']==pid
+            # Conditions use the same public root as static dispatch.
+            (www/'folder').mkdir()
+            (www/'folder'/'index.html').write_text('folder-index')
+            (www/'escape').symlink_to(base/'victim')
+            (www/'pipe').unlink(missing_ok=True)
+            os.mkfifo(www/'pipe')
+            publish('When Method POST Or Method GET And Path ^/api/ {\nWhen Not Path ^/api/private {\nReturn 410\n}\n}\nWhen Not File And Not Directory {\nRewrite ^/.*$ /index.php?fallback=1 [L,QSA]\n}\nDeny ^/secret\\.txt$')
+            wait_for(lambda:get('/api/item')[0]==410)
+            assert get('/else','POST')[0]==410
+            assert get('/ok.txt')[:2]==(200,b'public-static')
+            assert get('/folder/')[:2]==(200,b'folder-index')
+            status,body,_=get('/missing?lang=it')
+            d=json.loads(body)
+            assert status==200 and d['query']=='fallback=1&lang=it' and d['pid']==pid,d
+            assert get('/api/private')[0]==200
+            assert get('/escape')[0]==403
+            assert get('/pipe')[0]==403
+            assert get('/secret.txt')[0]==403
+            # Filesystem conditions on a rewritten destination are checked
+            # by conditional Deny rules, regardless of declaration order.
+            publish('Rewrite ^/alias$ /ok.txt\nWhen File {\nDeny ^/ok\\.txt$\n}')
+            wait_for(lambda:get('/alias')[0]==403)
+            assert get('/ok.txt')[0]==403
+            assert json.loads(get('/')[1])['pid']==pid
         finally:
             if p.poll() is None:p.send_signal(signal.SIGTERM)
             try:p.wait(timeout=15)
             except subprocess.TimeoutExpired:p.kill();p.wait()
         assert p.returncode==0,(base/'worker.log').read_text()
     print('PHRUNNER_SAKERFILE_LIVE_OK default fallback live rewrite PHP query static redirect deny protected names invalid last-good deletion empty reset log append symlink veto same worker',flush=True)
+    print('PHRUNNER_SAKERFILE_CONDITIONS_OK nested method path precedence file directory symlink FIFO post-rewrite deny return same worker',flush=True)
