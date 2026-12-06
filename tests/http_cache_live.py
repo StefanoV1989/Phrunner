@@ -22,6 +22,8 @@ elseif ($path==="/public/unmarked") {}
 else header("Cache-Control: public, s-maxage=60");
 if ($path==="/public/cookie") header("Set-Cookie: fixture=one");
 if ($path==="/public/vary") header("Vary: Accept");
+if ($path==="/public/jwt") header("X-JWT: fixture-token");
+if ($path==="/public/auth-response") header("Authorization: Bearer fixture-token");
 if ($path==="/public/slow") {file_put_contents(dirname(__DIR__)."/started","1");usleep(1000000);}
 echo json_encode(["nonce"=>bin2hex(random_bytes(8)),"uri"=>$_SERVER["REQUEST_URI"],"auth"=>$_SERVER["HTTP_AUTHORIZATION"]??null]);
 ''')
@@ -84,6 +86,23 @@ echo json_encode(["nonce"=>bin2hex(random_bytes(8)),"uri"=>$_SERVER["REQUEST_URI
         miss('/public/item?x=1',{'Authorization':'Bearer fixture'})
         hit(18159,'/public/item?x=1')
         assert get(18160,'/public/item?x=1')[0]==other
+        # Header veto rejects otherwise cacheable responses and requests,
+        # without stripping the header or changing PHP authentication.
+        cached=hit(18159,'/public/jwt')
+        publish(a,policy+'NoCache Header X-JWT\nNoCache Header Accept-Language\n')
+        wait_for(lambda:get(18159,'/public/jwt')[0]!=cached)
+        miss('/public/jwt')
+        miss('/public/auth-response')
+        miss('/public/item',{'Accept-Language':'it'})
+        hit(18159,'/public/item')
+        miss('/public/item',{'X-JWT':'fixture'})
+        conn=http.client.HTTPConnection('127.0.0.1',18159,timeout=3)
+        try:
+            conn.request('GET','/public/jwt',headers={'Host':'a.test'})
+            response=conn.getresponse();response.read()
+            assert response.status==200 and response.getheader('X-JWT')=='fixture-token' and response.getheader('Age') is None
+        finally:conn.close()
+        print('PHRUNNER_CACHE_HEADER_VETO_OK case-insensitive request response header presence preserves original header policy epoch built-in credential response veto',flush=True)
         publish(a,'Cache Off\n')
         wait_for(lambda:get(18159,'/public/item?x=1')[1] is None)
         miss('/public/item?x=1')
