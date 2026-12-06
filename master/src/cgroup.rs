@@ -54,6 +54,23 @@ impl Group{
         if m.uid()!=0||m.mode()&0o022!=0{return Err(invalid("worker migration interface not protected"))}
         Ok(group)
     }
+    pub fn prepare_generations(&self)->io::Result<()>{
+        // The site's parent retains the aggregate memory/CPU/PID caps.
+        // OOM grouping is per leaf, not across both old and new workers.
+        write(&self.path.join("memory.oom.group"),"0")?;
+        write(&self.path.join("cgroup.subtree_control"),"+cpu +memory +pids")
+    }
+    pub fn generation(&self,id:u64,memory_mib:u64,pids_max:u64)->io::Result<Self>{
+        let path=self.path.join(format!("generation-{id}"));
+        fs::create_dir(&path)?;
+        let g=Self{path};
+        write(&g.path.join("memory.max"),&(memory_mib*1024*1024).to_string())?;
+        write(&g.path.join("memory.swap.max"),"0")?;
+        write(&g.path.join("memory.oom.group"),"1")?;
+        write(&g.path.join("pids.max"),&pids_max.to_string())?;
+        OpenOptions::new().write(true).open(g.path.join("cgroup.kill"))?;
+        Ok(g)
+    }
     pub fn attach_file(&self)->io::Result<File>{OpenOptions::new().write(true).open(self.path.join("cgroup.procs"))}
     pub fn clear(&self)->io::Result<()>{
         write(&self.path.join("cgroup.kill"),"1")?;
