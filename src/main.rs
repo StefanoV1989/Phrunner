@@ -459,7 +459,18 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
     // Linux signalfd consumes them synchronously, irrespective of Zend's
     // process-wide sigaction registrations. Other signals are untouched.
     let shutdown_fd=shutdown::reserve()?;
-    let rules=sakerfile_live::Watcher::start(&root)?;
+    let policy_state=match std::env::var_os("PHRUNNER_POLICY_STATE_FD"){
+        Some(raw)=>{
+            let raw=raw.to_str().ok_or("invalid policy state descriptor")?.parse::<std::os::fd::RawFd>()?;
+            let sock=handoff_sock.as_ref().ok_or("policy state requires managed worker")?;
+            if raw==std::os::fd::AsRawFd::as_raw_fd(sock){return Err("duplicate policy state descriptor".into())}
+            let channel=handoff::inherited(raw)?;
+            std::env::remove_var("PHRUNNER_POLICY_STATE_FD");
+            Some(sakerfile_live::StateClient::new(channel)?)
+        }
+        None=>None,
+    };
+    let rules=sakerfile_live::Watcher::start(&root,policy_state)?;
     let rt=tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
     // Native MySQL transport owns only Rust sockets/tasks. Initialize it before
     // installing mysqlnd hooks; PHP worker threads are still created later.
