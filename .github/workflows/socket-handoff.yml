@@ -1,12 +1,12 @@
-name: Cache header veto and hosting regression
+name: Explicit URL cache and hosting regression
 on:
   push:
-    branches: [feat/cache-header-veto]
+    branches: [feat/cache-explicit-only]
   workflow_dispatch:
 permissions:
   contents: read
 concurrency:
-  group: cache-header-veto-${{ github.ref }}
+  group: cache-explicit-only-${{ github.ref }}
   cancel-in-progress: true
 jobs:
   linux-x86_64:
