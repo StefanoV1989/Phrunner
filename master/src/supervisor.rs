@@ -5,7 +5,7 @@ use std::{collections::HashMap,io,net::SocketAddr,os::{fd::AsRawFd,unix::{fs::Me
 type Result<T>=std::result::Result<T,Box<dyn std::error::Error>>;
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Config{listen:SocketAddr,sites:Vec<Site>,#[serde(default)] isolate_users:bool}
+struct Config{listen:SocketAddr,sites:Vec<Site>,#[serde(default)] tls:bool,#[serde(default)] isolate_users:bool}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Site{hosts:Vec<String>,runtime:PathBuf,config:PathBuf,#[serde(default)] env:HashMap<String,String>,uid:Option<u32>,gid:Option<u32>}
@@ -78,7 +78,7 @@ pub fn serve(path:&Path)->Result<()>{
         let worker:toml::Value=toml::from_str(&read_toml(&site.config)?)?;
         let server=worker.get("server").ok_or("worker server required")?;
         let listen:SocketAddr=server.get("listen").and_then(|v|v.as_str()).ok_or("worker listen required")?.parse()?;
-        if listen!=cfg.listen||server.get("tls").is_some(){return Err("worker must share master address and use plaintext".into())}
+        if listen!=cfg.listen||server.get("tls").is_some()!=cfg.tls{return Err("worker must share master address and TLS mode".into())}
         let mut hosts=server.get("hosts").and_then(|v|v.as_array()).ok_or("worker hosts required")?.iter().map(|v|v.as_str().map(str::to_ascii_lowercase).ok_or("invalid worker host")).collect::<std::result::Result<Vec<_>,_>>()?;
         hosts.sort();site.hosts.sort();
         if hosts!=site.hosts{return Err("worker/master host allowlist mismatch".into())}
@@ -144,7 +144,7 @@ pub fn serve(path:&Path)->Result<()>{
     let mut reported=std::collections::HashSet::new();
     rt.block_on(async{
         tokio::select!{
-            r=handoff::dispatch(cfg.listen,routes)=>r,
+            r=handoff::dispatch_mode(cfg.listen,routes,cfg.tls)=>r,
             r=async{
                 loop{
                     tokio::time::sleep(Duration::from_millis(200)).await;
