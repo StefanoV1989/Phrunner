@@ -216,9 +216,11 @@ int pr_init(const char *ini, const char *binary, int inline_persistent, const ch
     php_embed_module.php_ini_path_override=(char *)ini;
     php_embed_module.executable_location=(char *)binary;
     php_embed_module.php_ini_ignore_cwd=1;
-    if (extra_ini) php_embed_module.ini_entries=(char *)extra_ini;
     php_embed_module.additional_functions=pr_inline_mode?pr_inline_functions:pr_classic_functions;
     sapi_startup(&php_embed_module);
+    /* sapi_startup resets ini_entries; populate it after SAPI initialization,
+     * as upstream php_embed_init does. Rust owns the buffer through shutdown. */
+    if (extra_ini) php_embed_module.ini_entries=(char *)extra_ini;
     if (php_embed_module.startup(&php_embed_module)!=SUCCESS) return -1;
     pr_mysqlnd_install();
     return 0;
@@ -239,9 +241,14 @@ int pr_require_extensions(const char *const *names,size_t count) {
 int pr_verify_managed_extension(const char *name,const char *version,const char *path) {
     zend_module_entry *m=zend_hash_str_find_ptr(&module_registry,name,strlen(name));
     struct link_map *map=NULL;
-    if (!m || !m->handle || !m->version || strcmp(m->version,version) ||
-        dlinfo(m->handle,RTLD_DI_LINKMAP,&map)!=0 || !map || !map->l_name || strcmp(map->l_name,path)) {
-        fprintf(stderr,"PHRUNNER_MANAGED_EXTENSION_MISMATCH: %s\n",name);
+    const char *reason=NULL;
+    if (!m) reason="module absent";
+    else if (!m->handle) reason="not a shared module";
+    else if (!m->version || strcmp(m->version,version)) reason="version mismatch";
+    else if (dlinfo(m->handle,RTLD_DI_LINKMAP,&map)!=0 || !map || !map->l_name) reason="loader identity unavailable";
+    else if (strcmp(map->l_name,path)) reason="artifact path mismatch";
+    if (reason) {
+        fprintf(stderr,"PHRUNNER_MANAGED_EXTENSION_MISMATCH: %s (%s)\n",name,reason);
         return -1;
     }
     return 0;
