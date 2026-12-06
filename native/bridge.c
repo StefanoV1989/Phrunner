@@ -163,7 +163,32 @@ PHP_FUNCTION(phrunner_on_request) {
     RETURN_NULL();
 }
 
+extern int pr_cache_clear(void);
+extern int pr_cache_purge(const uint8_t *,size_t);
+ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_saker_cache_clear,0,0,_IS_BOOL,0)
+ZEND_END_ARG_INFO()
+ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_saker_cache_purge,0,1,_IS_BOOL,0)
+    ZEND_ARG_TYPE_INFO(0,path,IS_STRING,0)
+ZEND_END_ARG_INFO()
+PHP_FUNCTION(saker_cache_clear) {
+    ZEND_PARSE_PARAMETERS_NONE();
+    RETURN_BOOL(ctx() && pr_cache_clear());
+}
+PHP_FUNCTION(saker_cache_purge) {
+    char *path;size_t len;
+    ZEND_PARSE_PARAMETERS_START(1,1)
+        Z_PARAM_STRING(path,len)
+    ZEND_PARSE_PARAMETERS_END();
+    RETURN_BOOL(ctx() && pr_cache_purge((const uint8_t *)path,len));
+}
+static const zend_function_entry pr_classic_functions[] = {
+    PHP_FE(saker_cache_clear,arginfo_saker_cache_clear)
+    PHP_FE(saker_cache_purge,arginfo_saker_cache_purge)
+    PHP_FE_END
+};
 static const zend_function_entry pr_inline_functions[] = {
+    PHP_FE(saker_cache_clear,arginfo_saker_cache_clear)
+    PHP_FE(saker_cache_purge,arginfo_saker_cache_purge)
     PHP_FE(phrunner_run_once,arginfo_phrunner_callback)
     PHP_FE(phrunner_on_request,arginfo_phrunner_callback)
     PHP_FE_END
@@ -188,7 +213,7 @@ int pr_init(const char *ini, const char *binary, int inline_persistent) {
     php_embed_module.php_ini_path_override=(char *)ini;
     php_embed_module.executable_location=(char *)binary;
     php_embed_module.php_ini_ignore_cwd=1;
-    php_embed_module.additional_functions=pr_inline_mode?pr_inline_functions:NULL;
+    php_embed_module.additional_functions=pr_inline_mode?pr_inline_functions:pr_classic_functions;
     sapi_startup(&php_embed_module);
     if (php_embed_module.startup(&php_embed_module)!=SUCCESS) return -1;
     pr_mysqlnd_install();
