@@ -27,6 +27,8 @@ pub fn normalize(raw:&str)->Option<Cow<'_,str>>{
         if segment.starts_with('.') || segment.eq_ignore_ascii_case("vendor") ||
             segment.eq_ignore_ascii_case("PHrunnerFile") ||
             segment.eq_ignore_ascii_case("PHrunnerFile.errors.log") ||
+            segment.eq_ignore_ascii_case("SakerFile") ||
+            segment.eq_ignore_ascii_case("SakerFile.errors.log") ||
             segment.eq_ignore_ascii_case("composer.json") ||
             segment.eq_ignore_ascii_case("composer.lock") {return None}
     }
@@ -89,7 +91,7 @@ pub fn read_static(root:&File,path:&str,head:bool)->io::Result<(u64,Vec<u8>)>{
 mod tests{
     use super::*;
     #[test]fn canonical_path_policy(){
-        for path in ["/../x","/%2e%2e/x","/%252e%252e/x","/a%2fb","/a%5cb","/a%00b","/a%0ab","/a%ff","/a%","//host/x","/x//y","/a%23b","/a%3fb","/.env","/%76endor/x","/PHrunnerFile","/phrunnerfile.ERRORS.LOG","/x.php.css","/INDEX.PHP","/x.php/path","/composer.lock"]{
+        for path in ["/../x","/%2e%2e/x","/%252e%252e/x","/a%2fb","/a%5cb","/a%00b","/a%0ab","/a%ff","/a%","//host/x","/x//y","/a%23b","/a%3fb","/.env","/%76endor/x","/PHrunnerFile","/phrunnerfile.ERRORS.LOG","/SakerFile","/sakerfile.ERRORS.LOG","/x.php.css","/INDEX.PHP","/x.php/path","/composer.lock"]{
             assert!(normalize(path).is_none(),"{path}");
         }
         for (raw,expected) in [("/","/"),("/index.php","/index.php"),("/%69ndex.php","/index.php"),("/hello%20world","/hello world"),("/%E6%97%A5%E6%9C%AC.css","/日本.css"),("/a+b","/a+b"),("/a/","/a/"),("/api/index.php","/api/index.php")]{
