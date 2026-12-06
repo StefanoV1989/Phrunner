@@ -12,3 +12,5 @@ This is not a general SAPI request or snapshot of arbitrary PHP objects. Each wo
 ## Placement of code
 
 Only worker-stable initialization belongs in the bootstrap closure. Every request-dependent operation, including request construction, routing, dispatch and cleanup after routing, belongs in the request closure. Use finally for cleanup on failure. Native PHP function and class definitions already loaded into a persistent Zend request cannot be replaced transparently. Classic mode preserves ordinary request startup/shutdown and timestamp-based source updates; for persistent mode restart the instance on deployment. Do not describe persistent isolation as equivalent to FPM.
+
+For a precise distinction between no-recompile source deployment, worker recycling and process-generation replacement, see [hot deployment](HOT-DEPLOY.md). Adding callback functions in a classic deployment does not automatically activate persistent runtime mode; the startup configuration must change.
