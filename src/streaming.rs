@@ -5,6 +5,14 @@ use axum::{body::{Body,Bytes},http::StatusCode};
 use std::{ffi::c_void,io,panic::{catch_unwind,AssertUnwindSafe},sync::{Arc,atomic::{AtomicBool,Ordering}},time::{Duration,Instant}};
 use tokio::{runtime::Handle,sync::{mpsc,oneshot,OwnedSemaphorePermit}};
 
+// Hyper can retain/clone/slice a chunk after the body stream reaches EOF.
+ // Keep the same request admission until the last chunk owner is released.
+struct AdmittedChunk { data:Vec<u8>, _admission:Arc<OwnedSemaphorePermit> }
+impl AsRef<[u8]> for AdmittedChunk {fn as_ref(&self)->&[u8]{&self.data}}
+fn admitted_chunk(chunk:&[u8],admission:Arc<OwnedSemaphorePermit>)->Bytes{
+    Bytes::from_owner(AdmittedChunk{data:chunk.to_vec(),_admission:admission})
+}
+
 const CHUNK:usize=64*1024;
 const QUEUE:usize=8;
 const MAX_TOTAL:usize=256*1024*1024;
@@ -53,7 +61,7 @@ impl State{
         let Some(tx)=self.sender.as_ref() else{return false};
         if self.bytes.checked_add(bytes.len()).is_none_or(|n|n>MAX_TOTAL)||started.elapsed()>MAX_DURATION{return false}
         for chunk in bytes.chunks(CHUNK){
-            let b=Bytes::copy_from_slice(chunk);
+            let b=admitted_chunk(chunk,self.admission.clone());
             let remaining=MAX_DURATION.saturating_sub(started.elapsed());
             if remaining.is_zero(){return false}
             let result=self.runtime.block_on(async{tokio::time::timeout(SEND_TIMEOUT.min(remaining),tx.send(b)).await});
@@ -78,4 +86,28 @@ pub extern "C" fn pr_stream_write(state:*mut c_void,data:*const u8,len:usize)->i
     if state.is_null()||(len!=0&&data.is_null()){return 0}
     let state=unsafe{&mut *state.cast::<State>()};
     i32::from(catch_unwind(AssertUnwindSafe(||state.write(slice(data,len)))).unwrap_or(false))
+}
+
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    use tokio::sync::Semaphore;
+    #[test]
+    fn streamed_chunk_retains_admission_after_worker_and_stream_drop(){
+        let sem=Arc::new(Semaphore::new(1));
+        let permit=Arc::new(sem.clone().try_acquire_owned().unwrap());
+        let first=admitted_chunk(b"first",permit.clone());
+        let second=admitted_chunk(b"second",permit.clone());
+        let slice=second.slice(1..);
+        let clone=slice.clone();
+        drop(permit);
+        drop(first);
+        drop(second);
+        drop(slice);
+        assert_eq!(&clone[..],b"econd");
+        assert!(sem.clone().try_acquire_owned().is_err());
+        drop(clone);
+        assert!(sem.try_acquire_owned().is_ok());
+    }
 }
