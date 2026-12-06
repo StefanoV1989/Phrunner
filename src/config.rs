@@ -29,8 +29,8 @@ struct Tls { certificate:PathBuf, private_key:PathBuf }
 struct Application { root:PathBuf, #[serde(default="default_public")] public:PathBuf }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Php { #[serde(default)] required_extensions:Vec<String>, #[serde(default,rename="runtime_id")] _runtime_id:Option<String>, #[serde(default)] locked_ini:Vec<String>, #[serde(default="default_ini")] ini:PathBuf, #[serde(default)] entrypoints:Option<Vec<String>>, #[serde(default="default_true")] forward_authorization:bool, #[serde(default)] persistent_bootstrap:Option<PathBuf>, #[serde(default)] persistent:bool }
-impl Default for Php { fn default()->Self { Self { required_extensions:Vec::new(),_runtime_id:None,locked_ini:Vec::new(),ini:default_ini(),entrypoints:None,forward_authorization:true,persistent_bootstrap:None,persistent:false } } }
+struct Php { #[serde(default)] extensions:Vec<String>, #[serde(default)] required_extensions:Vec<String>, #[serde(default,rename="runtime_id")] _runtime_id:Option<String>, #[serde(default)] locked_ini:Vec<String>, #[serde(default="default_ini")] ini:PathBuf, #[serde(default)] entrypoints:Option<Vec<String>>, #[serde(default="default_true")] forward_authorization:bool, #[serde(default)] persistent_bootstrap:Option<PathBuf>, #[serde(default)] persistent:bool }
+impl Default for Php { fn default()->Self { Self { extensions:Vec::new(),required_extensions:Vec::new(),_runtime_id:None,locked_ini:Vec::new(),ini:default_ini(),entrypoints:None,forward_authorization:true,persistent_bootstrap:None,persistent:false } } }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct FileConfig {
@@ -49,6 +49,7 @@ pub struct Config {
     pub forward_authorization:bool,
     pub locked_ini:Vec<String>,
     pub required_extensions:Vec<String>,
+    pub extensions:Vec<String>,
     pub persistent_bootstrap:Option<PathBuf>,
     pub persistent:bool,
     pub tls:Option<(PathBuf,PathBuf)>,
@@ -104,6 +105,9 @@ fn finish(base:&Path, raw:FileConfig)->Result<Config> {
         return Err("invalid or duplicate required PHP extension".into())
     }
     if scripts.is_empty()&&!raw.php.required_extensions.is_empty(){return Err("required_extensions requires PHP entrypoints".into())}
+    let mut selected=std::collections::HashSet::new();
+    if raw.php.extensions.len()>128||raw.php.extensions.iter().any(|name|name.is_empty()||name.len()>128||!name.bytes().all(|b|b.is_ascii_lowercase()||b.is_ascii_digit()||b==b'_')||!selected.insert(name)){return Err("invalid or duplicate managed extension selection".into())}
+    if scripts.is_empty()&&!raw.php.extensions.is_empty(){return Err("managed extensions require PHP entrypoints".into())}
     let ini=if scripts.is_empty(){None}else{
         let ini=std::fs::canonicalize(base.join(raw.php.ini))?;
         if !ini.is_file() || ini.starts_with(&root){return Err("PHP ini must be a file outside application root".into())}
@@ -117,7 +121,7 @@ fn finish(base:&Path, raw:FileConfig)->Result<Config> {
         }
         Some((certificate,key))
     }else{None};
-    Ok(Config{listen,threads,inflight,root,public,entrypoints:scripts,ini,locked_ini:raw.php.locked_ini,required_extensions:raw.php.required_extensions,forward_authorization:raw.php.forward_authorization,persistent_bootstrap:raw.php.persistent_bootstrap,persistent:raw.php.persistent,tls,hosts})
+    Ok(Config{listen,threads,inflight,root,public,entrypoints:scripts,ini,locked_ini:raw.php.locked_ini,required_extensions:raw.php.required_extensions,extensions:raw.php.extensions,forward_authorization:raw.php.forward_authorization,persistent_bootstrap:raw.php.persistent_bootstrap,persistent:raw.php.persistent,tls,hosts})
 }
 pub fn load(args:&[String])->Result<Config> {
     if args.first().map(String::as_str)==Some("--config") {
