@@ -1,14 +1,14 @@
 //! Trusted loopback-only prototype supervisor. Optional distinct Linux UID/GID, no public bind or hot reload yet.
-use crate::{handoff,cgroup,observer};
+use crate::{handoff,cgroup,observer,sakerfile_state};
 use serde::Deserialize;
-use std::{collections::HashMap,io,net::SocketAddr,os::{fd::AsRawFd,unix::{fs::MetadataExt,net::UnixDatagram,process::CommandExt}},path::{Path,PathBuf},process::{Child,Command},sync::{Arc,RwLock,atomic::{AtomicBool,Ordering}},time::{Duration,Instant}};
+use std::{collections::HashMap,io,net::SocketAddr,os::{fd::AsRawFd,unix::{fs::MetadataExt,net::{UnixDatagram,UnixStream},process::CommandExt}},path::{Path,PathBuf},process::{Child,Command},sync::{Arc,RwLock,atomic::{AtomicBool,Ordering}},time::{Duration,Instant}};
 type Result<T>=std::result::Result<T,Box<dyn std::error::Error>>;
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Config{listen:SocketAddr,sites:Vec<Site>,#[serde(default)] tls:bool,#[serde(default)] isolate_users:bool,#[serde(default)] restart_workers:bool,cgroup_parent:Option<PathBuf>}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Site{hosts:Vec<String>,runtime:PathBuf,config:PathBuf,#[serde(default)] env:HashMap<String,String>,uid:Option<u32>,gid:Option<u32>,limits:Option<cgroup::Limits>,deploy:Option<observer::DeployConfig>}
+struct Site{hosts:Vec<String>,runtime:PathBuf,config:PathBuf,#[serde(default)] env:HashMap<String,String>,uid:Option<u32>,gid:Option<u32>,limits:Option<cgroup::Limits>,deploy:Option<observer::DeployConfig>,#[serde(default)] persist_sakerfile:bool}
 struct Managed {
     site:Site, slot:handoff::RouteSlot, child:Option<Child>,generation:Option<cgroup::Group>,retired:Option<Retired>,group:Option<cgroup::Group>,watch:Option<observer::Observer>,sequence:u64,
     started:Instant, retry_at:Instant, attempts:u32,
@@ -92,7 +92,8 @@ pub fn serve(path:&Path)->Result<()>{
             (None,None)=>{},
             _=>return Err("cgroup parent and every site resource limit must be configured together".into()),
         }
-        if site.env.keys().any(|k|!k.starts_with("PHRUNNER_")||k=="PHRUNNER_HANDOFF_READY_ACK"){return Err("invalid worker env key".into())}
+        if site.persist_sakerfile&&(!cfg.isolate_users||cgroup_parent.is_none()){return Err("protected SakerFile persistence requires isolated cgroups".into())}
+        if site.env.keys().any(|k|!k.starts_with("PHRUNNER_")||matches!(k.as_str(),"PHRUNNER_HANDOFF_READY_ACK"|"PHRUNNER_SAKERFILE_STATE_FD")){return Err("invalid worker env key".into())}
         site.hosts.sort();
         let watch=if let Some(d)=site.deploy.as_mut(){
             let lim=site.limits.as_ref().ok_or("hot deploy requires cgroup limits")?;
@@ -218,12 +219,20 @@ fn launch(site:&Site,config:&Path,stop:&AtomicBool,group:Option<&cgroup::Group>)
     // starts in the same resource envelope.
     let attach=if let Some(g)=group{g.clear()?;Some(g.attach_file()?)}else{None};
     if site.uid.is_some(){protected(&site.runtime,false)?;protected(config,false)?;}
+        let state=if site.persist_sakerfile{
+            if group.is_none(){return Err("missing state broker cgroup".into())}
+            let state=sakerfile_state::State::open(config,site.uid.ok_or("missing site uid")?)?;
+            let (broker,client)=UnixStream::pair()?;
+            Some((state,broker,client))
+        }else{None};
+        let state_fd=state.as_ref().map(|(_,_,client)|client.as_raw_fd());
         let (master,worker)=UnixDatagram::pair()?;
         let fd=worker.as_raw_fd();
         let identity=site.uid.zip(site.gid);
         let mut cmd=Command::new(&site.runtime);
         cmd.arg("--handoff-fd").arg(fd.to_string()).arg("--config").arg(config)
             .env_clear().envs(&site.env).env("PHRUNNER_HANDOFF_READY_ACK","1");
+        if let Some(state_fd)=state_fd{cmd.env("PHRUNNER_SAKERFILE_STATE_FD",state_fd.to_string());}
         // Only async-signal-safe system calls between fork and exec.
         unsafe{cmd.pre_exec(move||{
             // Enter the cgroup before dropping credentials and before exec.
@@ -251,9 +260,20 @@ fn launch(site:&Site,config:&Path,stop:&AtomicBool,group:Option<&cgroup::Group>)
             if libc::prctl(libc::PR_SET_PDEATHSIG,libc::SIGTERM)!=0{return Err(io::Error::last_os_error())}
             if libc::getppid()!=parent{return Err(io::Error::from_raw_os_error(libc::ESRCH))}
             if libc::fcntl(fd,libc::F_SETFD,0)<0{return Err(io::Error::last_os_error())}
+            if let Some(state_fd)=state_fd{if libc::fcntl(state_fd,libc::F_SETFD,0)<0{return Err(io::Error::last_os_error())}}
             Ok(())
         });}
         let mut child=cmd.spawn()?;
+        if let Some((state,broker,client))=state{
+            drop(client);
+            if let Err(e)=std::thread::Builder::new().name("sakerfile-state".into()).spawn(move||{
+                if let Err(e)=state.serve(broker){eprintln!("PHRUNNER_SAKERFILE_BROKER_EXIT: {e}");}
+            }){
+                terminate(&mut child);
+                if let Some(g)=group{g.clear()?;}
+                return Err(e.into())
+            }
+        }
         let ready=(||->Result<()>{
         drop(worker);
         master.set_read_timeout(Some(Duration::from_millis(100)))?;
