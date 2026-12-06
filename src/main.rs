@@ -1,5 +1,6 @@
 mod shutdown;
 mod edge;
+mod libpq_pool;
 mod config;
 mod sapi_profile;
 mod routing;
@@ -27,6 +28,7 @@ struct NativeResponse {
 extern "C" {
     fn pr_init(ini: *const c_char, binary: *const c_char, inline_persistent:c_int) -> c_int;
     fn pr_shutdown();
+    fn pr_pg_pool_init()->c_int;
     fn pr_thread_init();
     fn pr_thread_shutdown();
     fn pr_execute(req: *const NativeRequest, res: *mut NativeResponse) -> c_int;
@@ -381,6 +383,7 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
         Some(Arc::new(p))
     }else{None};
     let php_enabled=ini.is_some();
+    if php_enabled && unsafe{pr_pg_pool_init()}==0{return Err("invalid experimental PostgreSQL pool configuration".into())}
     let threads=if php_enabled{threads}else{0};
     let ini_c=ini.as_ref().map(|p|p.to_str().ok_or("non-UTF8 ini path").map(c)).transpose()?;
     let binary_c=c(std::env::current_exe()?.to_str().ok_or("non-UTF8 binary path")?);
@@ -461,7 +464,7 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
     });
     drop(rt);drop(tx);
     for w in workers { let _=w.join(); }
-    if php_enabled{unsafe{pr_shutdown()};phrunner::mysql_wire::stop_native();}
+    if php_enabled{unsafe{pr_shutdown()};phrunner::mysql_wire::stop_native();libpq_pool::shutdown();}
     result?;
     Ok(())
 }

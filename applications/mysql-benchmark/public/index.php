@@ -28,9 +28,11 @@ try {
         case '/crud':
             if ($_SERVER['REQUEST_METHOD']!=='POST') {http_response_code(405);echo '{"ok":false}';return;}
             $stage='begin'; $db->beginTransaction();
-            $stage='prepare'; $stmt=$db->prepare('INSERT INTO phrunner_bench_writes (value) VALUES (?)');
+            $pg = $db->getAttribute(PDO::ATTR_DRIVER_NAME) === 'pgsql';
+            $stage='prepare'; $stmt=$db->prepare('INSERT INTO phrunner_bench_writes (value) VALUES (?)'.($pg?' RETURNING id':''));
             $stage='execute'; $stmt->execute(['created']);
-            $id=$db->lastInsertId();
+            $id=$pg ? $stmt->fetchColumn() : $db->lastInsertId();
+            if ($pg) $stmt->closeCursor();
             $stage='prepare'; $stmt=$db->prepare('UPDATE phrunner_bench_writes SET value=? WHERE id=?');
             $stage='execute'; $stmt->execute(['updated',$id]);
             if ($stmt->rowCount()!==1) throw new RuntimeException('Unexpected update count');

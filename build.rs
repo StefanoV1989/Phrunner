@@ -8,14 +8,18 @@ fn main() {
     println!("cargo:rerun-if-changed=native/bridge.c");
     println!("cargo:rerun-if-changed=native/bridge.h");
     println!("cargo:rerun-if-changed=native/mysqlnd_bridge.c");
+    println!("cargo:rerun-if-changed=native/libpq_probe.c");
     println!("cargo:rerun-if-env-changed=PHP_CONFIG");
     let cfg = PathBuf::from(env::var("PHP_CONFIG").expect("set PHP_CONFIG to the ZTS embed php-config"));
     let mut builder = cc::Build::new();
-    builder.file("native/bridge.c").file("native/mysqlnd_bridge.c").define("_GNU_SOURCE",None).debug(true).flag("-std=gnu11").flag("-Werror=implicit-function-declaration");
+    builder.file("native/bridge.c").file("native/mysqlnd_bridge.c").file("native/libpq_probe.c").define("_GNU_SOURCE",None).debug(true).flag("-std=gnu11").flag("-Werror=implicit-function-declaration");
     for flag in config(&cfg, "--includes").split_whitespace() {
         if let Some(dir) = flag.strip_prefix("-I") { builder.include(dir); }
         else { builder.flag(flag); }
     }
+    let pg_include = Command::new("pg_config").arg("--includedir").output().expect("run pg_config");
+    assert!(pg_include.status.success(), "pg_config failed");
+    builder.include(String::from_utf8(pg_include.stdout).unwrap().trim());
     // Explicitly link the C archive to the executable, not the Rust library.
     builder.cargo_metadata(false).compile("phrunner_bridge");
     let bridge = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR")).join("libphrunner_bridge.a");
@@ -24,6 +28,9 @@ fn main() {
     let lib = [prefix.join("lib/libphp.a"), prefix.join("lib64/libphp.a")].into_iter()
         .find(|p| p.is_file()).expect("static libphp.a missing");
     println!("cargo:rustc-link-arg-bin=phrunner=-Wl,--export-dynamic");
+    for symbol in ["PQconnectdb","PQconnectdbParams","PQconnectStart","PQconnectStartParams","PQfinish","PQreset","PQresetStart","PQtrace","PQsetNoticeProcessor","PQsetNoticeReceiver"] {
+        println!("cargo:rustc-link-arg-bin=phrunner=-Wl,--wrap={symbol}");
+    }
     println!("cargo:rustc-link-arg-bin=phrunner=-Wl,--start-group");
     println!("cargo:rustc-link-arg-bin=phrunner={}", bridge.display());
     println!("cargo:rustc-link-arg-bin=phrunner={}", lib.display());

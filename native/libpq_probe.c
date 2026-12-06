@@ -1,0 +1,231 @@
+/* Experimental opt-in native libpq pool and boundary diagnostics.
+ * Rust owns exclusive slots; libpq continues to implement all SQL/protocol I/O.
+ * No DSN rewriting, credentials in logs, or query replay.
+ * Calls from dynamically loaded extensions or inside libpq itself are not
+ * necessarily intercepted. Do not treat counters as a complete process trace.
+ */
+#include <libpq-fe.h>
+#include <stdatomic.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdint.h>
+#include <pthread.h>
+#include <poll.h>
+#include <time.h>
+#include <errno.h>
+
+static int enabled;
+static atomic_ulong sync_calls, params_calls, start_calls, start_params_calls;
+static atomic_ulong finish_calls, reset_calls, notice_processor_calls, notice_receiver_calls;
+static void summary(void) {
+    fprintf(stderr,
+        "PHRUNNER_LIBPQ_TRACE sync=%lu params=%lu start=%lu start_params=%lu finish=%lu reset=%lu notice_processor=%lu notice_receiver=%lu\n",
+        atomic_load(&sync_calls),atomic_load(&params_calls),atomic_load(&start_calls),
+        atomic_load(&start_params_calls),atomic_load(&finish_calls),atomic_load(&reset_calls),
+        atomic_load(&notice_processor_calls),atomic_load(&notice_receiver_calls));
+}
+__attribute__((constructor)) static void init_trace(void) {
+    const char *flag=getenv("PHRUNNER_LIBPQ_TRACE");
+    enabled=flag && strcmp(flag,"1")==0;
+    if(enabled) atexit(summary);
+}
+#define COUNT(x) do { if(enabled) atomic_fetch_add_explicit(&(x),1,memory_order_relaxed); } while(0)
+
+PGconn *__real_PQconnectdb(const char *);
+void __real_PQfinish(PGconn *);
+PQnoticeProcessor __real_PQsetNoticeProcessor(PGconn *,PQnoticeProcessor,void *);
+extern int pr_pg_configure(size_t);
+extern int pr_pg_checkout(uintptr_t *);
+extern void pr_pg_new_done(uintptr_t);
+extern void pr_pg_reused(void);
+extern void pr_pg_taint(uintptr_t);
+extern int pr_pg_begin_release(uintptr_t);
+extern void pr_pg_return(uintptr_t);
+void pr_pg_close_physical(uintptr_t conn){__real_PQfinish((PGconn *)conn);}
+
+static pthread_once_t pool_once=PTHREAD_ONCE_INIT;
+static PQconninfoOption *pool_options;
+static int pool_config_ok=1;
+static _Atomic(PQnoticeProcessor) original_processor;
+static const char *option(PQconninfoOption *opts,const char *key){
+    for(;opts && opts->keyword;opts++)if(!strcmp(opts->keyword,key))return opts->val;
+    return NULL;
+}
+static int decimal(const char *s,long low,long high){
+    if(!s||!*s)return 0;
+    for(const char *p=s;*p;p++)if(*p<'0'||*p>'9')return 0;
+    errno=0;long n=strtol(s,NULL,10);
+    return !errno&&n>=low&&n<=high;
+}
+static void configure_pool(void){
+    const char *dsn=getenv("PHRUNNER_PG_POOL_DSN");
+    const char *size=getenv("PHRUNNER_PG_POOL_SIZE");
+    if(!dsn&&!size)return;
+    pool_config_ok=0;
+    if(!dsn||!*dsn||!decimal(size,1,256))return;
+    PQconninfoOption *opts=PQconninfoParse(dsn,NULL);
+    if(!opts)return;
+    const char *host=option(opts,"host"),*port=option(opts,"port"),*ssl=option(opts,"sslmode"),
+        *user=option(opts,"user"),*db=option(opts,"dbname"),*pw=option(opts,"password"),*ct=option(opts,"connect_timeout");
+    int valid=host&&(!strcmp(host,"127.0.0.1")||!strcmp(host,"::1"))&&decimal(port,1,65535)&&
+        ssl&&!strcmp(ssl,"disable")&&user&&*user&&db&&*db&&pw&&*pw&&decimal(ct,2,10);
+    // Initial experiment deliberately excludes arbitrary startup parameters.
+    for(PQconninfoOption *p=opts;p->keyword;p++)if(p->val &&
+        strcmp(p->keyword,"host")&&strcmp(p->keyword,"port")&&strcmp(p->keyword,"sslmode")&&
+        strcmp(p->keyword,"user")&&strcmp(p->keyword,"dbname")&&strcmp(p->keyword,"password")&&strcmp(p->keyword,"connect_timeout"))valid=0;
+    // Do not share sessions with ambiguous libpq environment overrides.
+    const char *overrides[]={"PGHOSTADDR","PGSERVICE","PGSERVICEFILE","PGOPTIONS","PGCLIENTENCODING","PGAPPNAME","PGTARGETSESSIONATTRS","PGGSSENCMODE",NULL};
+    for(int i=0;overrides[i];i++)if(getenv(overrides[i]))valid=0;
+    if(valid&&pr_pg_configure((size_t)strtol(size,NULL,10))){pool_options=opts;pool_config_ok=1;}
+    else {PQconninfoFree(opts);fprintf(stderr,"POSTGRES_LIBPQ_POOL_CONFIG_REJECTED\n");}
+}
+int pr_pg_pool_init(void){pthread_once(&pool_once,configure_pool);return pool_config_ok;}
+static int matches_pool(const char *info){
+    pthread_once(&pool_once,configure_pool);
+    if(!pool_options||!info)return 0;
+    PQconninfoOption *opts=PQconninfoParse(info,NULL);
+    if(!opts)return 0;
+    int equal=1;
+    for(PQconninfoOption *p=opts,*q=pool_options;p->keyword&&q->keyword;p++,q++){
+        if(strcmp(p->keyword,q->keyword)||(!p->val!=!q->val)||(p->val&&strcmp(p->val,q->val))){equal=0;break;}
+    }
+    PQconninfoFree(opts);return equal;
+}
+static void quiet_notice(void *arg,const char *msg){(void)arg;(void)msg;}
+static int utf8(PGconn *conn){
+    const char *s=PQparameterStatus(conn,"client_encoding");return s&&!strcmp(s,"UTF8");
+}
+static int clear_notifies(PGconn *conn){
+    for(int i=0;i<1024;i++){PGnotify *n=PQnotifies(conn);if(!n)return 1;PQfreemem(n);}
+    return 0;
+}
+// An idle backend has no expected wire traffic after acknowledged reset.
+// A readable socket may contain a FATAL message followed by EOF; libpq can
+// retain CONNECTION_OK until that message is parsed. Do not consume and
+// accidentally hide the evidence of a dead idle backend. Quarantine ANY
+// unexpected readiness (including benign asynchronous notices).
+static int socket_quiet(PGconn *conn){
+    int fd=PQsocket(conn);if(fd<0)return 0;
+    struct pollfd p={.fd=fd,.events=POLLIN};
+    return poll(&p,1,0)==0;
+}
+static int idle_healthy(PGconn *conn){
+    return PQstatus(conn)==CONNECTION_OK&&PQpipelineStatus(conn)==PQ_PIPELINE_OFF&&
+        !PQisBusy(conn)&&PQtransactionStatus(conn)==PQTRANS_IDLE&&
+        clear_notifies(conn)&&utf8(conn)&&socket_quiet(conn);
+}
+static int64_t monotonic_ms(void){
+    struct timespec ts;if(clock_gettime(CLOCK_MONOTONIC,&ts))return -1;
+    return (int64_t)ts.tv_sec*1000+ts.tv_nsec/1000000;
+}
+static int wait_io(PGconn *conn,short events,int64_t deadline){
+    for(;;){
+        int64_t now=monotonic_ms();if(now<0||now>=deadline)return 0;
+        struct pollfd fd={.fd=PQsocket(conn),.events=events};
+        if(fd.fd<0)return 0;
+        int ret=poll(&fd,1,(int)(deadline-now));
+        if(ret<0&&errno==EINTR)continue;
+        return ret>0&&!(fd.revents&(POLLERR|POLLHUP|POLLNVAL))&&(fd.revents&events);
+    }
+}
+// Nonblocking reset I/O with one absolute deadline. Never drain an unknown
+// in-progress application query; only consume results of our own commands.
+static int reset_command(PGconn *conn,const char *sql,int64_t deadline){
+    if(!PQsendQuery(conn,sql))return 0;
+    for(;;){int f=PQflush(conn);if(f==0)break;if(f<0||!wait_io(conn,POLLOUT,deadline))return 0;}
+    int count=0;
+    for(;;){
+        if(monotonic_ms()>=deadline||!PQconsumeInput(conn))return 0;
+        if(PQisBusy(conn)){if(!wait_io(conn,POLLIN,deadline))return 0;continue;}
+        PGresult *r=PQgetResult(conn);
+        if(!r)break;
+        int ok=PQresultStatus(r)==PGRES_COMMAND_OK;PQclear(r);
+        if(!ok||++count!=1)return 0;
+    }
+    return count==1&&PQtransactionStatus(conn)==PQTRANS_IDLE;
+}
+static int reset_session(PGconn *conn){
+    __real_PQsetNoticeProcessor(conn,quiet_notice,NULL);
+    if(PQstatus(conn)!=CONNECTION_OK||PQpipelineStatus(conn)!=PQ_PIPELINE_OFF||
+       !PQconsumeInput(conn)||PQisBusy(conn))return 0;
+    PGTransactionStatusType t=PQtransactionStatus(conn);
+    if(t!=PQTRANS_IDLE&&t!=PQTRANS_INTRANS&&t!=PQTRANS_INERROR)return 0;
+    if(PQsetnonblocking(conn,1))return 0;
+    int64_t now=monotonic_ms();if(now<0)return 0;
+    int64_t deadline=now+2000;
+    if(t!=PQTRANS_IDLE&&!reset_command(conn,"ROLLBACK",deadline))return 0;
+    if(!reset_command(conn,"DISCARD ALL",deadline))return 0;
+    if(PQsetnonblocking(conn,0))return 0;
+    PQsetErrorVerbosity(conn,PQERRORS_DEFAULT);
+    PQsetErrorContextVisibility(conn,PQSHOW_CONTEXT_ERRORS);
+    return idle_healthy(conn);
+}
+PGconn *__wrap_PQconnectdb(const char *info) {
+    COUNT(sync_calls);
+    if(!matches_pool(info))return __real_PQconnectdb(info);
+    for(int attempts=0;attempts<257;attempts++){
+        uintptr_t ptr=0;int kind=pr_pg_checkout(&ptr);
+        if(!kind)return __real_PQconnectdb("phrunner_pool_saturated=1");
+        if(kind==1){
+            PGconn *conn=__real_PQconnectdb(info);
+            if(!conn||PQstatus(conn)!=CONNECTION_OK){pr_pg_new_done(0);return conn;}
+            // Never retain a session authenticated through trust or another method
+            // that did not actually verify the configured password.
+            const char *addr=PQhostaddr(conn);
+            if(!addr||(strcmp(addr,"127.0.0.1")&&strcmp(addr,"::1"))||PQsslInUse(conn)||!utf8(conn)||!PQconnectionUsedPassword(conn)){
+                __real_PQfinish(conn);pr_pg_new_done(0);return __real_PQconnectdb("phrunner_pool_unsupported_connection=1");
+            }
+            PQnoticeProcessor previous=__real_PQsetNoticeProcessor(conn,NULL,NULL),empty=NULL;
+            atomic_compare_exchange_strong(&original_processor,&empty,previous);
+            pr_pg_new_done((uintptr_t)conn);return conn;
+        }
+        PGconn *conn=(PGconn *)ptr;
+        if(idle_healthy(conn)){
+            PQnoticeProcessor original=atomic_load(&original_processor);
+            if(original)__real_PQsetNoticeProcessor(conn,original,NULL);
+            pr_pg_reused();return conn;
+        }
+        pr_pg_begin_release(ptr);__real_PQfinish(conn);pr_pg_return(0);
+    }
+    return __real_PQconnectdb("phrunner_pool_unavailable=1");
+}
+PGconn *__real_PQconnectdbParams(const char *const *,const char *const *,int);
+PGconn *__wrap_PQconnectdbParams(const char *const *keys,const char *const *values,int expand) {
+    COUNT(params_calls); return __real_PQconnectdbParams(keys,values,expand);
+}
+PGconn *__real_PQconnectStart(const char *);
+PGconn *__wrap_PQconnectStart(const char *info) {
+    COUNT(start_calls); return __real_PQconnectStart(info);
+}
+PGconn *__real_PQconnectStartParams(const char *const *,const char *const *,int);
+PGconn *__wrap_PQconnectStartParams(const char *const *keys,const char *const *values,int expand) {
+    COUNT(start_params_calls); return __real_PQconnectStartParams(keys,values,expand);
+}
+void __real_PQfinish(PGconn *);
+void __wrap_PQfinish(PGconn *conn) {
+    COUNT(finish_calls);
+    int owned=pr_pg_begin_release((uintptr_t)conn);
+    if(!owned){__real_PQfinish(conn);return;}
+    if(owned==1&&reset_session(conn)){pr_pg_return((uintptr_t)conn);return;}
+    __real_PQfinish(conn);pr_pg_return(0);
+}
+void __real_PQreset(PGconn *);
+void __wrap_PQreset(PGconn *conn) {
+    COUNT(reset_calls); pr_pg_taint((uintptr_t)conn); __real_PQreset(conn);
+}
+PQnoticeProcessor __real_PQsetNoticeProcessor(PGconn *,PQnoticeProcessor,void *);
+PQnoticeProcessor __wrap_PQsetNoticeProcessor(PGconn *conn,PQnoticeProcessor cb,void *arg) {
+    COUNT(notice_processor_calls); return __real_PQsetNoticeProcessor(conn,cb,arg);
+}
+PQnoticeReceiver __real_PQsetNoticeReceiver(PGconn *,PQnoticeReceiver,void *);
+PQnoticeReceiver __wrap_PQsetNoticeReceiver(PGconn *conn,PQnoticeReceiver cb,void *arg) {
+    COUNT(notice_receiver_calls); if(cb)pr_pg_taint((uintptr_t)conn); return __real_PQsetNoticeReceiver(conn,cb,arg);
+}
+
+// Preserve stock behavior for tracing and explicit reconnect, but do not
+// retain a handle that may contain application-owned FILE/callback state.
+int __real_PQresetStart(PGconn *);
+int __wrap_PQresetStart(PGconn *conn){pr_pg_taint((uintptr_t)conn);return __real_PQresetStart(conn);}
+void __real_PQtrace(PGconn *,FILE *);
+void __wrap_PQtrace(PGconn *conn,FILE *f){pr_pg_taint((uintptr_t)conn);__real_PQtrace(conn,f);}
