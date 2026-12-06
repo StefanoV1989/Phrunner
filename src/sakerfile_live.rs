@@ -4,7 +4,8 @@ use crate::sakerfile::Policy;
 use std::{ffi::{CString,CStr},fs::File,io::{self,Read,Write},os::{fd::{AsRawFd,FromRawFd},unix::{fs::MetadataExt,net::UnixStream}},path::Path,sync::{Arc,RwLock,atomic::{AtomicBool,Ordering}},thread::{self,JoinHandle},time::{Duration,Instant,SystemTime,UNIX_EPOCH}};
 const LIMIT:usize=16*1024;
 const LOG_LIMIT:u64=1024*1024;
-pub type Snapshot=Arc<RwLock<Option<Arc<Policy>>>>;
+pub struct Active{pub policy:Option<Arc<Policy>>,pub cache_allowed:bool}
+pub type Snapshot=Arc<RwLock<Active>>;
 #[derive(PartialEq,Eq)]
 enum Source{Missing,Bytes(Vec<u8>),Invalid(&'static str)}
 fn open(root:&File,name:&CStr,flags:i32,mode:u32)->io::Result<File>{
@@ -72,11 +73,18 @@ impl Broker{
         Ok(())
     }
 }
-struct Loader{root:File,snapshot:Snapshot,last:Option<Source>,valid:bool,broker:Option<Broker>,durable:bool,commit_failed:bool}
+struct Loader{cache:Arc<crate::http_cache::Cache>,root:File,snapshot:Snapshot,last:Option<Source>,valid:bool,broker:Option<Broker>,durable:bool,commit_failed:bool}
 impl Loader{
     fn update(&mut self)->io::Result<()>{
         let next=source(&self.root);
         if self.last.as_ref()==Some(&next){return Ok(())}
+        // Fence every observed source change, including invalid/deleted policy.
+        // Hold the snapshot write lock while advancing the cache epoch.
+        {
+            let mut slot=self.snapshot.write().map_err(|_|io::Error::other("routing state poisoned"))?;
+            slot.cache_allowed=false;
+            if !self.cache.clear(){return Err(io::Error::other("cache invalidation failed"))}
+        }
         match &next{
             Source::Missing if !self.valid=>{},
             Source::Missing=>diagnostic(&self.root,0,"E_REMOVED",true),
@@ -99,7 +107,7 @@ impl Loader{
                         self.commit_failed=false;
                         let empty=p.is_empty();
                         match self.snapshot.write(){
-                            Ok(mut slot)=>{*slot=if empty{None}else{Some(Arc::new(p))};self.valid=true;}
+                            Ok(mut slot)=>{slot.policy=if empty{None}else{Some(Arc::new(p))};slot.cache_allowed=true;self.valid=true;}
                             Err(_)=>{eprintln!("PHRUNNER_SAKERFILE_SNAPSHOT_POISONED");}
                         }
                     }
@@ -120,17 +128,17 @@ fn watch(root:&File)->io::Result<File>{
 }
 pub struct Watcher{pub snapshot:Snapshot,stop:Arc<AtomicBool>,thread:Option<JoinHandle<()>>}
 impl Watcher{
-    pub fn start(root:&Path,managed:bool)->io::Result<Self>{
+    pub fn start(root:&Path,managed:bool,cache:Arc<crate::http_cache::Cache>)->io::Result<Self>{
         let root=File::open(root)?;
         if !root.metadata()?.is_dir(){return Err(io::Error::other("invalid private root"))}
         let mut fd=match watch(&root){Ok(f)=>Some(f),Err(_)=>{eprintln!("PHRUNNER_SAKERFILE_WATCH_FALLBACK");None}};
-        let snapshot=Arc::new(RwLock::new(None));
+        let snapshot=Arc::new(RwLock::new(Active{policy:None,cache_allowed:false}));
         let (broker,initial)=match Broker::connect(managed)?{Some((b,initial))=>(Some(b),initial),None=>(None,None)};
         let durable=broker.is_some();
-        let mut loader=Loader{root,snapshot:snapshot.clone(),last:None,valid:false,broker,durable,commit_failed:false};
+        let mut loader=Loader{cache,root,snapshot:snapshot.clone(),last:None,valid:false,broker,durable,commit_failed:false};
         if let Some(bytes)=initial{
             let policy=Policy::compile(std::str::from_utf8(&bytes).map_err(|_|io::Error::other("invalid committed SakerFile"))?).map_err(|_|io::Error::other("invalid committed SakerFile"))?;
-            if !policy.is_empty(){*snapshot.write().map_err(|_|io::Error::other("routing state poisoned"))?=Some(Arc::new(policy));}
+            if !policy.is_empty(){let mut slot=snapshot.write().map_err(|_|io::Error::other("routing state poisoned"))?;slot.policy=Some(Arc::new(policy));slot.cache_allowed=true;}
             loader.valid=true;
             loader.last=Some(Source::Bytes(bytes));
         }
