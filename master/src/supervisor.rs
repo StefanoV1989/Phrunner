@@ -5,10 +5,13 @@ use std::{collections::HashMap,io,net::SocketAddr,os::{fd::AsRawFd,unix::{fs::Me
 type Result<T>=std::result::Result<T,Box<dyn std::error::Error>>;
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Config{listen:SocketAddr,sites:Vec<Site>,#[serde(default)] tls:bool,#[serde(default)] isolate_users:bool,#[serde(default)] restart_workers:bool,cgroup_parent:Option<PathBuf>}
+struct Config{listen:SocketAddr,sites:Vec<Site>,#[serde(default)] tls:bool,#[serde(default)] isolate_users:bool,#[serde(default)] restart_workers:bool,cgroup_parent:Option<PathBuf>,#[serde(default)] runtimes:HashMap<String,Runtime>}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Site{hosts:Vec<String>,runtime:PathBuf,config:PathBuf,#[serde(default)] env:HashMap<String,String>,uid:Option<u32>,gid:Option<u32>,limits:Option<cgroup::Limits>,deploy:Option<observer::DeployConfig>,#[serde(default)] persist_sakerfile:bool}
+struct Runtime{binary:PathBuf,php_version:String}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Site{hosts:Vec<String>,#[serde(default)] runtime:PathBuf,runtime_id:Option<String>,#[serde(skip)] expected_php:Option<String>,config:PathBuf,#[serde(default)] env:HashMap<String,String>,uid:Option<u32>,gid:Option<u32>,limits:Option<cgroup::Limits>,deploy:Option<observer::DeployConfig>,#[serde(default)] persist_sakerfile:bool}
 struct Managed {
     site:Site, slot:handoff::RouteSlot, child:Option<Child>,generation:Option<cgroup::Group>,retired:Option<Retired>,group:Option<cgroup::Group>,watch:Option<observer::Observer>,sequence:u64,
     started:Instant, retry_at:Instant, attempts:u32,
@@ -68,6 +71,17 @@ pub fn serve(path:&Path)->Result<()>{
     let mut sites=Vec::new();
     let mut markers=std::collections::HashSet::new();
     let mut uids=std::collections::HashSet::new();let mut gids=std::collections::HashSet::new();
+    let mut runtimes=HashMap::new();
+    if cfg.runtimes.len()>64{return Err("too many registered PHP runtimes".into())}
+    for (id,entry) in cfg.runtimes{
+        if id.is_empty()||id.len()>64||!id.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'-'|b'_'|b'.')){return Err("invalid runtime id".into())}
+        let parts:Vec<_>=entry.php_version.split('.').collect();
+        if parts.len()!=3||parts.iter().any(|p|p.is_empty()||p.len()>3||!p.bytes().all(|b|b.is_ascii_digit())){return Err("runtime requires exact numeric PHP version".into())}
+        let binary=std::fs::canonicalize(base.join(&entry.binary))?;
+        if !binary.is_file()||std::fs::metadata(&binary)?.mode()&0o111==0{return Err("invalid registered runtime executable".into())}
+        if cfg.isolate_users{protected(&binary,false)?;}
+        runtimes.insert(id,(binary,entry.php_version));
+    }
     // Validate the entire configuration before starting any worker.
     for mut site in cfg.sites{
         if site.hosts.is_empty()||site.hosts.len()>128{return Err("invalid site hosts".into())}
@@ -77,7 +91,14 @@ pub fn serve(path:&Path)->Result<()>{
             if !known.insert(h.clone()){return Err("duplicate site host".into())}
         }
         if known.len()>256{return Err("too many hosts".into())}
-        site.runtime=std::fs::canonicalize(base.join(site.runtime))?;
+        if let Some(id)=site.runtime_id.as_ref(){
+            if !site.runtime.as_os_str().is_empty(){return Err("choose runtime or runtime_id, not both".into())}
+            let (binary,version)=runtimes.get(id).ok_or("unknown PHP runtime id")?;
+            site.runtime=binary.clone();site.expected_php=Some(version.clone());
+        }else{
+            if site.runtime.as_os_str().is_empty(){return Err("site runtime or runtime_id required".into())}
+            site.runtime=std::fs::canonicalize(base.join(site.runtime))?;
+        }
         site.config=std::fs::canonicalize(base.join(site.config))?;
         if !site.runtime.is_file(){return Err("invalid runtime executable".into())}
         if cfg.isolate_users{
@@ -93,7 +114,7 @@ pub fn serve(path:&Path)->Result<()>{
             _=>return Err("cgroup parent and every site resource limit must be configured together".into()),
         }
         if site.persist_sakerfile&&(!cfg.isolate_users||cgroup_parent.is_none()){return Err("protected SakerFile persistence requires isolated cgroups".into())}
-        if site.env.keys().any(|k|!k.starts_with("PHRUNNER_")||matches!(k.as_str(),"PHRUNNER_HANDOFF_READY_ACK"|"PHRUNNER_SAKERFILE_STATE_FD")){return Err("invalid worker env key".into())}
+        if site.env.keys().any(|k|!k.starts_with("PHRUNNER_")||matches!(k.as_str(),"PHRUNNER_HANDOFF_READY_ACK"|"PHRUNNER_SAKERFILE_STATE_FD"|"PHRUNNER_EXPECTED_PHP_VERSION")){return Err("invalid worker env key".into())}
         site.hosts.sort();
         let watch=if let Some(d)=site.deploy.as_mut(){
             let lim=site.limits.as_ref().ok_or("hot deploy requires cgroup limits")?;
@@ -233,6 +254,7 @@ fn launch(site:&Site,config:&Path,stop:&AtomicBool,group:Option<&cgroup::Group>)
         cmd.arg("--handoff-fd").arg(fd.to_string()).arg("--config").arg(config)
             .env_clear().envs(&site.env).env("PHRUNNER_HANDOFF_READY_ACK","1");
         if let Some(state_fd)=state_fd{cmd.env("PHRUNNER_SAKERFILE_STATE_FD",state_fd.to_string());}
+        if let Some(version)=&site.expected_php{cmd.env("PHRUNNER_EXPECTED_PHP_VERSION",version);}
         // Only async-signal-safe system calls between fork and exec.
         unsafe{cmd.pre_exec(move||{
             // Enter the cgroup before dropping credentials and before exec.
