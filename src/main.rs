@@ -161,6 +161,9 @@ fn protocol(version:axum::http::Version)->(&'static str,c_int){
 fn value(req:&Request,name:&str)->String {
     req.headers().get(name).and_then(|h|h.to_str().ok()).unwrap_or("").to_owned()
 }
+async fn handle_handoff(State(app):State<Arc<App>>,ConnectInfo(peer):ConnectInfo<handoff::HandoffPeer>,req:Request)->Reply{
+    handle(State(app),ConnectInfo(peer.0),req).await
+}
 async fn handle(State(app):State<Arc<App>>,ConnectInfo(peer):ConnectInfo<SocketAddr>,req:Request)->Reply{
     // Validate Host before even static dispatch. Explicit allowlists provide
     // defense in depth when several isolated backend instances share an edge.
@@ -473,7 +476,7 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
         if let Some(sock)=handoff_sock{
             let listener=handoff::HandoffListener::new(sock,local)?;
             println!("PHRUNNER_HANDOFF_WORKER_READY {local}");
-            return axum::serve(listener,Router::new().fallback(handle).with_state(app).into_make_service_with_connect_info::<SocketAddr>())
+            return axum::serve(listener,Router::new().fallback(handle_handoff).with_state(app).into_make_service_with_connect_info::<handoff::HandoffPeer>())
                 .with_graceful_shutdown(async move{
                     if shutdown::wait(shutdown_fd).await.is_err(){std::process::abort()}
                 }).await
