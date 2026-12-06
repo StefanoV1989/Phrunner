@@ -1,12 +1,12 @@
-name: SakerFile compiler and hosting regression
+name: Live SakerFile routing and hosting regression
 on:
   push:
-    branches: [feat/sakerfile-core]
+    branches: [feat/sakerfile-live]
   workflow_dispatch:
 permissions:
   contents: read
 concurrency:
-  group: sakerfile-core-${{ github.ref }}
+  group: sakerfile-live-${{ github.ref }}
   cancel-in-progress: true
 jobs:
   linux-x86_64:
@@ -59,6 +59,7 @@ jobs:
           PHP_CONFIG="$PWD/.build/php/bin/php-config" cargo test --release --bin phrunner handoff::tests::
           PHP_CONFIG="$PWD/.build/php/bin/php-config" cargo test --release --bin phrunner sakerfile::tests::
           PHP_CONFIG="$PWD/.build/php/bin/php-config" cargo test --release --bin phrunner routing::tests::
+          python3 -u tests/sakerfile_live.py
           python3 -u tests/socket_handoff.py
           python3 -u tests/php_free_master.py
           python3 -u tests/supervisor_recovery.py
