@@ -1,0 +1,235 @@
+//! Conservative per-process public HTTP cache. No request buffering or PHP
+//! integration in this module; callers supply only complete bounded responses.
+use axum::http::{HeaderMap,Method,StatusCode,header};
+use std::{collections::HashMap,sync::{Arc,Mutex},time::{Duration,Instant}};
+use regex::{Regex,RegexBuilder};
+const MAX_KEY:usize=8192;
+const MAX_TTL:u64=86400;
+const MAX_RULES:usize=64;
+const MAX_HEADER_BYTES:usize=16384;
+enum Match{Exact(String),Prefix(String),Regex(Regex)}
+impl Match{
+    fn matches(&self,path:&str)->bool{
+        match self{
+            Self::Exact(p)=>path==p,
+            Self::Prefix(p)=>path.starts_with(p)&&(p.ends_with('/')||path.len()==p.len()||path.as_bytes().get(p.len())==Some(&b'/')),
+            Self::Regex(r)=>r.is_match(path),
+        }
+    }
+}
+struct Rule{matcher:Match,ttl:Option<u64>}
+#[derive(Default)]
+pub struct Rules{enabled:bool,headers:bool,rules:Vec<Rule>,seen_on:bool,seen_headers:bool}
+impl Rules{
+    pub fn add(&mut self,t:&[String])->Result<(), &'static str>{
+        if t.first().is_some_and(|s|s=="Cache"){
+            if t.len()==2&&matches!(t[1].as_str(),"On"|"Off"){
+                if self.seen_on{return Err("E_CACHE_DUPLICATE")}
+                self.seen_on=true;self.enabled=t[1]=="On";return Ok(())
+            }
+            if t.len()==3&&t[1]=="Headers"&&matches!(t[2].as_str(),"On"|"Off"){
+                if self.seen_headers{return Err("E_CACHE_DUPLICATE")}
+                self.seen_headers=true;self.headers=t[2]=="On";return Ok(())
+            }
+        }
+        let deny=t.first().is_some_and(|s|s=="NoCache");
+        if t.len()!=if deny{3}else{4}{return Err("E_CACHE_ARGUMENTS")}
+        if self.rules.len()>=MAX_RULES{return Err("E_CACHE_LIMIT")}
+        let p=&t[2];
+        let matcher=match t[1].as_str(){
+            "Exact"|"Prefix"=>{
+                if p.len()>1024||crate::routing::normalize(p).as_deref()!=Some(p.as_str()){return Err("E_CACHE_PATH")}
+                if t[1]=="Exact"{Match::Exact(p.clone())}else{Match::Prefix(p.clone())}
+            },
+            "Match"=>{
+                if p.len()>1024||p.is_empty(){return Err("E_CACHE_PATTERN")}
+                Match::Regex(RegexBuilder::new(p).size_limit(128*1024).dfa_size_limit(128*1024).nest_limit(32).build().map_err(|_|"E_CACHE_PATTERN")?)
+            },
+            _=>return Err("E_CACHE_MATCH"),
+        };
+        let ttl=if deny{None}else{Some(t[3].strip_prefix("TTL=").and_then(|v|v.parse::<u64>().ok()).filter(|v|(1..=MAX_TTL).contains(v)).ok_or("E_CACHE_TTL")?)};
+        self.rules.push(Rule{matcher,ttl});Ok(())
+    }
+    pub fn active(&self)->bool{self.enabled&&(self.headers||self.rules.iter().any(|r|r.ttl.is_some()))}
+    pub fn denied(&self,paths:&[&str])->bool{
+        self.rules.iter().any(|r|r.ttl.is_none()&&paths.iter().any(|p|r.matcher.matches(p)))
+    }
+    /// Explicit exact > longest prefix > unique regex. Ambiguity bypasses.
+    pub fn select(&self,original:&str,effective:&str)->Option<Eligibility>{
+        if !self.active()||self.denied(&[original,effective]){return None}
+        let mut best=None;let mut ambiguous=false;
+        for r in &self.rules{
+            let Some(ttl)=r.ttl else{continue};
+            if !r.matcher.matches(original){continue}
+            let rank=match &r.matcher{Match::Exact(_)=>(3,0),Match::Prefix(p)=>(2,p.len()),Match::Regex(_)=>(1,0)};
+            match best{
+                None=>{best=Some((rank,ttl));ambiguous=false;},
+                Some((old,_)) if rank>old=>{best=Some((rank,ttl));ambiguous=false;},
+                Some((old,_)) if rank==old=>ambiguous=true,
+                _=>{},
+            }
+        }
+        if ambiguous{return None}
+        if let Some((_,ttl))=best{return Some(Eligibility::Explicit(ttl))}
+        self.headers.then_some(Eligibility::Headers)
+    }
+}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum Eligibility{Explicit(u64),Headers}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum RequestMode{Bypass,Refresh,Normal}
+fn directives(headers:&HeaderMap)->Option<Control>{
+    let mut c=Control::default();
+    for value in headers.get_all(header::CACHE_CONTROL){
+        let s=value.to_str().ok()?;
+        // Conservative subset: reject quoted/ambiguous or unknown directives.
+        for item in s.split(','){
+            let (key,val)=item.trim().split_once('=').map_or((item.trim(),None),|(k,v)|(k.trim(),Some(v.trim())));
+            let key=key.to_ascii_lowercase();
+            match (key.as_str(),val){
+                ("no-store",None)=>c.no_store=true,
+                ("private",_)=>c.private=true,
+                ("no-cache",_)=>c.no_cache=true,
+                ("public",None)=>c.public=true,
+                ("max-age",Some(v))=>{if c.max_age.is_some(){return None}c.max_age=Some(v.parse().ok()?);},
+                ("s-maxage",Some(v))=>{if c.shared_age.is_some(){return None}c.shared_age=Some(v.parse().ok()?);},
+                ("must-revalidate"|"proxy-revalidate"|"immutable"|"no-transform",None)=>{},
+                _=>return None,
+            }
+        }
+    }
+    Some(c)
+}
+#[derive(Default)]
+struct Control{no_store:bool,private:bool,no_cache:bool,public:bool,max_age:Option<u64>,shared_age:Option<u64>}
+pub fn request_mode(method:&Method,h:&HeaderMap)->RequestMode{
+    if *method!=Method::GET||[
+        "authorization","proxy-authorization","cookie","range","if-range","if-match","if-none-match","if-modified-since","if-unmodified-since","transfer-encoding","expect","upgrade","x-forwarded-user","x-api-key","x-auth-token"
+    ].iter().any(|n|h.contains_key(*n)){return RequestMode::Bypass}
+    if h.get(header::CONTENT_LENGTH).is_some_and(|v|v.as_bytes()!=b"0"){return RequestMode::Bypass}
+    let Some(c)=directives(h)else{return RequestMode::Bypass};
+    if c.no_store||c.private{return RequestMode::Bypass}
+    if c.no_cache||c.max_age==Some(0)||h.contains_key(header::PRAGMA){return RequestMode::Refresh}
+    // Other request freshness preferences are not implemented.
+    if c.max_age.is_some()||c.shared_age.is_some()||c.public{return RequestMode::Bypass}
+    RequestMode::Normal
+}
+/// A first deliberately narrow response contract: no cookies, Vary, encoding,
+/// trailers, partial content or non-200. Explicit rules require an anonymous
+/// route; Headers mode additionally requires explicit public freshness.
+pub fn response_ttl(eligibility:Eligibility,status:StatusCode,h:&HeaderMap)->Option<Duration>{
+    if status!=StatusCode::OK||["set-cookie","set-cookie2","vary","content-encoding","content-range","trailer","age","expires","pragma","www-authenticate"].iter().any(|n|h.contains_key(*n)){return None}
+    if h.iter().map(|(k,v)|k.as_str().len()+v.as_bytes().len()+32).sum::<usize>()>MAX_HEADER_BYTES{return None}
+    let c=directives(h)?;
+    if c.private||c.no_store||c.no_cache{return None}
+    let ttl=match eligibility{
+        Eligibility::Explicit(n)=>n.min(c.shared_age.or(c.max_age).unwrap_or(n)),
+        Eligibility::Headers if c.public=>c.shared_age.or(c.max_age)?.min(MAX_TTL),
+        Eligibility::Headers=>return None,
+    };
+    (ttl>0).then(||Duration::from_secs(ttl))
+}
+#[derive(Hash,Eq,PartialEq,Clone,Debug)]
+pub struct Key{authority:String,raw:String,effective:String,query:Option<String>}
+impl Key{
+    pub fn new(authority:&str,raw:&str,effective:&str,query:Option<&str>)->Option<Self>{
+        if authority.is_empty()||authority.len()>300||raw.len()+effective.len()+query.map_or(0,str::len)+authority.len()>MAX_KEY{return None}
+        Some(Self{authority:authority.to_owned(),raw:raw.into(),effective:effective.into(),query:query.map(str::to_owned)})
+    }
+    fn charge(&self)->usize{self.authority.len()+self.raw.len()+self.effective.len()+self.query.as_ref().map_or(0,String::len)+256}
+}
+pub struct Value{pub headers:HeaderMap,pub body:Arc<[u8]>,stored:Instant,expiry:Instant,charge:usize}
+impl Value{pub fn age(&self,now:Instant)->u64{now.saturating_duration_since(self.stored).as_secs()}}
+struct Inner{epoch:u64,bytes:usize,items:HashMap<Key,Arc<Value>>}
+pub struct Cache{inner:Mutex<Inner>,max_bytes:usize,max_entries:usize,max_body:usize}
+impl Cache{
+    pub fn new(max_bytes:usize,max_entries:usize,max_body:usize)->Self{
+        Self{inner:Mutex::new(Inner{epoch:0,bytes:0,items:HashMap::new()}),max_bytes,max_entries,max_body}
+    }
+    pub fn epoch(&self)->Option<u64>{Some(self.inner.lock().ok()?.epoch)}
+    pub fn get(&self,key:&Key,epoch:u64,now:Instant)->Option<Arc<Value>>{
+        let mut i=self.inner.lock().ok()?;
+        if i.epoch!=epoch{return None}
+        let value=i.items.get(key)?.clone();
+        if now>=value.expiry{i.items.remove(key);i.bytes-=value.charge;return None}
+        Some(value)
+    }
+    pub fn clear(&self)->bool{
+        let Ok(mut i)=self.inner.lock()else{return false};
+        let Some(next)=i.epoch.checked_add(1)else{return false};
+        i.epoch=next;i.items.clear();i.bytes=0;true
+    }
+    /// All raw/effective variants of one normalized concrete path. Global
+    /// epoch fences in-flight fills even when only a single URL was purged.
+    pub fn purge(&self,path:&str)->bool{
+        if crate::routing::normalize(path).as_deref()!=Some(path){return false}
+        let Ok(mut i)=self.inner.lock()else{return false};
+        let Some(next)=i.epoch.checked_add(1)else{return false};
+        i.epoch=next;
+        i.items.retain(|k,_|crate::routing::normalize(&k.raw).as_deref()!=Some(path)&&k.effective!=path);
+        i.bytes=i.items.values().map(|v|v.charge).sum();true
+    }
+    pub fn insert(&self,key:Key,epoch:u64,headers:HeaderMap,body:Arc<[u8]>,ttl:Duration,now:Instant)->bool{
+        if body.len()>self.max_body||ttl.is_zero()||ttl.as_secs()>MAX_TTL{return false}
+        let charge=key.charge()+body.len()+headers.iter().map(|(k,v)|k.as_str().len()+v.as_bytes().len()+64).sum::<usize>();
+        if charge>self.max_bytes||self.max_entries==0{return false}
+        let Some(expiry)=now.checked_add(ttl)else{return false};
+        let Ok(mut i)=self.inner.lock()else{return false};
+        if i.epoch!=epoch{return false}
+        if let Some(old)=i.items.remove(&key){i.bytes-=old.charge;}
+        // Bounded FIFO-like oldest insertion eviction; no unbounded LRU log.
+        while i.bytes+charge>self.max_bytes||i.items.len()>=self.max_entries{
+            let Some(old)=i.items.iter().min_by_key(|(_,v)|v.stored).map(|(k,_)|k.clone())else{return false};
+            if let Some(v)=i.items.remove(&old){i.bytes-=v.charge;}
+        }
+        i.items.insert(key,Arc::new(Value{headers,body,stored:now,expiry,charge}));i.bytes+=charge;true
+    }
+}
+#[cfg(test)]
+mod tests{
+    use super::*;
+    fn add(r:&mut Rules,s:&str){r.add(&s.split_whitespace().map(str::to_owned).collect::<Vec<_>>()).unwrap()}
+    #[test]fn precedence_and_veto(){
+        let mut r=Rules::default();add(&mut r,"Cache Exact /products TTL=60");
+        assert_eq!(r.select("/products","/index.php"),None);
+        add(&mut r,"Cache On");add(&mut r,"Cache Prefix /products TTL=30");add(&mut r,"Cache Match ^/products/.*$ TTL=120");
+        add(&mut r,"NoCache Exact /products/availability");add(&mut r,"NoCache Prefix /private");
+        assert_eq!(r.select("/products","/index.php"),Some(Eligibility::Explicit(60)));
+        assert_eq!(r.select("/products/1","/index.php"),Some(Eligibility::Explicit(30)));
+        assert_eq!(r.select("/productsXYZ","/index.php"),None);
+        assert_eq!(r.select("/products/availability","/index.php"),None);
+        assert_eq!(r.select("/products","/private/x"),None);
+        add(&mut r,"Cache Prefix /products TTL=70");
+        assert_eq!(r.select("/products/1","/index.php"),None);
+    }
+    #[test]fn header_veto(){
+        let mut h=HeaderMap::new();
+        assert_eq!(request_mode(&Method::GET,&h),RequestMode::Normal);
+        h.insert(header::COOKIE,"x=1".parse().unwrap());assert_eq!(request_mode(&Method::GET,&h),RequestMode::Bypass);
+        h.clear();h.insert(header::CACHE_CONTROL,"no-cache".parse().unwrap());assert_eq!(request_mode(&Method::GET,&h),RequestMode::Refresh);
+        h.insert(header::CACHE_CONTROL,"no-store".parse().unwrap());assert_eq!(request_mode(&Method::GET,&h),RequestMode::Bypass);
+        assert_eq!(response_ttl(Eligibility::Explicit(60),StatusCode::OK,&h),None);
+        h.clear();assert_eq!(response_ttl(Eligibility::Headers,StatusCode::OK,&h),None);
+        h.insert(header::CACHE_CONTROL,"public, max-age=90, s-maxage=20".parse().unwrap());
+        assert_eq!(response_ttl(Eligibility::Explicit(60),StatusCode::OK,&h),Some(Duration::from_secs(20)));
+        assert_eq!(response_ttl(Eligibility::Headers,StatusCode::OK,&h),Some(Duration::from_secs(20)));
+        h.insert(header::SET_COOKIE,"session=secret".parse().unwrap());assert_eq!(response_ttl(Eligibility::Explicit(60),StatusCode::OK,&h),None);
+    }
+    #[test]fn epoch_expiry_budget_and_isolation(){
+        let a=Cache::new(4096,2,512);let b=Cache::new(4096,2,512);
+        let key=Key::new("a.test","/products","/index.php",Some("a=1")).unwrap();
+        let alias=Key::new("a.test","/%70roducts","/index.php",Some("a=2")).unwrap();
+        let other=Key::new("b.test","/products","/index.php",Some("a=1")).unwrap();
+        let now=Instant::now();let ttl=Duration::from_secs(1);
+        assert!(a.insert(key.clone(),0,HeaderMap::new(),Arc::from(&b"hello"[..]),ttl,now));
+        assert!(a.insert(alias.clone(),0,HeaderMap::new(),Arc::from(&b"alias"[..]),ttl,now));
+        assert!(b.get(&key,0,now).is_none()&&a.get(&other,0,now).is_none());
+        assert!(a.purge("/products"));
+        assert!(a.get(&key,1,now).is_none()&&a.get(&alias,1,now).is_none());
+        assert!(!a.insert(key.clone(),0,HeaderMap::new(),Arc::from(&b"stale"[..]),ttl,now));
+        assert!(a.insert(key.clone(),1,HeaderMap::new(),Arc::from(&b"new"[..]),ttl,now));
+        assert!(a.get(&key,1,now+ttl).is_none());
+        assert!(!a.insert(key,1,HeaderMap::new(),Arc::from(vec![0;513]),ttl,now));
+        assert!(a.clear());assert_eq!(a.epoch(),Some(2));
+    }
+}
