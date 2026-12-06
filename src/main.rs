@@ -10,6 +10,15 @@ use std::{collections::HashMap, ffi::{CString, c_char, c_int}, net::SocketAddr, 
 use tokio::sync::{oneshot, Semaphore, OwnedSemaphorePermit};
 const MAX_REQUEST: usize = 8 * 1024 * 1024;
 type Reply = Response<Body>;
+// Retain admission for buffered payloads until the final Bytes owner drops,
+// not merely until the PHP worker/static read finishes. Hyper may clone or
+// slice Bytes while writing to a slow client. This is a count limit, not RSS.
+struct AdmittedBytes { data:Vec<u8>, _permit:Arc<OwnedSemaphorePermit> }
+impl AsRef<[u8]> for AdmittedBytes {fn as_ref(&self)->&[u8]{&self.data}}
+fn admitted_body(data:Vec<u8>,permit:Arc<OwnedSemaphorePermit>)->Body{
+    if data.is_empty(){return Body::empty()}
+    Body::from(Bytes::from_owner(AdmittedBytes{data,_permit:permit}))
+}
 #[repr(C)]
 struct Var { name: *const c_char, value: *const c_char }
 #[repr(C)]
@@ -103,7 +112,7 @@ fn execute(job:&Job, stream:&mut streaming::State, profile:Option<&mut sapi_prof
     if stream.committed(){stream.finish(rc!=0);}
     if rc!=0 {if let Some(p)=profile{p.failed+=1;}return plain(StatusCode::INTERNAL_SERVER_ERROR,"PHP response exceeded limit");}
     let body_len=body.len();
-    let mut res=response_headers(status,&headers,Body::from(body));
+    let mut res=response_headers(status,&headers,admitted_body(body,job._admission.clone()));
     if job.method=="HEAD" && !status.is_informational() && status!=StatusCode::NO_CONTENT && status!=StatusCode::NOT_MODIFIED {
         if let Ok(v)=HeaderValue::from_bytes(body_len.to_string().as_bytes()){res.headers_mut().insert(header::CONTENT_LENGTH,v);}
     }
@@ -188,18 +197,18 @@ async fn handle(State(app):State<Arc<App>>,ConnectInfo(peer):ConnectInfo<SocketA
         let head=req.method()==Method::HEAD;
         let static_method=req.method()==Method::GET || head;
         let result=tokio::task::spawn_blocking(move||{
-            let _permit=permit;
-            // For other methods, inspect only existence, not the entire file.
-            routing::read_static(&root,&candidate,head||!static_method)
+            // Transfer the permit with the payload instead of dropping it at
+            // the end of the blocking read. Error paths drop it normally.
+            routing::read_static(&root,&candidate,head||!static_method).map(|(len,data)|(len,data,permit))
         }).await;
         match result{
-            Ok(Ok((len,data)))=>{
+            Ok(Ok((len,data,permit)))=>{
                 if !static_method{
                     return Response::builder().status(StatusCode::METHOD_NOT_ALLOWED).header(header::ALLOW,"GET, HEAD").body(Body::empty()).unwrap()
                 }
                 return Response::builder().header(header::CONTENT_TYPE,kind)
                     .header(header::X_CONTENT_TYPE_OPTIONS,"nosniff")
-                    .header(header::CONTENT_LENGTH,len.to_string()).body(Body::from(data)).unwrap()
+                    .header(header::CONTENT_LENGTH,len.to_string()).body(admitted_body(data,Arc::new(permit))).unwrap()
             }
             Ok(Err(e)) if e.kind()==std::io::ErrorKind::NotFound && (index_candidate||!static_method)=>{},
             _=>return plain(StatusCode::NOT_FOUND,"Not found"),
