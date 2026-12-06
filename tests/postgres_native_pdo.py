@@ -1,0 +1,102 @@
+#!/usr/bin/env python3
+"""Real PDO/pgsql pooling, exclusive leases, reset and failure tests."""
+import concurrent.futures,http.client,json,os,pathlib,re,signal,subprocess,tempfile,time
+ROOT=pathlib.Path(__file__).resolve().parents[1]
+OUT=ROOT/'benchmark-results/postgres';OUT.mkdir(parents=True,exist_ok=True)
+with tempfile.TemporaryDirectory() as td:
+    app=pathlib.Path(td);(app/'public').mkdir()
+    (app/'public/index.php').write_text(r'''<?php
+header('Content-Type: application/json');
+function db($extra='', $password='phrunner-ci-test-only'){
+    return new PDO('pgsql:host=127.0.0.1;port=15432;dbname=phrunner_ci;sslmode=disable'.$extra,
+        'phrunner_ci',$password,[PDO::ATTR_ERRMODE=>PDO::ERRMODE_EXCEPTION,PDO::ATTR_EMULATE_PREPARES=>false,PDO::ATTR_TIMEOUT=>5]);
+}
+function pid($db){return (int)$db->query('SELECT pg_backend_pid()')->fetchColumn();}
+$path=parse_url($_SERVER['REQUEST_URI'],PHP_URL_PATH);
+if($path==='/bad'){
+    try{db('', 'incorrect');echo '{"rejected":false}';}
+    catch(PDOException){echo '{"rejected":true}';}return;
+}
+if($path==='/pgsql'){
+    $c=pg_connect('host=127.0.0.1 port=15432 dbname=phrunner_ci user=phrunner_ci password=phrunner-ci-test-only sslmode=disable connect_timeout=5',PGSQL_CONNECT_FORCE_NEW);
+    $r=pg_fetch_row(pg_query_params($c,'SELECT pg_backend_pid(), $1::int+1',[41]));
+    pg_close($c);echo json_encode(['pid'=>(int)$r[0],'value'=>(int)$r[1]]);return;
+}
+if($path==='/kill'){
+    $admin=db(';application_name=independent');
+    $target=(int)($_GET['pid']??0);
+    $q=$admin->prepare('SELECT pg_terminate_backend(?)');$q->execute([$target]);
+    echo json_encode(['ok'=>$q->fetchColumn()]);return;
+}
+$p=db();
+if($path==='/setup'){$p->exec('CREATE TABLE IF NOT EXISTS phrunner_native_pg_ci (id int PRIMARY KEY)');$p->exec('TRUNCATE phrunner_native_pg_ci');echo '{"ok":true}';return;}
+if($path==='/dirty'){
+    $id=pid($p);
+    $p->exec("SET application_name='private_canary'; CREATE TEMP TABLE phrunner_native_temp (v int); PREPARE phrunner_native_probe AS SELECT 1; SELECT pg_advisory_lock(941338); LISTEN phrunner_native_channel");
+    $p->beginTransaction();$p->exec('INSERT INTO phrunner_native_pg_ci VALUES (1)');
+    echo json_encode(['pid'=>$id]);return;
+}
+if($path==='/failed'){
+    $p->beginTransaction();
+    try{$p->query('SELECT 1/0');}catch(PDOException){}
+    echo '{"ok":true}';return;
+}
+if($path==='/nested'){
+    $q=db();$ids=[pid($p),pid($q)];
+    $start=microtime(true);$limited=false;
+    try{$r=db();}catch(PDOException){$limited=true;}
+    echo json_encode(['ids'=>$ids,'limited'=>$limited,'seconds'=>microtime(true)-$start]);return;
+}
+if($path==='/direct'){
+    $q=db(';application_name=independent');
+    echo json_encode(['pooled'=>pid($p),'direct'=>pid($q)]);return;
+}
+$row=$p->query("SELECT pg_backend_pid() AS pid, current_setting('application_name') <> 'private_canary' AS clean, to_regclass('pg_temp.phrunner_native_temp') IS NULL AS temp_clean, NOT EXISTS(SELECT 1 FROM pg_prepared_statements WHERE name='phrunner_native_probe') AS prepared_clean, NOT EXISTS(SELECT 1 FROM pg_locks WHERE locktype='advisory' AND pid=pg_backend_pid()) AS locks_clean, NOT EXISTS(SELECT 1 FROM pg_listening_channels()) AS listen_clean, (SELECT count(*) FROM phrunner_native_pg_ci) AS rows")->fetch(PDO::FETCH_ASSOC);
+$q=$p->prepare('SELECT ?::int+1');$q->execute([41]);$row['value']=(int)$q->fetchColumn();
+$row['pid']=(int)$row['pid'];echo json_encode($row);
+''')
+    env=dict(os.environ,PHRUNNER_PG_POOL_DSN='host=127.0.0.1 port=15432 dbname=phrunner_ci user=phrunner_ci password=phrunner-ci-test-only sslmode=disable connect_timeout=5',PHRUNNER_PG_POOL_SIZE='2')
+    log=OUT/'native-pdo-server.log'
+    with log.open('wb') as f:
+        p=subprocess.Popen([str(ROOT/'target/release/phrunner'),str(app),'18125','4','32'],cwd=ROOT,env=env,stdout=f,stderr=subprocess.STDOUT)
+        def request(path):
+            c=http.client.HTTPConnection('127.0.0.1',18125,timeout=15)
+            try:
+                c.request('GET',path);r=c.getresponse();body=r.read()
+                assert r.status==200,(path,r.status,body[:200]);return json.loads(body)
+            finally:c.close()
+        def clean(_=0):
+            r=request('/clean')
+            assert all(r[k] is True for k in ('clean','temp_clean','prepared_clean','locks_clean','listen_clean')),r
+            assert int(r['rows'])==0 and r['value']==42,r
+            return r['pid']
+        try:
+            for _ in range(100):
+                assert p.poll() is None
+                try:
+                    if request('/setup')=={'ok':True}:break
+                except OSError:time.sleep(.1)
+            else:raise AssertionError('not ready')
+            dirty=request('/dirty')['pid']
+            assert clean()==dirty,'physical backend not reused'
+            assert request('/failed')=={'ok':True}
+            assert clean()==dirty
+            assert request('/pgsql')=={'pid':dirty,'value':42}
+            assert request('/bad')=={'rejected':True}
+            direct=request('/direct');assert direct['pooled']!=direct['direct'],direct
+            nested=request('/nested');assert len(set(nested['ids']))==2 and nested['limited'] and 2.5<=nested['seconds']<6,nested
+            with concurrent.futures.ThreadPoolExecutor(max_workers=12) as executor:
+                seen=set(executor.map(clean,range(200)))
+            assert len(seen)<=2 and dirty in seen,seen
+            old=clean();assert request('/kill?pid='+str(old))=={'ok':True}
+            time.sleep(.2);assert clean()!=old,'dead backend was reused'
+        finally:
+            if p.poll() is None:p.send_signal(signal.SIGINT)
+            try:p.wait(timeout=25)
+            except subprocess.TimeoutExpired:p.kill();p.wait()
+        assert p.returncode==0,p.returncode
+    data=log.read_text(errors='replace')
+    m=re.search(r'POSTGRES_LIBPQ_POOL_STATS created=(\d+) reused=(\d+) reset=(\d+) discarded=(\d+) saturated=(\d+) drained=true',data)
+    assert m and int(m[2])>=200 and int(m[4])>=1 and int(m[5])>=1,data[-2000:]
+    print('POSTGRES_LIBPQ_NATIVE_PDO_OK exclusive reuse rollback discard prepared temp locks listen auth saturation recovery pgsql drain',flush=True)
+    print(m[0],flush=True)
