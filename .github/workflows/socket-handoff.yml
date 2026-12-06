@@ -1,12 +1,12 @@
-name: Native live HTTP cache and hosting regression
+name: Matched HTTP cache benchmark and safety gates
 on:
   push:
-    branches: [feat/cache-live]
+    branches: [bench/http-cache]
   workflow_dispatch:
 permissions:
   contents: read
 concurrency:
-  group: cache-live-${{ github.ref }}
+  group: cache-benchmark-${{ github.ref }}
   cancel-in-progress: true
 jobs:
   linux-x86_64:
@@ -78,3 +78,16 @@ jobs:
           /usr/bin/curl -V
           /usr/bin/curl -V | grep -q HTTP2
           PATH=/usr/bin:/bin:$PATH python3 -u tests/handoff_tls.py
+      - name: Record benchmark hardware and PHP capabilities
+        run: |
+          mkdir -p benchmark-results/http-cache
+          { lscpu; nproc; free -h; .build/php/bin/php -v; .build/php/bin/php -m; } | tee benchmark-results/http-cache/environment.txt
+          .build/php/bin/php -r 'exit(in_array("sqlite", PDO::getAvailableDrivers(), true) ? 0 : 1);'
+      - name: Matched cache on off benchmark
+        run: python3 -u benchmarks/http_cache.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: http-cache-benchmark
+          path: benchmark-results/http-cache/
+          if-no-files-found: warn
