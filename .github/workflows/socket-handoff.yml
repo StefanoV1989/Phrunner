@@ -1,12 +1,12 @@
-name: Live runtime and extension catalog regression
+name: Administrator PHP extension import regression
 on:
   push:
-    branches: [feat/catalog-live]
+    branches: [feat/extension-import]
   workflow_dispatch:
 permissions:
   contents: read
 concurrency:
-  group: catalog-live-${{ github.ref }}
+  group: extension-import-${{ github.ref }}
   cancel-in-progress: true
 jobs:
   linux-x86_64:
@@ -111,3 +111,5 @@ jobs:
         run: sudo python3 -u tests/extension_catalog.py
       - name: Verify live additive catalog, rejected changes and recovery
         run: sudo python3 -u tests/catalog_live.py
+      - name: Verify protected administrator extension import
+        run: sudo python3 -u tests/extension_import.py
