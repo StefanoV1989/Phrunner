@@ -1,16 +1,16 @@
 //! Trusted loopback-only prototype supervisor. Optional distinct Linux UID/GID, no public bind or hot reload yet.
-use crate::handoff;
+use crate::{handoff,cgroup};
 use serde::Deserialize;
 use std::{collections::HashMap,io,net::SocketAddr,os::{fd::AsRawFd,unix::{fs::MetadataExt,net::UnixDatagram,process::CommandExt}},path::{Path,PathBuf},process::{Child,Command},sync::{Arc,RwLock,atomic::{AtomicBool,Ordering}},time::{Duration,Instant}};
 type Result<T>=std::result::Result<T,Box<dyn std::error::Error>>;
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Config{listen:SocketAddr,sites:Vec<Site>,#[serde(default)] tls:bool,#[serde(default)] isolate_users:bool,#[serde(default)] restart_workers:bool}
+struct Config{listen:SocketAddr,sites:Vec<Site>,#[serde(default)] tls:bool,#[serde(default)] isolate_users:bool,#[serde(default)] restart_workers:bool,cgroup_parent:Option<PathBuf>}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Site{hosts:Vec<String>,runtime:PathBuf,config:PathBuf,#[serde(default)] env:HashMap<String,String>,uid:Option<u32>,gid:Option<u32>}
+struct Site{hosts:Vec<String>,runtime:PathBuf,config:PathBuf,#[serde(default)] env:HashMap<String,String>,uid:Option<u32>,gid:Option<u32>,limits:Option<cgroup::Limits>}
 struct Managed {
-    site:Site, slot:handoff::RouteSlot, child:Option<Child>,
+    site:Site, slot:handoff::RouteSlot, child:Option<Child>,group:Option<cgroup::Group>,
     started:Instant, retry_at:Instant, attempts:u32,
 }
 fn terminate(child:&mut Child){
@@ -54,6 +54,11 @@ pub fn serve(path:&Path)->Result<()>{
     let root=unsafe{libc::geteuid()}==0;
     if root!=cfg.isolate_users{return Err("root requires isolate_users=true; isolated mode requires root launcher".into())}
     if cfg.isolate_users{protected(&path,true)?;}
+    let cgroup_parent=match cfg.cgroup_parent.as_ref(){
+        Some(p) if cfg.isolate_users=>Some(cgroup::parent(p)?),
+        Some(_)=>return Err("cgroups require isolated root launcher".into()),
+        None=>None,
+    };
     if !cfg.listen.ip().is_loopback()||cfg.listen.port()==0||cfg.sites.is_empty()||cfg.sites.len()>64{return Err("loopback and 1..64 sites required".into())}
     let mut known=std::collections::HashSet::new();
     let mut sites=Vec::new();
@@ -77,6 +82,11 @@ pub fn serve(path:&Path)->Result<()>{
             let m=std::fs::metadata(&site.config)?;
             if m.gid()!=gid||m.mode()&0o007!=0{return Err("worker config must be root-owned and private to its site group".into())}
         }else if site.uid.is_some()||site.gid.is_some(){return Err("uid/gid require isolated mode".into())}
+        match (&cgroup_parent,&site.limits){
+            (Some(_),Some(limits))=>limits.validate()?,
+            (None,None)=>{},
+            _=>return Err("cgroup parent and every site resource limit must be configured together".into()),
+        }
         if site.env.keys().any(|k|!k.starts_with("PHRUNNER_")||k=="PHRUNNER_HANDOFF_READY_ACK"){return Err("invalid worker env key".into())}
         let worker:toml::Value=toml::from_str(&read_toml(&site.config)?)?;
         let server=worker.get("server").ok_or("worker server required")?;
@@ -92,10 +102,14 @@ pub fn serve(path:&Path)->Result<()>{
     let mut managed=Vec::new();
     for site in sites{
         let slot=Arc::new(RwLock::new(None));
-        let (child,channel)=launch(&site,&stop)?;
+        let group=match (&cgroup_parent,&site.limits){
+            (Some(parent),Some(limits))=>Some(cgroup::Group::create(parent,site.uid.ok_or("site uid required")?,limits)?),
+            _=>None,
+        };
+        let (child,channel)=launch(&site,&stop,group.as_ref())?;
         *slot.write().map_err(|_|"route lock poisoned")?=Some(channel);
         for h in &site.hosts{routes.insert(h.clone(),slot.clone());}
-        managed.push(Managed{site,slot,child:Some(child),started:Instant::now(),retry_at:Instant::now(),attempts:0});
+        managed.push(Managed{site,slot,child:Some(child),group,started:Instant::now(),retry_at:Instant::now(),attempts:0});
     }
     println!("PHRUNNER_MASTER_WORKERS_READY count={}",managed.len());
     let rt=tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
@@ -113,6 +127,9 @@ pub fn serve(path:&Path)->Result<()>{
                             eprintln!("PHRUNNER_WORKER_EXIT pid={} (other sites remain active)",child.id());
                             if let Ok(mut slot)=m.slot.write(){*slot=None;}
                             m.child.take();
+                            if let Some(g)=m.group.as_ref(){
+                                if let Err(e)=g.clear(){eprintln!("PHRUNNER_CGROUP_CLEAR_FAILED: {e}");}
+                            }
                             if m.started.elapsed()>=Duration::from_secs(60){m.attempts=0;}
                             m.retry_at=Instant::now()+Duration::from_millis(250u64<<m.attempts.min(5));
                         }
@@ -121,7 +138,7 @@ pub fn serve(path:&Path)->Result<()>{
                 }
                 if !restart||m.attempts>=5||Instant::now()<m.retry_at{continue}
                 m.attempts+=1;
-                match launch(&m.site,&stop_worker){
+                match launch(&m.site,&stop_worker,m.group.as_ref()){
                     Ok((child,channel))=>{
                         let pid=child.id();m.child=Some(child);m.started=Instant::now();
                         if let Ok(mut slot)=m.slot.write(){*slot=Some(channel);}
@@ -155,9 +172,12 @@ pub fn serve(path:&Path)->Result<()>{
     Ok(())
 }
 
-fn launch(site:&Site,stop:&AtomicBool)->Result<(Child,Arc<UnixDatagram>)>{
+fn launch(site:&Site,stop:&AtomicBool,group:Option<&cgroup::Group>)->Result<(Child,Arc<UnixDatagram>)>{
     let parent=std::process::id() as i32;
     if stop.load(Ordering::Acquire){return Err("shutdown requested".into())}
+    // All descendants of the old generation must be gone before a replacement
+    // starts in the same resource envelope.
+    let attach=if let Some(g)=group{g.clear()?;Some(g.attach_file()?)}else{None};
     if site.uid.is_some(){protected(&site.runtime,false)?;protected(&site.config,false)?;}
         let (master,worker)=UnixDatagram::pair()?;
         let fd=worker.as_raw_fd();
@@ -167,6 +187,12 @@ fn launch(site:&Site,stop:&AtomicBool)->Result<(Child,Arc<UnixDatagram>)>{
             .env_clear().envs(&site.env).env("PHRUNNER_HANDOFF_READY_ACK","1");
         // Only async-signal-safe system calls between fork and exec.
         unsafe{cmd.pre_exec(move||{
+            // Enter the cgroup before dropping credentials and before exec.
+            // No tenant code can run before the resource limits apply.
+            if let Some(file)=attach.as_ref(){
+                let bytes=b"0";
+                if libc::write(file.as_raw_fd(),bytes.as_ptr().cast(),bytes.len())!=1{return Err(io::Error::last_os_error())}
+            }
             if let Some((uid,gid))=identity{
                 // Supplementary groups must be removed BEFORE permanently dropping identity.
                 if libc::setgroups(0,std::ptr::null())!=0||libc::setresgid(gid,gid,gid)!=0||libc::setresuid(uid,uid,uid)!=0{return Err(io::Error::last_os_error())}
@@ -208,6 +234,6 @@ fn launch(site:&Site,stop:&AtomicBool)->Result<(Child,Arc<UnixDatagram>)>{
         master.set_read_timeout(None)?;
         master.set_nonblocking(true)?;
         Ok(())})();
-        if let Err(e)=ready{terminate(&mut child);return Err(e)}
+        if let Err(e)=ready{terminate(&mut child);if let Some(g)=group{g.clear()?;}return Err(e)}
     Ok((child,Arc::new(master)))
 }
