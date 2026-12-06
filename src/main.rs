@@ -345,7 +345,7 @@ async fn handle(State(app):State<Arc<App>>,ConnectInfo(peer):ConnectInfo<SocketA
     // checks. This first integration caches only complete PHP responses.
     use axum::body::HttpBody as _;
     let mut ticket=None;
-    if req.body().size_hint().exact()==Some(0){
+    if nominated.is_empty()&&req.body().size_hint().exact()==Some(0){
         if let (Some(p),Some(epoch),Some(authority))=(&policy,cache_epoch,authority.as_ref()){
             let mode=http_cache::request_mode(req.method(),req.headers());
             if mode!=http_cache::RequestMode::Bypass{
