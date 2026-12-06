@@ -1,12 +1,12 @@
-name: PHP administrator policy and hosting regression
+name: Native live HTTP cache and hosting regression
 on:
   push:
-    branches: [feat/php-admin-policy]
+    branches: [feat/cache-live]
   workflow_dispatch:
 permissions:
   contents: read
 concurrency:
-  group: php-admin-policy-${{ github.ref }}
+  group: cache-live-${{ github.ref }}
   cancel-in-progress: true
 jobs:
   linux-x86_64:
@@ -63,6 +63,7 @@ jobs:
           python3 -u tests/sakerfile_live.py
           python3 -u tests/sakerfile_authorization.py
           python3 -u tests/php_admin_policy.py
+          python3 -u tests/http_cache_live.py
           python3 -u tests/socket_handoff.py
           python3 -u tests/php_free_master.py
           python3 -u tests/supervisor_recovery.py
