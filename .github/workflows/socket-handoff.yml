@@ -1,7 +1,7 @@
 name: Native INI inventory and direct PHP performance gate
 on:
   push:
-    branches: [feat/php-ini-inventory]
+    branches: [feat/php-ini-inventory-fix]
   workflow_dispatch:
 permissions:
   contents: read
@@ -121,6 +121,8 @@ jobs:
       - name: Verify PHP INI migration against both embedded runtimes
         run: python3 -u tests/php_ini_migration.py
 
+      - name: Verify stable override capture and locked policy
+        run: python3 -u tests/php_ini_overrides.py
       - name: Verify native INI inventory on both PHP builds
         run: python3 -u tests/php_ini_inventory.py
       - name: Build exact prior native baseline and run paired uncached screen
