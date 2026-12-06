@@ -459,7 +459,7 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
     // Linux signalfd consumes them synchronously, irrespective of Zend's
     // process-wide sigaction registrations. Other signals are untouched.
     let shutdown_fd=shutdown::reserve()?;
-    let rules=sakerfile_live::Watcher::start(&root)?;
+    let rules=sakerfile_live::Watcher::start(&root,handoff_sock.is_some())?;
     let rt=tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
     // Native MySQL transport owns only Rust sockets/tasks. Initialize it before
     // installing mysqlnd hooks; PHP worker threads are still created later.
