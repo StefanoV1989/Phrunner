@@ -1,5 +1,5 @@
 //! Trusted loopback-only prototype supervisor. Optional distinct Linux UID/GID, no public bind or hot reload yet.
-use crate::{handoff,cgroup,observer};
+use crate::{handoff,cgroup,observer,policy_state};
 use serde::Deserialize;
 use std::{collections::HashMap,io,net::SocketAddr,os::{fd::AsRawFd,unix::{fs::MetadataExt,net::UnixDatagram,process::CommandExt}},path::{Path,PathBuf},process::{Child,Command},sync::{Arc,RwLock,atomic::{AtomicBool,Ordering}},time::{Duration,Instant}};
 type Result<T>=std::result::Result<T,Box<dyn std::error::Error>>;
@@ -8,13 +8,13 @@ type Result<T>=std::result::Result<T,Box<dyn std::error::Error>>;
 struct Config{listen:SocketAddr,sites:Vec<Site>,#[serde(default)] tls:bool,#[serde(default)] isolate_users:bool,#[serde(default)] restart_workers:bool,cgroup_parent:Option<PathBuf>}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Site{hosts:Vec<String>,runtime:PathBuf,config:PathBuf,#[serde(default)] env:HashMap<String,String>,uid:Option<u32>,gid:Option<u32>,limits:Option<cgroup::Limits>,deploy:Option<observer::DeployConfig>}
+struct Site{hosts:Vec<String>,runtime:PathBuf,config:PathBuf,#[serde(default)] env:HashMap<String,String>,uid:Option<u32>,gid:Option<u32>,limits:Option<cgroup::Limits>,deploy:Option<observer::DeployConfig>,#[serde(default)] persist_sakerfile:bool}
 struct Managed {
-    site:Site, slot:handoff::RouteSlot, child:Option<Child>,generation:Option<cgroup::Group>,retired:Option<Retired>,group:Option<cgroup::Group>,watch:Option<observer::Observer>,sequence:u64,
+    site:Site, slot:handoff::RouteSlot, child:Option<Child>,broker:Option<policy_state::Broker>,generation:Option<cgroup::Group>,retired:Option<Retired>,group:Option<cgroup::Group>,watch:Option<observer::Observer>,sequence:u64,
     started:Instant, retry_at:Instant, attempts:u32,
 }
-struct Retired{child:Child,group:Option<cgroup::Group>,deadline:Instant}
-impl Drop for Retired{fn drop(&mut self){terminate(&mut self.child);self.group.take();}}
+struct Retired{child:Child,broker:Option<policy_state::Broker>,group:Option<cgroup::Group>,deadline:Instant}
+impl Drop for Retired{fn drop(&mut self){terminate(&mut self.child);self.broker.take();self.group.take();}}
 fn terminate(child:&mut Child){
     if matches!(child.try_wait(),Ok(None)){
         unsafe{libc::kill(child.id() as i32,libc::SIGTERM);}
@@ -29,7 +29,7 @@ impl Drop for Managed {
     fn drop(&mut self){
         if let Ok(mut slot)=self.slot.write(){*slot=None;}
         if let Some(mut child)=self.child.take(){terminate(&mut child);}
-        self.retired.take();self.generation.take();
+        self.broker.take();self.retired.take();self.generation.take();
     }
 }
 fn read_toml(path:&Path)->Result<String>{
@@ -87,12 +87,13 @@ pub fn serve(path:&Path)->Result<()>{
             let m=std::fs::metadata(&site.config)?;
             if m.gid()!=gid||m.mode()&0o007!=0{return Err("worker config must be root-owned and private to its site group".into())}
         }else if site.uid.is_some()||site.gid.is_some(){return Err("uid/gid require isolated mode".into())}
+        if site.persist_sakerfile&&!cfg.isolate_users{return Err("protected SakerFile state requires isolated launcher".into())}
         match (&cgroup_parent,&site.limits){
             (Some(_),Some(limits))=>limits.validate()?,
             (None,None)=>{},
             _=>return Err("cgroup parent and every site resource limit must be configured together".into()),
         }
-        if site.env.keys().any(|k|!k.starts_with("PHRUNNER_")||k=="PHRUNNER_HANDOFF_READY_ACK"){return Err("invalid worker env key".into())}
+        if site.env.keys().any(|k|!k.starts_with("PHRUNNER_")||matches!(k.as_str(),"PHRUNNER_HANDOFF_READY_ACK"|"PHRUNNER_POLICY_STATE_FD")){return Err("invalid worker env key".into())}
         site.hosts.sort();
         let watch=if let Some(d)=site.deploy.as_mut(){
             let lim=site.limits.as_ref().ok_or("hot deploy requires cgroup limits")?;
@@ -126,13 +127,13 @@ pub fn serve(path:&Path)->Result<()>{
             parent.prepare_generations()?;
             Some(parent.generation(0,d.generation_memory_mib,d.generation_pids_max)?)
         }else{None};
-        let (mut child,channel)=launch(&site,&site.config,&stop,generation.as_ref().or(group.as_ref()))?;
+        let (mut child,channel,broker)=launch(&site,&site.config,&stop,generation.as_ref().or(group.as_ref()))?;
         if let Some(w)=watch.as_ref(){
             if let Err(e)=w.commit(&site.config){terminate(&mut child);return Err(e.into())}
         }
         *slot.write().map_err(|_|"route lock poisoned")?=Some(channel);
         for h in &site.hosts{routes.insert(h.clone(),slot.clone());}
-        managed.push(Managed{site,slot,child:Some(child),generation,retired:None,group,watch,sequence:0,started:Instant::now(),retry_at:Instant::now(),attempts:0});
+        managed.push(Managed{site,slot,child:Some(child),broker,generation,retired:None,group,watch,sequence:0,started:Instant::now(),retry_at:Instant::now(),attempts:0});
     }
     println!("PHRUNNER_MASTER_WORKERS_READY count={}",managed.len());
     let rt=tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
@@ -165,7 +166,7 @@ pub fn serve(path:&Path)->Result<()>{
                         Ok(Some(_))=>{
                             eprintln!("PHRUNNER_WORKER_EXIT pid={} (other sites remain active)",child.id());
                             if let Ok(mut slot)=m.slot.write(){*slot=None;}
-                            m.child.take();
+                            m.child.take();m.broker.take();
                             if let Some(g)=m.generation.as_ref().or(m.group.as_ref()){
                                 if let Err(e)=g.clear(){eprintln!("PHRUNNER_CGROUP_CLEAR_FAILED: {e}");}
                             }
@@ -178,8 +179,8 @@ pub fn serve(path:&Path)->Result<()>{
                 if !restart||m.attempts>=5||Instant::now()<m.retry_at{continue}
                 m.attempts+=1;
                 match launch(&m.site,&m.site.config,&stop_worker,m.generation.as_ref().or(m.group.as_ref())){
-                    Ok((child,channel))=>{
-                        let pid=child.id();m.child=Some(child);m.started=Instant::now();
+                    Ok((child,channel,broker))=>{
+                        let pid=child.id();m.child=Some(child);m.broker=broker;m.started=Instant::now();
                         if let Ok(mut slot)=m.slot.write(){*slot=Some(channel);}
                         println!("PHRUNNER_WORKER_RESTART pid={pid} attempt={}",m.attempts);
                     }
@@ -211,7 +212,7 @@ pub fn serve(path:&Path)->Result<()>{
     Ok(())
 }
 
-fn launch(site:&Site,config:&Path,stop:&AtomicBool,group:Option<&cgroup::Group>)->Result<(Child,Arc<UnixDatagram>)>{
+fn launch(site:&Site,config:&Path,stop:&AtomicBool,group:Option<&cgroup::Group>)->Result<(Child,Arc<UnixDatagram>,Option<policy_state::Broker>)>{
     let parent=std::process::id() as i32;
     if stop.load(Ordering::Acquire){return Err("shutdown requested".into())}
     // All descendants of the old generation must be gone before a replacement
@@ -221,9 +222,14 @@ fn launch(site:&Site,config:&Path,stop:&AtomicBool,group:Option<&cgroup::Group>)
         let (master,worker)=UnixDatagram::pair()?;
         let fd=worker.as_raw_fd();
         let identity=site.uid.zip(site.gid);
+        let (prepared,policy_peer)=if site.persist_sakerfile{
+            let (p,peer)=policy_state::Prepared::new(config,site.uid.ok_or("missing site uid")?)?;(Some(p),Some(peer))
+        }else{(None,None)};
+        let policy_fd=policy_peer.as_ref().map(AsRawFd::as_raw_fd);
         let mut cmd=Command::new(&site.runtime);
         cmd.arg("--handoff-fd").arg(fd.to_string()).arg("--config").arg(config)
             .env_clear().envs(&site.env).env("PHRUNNER_HANDOFF_READY_ACK","1");
+        if let Some(pfd)=policy_fd{cmd.env("PHRUNNER_POLICY_STATE_FD",pfd.to_string());}
         // Only async-signal-safe system calls between fork and exec.
         unsafe{cmd.pre_exec(move||{
             // Enter the cgroup before dropping credentials and before exec.
@@ -250,10 +256,15 @@ fn launch(site:&Site,config:&Path,stop:&AtomicBool,group:Option<&cgroup::Group>)
             // Linux clears PDEATHSIG on credential changes; set it afterwards.
             if libc::prctl(libc::PR_SET_PDEATHSIG,libc::SIGTERM)!=0{return Err(io::Error::last_os_error())}
             if libc::getppid()!=parent{return Err(io::Error::from_raw_os_error(libc::ESRCH))}
+            if let Some(pfd)=policy_fd{if libc::fcntl(pfd,libc::F_SETFD,0)<0{return Err(io::Error::last_os_error())}}
             if libc::fcntl(fd,libc::F_SETFD,0)<0{return Err(io::Error::last_os_error())}
             Ok(())
         });}
         let mut child=cmd.spawn()?;
+        drop(policy_peer);
+        let broker=match prepared.map(|p|p.start()).transpose(){
+            Ok(b)=>b,Err(e)=>{terminate(&mut child);return Err(e.into())}
+        };
         let ready=(||->Result<()>{
         drop(worker);
         master.set_read_timeout(Some(Duration::from_millis(100)))?;
@@ -274,7 +285,7 @@ fn launch(site:&Site,config:&Path,stop:&AtomicBool,group:Option<&cgroup::Group>)
         master.set_nonblocking(true)?;
         Ok(())})();
         if let Err(e)=ready{terminate(&mut child);if let Some(g)=group{g.clear()?;}return Err(e)}
-    Ok((child,Arc::new(master)))
+    Ok((child,Arc::new(master),broker))
 }
 
 fn validate_worker(site:&Site,config:&Path,master_listen:SocketAddr,tls:bool)->Result<()>{
@@ -299,7 +310,7 @@ fn deploy(m:&mut Managed,next:PathBuf,stop:&AtomicBool,listen:SocketAddr,tls:boo
     let parent=m.group.as_ref().ok_or("missing site cgroup")?;
     m.sequence=m.sequence.checked_add(1).ok_or("generation overflow")?;
     let leaf=parent.generation(m.sequence,d.generation_memory_mib,d.generation_pids_max)?;
-    let (mut child,channel)=launch(&m.site,&next,stop,Some(&leaf))?;
+    let (mut child,channel,broker)=launch(&m.site,&next,stop,Some(&leaf))?;
     if stop.load(Ordering::Acquire)||!matches!(child.try_wait(),Ok(None)){terminate(&mut child);return Err("candidate exited or shutdown".into())}
     let pid=child.id();
     if let Some(w)=m.watch.as_ref(){
@@ -313,10 +324,11 @@ fn deploy(m:&mut Managed,next:PathBuf,stop:&AtomicBool,listen:SocketAddr,tls:boo
     }
     let old=m.child.replace(child).ok_or("missing previous worker")?;
     let old_group=m.generation.replace(leaf);
+    let old_broker=std::mem::replace(&mut m.broker,broker);
     m.site.config=next;
     m.started=Instant::now();m.attempts=0;
     unsafe{libc::kill(old.id() as i32,libc::SIGTERM);}
-    m.retired=Some(Retired{child:old,group:old_group,deadline:Instant::now()+Duration::from_secs(10)});
+    m.retired=Some(Retired{child:old,broker:old_broker,group:old_group,deadline:Instant::now()+Duration::from_secs(10)});
     println!("PHRUNNER_DEPLOY_ACTIVATED host={} pid={pid} generation={}",m.site.hosts[0],m.sequence);
     Ok(())
 }
