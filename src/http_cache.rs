@@ -1,6 +1,6 @@
 //! Conservative per-process public HTTP cache. No request buffering or PHP
 //! integration in this module; callers supply only complete bounded responses.
-use axum::http::{HeaderMap,Method,StatusCode,header};
+use axum::http::{HeaderMap,HeaderName,Method,StatusCode,header};
 use std::{collections::{HashMap,BTreeMap},sync::{Arc,Mutex,atomic::{AtomicU64,Ordering}},time::{Duration,Instant}};
 use regex::{Regex,RegexBuilder};
 const MAX_KEY:usize=8192;
@@ -19,7 +19,7 @@ impl Match{
 }
 struct Rule{matcher:Match,ttl:Option<u64>}
 #[derive(Default)]
-pub struct Rules{enabled:bool,headers:bool,rules:Vec<Rule>,seen_on:bool,seen_headers:bool}
+pub struct Rules{enabled:bool,headers:bool,rules:Vec<Rule>,seen_on:bool,seen_headers:bool,header_veto:Option<Arc<Vec<HeaderName>>>}
 impl Rules{
     pub fn add(&mut self,t:&[String])->Result<(), &'static str>{
         if t.first().is_some_and(|s|s=="Cache"){
@@ -33,8 +33,16 @@ impl Rules{
             }
         }
         let deny=t.first().is_some_and(|s|s=="NoCache");
+        if deny&&t.get(1).is_some_and(|s|s=="Header"){
+            if t.len()!=3||t[2].len()>128{return Err("E_CACHE_HEADER")}
+            let name=HeaderName::from_bytes(t[2].as_bytes()).map_err(|_|"E_CACHE_HEADER")?;
+            let list=Arc::make_mut(self.header_veto.get_or_insert_with(||Arc::new(Vec::new())));
+            if list.contains(&name){return Err("E_CACHE_DUPLICATE")}
+            if self.rules.len()+list.len()>=MAX_RULES{return Err("E_CACHE_LIMIT")}
+            list.push(name);return Ok(())
+        }
         if t.len()!=if deny{3}else{4}{return Err("E_CACHE_ARGUMENTS")}
-        if self.rules.len()>=MAX_RULES{return Err("E_CACHE_LIMIT")}
+        if self.rules.len()+self.header_veto.as_ref().map_or(0,|v|v.len())>=MAX_RULES{return Err("E_CACHE_LIMIT")}
         let p=&t[2];
         let matcher=match t[1].as_str(){
             "Exact"|"Prefix"=>{
@@ -51,6 +59,10 @@ impl Rules{
         self.rules.push(Rule{matcher,ttl});Ok(())
     }
     pub fn active(&self)->bool{self.enabled&&(self.headers||self.rules.iter().any(|r|r.ttl.is_some()))}
+    pub fn header_denied(&self,h:&HeaderMap)->bool{
+        self.header_veto.as_ref().is_some_and(|names|names.iter().any(|n|h.contains_key(n)))
+    }
+    pub fn response_veto(&self)->Option<Arc<Vec<HeaderName>>>{self.header_veto.clone()}
     pub fn denied(&self,paths:&[&str])->bool{
         self.rules.iter().any(|r|r.ttl.is_none()&&paths.iter().any(|p|r.matcher.matches(p)))
     }
@@ -135,7 +147,7 @@ pub fn request_variant(h:&HeaderMap,protocol:&str)->Option<String>{
     Some(out)
 }
 pub fn response_ttl(eligibility:Eligibility,status:StatusCode,h:&HeaderMap)->Option<Duration>{
-    if status!=StatusCode::OK||["set-cookie","set-cookie2","vary","content-encoding","content-range","trailer","age","expires","pragma","www-authenticate"].iter().any(|n|h.contains_key(*n)){return None}
+    if status!=StatusCode::OK||["set-cookie","set-cookie2","authorization","proxy-authorization","x-api-key","x-auth-token","vary","content-encoding","content-range","trailer","age","expires","pragma","www-authenticate"].iter().any(|n|h.contains_key(*n)){return None}
     if h.iter().map(|(k,v)|k.as_str().len()+v.as_bytes().len()+32).sum::<usize>()>MAX_HEADER_BYTES{return None}
     let c=directives(h)?;
     if c.private||c.no_store||c.no_cache{return None}
@@ -162,7 +174,10 @@ impl Key{
     }
     fn charge(&self)->usize{self.authority.len()+self.raw.len()+self.effective.len()+self.query.as_ref().map_or(0,String::len)+self.original_query.as_ref().map_or(0,String::len)+self.variant.len()+256}
 }
-pub struct Ticket{pub cache:Arc<Cache>,pub key:Key,pub epoch:u64,pub eligibility:Eligibility}
+pub struct Ticket{pub cache:Arc<Cache>,pub key:Key,pub epoch:u64,pub eligibility:Eligibility,pub response_veto:Option<Arc<Vec<HeaderName>>>}
+impl Ticket{
+    pub fn response_denied(&self,h:&HeaderMap)->bool{self.response_veto.as_ref().is_some_and(|names|names.iter().any(|n|h.contains_key(n)))}
+}
 pub struct Value{pub headers:HeaderMap,pub body:Arc<[u8]>,stored:Instant,expiry:Instant,charge:usize,sequence:u64}
 impl Value{pub fn age(&self,now:Instant)->u64{now.saturating_duration_since(self.stored).as_secs()}}
 struct Inner{epoch:u64,bytes:usize,items:HashMap<Key,Arc<Value>>,order:BTreeMap<u64,Key>,sequence:u64}
@@ -290,5 +305,23 @@ mod tests{
         assert!(cache.get(&key(998),1,now).is_none());
         assert!(cache.purge("/items"));
         let i=cache.inner.lock().unwrap();assert!(i.order.is_empty()&&i.items.is_empty()&&i.bytes==0);
+    }
+
+    #[test]fn explicit_header_veto(){
+        let mut r=Rules::default();add(&mut r,"Cache On");add(&mut r,"Cache Headers On");
+        add(&mut r,"NoCache Header X-JWT");add(&mut r,"NoCache Header Accept-Language");
+        let mut h=HeaderMap::new();
+        assert!(!r.header_denied(&h));
+        h.insert("x-jwt","fixture".parse().unwrap());assert!(r.header_denied(&h));
+        h.clear();h.insert("accept-language","".parse().unwrap());assert!(r.header_denied(&h));
+        assert_eq!(r.select("/public","/index.php"),Some(Eligibility::Headers));
+        let t=Ticket{cache:Arc::new(Cache::new(4096,2,512)),key:Key::new("a.test","/public","/index.php",None).unwrap(),epoch:0,eligibility:Eligibility::Headers,response_veto:r.response_veto()};
+        assert!(t.response_denied(&h));h.clear();assert!(!t.response_denied(&h));
+        for bad in ["NoCache Header x-jwt","NoCache Header X-JWT extra","NoCache Header X:JWT","NoCache Header"]{
+            assert!(r.add(&bad.split_whitespace().map(str::to_owned).collect::<Vec<_>>()).is_err(),"{bad}");
+        }
+        h.insert(header::CACHE_CONTROL,"public, s-maxage=60".parse().unwrap());
+        h.insert(header::AUTHORIZATION,"Bearer fixture".parse().unwrap());
+        assert_eq!(response_ttl(Eligibility::Headers,StatusCode::OK,&h),None);
     }
 }
