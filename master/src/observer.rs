@@ -1,7 +1,7 @@
 //! Observe an administrator-published, immutable worker config revision.
 //! No recursive scanning, and no file checks in HTTP request handling.
 use serde::Deserialize;
-use std::{ffi::CString,fs::{self,File,OpenOptions},io::{self,Read},os::{fd::{FromRawFd,AsRawFd},unix::{ffi::OsStrExt,fs::{MetadataExt,OpenOptionsExt}}},path::{Path,PathBuf},time::{Duration,Instant}};
+use std::{ffi::CString,fs::{self,File,OpenOptions},io::{self,Read,Write},os::{fd::{FromRawFd,AsRawFd},unix::{ffi::OsStrExt,fs::{MetadataExt,OpenOptionsExt}}},path::{Path,PathBuf},time::{Duration,Instant}};
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DeployConfig{
@@ -30,7 +30,7 @@ fn revision(marker:&Path)->io::Result<PathBuf>{
     }
     Ok(marker.parent().ok_or_else(||invalid("missing deploy parent"))?.join(name))
 }
-pub struct Observer{marker:PathBuf,fd:File,last:Option<PathBuf>,last_check:Instant,invalid:bool}
+pub struct Observer{marker:PathBuf,state:PathBuf,fd:File,last:Option<PathBuf>,last_check:Instant,invalid:bool}
 impl Observer{
     pub fn new(marker:PathBuf)->io::Result<(Self,PathBuf)>{
         let dir=marker.parent().ok_or_else(||invalid("missing deploy directory"))?;
@@ -41,8 +41,38 @@ impl Observer{
         let path=CString::new(dir.as_os_str().as_bytes()).map_err(|_|invalid("invalid deploy directory"))?;
         let mask=libc::IN_CLOSE_WRITE|libc::IN_MOVED_TO|libc::IN_DELETE|libc::IN_ATTRIB|libc::IN_CREATE|libc::IN_MOVE_SELF|libc::IN_DELETE_SELF;
         if unsafe{libc::inotify_add_watch(fd.as_raw_fd(),path.as_ptr(),mask)}<0{return Err(io::Error::last_os_error())}
-        let initial=revision(&marker)?;
-        Ok((Self{marker,fd,last:Some(initial.clone()),last_check:Instant::now(),invalid:false},initial))
+        let name=marker.file_name().and_then(|n|n.to_str()).ok_or_else(||invalid("invalid marker filename"))?;
+        if name.len()>128||name.starts_with('.')||!name.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'-'|b'_'|b'.')){return Err(invalid("invalid marker filename"))}
+        let state=dir.join(format!(".{name}.last-good"));
+        // Only an absent state permits the first-deploy path. Corrupt or
+        // inaccessible committed state must never silently select a candidate.
+        let initial=match revision(&state){
+            Ok(p)=>p,
+            Err(e) if e.kind()==io::ErrorKind::NotFound=>revision(&marker)?,
+            Err(e)=>return Err(e),
+        };
+        Ok((Self{marker,state,fd,last:Some(initial.clone()),last_check:Instant::now(),invalid:false},initial))
+    }
+    pub fn commit(&self,config:&Path)->io::Result<()>{
+        let dir=self.state.parent().ok_or_else(||invalid("missing state parent"))?;
+        check_dir(dir)?;
+        if config.parent()!=Some(dir){return Err(invalid("revision outside deploy directory"))}
+        let name=config.file_name().and_then(|n|n.to_str()).ok_or_else(||invalid("invalid revision name"))?;
+        let tmp=self.state.with_extension(format!("tmp-{}",std::process::id()));
+        let mut f=OpenOptions::new().write(true).create_new(true).mode(0o600).custom_flags(libc::O_NOFOLLOW).open(&tmp)?;
+        let result=(||{
+            writeln!(f,"{name}")?;
+            f.sync_all()?;
+            fs::rename(&tmp,&self.state)?;
+            Ok(())
+        })();
+        if result.is_err(){let _=fs::remove_file(&tmp);return result}
+        // After rename the state is logically committed; a directory fsync
+        // error is an explicit durability warning, not a false rollback.
+        if let Err(e)=File::open(dir).and_then(|d|d.sync_all()){
+            eprintln!("PHRUNNER_DEPLOY_STATE_DURABILITY_WARNING: {e}");
+        }
+        Ok(())
     }
     pub fn changed(&mut self)->Option<PathBuf>{
         // Coalesce bursts; periodic bounded reconciliation also handles lost
