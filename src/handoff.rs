@@ -44,7 +44,7 @@ fn recv_fd(sock:&UnixDatagram)->io::Result<OwnedFd>{
     let mut tag=[0u8];let mut iov=libc::iovec{iov_base:tag.as_mut_ptr().cast(),iov_len:1};
     let mut control=[0usize;16];let mut msg:libc::msghdr=unsafe{std::mem::zeroed()};
     msg.msg_iov=&mut iov;msg.msg_iovlen=1;msg.msg_control=control.as_mut_ptr().cast();msg.msg_controllen=std::mem::size_of_val(&control);
-    let mut fds=Vec::new();let mut bad=false;
+    let mut received:Option<OwnedFd>=None;let mut bad=false;
     unsafe{
         let n=libc::recvmsg(sock.as_raw_fd(),&mut msg,libc::MSG_CMSG_CLOEXEC|libc::MSG_DONTWAIT);
         if n<0{return Err(io::Error::last_os_error())}
@@ -58,14 +58,15 @@ fn recv_fd(sock:&UnixDatagram)->io::Result<OwnedFd>{
                 if size%std::mem::size_of::<RawFd>()!=0{bad=true;}
                 for i in 0..size/std::mem::size_of::<RawFd>(){
                     let fd=std::ptr::read_unaligned(libc::CMSG_DATA(c).cast::<RawFd>().add(i));
-                    fds.push(OwnedFd::from_raw_fd(fd));
+                    let owned=OwnedFd::from_raw_fd(fd);
+                    if received.is_some(){bad=true;drop(owned)}else{received=Some(owned)}
                 }
             }else{bad=true;}
             c=libc::CMSG_NXTHDR(&msg,c);
         }
     }
-    if bad||fds.len()!=1{return Err(invalid("invalid descriptor datagram"))}
-    Ok(fds.pop().unwrap())
+    if bad{return Err(invalid("invalid descriptor datagram"))}
+    received.ok_or_else(||invalid("missing descriptor"))
 }
 // Non-consuming strict routing subset. Hyper still parses actual HTTP and
 // the worker enforces its own host allowlist on every request.
@@ -92,6 +93,23 @@ fn classify(buf:&[u8])->io::Result<Option<String>>{
     }
     host.map(Some).ok_or_else(||invalid("missing host"))
 }
+// The accept loop tries a single nonblocking peek before allocating/spawning a task.
+ // An incomplete initial header always follows the same bounded asynchronous path.
+fn try_route_now(stream:&TcpStream,routes:&HashMap<String,Arc<UnixDatagram>>)->io::Result<bool>{
+    let mut buf=[0u8;HEADER_LIMIT];
+    let n=unsafe{libc::recv(stream.as_raw_fd(),buf.as_mut_ptr().cast(),buf.len(),libc::MSG_PEEK|libc::MSG_DONTWAIT)};
+    if n<0{
+        let e=io::Error::last_os_error();
+        return if matches!(e.kind(),io::ErrorKind::WouldBlock|io::ErrorKind::Interrupted){Ok(false)}else{Err(e)}
+    }
+    if n==0{return Err(invalid("closed before header"))}
+    let Some(host)=classify(&buf[..n as usize])?else{
+        return if n as usize==HEADER_LIMIT{Err(invalid("header limit"))}else{Ok(false)}
+    };
+    let sock=routes.get(&host).ok_or_else(||invalid("unknown host"))?;
+    send_fd(sock,stream.as_raw_fd())?;
+    Ok(true)
+}
 async fn route(stream:TcpStream,routes:Arc<HashMap<String,Arc<UnixDatagram>>>)->io::Result<()>{
     let host=timeout(CLASSIFY_TIMEOUT,async{
         let mut buf=vec![0u8;HEADER_LIMIT];
@@ -113,6 +131,7 @@ pub async fn dispatch(listen:SocketAddr,routes:HashMap<String,Arc<UnixDatagram>>
     if !listen.ip().is_loopback()||listen.port()==0||routes.is_empty()||routes.len()>256{return Err(invalid("loopback handoff config required"))}
     let listener=TcpListener::bind(listen).await?;
     let routes=Arc::new(routes);let slots=Arc::new(Semaphore::new(MAX_CLASSIFY));
+    let fast=std::env::var("PHRUNNER_HANDOFF_FAST").as_deref()!=Ok("0");
     println!("PHRUNNER_HANDOFF_READY {listen}");
     let mut term=tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let mut intr=tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
@@ -122,6 +141,7 @@ pub async fn dispatch(listen:SocketAddr,routes:HashMap<String,Arc<UnixDatagram>>
             _=intr.recv()=>break,
             result=listener.accept()=>{
                 let (stream,_)=result?;
+                if fast{match try_route_now(&stream,&routes){Ok(false)=>{},Ok(true)|Err(_)=>continue}}
                 let Ok(permit)=slots.clone().try_acquire_owned()else{continue};
                 let routes=routes.clone();
                 tokio::spawn(async move{let _permit=permit;let _=route(stream,routes).await;});
