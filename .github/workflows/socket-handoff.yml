@@ -1,17 +1,17 @@
-name: PHP runtime catalog and hosting regression
+name: Real simultaneous PHP 8.4 and 8.5 satellites
 on:
   push:
-    branches: [feat/runtime-catalog]
+    branches: [feat/multi-php-build]
   workflow_dispatch:
 permissions:
   contents: read
 concurrency:
-  group: runtime-catalog-${{ github.ref }}
+  group: multi-php-${{ github.ref }}
   cancel-in-progress: true
 jobs:
   linux-x86_64:
     runs-on: ubuntu-24.04
-    timeout-minutes: 50
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
         with:
@@ -80,3 +80,24 @@ jobs:
           /usr/bin/curl -V
           /usr/bin/curl -V | grep -q HTTP2
           PATH=/usr/bin:/bin:$PATH python3 -u tests/handoff_tls.py
+      - name: Restore independent PHP 8.4 SDK
+        id: php84-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: .build/sdk-8.4.28
+          key: php84-zts-ubuntu24-${{ hashFiles('scripts/build-versioned-php.sh') }}
+      - name: Build pinned PHP 8.4 SDK
+        run: bash scripts/build-versioned-php.sh 8.4.28
+      - name: Cache PHP 8.4 SDK
+        if: steps.php84-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: .build/sdk-8.4.28
+          key: php84-zts-ubuntu24-${{ hashFiles('scripts/build-versioned-php.sh') }}
+      - name: Compile a separate PHP 8.4 runtime
+        run: |
+          PHP_CONFIG="$PWD/.build/sdk-8.4.28/bin/php-config" cargo build --release --target-dir target/php84
+          test "$(target/php84/release/phrunner --php-version)" = 8.4.28
+          test "$(target/release/phrunner --php-version)" = 8.5.13
+      - name: Verify both native PHP versions under one master
+        run: python3 -u tests/multi_php.py
