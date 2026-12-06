@@ -99,3 +99,8 @@ Run 47332824809 green; new SAPI and MySQL checks passed. EPYC 7763 C25 5053.96/3
 ## 2026-12-06 owner-approved additions (current handoff)
 
 These supplement/supersede earlier design assumptions, not implemented features: [verified status](docs/STATUS.md), [automatic persistence/event-driven deploy/opt-in cache](docs/NEXT-RUNTIME-DESIGN.md), [multi-PHP 7.4 and all 8.x compatibility target, direct native path and performance gates, artifact matrix and Docker](docs/MULTI-PHP.md), [hosting, SakerFile last-good fallback, TLS/ACME and panel-ready management](docs/HOSTING-CONTROL-PLANE.md), [future SakerPHP identity and exact saved vector](branding/README.md). Do not rename repository/runtime or publish new brand yet. Core audit, focused fixes and measured performance gates precede release. Maintain direct in-process Zend path, no forced edge hop for single-site; EOL legacy compatibility never equivalent to security support. No mandatory FPM or external web server for target. All configs use shared validated management core suitable for future SakerPanel.
+
+
+## 2026-12-07 — general-purpose web server scope
+
+See [HTTP-FEATURE-ROADMAP.md](docs/HTTP-FEATURE-ROADMAP.md) for the owner's clarified goal: compete with Apache and Nginx for static, PHP and non-PHP reverse-proxy workloads, without building a cPanel monolith. Approved additions and recommended protocol/security features are distinguished from deferred proposals. No mandatory external proxy, DNS, mail, database or PHP initialization on static-only sites. Product naming remains open; do not rename the repository or executable without explicit approval. This documentation-only checkpoint does not modify the PHP INI migration candidate tested by run 47713247852.
