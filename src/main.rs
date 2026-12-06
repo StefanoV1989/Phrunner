@@ -194,9 +194,27 @@ async fn handle(State(app):State<Arc<App>>,ConnectInfo(peer):ConnectInfo<SocketA
     let policy=match app.rules.read(){Ok(slot)=>slot.clone(),Err(_)=>return plain(StatusCode::SERVICE_UNAVAILABLE,"Routing unavailable")};
     let mut rewritten_query=None;
     if let Some(policy)=policy{
-        match policy.evaluate(req.uri().path(),req.uri().query()){
+        let decision=if policy.needs_fs(){
+            let permit=match app.admission.clone().try_acquire_owned(){
+                Ok(p)=>p,Err(_)=>return plain(StatusCode::SERVICE_UNAVAILABLE,"Routing admission limit reached")
+            };
+            let root=app.public_fd.clone();
+            let raw=req.uri().path().to_owned();
+            let query=req.uri().query().map(str::to_owned);
+            let method=req.method().as_str().to_owned();
+            match tokio::task::spawn_blocking(move||{
+                let _permit=permit;
+                policy.evaluate_with(&raw,query.as_deref(),&method,Some(&root))
+            }).await{
+                Ok(d)=>d,Err(_)=>return plain(StatusCode::SERVICE_UNAVAILABLE,"Routing unavailable")
+            }
+        }else{
+            policy.evaluate_with(req.uri().path(),req.uri().query(),req.method().as_str(),None)
+        };
+        match decision{
             sakerfile::Decision::Pass=>{},
             sakerfile::Decision::Deny=>return plain(StatusCode::FORBIDDEN,"Forbidden"),
+            sakerfile::Decision::Return{status}=>return Response::builder().status(StatusCode::from_u16(status).expect("validated return status")).body(Body::empty()).unwrap(),
             sakerfile::Decision::Redirect{location,status}=>{
                 let Ok(location)=HeaderValue::from_str(&location)else{return plain(StatusCode::FORBIDDEN,"Forbidden")};
                 return Response::builder().status(StatusCode::from_u16(status).expect("validated redirect")).header(header::LOCATION,location).body(Body::empty()).unwrap()
