@@ -10,10 +10,12 @@ function bench_db(): PDO
     if ($dsn === false || $user === false || $password === false) {
         throw new RuntimeException('Benchmark DB configuration missing');
     }
-    return new PDO($dsn, $user, $password, [
+    $options = [
         PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
         PDO::ATTR_EMULATE_PREPARES => false,
         PDO::ATTR_STRINGIFY_FETCHES => false,
         PDO::ATTR_PERSISTENT => getenv('PHRUNNER_BENCH_PERSISTENT') === '1',
-    ]);
+    ];
+    if (str_starts_with($dsn, 'pgsql:')) $options[PDO::ATTR_TIMEOUT] = 5;
+    return new PDO($dsn, $user, $password, $options);
 }
