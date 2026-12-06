@@ -3,6 +3,7 @@
 import http.client,os,pathlib,socket,subprocess,signal,tempfile,time
 ROOT=pathlib.Path(__file__).resolve().parents[1]
 BIN=ROOT/'target/release/phrunner'
+MASTER=ROOT/'target/master/release/phrunner-master'
 PORT=18141
 def stop(p):
     if p.poll() is None:p.send_signal(signal.SIGTERM)
@@ -27,7 +28,7 @@ with tempfile.TemporaryDirectory() as td:
                 time.sleep(.05)
             else:raise RuntimeError('worker readiness')
         log=(base/'master.log').open('wb');logs.append(log)
-        p=subprocess.Popen([str(BIN),'handoff-dispatch',f'127.0.0.1:{PORT}',*[f'{host}={s.fileno()}' for host,s in zip(('a.test','b.test'),master_ends)]],pass_fds=tuple(s.fileno() for s in master_ends),cwd=ROOT,stdout=log,stderr=subprocess.STDOUT)
+        p=subprocess.Popen([str(MASTER),'handoff-dispatch',f'127.0.0.1:{PORT}',*[f'{host}={s.fileno()}' for host,s in zip(('a.test','b.test'),master_ends)]],pass_fds=tuple(s.fileno() for s in master_ends),cwd=ROOT,stdout=log,stderr=subprocess.STDOUT)
         procs.append(p)
         for a in master_ends:a.close()
         for _ in range(150):
