@@ -1,12 +1,12 @@
-name: Satellite recovery and hosting regression
+name: Per-site cgroup v2 and hosting regression
 on:
   push:
-    branches: [perf/supervisor-recovery]
+    branches: [perf/hosting-cgroups]
   workflow_dispatch:
 permissions:
   contents: read
 concurrency:
-  group: supervisor-recovery-${{ github.ref }}
+  group: hosting-cgroups-${{ github.ref }}
   cancel-in-progress: true
 jobs:
   linux-x86_64:
@@ -61,6 +61,7 @@ jobs:
           python3 -u tests/php_free_master.py
           python3 -u tests/supervisor_recovery.py
           sudo python3 -u tests/hosting_uid.py
+          sudo python3 -u tests/hosting_cgroups.py
           python3 -u tests/vhost_edge.py
           python3 -u tests/direct_buffer_admission.py
       - name: Verify TLS SNI and HTTP2 handoff
