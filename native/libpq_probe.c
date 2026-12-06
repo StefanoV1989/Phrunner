@@ -46,6 +46,7 @@ void pr_pg_close_physical(uintptr_t conn){__real_PQfinish((PGconn *)conn);}
 
 static pthread_once_t pool_once=PTHREAD_ONCE_INIT;
 static PQconninfoOption *pool_options;
+static int pool_config_ok=1;
 static _Atomic(PQnoticeProcessor) original_processor;
 static const char *option(PQconninfoOption *opts,const char *key){
     for(;opts && opts->keyword;opts++)if(!strcmp(opts->keyword,key))return opts->val;
@@ -60,6 +61,8 @@ static int decimal(const char *s,long low,long high){
 static void configure_pool(void){
     const char *dsn=getenv("PHRUNNER_PG_POOL_DSN");
     const char *size=getenv("PHRUNNER_PG_POOL_SIZE");
+    if(!dsn&&!size)return;
+    pool_config_ok=0;
     if(!dsn||!*dsn||!decimal(size,1,256))return;
     PQconninfoOption *opts=PQconninfoParse(dsn,NULL);
     if(!opts)return;
@@ -74,9 +77,10 @@ static void configure_pool(void){
     // Do not share sessions with ambiguous libpq environment overrides.
     const char *overrides[]={"PGHOSTADDR","PGSERVICE","PGSERVICEFILE","PGOPTIONS","PGCLIENTENCODING","PGAPPNAME","PGTARGETSESSIONATTRS","PGGSSENCMODE",NULL};
     for(int i=0;overrides[i];i++)if(getenv(overrides[i]))valid=0;
-    if(valid&&pr_pg_configure((size_t)strtol(size,NULL,10)))pool_options=opts;
+    if(valid&&pr_pg_configure((size_t)strtol(size,NULL,10))){pool_options=opts;pool_config_ok=1;}
     else {PQconninfoFree(opts);fprintf(stderr,"POSTGRES_LIBPQ_POOL_CONFIG_REJECTED\n");}
 }
+int pr_pg_pool_init(void){pthread_once(&pool_once,configure_pool);return pool_config_ok;}
 static int matches_pool(const char *info){
     pthread_once(&pool_once,configure_pool);
     if(!pool_options||!info)return 0;
@@ -158,7 +162,7 @@ PGconn *__wrap_PQconnectdb(const char *info) {
             if(!conn||PQstatus(conn)!=CONNECTION_OK){pr_pg_new_done(0);return conn;}
             const char *addr=PQhostaddr(conn);
             if(!addr||(strcmp(addr,"127.0.0.1")&&strcmp(addr,"::1"))||PQsslInUse(conn)||!utf8(conn)){
-                pr_pg_new_done(0);return conn; // unsupported physical connection, stock semantics
+                __real_PQfinish(conn);pr_pg_new_done(0);return __real_PQconnectdb("phrunner_pool_unsupported_connection=1");
             }
             PQnoticeProcessor previous=__real_PQsetNoticeProcessor(conn,NULL,NULL),empty=NULL;
             atomic_compare_exchange_strong(&original_processor,&empty,previous);
