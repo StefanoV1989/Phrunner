@@ -4,7 +4,7 @@ use std::{collections::HashMap,sync::{Condvar,Mutex,OnceLock},time::{Duration,In
 #[derive(Default)]
 struct State {
     idle:Vec<(usize,Instant)>, active:HashMap<usize,bool>, total:usize,
-    created:u64,reused:u64,reset:u64,discarded:u64,saturated:u64,
+    created:u64,reused:u64,reset:u64,discarded:u64,saturated:u64,expired:u64,
 }
 struct Pool { max:usize,state:Mutex<State>,ready:Condvar }
 static POOL:OnceLock<Pool>=OnceLock::new();
@@ -23,7 +23,7 @@ extern "C" {fn pr_pg_close_physical(conn:usize);}
         if let Some((conn,since))=s.idle.pop(){
             if since.elapsed()>Duration::from_secs(60){
                 drop(s);pr_pg_close_physical(conn);s=p.state.lock().unwrap();
-                s.total-=1;s.discarded+=1;p.ready.notify_one();continue
+                s.total-=1;s.expired+=1;p.ready.notify_one();continue
             }
             s.active.insert(conn,false);*out=conn;return 2
         }
@@ -55,5 +55,6 @@ pub fn shutdown(){
         let idle=std::mem::take(&mut s.idle);
         for (conn,_) in idle{unsafe{pr_pg_close_physical(conn)};s.total-=1;}
         eprintln!("POSTGRES_LIBPQ_POOL_STATS created={} reused={} reset={} discarded={} saturated={} drained={}",s.created,s.reused,s.reset,s.discarded,s.saturated,s.total==0&&s.active.is_empty());
+        eprintln!("POSTGRES_LIBPQ_POOL_EXPIRED {}",s.expired);
     }
 }
