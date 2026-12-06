@@ -77,6 +77,27 @@ pub fn open_regular(root:&File,path:&str)->io::Result<File>{
     if !meta.is_file(){return Err(io::Error::from(io::ErrorKind::InvalidData))}
     Ok(file)
 }
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum PathKind{Missing,File,Directory}
+// Metadata-only condition probe, confined to the same pinned public root.
+// O_PATH avoids opening FIFO/device data; symlinks and special objects are
+// errors, not "missing" (otherwise Not File could accidentally admit them).
+pub fn path_kind(root:&File,path:&str)->io::Result<PathKind>{
+    if path=="/"{return Ok(PathKind::Directory)}
+    let relative=path.strip_prefix('/').ok_or_else(||io::Error::from(io::ErrorKind::InvalidInput))?;
+    let name=CString::new(relative).map_err(|_|io::Error::from(io::ErrorKind::InvalidInput))?;
+    let how=OpenHow{flags:(libc::O_PATH|libc::O_CLOEXEC) as u64,mode:0,resolve:0x02|0x04|0x08};
+    let fd=unsafe{libc::syscall(libc::SYS_openat2,root.as_raw_fd(),name.as_ptr(),&how,std::mem::size_of::<OpenHow>())};
+    if fd<0{
+        let e=io::Error::last_os_error();
+        if e.kind()==io::ErrorKind::NotFound||e.raw_os_error()==Some(libc::ENOTDIR){return Ok(PathKind::Missing)}
+        return Err(e)
+    }
+    let file=unsafe{File::from_raw_fd(fd as i32)};
+    let m=file.metadata()?;
+    if m.is_file(){Ok(PathKind::File)}else if m.is_dir(){Ok(PathKind::Directory)}
+    else{Err(io::Error::from(io::ErrorKind::InvalidData))}
+}
 pub fn read_static(root:&File,path:&str,head:bool)->io::Result<(u64,Vec<u8>)>{
     let file=open_regular(root,path)?;
     let meta=file.metadata()?;
