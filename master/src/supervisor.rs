@@ -643,3 +643,23 @@ fn probe_extension(runtime:&Runtime,name:&str)->Result<()>{
         }
     }
 }
+
+#[cfg(test)]
+mod extension_dependency_tests{
+    use super::*;
+    fn runtime(graph:&[(&str,&[&str])])->Runtime{
+        Runtime{binary:PathBuf::from("/runtime"),php_version:"8.4.28".into(),extensions:graph.iter().map(|(name,deps)|((*name).to_owned(),Extension{path:PathBuf::from("/module.so"),version:"1.0".into(),sha256:"0".repeat(64),requires:deps.iter().map(|x|(*x).to_owned()).collect()})).collect()}
+    }
+    #[test]
+    fn dependency_order_deduplicates_shared_transitive_requirements(){
+        let r=runtime(&[("app",&["a","b"]),("a",&["base"]),("b",&["base"]),("base",&[])]);
+        validate_dependencies(&r).unwrap();
+        assert_eq!(extension_order(&r,&["app".into(),"base".into()]).unwrap(),vec!["base","a","b","app"]);
+    }
+    #[test]
+    fn rejects_invalid_dependency_graphs(){
+        for r in [runtime(&[("a",&["missing"])]),runtime(&[("a",&["b"]),("b",&["a"])]),runtime(&[("a",&["a"])]),runtime(&[("a",&["b","b"]),("b",&[])])]{
+            assert!(validate_dependencies(&r).is_err());
+        }
+    }
+}
