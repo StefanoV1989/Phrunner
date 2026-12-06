@@ -1,7 +1,7 @@
-name: Administrator PHP extension import regression
+name: Pre-publication PHP extension probe regression
 on:
   push:
-    branches: [feat/extension-import]
+    branches: [feat/extension-probe]
   workflow_dispatch:
 permissions:
   contents: read
