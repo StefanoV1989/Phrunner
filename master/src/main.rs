@@ -5,6 +5,13 @@ mod handoff;
 mod supervisor;
 mod cgroup;
 mod observer;
+#[allow(dead_code)]
+#[path="../../src/routing.rs"]
+mod routing;
+#[allow(dead_code)]
+#[path="../../src/sakerfile.rs"]
+mod sakerfile;
+mod sakerfile_state;
 use std::net::SocketAddr;
 fn main()->Result<(),Box<dyn std::error::Error>>{
     let args:Vec<String>=std::env::args().collect();
