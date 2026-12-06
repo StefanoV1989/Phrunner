@@ -3,13 +3,28 @@ use crate::{handoff,cgroup,observer,sakerfile_state};
 use serde::Deserialize;
 use std::{collections::HashMap,io,net::SocketAddr,os::{fd::AsRawFd,unix::{fs::MetadataExt,net::{UnixDatagram,UnixStream},process::CommandExt}},path::{Path,PathBuf},process::{Child,Command},sync::{Arc,RwLock,atomic::{AtomicBool,Ordering}},time::{Duration,Instant}};
 type Result<T>=std::result::Result<T,Box<dyn std::error::Error>>;
-type Catalog=HashMap<String,(PathBuf,String)>;
+type Catalog=HashMap<String,Runtime>;
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Extension{path:PathBuf,version:String,sha256:String}
+fn safe_module_name(s:&str)->bool{!s.is_empty()&&s.len()<=128&&s.bytes().all(|b|b.is_ascii_lowercase()||b.is_ascii_digit()||b==b'_')}
+fn safe_module_version(s:&str)->bool{!s.is_empty()&&s.len()<=64&&s.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'.'|b'-'|b'_'|b'+'))}
+fn verify_extension(e:&Extension)->Result<()>{
+    use sha2::{Sha256,Digest};
+    use std::io::Read;
+    protected(&e.path,false)?;
+    let mut file=std::fs::File::open(&e.path)?;
+    if file.metadata()?.len()>128*1024*1024{return Err("extension artifact too large".into())}
+    let mut hash=Sha256::new();let mut buf=[0u8;65536];let mut total=0usize;
+    loop{let n=file.read(&mut buf)?;if n==0{break}total+=n;if total>128*1024*1024{return Err("extension artifact too large".into())}hash.update(&buf[..n]);}
+    if format!("{:x}",hash.finalize())!=e.sha256{return Err("extension artifact checksum mismatch".into())}Ok(())
+}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Config{listen:SocketAddr,sites:Vec<Site>,#[serde(default)] tls:bool,#[serde(default)] isolate_users:bool,#[serde(default)] restart_workers:bool,cgroup_parent:Option<PathBuf>,#[serde(default)] runtimes:HashMap<String,Runtime>}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Runtime{binary:PathBuf,php_version:String}
+struct Runtime{binary:PathBuf,php_version:String,#[serde(default)] extensions:HashMap<String,Extension>}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Site{hosts:Vec<String>,#[serde(default)] runtime:PathBuf,runtime_id:Option<String>,#[serde(skip)] expected_php:Option<String>,config:PathBuf,#[serde(default)] env:HashMap<String,String>,uid:Option<u32>,gid:Option<u32>,limits:Option<cgroup::Limits>,deploy:Option<observer::DeployConfig>,#[serde(default)] persist_sakerfile:bool}
@@ -74,14 +89,26 @@ pub fn serve(path:&Path)->Result<()>{
     let mut uids=std::collections::HashSet::new();let mut gids=std::collections::HashSet::new();
     let mut runtimes=HashMap::new();
     if cfg.runtimes.len()>64{return Err("too many registered PHP runtimes".into())}
-    for (id,entry) in cfg.runtimes{
+    for (id,mut entry) in cfg.runtimes{
         if id.is_empty()||id.len()>64||!id.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'-'|b'_'|b'.')){return Err("invalid runtime id".into())}
         let parts:Vec<_>=entry.php_version.split('.').collect();
         if parts.len()!=3||parts.iter().any(|p|p.is_empty()||p.len()>3||!p.bytes().all(|b|b.is_ascii_digit())){return Err("runtime requires exact numeric PHP version".into())}
         let binary=std::fs::canonicalize(base.join(&entry.binary))?;
         if !binary.is_file()||std::fs::metadata(&binary)?.mode()&0o111==0{return Err("invalid registered runtime executable".into())}
         if cfg.isolate_users{protected(&binary,false)?;}
-        runtimes.insert(id,(binary,entry.php_version));
+        entry.binary=binary;
+        if entry.extensions.len()>128{return Err("too many registered extensions".into())}
+        if !entry.extensions.is_empty()&&!cfg.isolate_users{return Err("managed extensions require isolated root launcher".into())}
+        for (name,e) in &mut entry.extensions{
+            if !safe_module_name(name)||!safe_module_version(&e.version)||e.sha256.len()!=64||!e.sha256.bytes().all(|b|b.is_ascii_digit()||matches!(b,b'a'..=b'f')){return Err("invalid extension catalog metadata".into())}
+            let path=base.join(&e.path);
+            protected(&path,false)?;
+            e.path=std::fs::canonicalize(path)?;
+            let p=e.path.to_str().ok_or("invalid extension path")?;
+            if p.len()>512||!p.ends_with(".so")||!p.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'/'|b'_'|b'-'|b'.')){return Err("invalid extension path".into())}
+            verify_extension(e)?;
+        }
+        runtimes.insert(id,entry);
     }
     // Validate the entire configuration before starting any worker.
     for mut site in cfg.sites{
@@ -94,8 +121,8 @@ pub fn serve(path:&Path)->Result<()>{
         if known.len()>256{return Err("too many hosts".into())}
         if let Some(id)=site.runtime_id.as_ref(){
             if !site.runtime.as_os_str().is_empty(){return Err("choose runtime or runtime_id, not both".into())}
-            let (binary,version)=runtimes.get(id).ok_or("unknown PHP runtime id")?;
-            site.runtime=binary.clone();site.expected_php=Some(version.clone());
+            let entry=runtimes.get(id).ok_or("unknown PHP runtime id")?;
+            site.runtime=entry.binary.clone();site.expected_php=Some(entry.php_version.clone());
         }else{
             if site.runtime.as_os_str().is_empty(){return Err("site runtime or runtime_id required".into())}
             site.runtime=std::fs::canonicalize(base.join(site.runtime))?;
@@ -115,7 +142,7 @@ pub fn serve(path:&Path)->Result<()>{
             _=>return Err("cgroup parent and every site resource limit must be configured together".into()),
         }
         if site.persist_sakerfile&&(!cfg.isolate_users||cgroup_parent.is_none()){return Err("protected SakerFile persistence requires isolated cgroups".into())}
-        if site.env.keys().any(|k|!k.starts_with("PHRUNNER_")||matches!(k.as_str(),"PHRUNNER_HANDOFF_READY_ACK"|"PHRUNNER_SAKERFILE_STATE_FD"|"PHRUNNER_EXPECTED_PHP_VERSION")){return Err("invalid worker env key".into())}
+        if site.env.keys().any(|k|!k.starts_with("PHRUNNER_")||matches!(k.as_str(),"PHRUNNER_HANDOFF_READY_ACK"|"PHRUNNER_SAKERFILE_STATE_FD"|"PHRUNNER_EXPECTED_PHP_VERSION"|"PHRUNNER_MANAGED_EXTENSIONS")){return Err("invalid worker env key".into())}
         site.hosts.sort();
         let watch=if let Some(d)=site.deploy.as_mut(){
             let lim=site.limits.as_ref().ok_or("hot deploy requires cgroup limits")?;
@@ -235,18 +262,32 @@ pub fn serve(path:&Path)->Result<()>{
     Ok(())
 }
 
-fn resolve_runtime(site:&Site,config:&Path,catalog:&Catalog)->Result<(PathBuf,Option<String>)>{
+fn resolve_runtime(site:&Site,config:&Path,catalog:&Catalog)->Result<(PathBuf,Option<String>,String)>{
     if site.uid.is_some(){protected(config,false)?;}
     let worker:toml::Value=toml::from_str(&read_toml(config)?)?;
-    let requested=worker.get("php").and_then(|p|p.get("runtime_id"));
-    if let Some(value)=requested{
+    let php=worker.get("php");
+    let requested=php.and_then(|p|p.get("runtime_id"));
+    let id=if let Some(value)=requested{
         if site.runtime_id.is_none()||site.deploy.is_none(){return Err("revision runtime_id requires a catalog-managed deploy site".into())}
-        let id=value.as_str().ok_or("invalid revision runtime_id")?;
-        let (binary,version)=catalog.get(id).ok_or("unknown revision PHP runtime id")?;
-        if site.uid.is_some(){protected(binary,false)?;}
-        return Ok((binary.clone(),Some(version.clone())))
+        Some(value.as_str().ok_or("invalid revision runtime_id")?)
+    }else{site.runtime_id.as_deref()};
+    let entry=id.map(|id|catalog.get(id).ok_or("unknown revision PHP runtime id")).transpose()?;
+    let (binary,version)=match entry{Some(e)=>(e.binary.clone(),Some(e.php_version.clone())),None=>(site.runtime.clone(),site.expected_php.clone())};
+    if site.uid.is_some(){protected(&binary,false)?;}
+    let mut selected=String::new();
+    if let Some(value)=php.and_then(|p|p.get("extensions")){
+        let names=value.as_array().ok_or("extensions must be an array")?;
+        if names.len()>128{return Err("too many selected extensions".into())}
+        let mut seen=std::collections::HashSet::new();
+        for v in names{
+            let name=v.as_str().filter(|n|safe_module_name(n)).ok_or("invalid extension selection")?;
+            if !seen.insert(name){return Err("duplicate selected extension".into())}
+            let ext=entry.and_then(|e|e.extensions.get(name)).ok_or("extension not approved for selected PHP runtime")?;
+            verify_extension(ext)?;
+            selected.push_str(&format!("{}\t{}\t{}\n",name,ext.version,ext.path.to_str().ok_or("invalid extension path")?));
+        }
     }
-    Ok((site.runtime.clone(),site.expected_php.clone()))
+    Ok((binary,version,selected))
 }
 fn launch(site:&Site,config:&Path,catalog:&Catalog,stop:&AtomicBool,group:Option<&cgroup::Group>)->Result<(Child,Arc<UnixDatagram>)>{
     let parent=std::process::id() as i32;
@@ -254,7 +295,7 @@ fn launch(site:&Site,config:&Path,catalog:&Catalog,stop:&AtomicBool,group:Option
     // All descendants of the old generation must be gone before a replacement
     // starts in the same resource envelope.
     let attach=if let Some(g)=group{g.clear()?;Some(g.attach_file()?)}else{None};
-    let (runtime,expected_php)=resolve_runtime(site,config,catalog)?;
+    let (runtime,expected_php,managed_extensions)=resolve_runtime(site,config,catalog)?;
     if site.uid.is_some(){protected(&runtime,false)?;protected(config,false)?;}
         let state=if site.persist_sakerfile{
             if group.is_none(){return Err("missing state broker cgroup".into())}
@@ -271,6 +312,7 @@ fn launch(site:&Site,config:&Path,catalog:&Catalog,stop:&AtomicBool,group:Option
             .env_clear().envs(&site.env).env("PHRUNNER_HANDOFF_READY_ACK","1");
         if let Some(state_fd)=state_fd{cmd.env("PHRUNNER_SAKERFILE_STATE_FD",state_fd.to_string());}
         if let Some(version)=&expected_php{cmd.env("PHRUNNER_EXPECTED_PHP_VERSION",version);}
+        if !managed_extensions.is_empty(){cmd.env("PHRUNNER_MANAGED_EXTENSIONS",managed_extensions);}
         // Only async-signal-safe system calls between fork and exec.
         unsafe{cmd.pre_exec(move||{
             // Enter the cgroup before dropping credentials and before exec.
@@ -365,7 +407,7 @@ fn validate_worker(site:&Site,config:&Path,master_listen:SocketAddr,tls:bool)->R
 }
 fn deploy(m:&mut Managed,next:PathBuf,catalog:&Catalog,stop:&AtomicBool,listen:SocketAddr,tls:bool)->Result<()>{
     validate_worker(&m.site,&next,listen,tls)?;
-    let (_,version)=resolve_runtime(&m.site,&next,catalog)?;
+    let (_,version,_)=resolve_runtime(&m.site,&next,catalog)?;
     let d=m.site.deploy.as_ref().ok_or("missing deploy config")?;
     let parent=m.group.as_ref().ok_or("missing site cgroup")?;
     m.sequence=m.sequence.checked_add(1).ok_or("generation overflow")?;
