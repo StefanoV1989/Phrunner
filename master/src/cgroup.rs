@@ -1,0 +1,75 @@
+//! Linux cgroup v2 resource envelope for one site's HTTP worker and descendants.
+//! Administrator supplies a dedicated, delegated, root-owned parent. No fallback.
+use serde::Deserialize;
+use std::{fs::{self,File,OpenOptions},io::{self,Write},os::unix::{ffi::OsStrExt,fs::MetadataExt},path::{Path,PathBuf},time::{Duration,Instant}};
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Limits{pub cpu_millis:u64,pub memory_mib:u64,pub pids_max:u64}
+impl Limits{
+    pub fn validate(&self)->io::Result<()>{
+        if !(10..=128000).contains(&self.cpu_millis)||!(64..=1048576).contains(&self.memory_mib)||!(16..=4096).contains(&self.pids_max){
+            return Err(io::Error::new(io::ErrorKind::InvalidInput,"invalid cgroup resource limits"))
+        }
+        Ok(())
+    }
+}
+fn invalid(s:&str)->io::Error{io::Error::new(io::ErrorKind::InvalidInput,s)}
+fn write(path:&Path,value:&str)->io::Result<()>{
+    OpenOptions::new().write(true).open(path)?.write_all(value.as_bytes())
+}
+pub fn parent(path:&Path)->io::Result<PathBuf>{
+    let path=fs::canonicalize(path)?;
+    if path==Path::new("/sys/fs/cgroup")||!path.starts_with("/sys/fs/cgroup"){return Err(invalid("dedicated cgroup v2 parent required"))}
+    for p in path.ancestors(){
+        let m=fs::symlink_metadata(p)?;
+        if !m.is_dir()||m.uid()!=0||m.mode()&0o022!=0{return Err(invalid("unprotected cgroup parent"))}
+    }
+    let cpath=std::ffi::CString::new(path.as_os_str().as_bytes()).map_err(|_|invalid("invalid cgroup path"))?;
+    let mut stat:libc::statfs=unsafe{std::mem::zeroed()};
+    if unsafe{libc::statfs(cpath.as_ptr(),&mut stat)}!=0{return Err(io::Error::last_os_error())}
+    if stat.f_type as i64!=0x63677270{return Err(invalid("cgroup v2 required"))}
+    if !fs::read_to_string(path.join("cgroup.procs"))?.trim().is_empty(){return Err(invalid("cgroup parent must have no direct processes"))}
+    let enabled=fs::read_to_string(path.join("cgroup.subtree_control"))?;
+    if !["cpu","memory","pids"].iter().all(|c|enabled.split_whitespace().any(|v|v==*c)){
+        return Err(invalid("enable cpu memory pids in delegated parent first"))
+    }
+    Ok(path)
+}
+pub struct Group{path:PathBuf}
+impl Group{
+    pub fn create(parent:&Path,uid:u32,limits:&Limits)->io::Result<Self>{
+        limits.validate()?;
+        let path=parent.join(format!("saker-site-{uid}"));
+        // Never reuse or kill preexisting groups, including a previous crashed master.
+        fs::create_dir(&path)?;
+        let group=Self{path};
+        write(&group.path.join("cpu.max"),&format!("{} 100000",limits.cpu_millis*100))?;
+        write(&group.path.join("memory.max"),&(limits.memory_mib*1024*1024).to_string())?;
+        write(&group.path.join("memory.swap.max"),"0")?;
+        write(&group.path.join("memory.oom.group"),"1")?;
+        write(&group.path.join("pids.max"),&limits.pids_max.to_string())?;
+        // Require the kernel cleanup interface before launching anything.
+        OpenOptions::new().write(true).open(group.path.join("cgroup.kill"))?;
+        let m=fs::metadata(group.path.join("cgroup.procs"))?;
+        if m.uid()!=0||m.mode()&0o022!=0{return Err(invalid("worker migration interface not protected"))}
+        Ok(group)
+    }
+    pub fn attach_file(&self)->io::Result<File>{OpenOptions::new().write(true).open(self.path.join("cgroup.procs"))}
+    pub fn clear(&self)->io::Result<()>{
+        write(&self.path.join("cgroup.kill"),"1")?;
+        let deadline=Instant::now()+Duration::from_secs(5);
+        loop{
+            let events=fs::read_to_string(self.path.join("cgroup.events"))?;
+            if events.lines().any(|l|l=="populated 0"){return Ok(())}
+            if Instant::now()>=deadline{return Err(io::Error::new(io::ErrorKind::TimedOut,"cgroup still populated"))}
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+}
+impl Drop for Group{
+    fn drop(&mut self){
+        if let Err(e)=self.clear().and_then(|_|fs::remove_dir(&self.path)){
+            eprintln!("PHRUNNER_CGROUP_CLEANUP_FAILED: {e}");
+        }
+    }
+}
