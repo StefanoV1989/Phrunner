@@ -158,4 +158,20 @@ The [100-sample matched CI run #21](https://github.com/StefanoV1989/Phrunner/act
 | Authorization bypass | 9,008.36 | 8,927.18 | 0.991x | 0% | 17.548 ms | 17.463 ms |
 | Unique URL / cache churn | 8,984.18 | 8,185.93 | 0.911x | 0% | 17.687 ms | 18.336 ms |
 
-Database search runtime CPU consumption: 3.715 versus 2.440 core-equivalents. RSS at measurement end: 76.176 versus 75.865 MiB; not peak memory or a bound on RSS. Cache churn is a real cost; exclude high-cardinality or freshness-critical endpoints using NoCache. Cache defaults off and requires explicitly public responses. These are native PHP/SQLite fixture results, not Laravel, Laravel Rust, remote database, production network or 32-core results. No claim of superiority to another framework or of zero overhead. Safety CI independently verified original credential veto, private response veto, TTL, invalidation epochs, invalid policy and process isolation. See raw samples and environment in run artifact http-cache-benchmark. Optimization candidate [CI #22](https://github.com/StefanoV1989/Phrunner/actions/runs/47640321245) is a separate same-runner A/B comparison against this baseline; results pending and not included in this table.
+Database search runtime CPU consumption: 3.715 versus 2.440 core-equivalents. RSS at measurement end: 76.176 versus 75.865 MiB; not peak memory or a bound on RSS. Cache churn is a real cost; exclude high-cardinality or freshness-critical endpoints using NoCache. Cache defaults off and requires explicitly public responses. These are native PHP/SQLite fixture results, not Laravel, Laravel Rust, remote database, production network or 32-core results. No claim of superiority to another framework or of zero overhead. Safety CI independently verified original credential veto, private response veto, TTL, invalidation epochs, invalid policy and process isolation. See raw samples and environment in run artifact http-cache-benchmark. Optimization candidate [CI #22](https://github.com/StefanoV1989/Phrunner/actions/runs/47640321245) is a separate same-runner A/B comparison against this baseline; results are reported separately below.
+
+
+### Cache optimization: matched follow-up
+
+[CI #22, 240 successful samples](https://github.com/StefanoV1989/Phrunner/actions/runs/47640321245/job/146052983068), optimized source [f8667c8](https://github.com/StefanoV1989/Phrunner/tree/f8667c8516426472e3f4dd19d9c552a9d77bbb3c). Same runner, same PHP/SQLite fixture and SDK for baseline/optimized binaries, two reversed-order passes. 32 PHP threads, 100 concurrent HTTP connections:
+
+| Workload | Optimized OFF RPS | Optimized ON RPS | ON/OFF | Baseline ON RPS | Optimized/baseline ON |
+|---|---:|---:|---:|---:|---:|
+| Minimal PHP | 55,397.30 | 169,831.58 | 3.066x | 158,332.85 | 1.073x |
+| Database search | 12,350.27 | 165,191.32 | 13.376x | 153,738.84 | 1.074x |
+| Mixed (90% hits) | 12,348.23 | 81,818.42 | 6.626x | 79,094.23 | 1.034x |
+| Authorization bypass | 12,322.07 | 12,074.91 | 0.980x | 12,289.01 | 0.983x |
+| Unique URL | 12,300.31 | 11,407.08 | 0.927x | 11,571.89 | 0.986x |
+| NoCache unique URL | 12,319.44 | 12,035.01 | 0.977x | 12,377.36 | 0.972x |
+
+The runner differs from #21; do not compare absolute RPS across runs. Hits improved, but unique-URL misses did not improve meaningfully against the original implementation, and several bypass workloads were slightly slower. Cache remains explicitly opt-in and public only; no automatic header-driven route selection and no private authenticated cache. #24 validated those final semantics; the performance results above are from the earlier optimization revision, not a benchmark of the later feature set. Use explicit route exclusions when appropriate. No claims comparing to other runtimes/frameworks.
