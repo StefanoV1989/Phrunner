@@ -33,3 +33,7 @@ Owner confirmed hybrid packaging: default native embedded PHP with optional inst
 
 - [Extension dependency regression](https://github.com/StefanoV1989/Phrunner/actions/runs/47705539552), commit `42b2fc6a148f2d2c0e47f7f53afe6cc7ffb76324`, completed successfully on 2026-12-06 at 21:52 UTC. PHP-free master, hosting/cgroup/recovery, TLS handoff, PHP 8.4.28/8.5.13 hot switch, live extension catalog, protected import and native ZTS dependency integration all passed. No publication or stable promotion.
 - Next candidate: checksum-pinned local extension packages (see EXTENSIONS.md), reusing the existing publication/probe pipeline. CI pending. Signed remote distribution and broader package lifecycle still open. Next planned phase: PHP INI override-only migration, then ACME/TLS, process manager/cron, management CLI/API, monitoring/migration, installer, full audit/stress/benchmarks and 1.0 release gate. SakerPanel follows core stability.
+
+
+- [Local extension package CI #37](https://github.com/StefanoV1989/Phrunner/actions/runs/47709543100), commit `2907a880765cd25b7c718021ec70f7ac166f8bc6`: full hosting and real native package/dependency regression passed. No stable promotion.
+- Next branch: offline PHP INI migration planner (see PHP-CONFIG-MIGRATION.md). Strict portable subset, full-template versus explicit override semantics, private candidate and redacted report. Exact embedded PHP 8.4/8.5 integration CI pending; automatic inventory/default discovery, admin policy and deployment integration remain subsequent work.

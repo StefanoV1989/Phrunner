@@ -1,7 +1,7 @@
-name: Verified local PHP extension package regression
+name: PHP INI migration and hosting regression
 on:
   push:
-    branches: [feat/extension-packages]
+    branches: [feat/php-ini-migration]
   workflow_dispatch:
 permissions:
   contents: read
@@ -117,3 +117,6 @@ jobs:
         run: bash scripts/build-test-dependency.sh
       - name: Verify managed dependency resolution and verified package installation
         run: sudo python3 -u tests/extension_dependencies.py
+
+      - name: Verify PHP INI migration against both embedded runtimes
+        run: python3 -u tests/php_ini_migration.py
