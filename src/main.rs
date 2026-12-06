@@ -43,6 +43,7 @@ struct NativeResponse {
 extern "C" {
     fn pr_init(ini: *const c_char, binary: *const c_char, inline_persistent:c_int) -> c_int;
     fn pr_shutdown();
+    fn pr_set_ini_locks(names:*const *const c_char,count:usize)->c_int;
     fn pr_pg_pool_init()->c_int;
     fn pr_thread_init();
     fn pr_thread_shutdown();
@@ -418,7 +419,7 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
     if args.iter().any(|x|x=="--help"||x=="-h"){
         println!("Usage: phrunner serve --config PATH (virtual hosts)\n       phrunner check-sites --config PATH\n       phrunner --config PATH\n       phrunner [application directory] [port] [PHP threads] [max in-flight PHP requests]\nDefault: applications/demo 8080 available CPU threads, max(128, threads*4) in-flight");return Ok(())
     }
-    let config::Config{listen:local,threads,inflight,root,public,entrypoints,ini,forward_authorization,persistent_bootstrap,persistent: inline_persistent,tls,hosts}=config::load(&args[1..])?;
+    let config::Config{listen:local,threads,inflight,root,public,entrypoints,ini,locked_ini,forward_authorization,persistent_bootstrap,persistent: inline_persistent,tls,hosts}=config::load(&args[1..])?;
     if handoff_sock.is_some()&&hosts.is_empty(){return Err("experimental handoff requires explicit site hosts".into())}
     let handoff_hosts=hosts.clone();
     let public_fd=Arc::new(std::fs::File::open(&public)?);
@@ -455,6 +456,8 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
     if php_enabled && unsafe{pr_pg_pool_init()}==0{return Err("invalid experimental PostgreSQL pool configuration".into())}
     let threads=if php_enabled{threads}else{0};
     let ini_c=ini.as_ref().map(|p|p.to_str().ok_or("non-UTF8 ini path").map(c)).transpose()?;
+    let locked_names:Vec<CString>=locked_ini.iter().map(|name|c(name)).collect();
+    let locked_ptrs:Vec<*const c_char>=locked_names.iter().map(|name|name.as_ptr()).collect();
     let binary_c=c(std::env::current_exe()?.to_str().ok_or("non-UTF8 binary path")?);
     std::env::set_var("PHP_INI_SCAN_DIR","");
     std::env::set_current_dir(&root)?;
@@ -470,6 +473,10 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
         phrunner::mysql_wire::start_native_from_env()?;
         // PHP module startup must precede PHP worker creation.
         if unsafe{pr_init(ini_c.as_ptr(),binary_c.as_ptr(),i32::from(inline_persistent))}!=0{return Err("PHP module startup failed".into())}
+        if unsafe{pr_set_ini_locks(locked_ptrs.as_ptr(),locked_ptrs.len())}!=0{
+            unsafe{pr_shutdown()};phrunner::mysql_wire::stop_native();libpq_pool::shutdown();
+            return Err("invalid PHP locked_ini policy".into())
+        }
     }
     let (tx,rx)=crossbeam_channel::bounded::<Job>(inflight);
     let admission=Arc::new(Semaphore::new(inflight));
