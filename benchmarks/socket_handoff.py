@@ -76,7 +76,7 @@ with tempfile.TemporaryDirectory(prefix='phrunner-edge-bench-') as tmp:
             cs='1,25,50'
             cfg.write_text(f'[server]\nlisten="127.0.0.1:{ORIGIN}"\nphp_threads={w}\nmax_inflight=128\nhosts=["127.0.0.1"]\n[application]\nroot={json.dumps(str(app))}\n[php]\nini={json.dumps(str(ROOT/"php.ini"))}\n')
             env=env_for(engine,w)
-            for rnd,order in enumerate((('direct','edge','handoff'),('handoff','edge','direct')),1):
+            for rnd,order in enumerate((('direct','edge','handoff-slow','handoff'),('handoff','handoff-slow','edge','direct')),1):
                 for mode in order:
                     dest=OUT/engine/f'w{w}'/f'pass{rnd}'/mode;dest.mkdir(parents=True,exist_ok=True)
                     edge=None
@@ -85,7 +85,8 @@ with tempfile.TemporaryDirectory(prefix='phrunner-edge-bench-') as tmp:
                     try:
                         port=ORIGIN
                         clean={k:v for k,v in os.environ.items() if not k.startswith('PHRUNNER_')}
-                        if mode=='handoff':
+                        if mode.startswith('handoff'):
+                            clean['PHRUNNER_HANDOFF_FAST']='0' if mode=='handoff-slow' else '1'
                             a,b=socket.socketpair(socket.AF_UNIX,socket.SOCK_DGRAM)
                             origin=spawn(['--handoff-fd',str(b.fileno()),'--config',str(cfg)],env,dest/'origin.log',(b.fileno(),))
                             b.close()
@@ -123,17 +124,17 @@ with tempfile.TemporaryDirectory(prefix='phrunner-edge-bench-') as tmp:
                             if b:b.close()
                             if origin:stop(origin)
                     pool_gate(engine,dest/'origin.log')
-assert len(rows)==180,len(rows)
-lines=['# Socket handoff: direct vs HTTP edge vs connection transfer','',
-       'Same PHP worker binary and runner; handoff uses independent PHP-free master, 16 PHP workers, two opposite-order passes. Handoff transfers original TCP descriptor using private inherited Unix datagram pairs, only on connection establishment. Ping-close requests use Connection: close; other cases use keepalive. No response cache, real SQL, plaintext loopback. CPU/RSS include edge and origin. No TLS, public traffic, different PHP versions, supervisor or cross-UID claims.','',
-       '| DB | C | Endpoint | Direct RPS | Baseline RPS | Handoff RPS | Handoff vs direct % | Direct p95 ms | Baseline p95 ms | Handoff p95 ms | Baseline p99 ms | Handoff p99 ms | Baseline CPU | Handoff CPU | Baseline RSS MiB | Handoff RSS MiB |','|---|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|']
+assert len(rows)==240,len(rows)
+lines=['# Handoff accept fast path: matched 240 samples','',
+       'Same worker and master binaries, direct/HTTP edge/old async dispatch/new fast-path dispatch. Old async arm retains the shared receive-side allocation optimization; isolates accept fast path, not all code changes. Real SQL, no cache, 16 PHP workers, two opposite-order passes, plaintext loopback. Ping-close opens a new connection per request.','',
+       '| DB | C | Endpoint | Direct RPS | Proxy RPS | Async handoff RPS | Fast handoff RPS | Fast vs direct % | Fast vs async % | Direct p95 ms | Async p95 ms | Fast p95 ms | Async p99 ms | Fast p99 ms | Async CPU | Fast CPU |','|---|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|']
 for engine in ('mysql','postgres'):
     for c in (1,25,50):
         for ep,_ in cases+(('ping-close','GET'),):
-            groups=[[x for x in rows if (x['engine'],x['workers'],x['c'],x['endpoint'],x['mode'])==(engine,16,c,ep,mode)] for mode in ('direct','edge','handoff')]
+            groups=[[x for x in rows if (x['engine'],x['workers'],x['c'],x['endpoint'],x['mode'])==(engine,16,c,ep,mode)] for mode in ('direct','edge','handoff-slow','handoff')]
             assert all(len(g)==2 and {x['pass_number'] for x in g}=={1,2} for g in groups)
-            a,b,d=[{k:statistics.median(x[k] for x in g) for k in ('rps','p95_us','p99_us','cpu_cores','rss_mib_end')} for g in groups]
-            lines.append(f"| {engine} | {c} | {ep} | {a['rps']:.2f} | {b['rps']:.2f} | {d['rps']:.2f} | {(d['rps']/a['rps']-1)*100:.2f} | {a['p95_us']/1000:.3f} | {b['p95_us']/1000:.3f} | {d['p95_us']/1000:.3f} | {b['p99_us']/1000:.3f} | {d['p99_us']/1000:.3f} | {b['cpu_cores']:.2f} | {d['cpu_cores']:.2f} | {b['rss_mib_end']:.1f} | {d['rss_mib_end']:.1f} |")
+            a,b,d,e=[{k:statistics.median(x[k] for x in g) for k in ('rps','p95_us','p99_us','cpu_cores')} for g in groups]
+            lines.append(f"| {engine} | {c} | {ep} | {a['rps']:.2f} | {b['rps']:.2f} | {d['rps']:.2f} | {e['rps']:.2f} | {(e['rps']/a['rps']-1)*100:.2f} | {(e['rps']/d['rps']-1)*100:.2f} | {a['p95_us']/1000:.3f} | {d['p95_us']/1000:.3f} | {e['p95_us']/1000:.3f} | {d['p99_us']/1000:.3f} | {e['p99_us']/1000:.3f} | {d['cpu_cores']:.2f} | {e['cpu_cores']:.2f} |")
 report='\n'.join(lines)+'\n'
 (OUT/'report.md').write_text(report)
 print(report,flush=True)
