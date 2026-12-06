@@ -130,6 +130,13 @@ pub async fn dispatch(listen:SocketAddr,routes:HashMap<String,Arc<UnixDatagram>>
     }
     Ok(())
 }
+#[derive(Clone,Copy,Debug)]
+pub struct HandoffPeer(pub SocketAddr);
+impl axum::extract::connect_info::Connected<axum::serve::IncomingStream<'_,HandoffListener>> for HandoffPeer {
+    fn connect_info(stream:axum::serve::IncomingStream<'_,HandoffListener>)->Self{
+        Self(*stream.remote_addr())
+    }
+}
 pub struct HandoffListener{sock:AsyncFd<UnixDatagram>,local:SocketAddr}
 impl HandoffListener{
     pub fn new(sock:UnixDatagram,local:SocketAddr)->io::Result<Self>{Ok(Self{sock:AsyncFd::new(sock)?,local})}
