@@ -6,6 +6,7 @@ license = "MIT"
 build = "build.rs"
 
 [dependencies]
+regex = "1"
 rustls = { version = "0.23", default-features = false, features = ["std", "tls12"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["tls12"] }
 axum = { version = "0.8", features = ["http2"] }
