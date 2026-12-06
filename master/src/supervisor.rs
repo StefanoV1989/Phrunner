@@ -86,6 +86,7 @@ pub fn serve(path:&Path)->Result<()>{
     }
     let mut children=Children(Vec::new());
     let mut routes=HashMap::new();
+    let mut channels=Vec::new();
     let parent=std::process::id() as i32;
     for site in sites{
         let (master,worker)=UnixDatagram::pair()?;
@@ -135,6 +136,7 @@ pub fn serve(path:&Path)->Result<()>{
         master.set_read_timeout(None)?;
         master.set_nonblocking(true)?;
         let master=Arc::new(master);
+        channels.push(master.clone());
         for h in site.hosts{routes.insert(h,master.clone());}
     }
     println!("PHRUNNER_MASTER_WORKERS_READY count={}",children.0.len());
@@ -146,8 +148,11 @@ pub fn serve(path:&Path)->Result<()>{
             r=async{
                 loop{
                     tokio::time::sleep(Duration::from_millis(200)).await;
-                    for child in &mut children.0{
-                        if child.try_wait()?.is_some()&&reported.insert(child.id()){eprintln!("PHRUNNER_WORKER_EXIT pid={} (other sites remain active)",child.id());}
+                    for (child,channel) in children.0.iter_mut().zip(&channels){
+                        if child.try_wait()?.is_some()&&reported.insert(child.id()){
+                            let _=channel.shutdown(std::net::Shutdown::Both);
+                            eprintln!("PHRUNNER_WORKER_EXIT pid={} (other sites remain active)",child.id());
+                        }
                     }
                     if reported.len()==children.0.len(){return Err(io::Error::other("all workers exited"))
                     }
