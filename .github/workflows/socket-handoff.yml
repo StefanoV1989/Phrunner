@@ -1,12 +1,12 @@
-name: Native HTTP cache core and hosting regression
+name: SakerFile authorization and hosting regression
 on:
   push:
-    branches: [feat/cache-core]
+    branches: [feat/sakerfile-authorization]
   workflow_dispatch:
 permissions:
   contents: read
 concurrency:
-  group: cache-core-${{ github.ref }}
+  group: sakerfile-authorization-${{ github.ref }}
   cancel-in-progress: true
 jobs:
   linux-x86_64:
@@ -61,6 +61,7 @@ jobs:
           PHP_CONFIG="$PWD/.build/php/bin/php-config" cargo test --release --bin phrunner routing::tests::
           PHP_CONFIG="$PWD/.build/php/bin/php-config" cargo test --release --bin phrunner http_cache::tests::
           python3 -u tests/sakerfile_live.py
+          python3 -u tests/sakerfile_authorization.py
           python3 -u tests/socket_handoff.py
           python3 -u tests/php_free_master.py
           python3 -u tests/supervisor_recovery.py
