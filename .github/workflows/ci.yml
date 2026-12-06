@@ -104,13 +104,19 @@ jobs:
         run: |
           docker run -d --name phrunner-ci-postgres --network host \
             -e POSTGRES_USER=phrunner_ci -e POSTGRES_PASSWORD=phrunner-ci-test-only \
-            -e POSTGRES_DB=phrunner_ci postgres:17 \
+            -e POSTGRES_DB=phrunner_ci -e 'POSTGRES_INITDB_ARGS=--auth-host=scram-sha-256 --auth-local=trust' postgres:17 \
             -c listen_addresses=127.0.0.1 -c port=15432
           for i in {1..60}; do
             if docker exec phrunner-ci-postgres pg_isready -h 127.0.0.1 -p 15432 -U phrunner_ci -d phrunner_ci; then break; fi
             sleep 1
           done
           docker exec phrunner-ci-postgres pg_isready -h 127.0.0.1 -p 15432 -U phrunner_ci -d phrunner_ci
+          # pg_isready does not verify passwords; prove actual TCP auth independently of PHrunner.
+          docker exec -e PGPASSWORD=phrunner-ci-test-only phrunner-ci-postgres psql -w -h 127.0.0.1 -p 15432 -U phrunner_ci -d phrunner_ci -Atc 'SELECT 1' | grep -qx 1
+          if docker exec -e PGPASSWORD=incorrect phrunner-ci-postgres psql -w -h 127.0.0.1 -p 15432 -U phrunner_ci -d phrunner_ci -Atc 'SELECT 1'; then
+            echo 'Unsafe PostgreSQL fixture: wrong password accepted by stock libpq'; exit 1
+          fi
+          echo POSTGRES_CI_PASSWORD_AUTH_OK
           mkdir -p benchmark-results/postgres
           set -o pipefail
           python3 -u tests/postgres.py | tee benchmark-results/postgres/result.log
