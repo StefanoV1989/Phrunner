@@ -25,7 +25,7 @@ struct Flags{nc:bool,qsa:bool,qsd:bool,terminal:bool,status:Option<u16>}
 enum Piece{Literal(String),Capture(usize)}
 struct Target{path:Vec<Piece>,query:Option<Vec<Piece>>}
 struct Rule{kind:Kind,pattern:Regex,target:Option<Target>,flags:Flags,scopes:Vec<Arc<Condition>>}
-pub struct Policy{rules:Vec<Rule>,needs_fs:bool}
+pub struct Policy{rules:Vec<Rule>,needs_fs:bool,cache:crate::http_cache::Rules}
 fn tokens(s:&str,line:usize)->Result<Vec<String>>{
     let mut out=Vec::new();
     let mut iter=s.chars().peekable();
@@ -198,11 +198,12 @@ fn expand(parts:&[Piece],caps:&Captures<'_>,path:bool)->Option<String>{
     Some(out)
 }
 impl Policy{
-    pub fn is_empty(&self)->bool{self.rules.is_empty()}
+    pub fn is_empty(&self)->bool{self.rules.is_empty()&&!self.cache.active()}
+    pub fn cache(&self)->&crate::http_cache::Rules{&self.cache}
     pub fn compile(source:&str)->Result<Self>{
         if source.len()>MAX_FILE{return Err(err(0,"E_SIZE"))}
         if source.bytes().any(|b|b<32&&!matches!(b,b'\t'|b'\r'|b'\n')||b==127){return Err(err(0,"E_CONTROL"))}
-        let mut rules=Vec::new();let mut scopes=Vec::new();let mut needs_fs=false;let mut blocks=0;
+        let mut rules=Vec::new();let mut scopes=Vec::new();let mut needs_fs=false;let mut blocks=0;let mut cache=crate::http_cache::Rules::default();
         for (i,raw) in source.lines().enumerate(){
             let line=i+1;let raw=raw.trim();
             if raw.is_empty()||raw.starts_with('#'){continue}
@@ -217,6 +218,11 @@ impl Policy{
                 if t.len()<3||t.last().is_none_or(|s|s!="{"){return Err(err(line,"E_BLOCK"))}
                 let (c,fs)=condition(&t[1..t.len()-1],line)?;
                 needs_fs|=fs;scopes.push(Arc::new(c));continue
+            }
+            if t.first().is_some_and(|s|matches!(s.as_str(),"Cache"|"NoCache")){
+                if !scopes.is_empty(){return Err(err(line,"E_CACHE_SCOPE"))}
+                cache.add(&t).map_err(|code|err(line,code))?;
+                continue
             }
             if rules.len()>=MAX_RULES{return Err(err(line,"E_RULE_LIMIT"))}
             if t.first().is_some_and(|s|s=="Return"){
@@ -239,7 +245,7 @@ impl Policy{
             rules.push(Rule{kind,pattern,target,flags:f,scopes:scopes.clone()});
         }
         if !scopes.is_empty(){return Err(err(source.lines().count(),"E_BLOCK_UNCLOSED"))}
-        Ok(Self{rules,needs_fs})
+        Ok(Self{rules,needs_fs,cache})
     }
     pub fn needs_fs(&self)->bool{self.needs_fs}
     fn denied(&self,ctx:&Context<'_>)->std::result::Result<bool,()>{
@@ -326,5 +332,14 @@ mod tests{
         let fs=Policy::compile("When Not File And Not Directory {\nRewrite ^/.*$ /index.php\n}").unwrap();
         assert!(fs.needs_fs());
         assert_eq!(fs.evaluate("/missing",None),Decision::Deny);
+    }
+
+    #[test]fn cache_grammar(){
+        use crate::http_cache::Eligibility;
+        let p=Policy::compile("Cache On\nCache Prefix /products TTL=60\nNoCache Exact /products/availability").unwrap();
+        assert!(!p.is_empty());
+        assert_eq!(p.cache().select("/products/1","/index.php"),Some(Eligibility::Explicit(60)));
+        assert_eq!(p.cache().select("/products/availability","/index.php"),None);
+        for text in ["Cache On\nCache Off","Cache Exact /x TTL=0","Cache Exact /.env TTL=60","When File {\nCache On\n}","NoCache Exact /x TTL=60"]{assert!(Policy::compile(text).is_err(),"{text}");}
     }
 }
