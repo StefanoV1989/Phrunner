@@ -6,6 +6,8 @@ mod libpq_pool;
 mod config;
 mod sapi_profile;
 mod routing;
+#[allow(dead_code)]
+mod sakerfile;
 mod streaming;
 use axum::{body::{Body, Bytes, to_bytes}, extract::{Request, State, ConnectInfo}, http::{header, HeaderName, HeaderValue, Method, Response, StatusCode}, Router};
 use std::{collections::HashMap, ffi::{CString, c_char, c_int}, net::SocketAddr, path::{Path, PathBuf}, sync::Arc, time::{Duration,Instant}};
