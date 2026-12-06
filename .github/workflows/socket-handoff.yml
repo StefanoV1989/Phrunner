@@ -1,12 +1,12 @@
-name: Approved PHP extension catalog and hosting regression
+name: Live runtime and extension catalog regression
 on:
   push:
-    branches: [feat/extension-catalog]
+    branches: [feat/catalog-live]
   workflow_dispatch:
 permissions:
   contents: read
 concurrency:
-  group: extension-catalog-${{ github.ref }}
+  group: catalog-live-${{ github.ref }}
   cancel-in-progress: true
 jobs:
   linux-x86_64:
@@ -109,3 +109,5 @@ jobs:
         run: sudo python3 -u tests/php_extensions.py
       - name: Verify checksum protected per-runtime extension catalog
         run: sudo python3 -u tests/extension_catalog.py
+      - name: Verify live additive catalog, rejected changes and recovery
+        run: sudo python3 -u tests/catalog_live.py
