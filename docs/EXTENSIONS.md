@@ -47,3 +47,28 @@ Support explicit imports of local .so files or files staged in /opt/saker/import
 ## Shared module readiness gate
 
 CI #27 verified real PHP 8.4.28 and 8.5.13 live version changes, rejected candidates, rollback and restart recovery. Branch feat/php-extension-gate adds a per-revision [php] required_extensions = ["saker_test_ext"] list (lowercase ordinary module names, max 128, duplicates/invalid names rejected). Native startup checks the actual Zend module registry after PHP module startup and before any readiness acknowledgement. A missing required module is fatal even if PHP normally logs a startup warning and continues. The administrator-controlled effective php.ini still selects the absolute extension= path. This does not install modules or automatically generate/validate their full configuration; unmanaged extension entries without a required_extensions declaration are not covered by this gate. Required module presence is not a guarantee of behavior, provenance, exact extension package version or dependency integrity. Zend extensions need a separate gate. Test fixture saker_test_ext is built with each pinned SDK's phpize, verifies PHP version via a real exported function, and is loaded independently under distinct hosting UIDs. Tests exercise enable/disable via revisions, mismatched PHP ABI and missing module rejection, old-generation drain, unrelated site isolation and persisted rollback/recovery. CI pending. Native PHP extension code is executable trusted code; never import or execute tenant-supplied libraries in the master or privileged context. Full catalog, imports, signed distribution, standard shared module packaging, dependency resolution and admin panel toggles remain subsequent work.
+
+
+## Approved extension catalog (implementation candidate)
+
+The master can now declare optional PHP shared modules under each immutable runtime ID:
+
+```toml
+[runtimes.php85]
+binary = "/opt/saker/runtimes/8.5.13/sakerphp"
+php_version = "8.5.13"
+
+[runtimes.php85.extensions.saker_test_ext]
+path = "/opt/saker/extensions/php85/saker_test_ext.so"
+version = "1.0.0"
+sha256 = "<actual 64 lowercase hexadecimal characters>"
+```
+
+In the protected worker revision:
+```toml
+[php]
+ini = "/etc/saker/sites/shop/php.ini"
+extensions = ["saker_test_ext"]
+```
+
+Catalog selection requires isolated root-managed hosting with a registered runtime. A bounded ordered list selects approved module names for that exact runtime; missing/duplicate selections are errors. Master validates protected regular paths (absolute canonical paths, restricted ASCII syntax, no symlinks or writable ancestors), exact declared SHA-256 at registration and activation, with 128 MiB artifact size limit. The master never loads the library. It passes an ordered bounded manifest to the unprivileged worker through a reserved environment variable, removed before serving application code. PHP startup loads the selected modules through supplemental SAPI INI entries without editing the original PHP.ini. Native readiness verifies loaded module identity, version and dynamic loader path. Existing unmanaged administrator-controlled php.ini entries are still supported; do not duplicate a managed module there. Changes take effect through the existing immutable revision/Hot Deploy flow, with rollback and recovery. Catalog itself is loaded at master startup; adding a new catalog entry live is not yet implemented. Only ordinary PHP modules supported here, not Zend extensions; ordering is explicit rather than dependency resolution. Hashes establish consistency with trusted admin declarations, not signature/provenance or safety of native code. CI #29 tests real module fixture for both PHP versions, missing approval, bad digest, ABI and version mismatch, enable/disable, recovery and isolation. Installer/import, dynamic catalog reload, bundled common modules and panel integration remain subsequent steps.
