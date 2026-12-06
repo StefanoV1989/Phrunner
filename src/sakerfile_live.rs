@@ -152,6 +152,9 @@ impl Watcher{
         let mut loader=Loader{root,snapshot:snapshot.clone(),last:None,valid:false,state,retry_after:None,save_reported:false};
         loader.restore()?;
         loader.update();
+        if loader.state.is_some()&&!loader.valid&&loader.retry_after.is_some(){
+            return Err(io::Error::other("initial valid policy could not be persisted"))
+        }
         let stop=Arc::new(AtomicBool::new(false));
         let signal=stop.clone();
         let thread=thread::Builder::new().name("sakerfile-watch".into()).spawn(move||{
