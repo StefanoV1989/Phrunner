@@ -22,3 +22,7 @@ File operations under per-site OS identity and filesystem sandbox with confined 
 ## Release gates
 
 Test two customers with two sites each plus admin and collaborator, site-switching, revocation, direct crafted API calls/IDOR, cross-site CRUD/bulk actions/list/count/log/download, jobs and webhooks, database credentials/grants, path/symlink/archive races, SFTP jail, session/CSRF/MFA, backup isolation, concurrency/cache identity, abuse/rate limits and compromised worker containment. Include actual OS-level and DB-level adversarial tests rather than UI only. Automated regression suite, fuzzing where appropriate, long-running load, threat model, signed release artifacts and independent audit before public multi-tenant recommendation. A panel compromise remains a privileged-control-plane risk; minimize operations and separate admin credentials. SakerPHP keeps serving when panel stops. No performance-critical panel calls on HTTP path.
+
+## Independent panel availability and observability
+
+SakerPanel must use its own service, listener and certificate, stay reachable during master failure/restart, and access an independent restricted management service. See [OBSERVABILITY.md](OBSERVABILITY.md) for mandatory status bar, persistent event logs, resource metrics, scoped permissions and failure tests. A host reboot interrupts all services until they restart. These are requirements, not an implementation.
