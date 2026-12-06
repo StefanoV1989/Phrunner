@@ -555,6 +555,7 @@ pub fn import_extension(args:&[String])->Result<()>{
     let module=Extension{path:artifact,version:version.clone(),sha256:digest.clone()};
     verify_extension(&module)?;
     File::open(&store)?.sync_all()?;
+    probe_extension(runtime,name,&module)?;
     runtime.extensions.insert(name.clone(),module);
     let serialized=toml::to_string(&CatalogRevision{runtimes:catalog})?;
     if serialized.len()>1024*1024{return Err("catalog revision too large".into())}
@@ -573,4 +574,39 @@ pub fn import_extension(args:&[String])->Result<()>{
     if let Err(e)=File::open(dir).and_then(|f|f.sync_all()){eprintln!("PHRUNNER_CATALOG_IMPORT_DURABILITY_WARNING: {e}");}
     println!("PHRUNNER_EXTENSION_IMPORT_PUBLISHED revision={revision_name} runtime={id} module={name} version={version}");
     Ok(())
+}
+
+fn probe_extension(runtime:&Runtime,name:&str,module:&Extension)->Result<()>{
+    use std::process::Stdio;
+    // Dedicated reserved identity, never a tenant's UID. Trusted artifacts
+    // only: this is a bounded compatibility check, not a malware sandbox.
+    let mut cmd=Command::new(&runtime.binary);
+    cmd.arg("--probe-extension").arg(&runtime.php_version).arg(name).arg(&module.version).arg(&module.path)
+        .env_clear().current_dir("/").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    let parent=std::process::id() as i32;
+    unsafe{cmd.pre_exec(move||{
+        if libc::setpgid(0,0)!=0||libc::setgroups(0,std::ptr::null())!=0||
+            libc::setresgid(65534,65534,65534)!=0||libc::setresuid(65534,65534,65534)!=0||
+            libc::prctl(libc::PR_SET_NO_NEW_PRIVS,1,0,0,0)!=0||
+            libc::prctl(libc::PR_SET_PDEATHSIG,libc::SIGKILL)!=0||libc::getppid()!=parent{
+            return Err(io::Error::from_raw_os_error(libc::EPERM))
+        }
+        for (resource,limit) in [(libc::RLIMIT_CORE,0),(libc::RLIMIT_CPU,5),(libc::RLIMIT_AS,1024*1024*1024),(libc::RLIMIT_NOFILE,64),(libc::RLIMIT_NPROC,32),(libc::RLIMIT_FSIZE,0)]{
+            let r=libc::rlimit{rlim_cur:limit,rlim_max:limit};
+            if libc::setrlimit(resource,&r)!=0{return Err(io::Error::last_os_error())}
+        }
+        Ok(())
+    });}
+    let mut child=cmd.spawn()?;
+    let deadline=Instant::now()+Duration::from_secs(10);
+    loop{
+        match child.try_wait(){
+            Ok(Some(status))=>{unsafe{libc::kill(-(child.id() as i32),libc::SIGKILL);}
+                if status.success(){return Ok(())}
+                return Err("extension compatibility probe rejected module".into())
+            },
+            Ok(None) if Instant::now()<deadline=>std::thread::sleep(Duration::from_millis(25)),
+            _=>{unsafe{libc::kill(-(child.id() as i32),libc::SIGKILL);}let _=child.kill();let _=child.wait();return Err("extension compatibility probe timed out or failed".into())}
+        }
+    }
 }
