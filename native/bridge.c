@@ -196,6 +196,7 @@ static const zend_function_entry pr_inline_functions[] = {
 
 extern void pr_mysqlnd_install(void);
 extern void pr_mysqlnd_uninstall(void);
+const char *pr_php_version(void) { return PHP_VERSION; }
 int pr_init(const char *ini, const char *binary, int inline_persistent) {
     pr_inline_mode=inline_persistent;
     signal(SIGPIPE,SIG_IGN);
