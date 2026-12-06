@@ -6,6 +6,7 @@
 #include <sapi/embed/php_embed.h>
 #include <Zend/zend_signal.h>
 #include <Zend/zend_exceptions.h>
+#include <Zend/zend_ini.h>
 #include <TSRM/TSRM.h>
 #include <stdlib.h>
 #include <stdio.h>
@@ -199,7 +200,33 @@ void pr_shutdown(void) {
     sapi_shutdown();
     tsrm_shutdown();
 }
-void pr_thread_init(void) { (void)ts_resource(0); }
+/* The configured names are retained by the Rust owner until all Zend
+ * threads have joined. Restrict the native INI entry, not a userland
+ * wrapper around ini_set(). Values come from the trusted startup php.ini.
+ */
+static const char *const *pr_locked_names=NULL;
+static size_t pr_locked_count=0;
+static int pr_apply_ini_locks(void) {
+    for (size_t i=0;i<pr_locked_count;i++) {
+        const char *name=pr_locked_names[i];
+        zend_ini_entry *entry=zend_hash_str_find_ptr(EG(ini_directives),name,strlen(name));
+        if (!entry) {
+            fprintf(stderr,"PHRUNNER_UNKNOWN_LOCKED_INI: %s\n",name);
+            return -1;
+        }
+        entry->modifiable &= ZEND_INI_SYSTEM;
+    }
+    return 0;
+}
+int pr_set_ini_locks(const char *const *names,size_t count) {
+    pr_locked_names=names;
+    pr_locked_count=count;
+    return pr_apply_ini_locks();
+}
+void pr_thread_init(void) {
+    (void)ts_resource(0);
+    if (pr_apply_ini_locks()!=0) abort();
+}
 void pr_thread_shutdown(void) { ts_free_thread(); }
 /* CLOCK_MONOTONIC, only on explicitly sampled requests. Never log
    application content, credentials or request identifiers. */
@@ -233,6 +260,7 @@ int pr_execute(const pr_request *req, pr_response *res) {
         if (req->authorization && req->authorization[0]) php_handle_auth_data(req->authorization);
         if (php_request_startup()==SUCCESS) {
             started=1;
+            if (pr_apply_ini_locks()!=0) abort();
             if(req->profile){execute_begin=pr_now_ns();res->startup_ns=pr_elapsed(startup_begin,execute_begin);}
             zend_file_handle file;
             zend_stream_init_filename(&file,req->script);
@@ -322,6 +350,7 @@ static int persistent_boot(const char *path,uint64_t generation) {
     zend_first_try {
         if (php_request_startup()!=SUCCESS) abort();
         persistent_started=1;
+        if (pr_apply_ini_locks()!=0) abort();
         zend_file_handle file;
         zend_stream_init_filename(&file,path);
         zend_result result;
