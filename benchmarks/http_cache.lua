@@ -1,6 +1,7 @@
 -- Same load generator in both arms. Response validation and observed hits.
 local threads={}
 local case=os.getenv("SAKER_BENCH_CASE")
+local nonce=os.getenv("SAKER_BENCH_NONCE") or ""
 local id=0
 function setup(thread)
   id=id+1
@@ -17,7 +18,7 @@ function request()
   if case=="cheap" then path="/bench/cheap"
   elseif case=="auth" then headers["Authorization"]="Bearer benchmark-fixture"
   elseif case=="mixed" and sequence%10==0 then headers["Authorization"]="Bearer benchmark-fixture"
-  elseif case=="unique" then path=path.."?key="..worker_id.."-"..sequence
+  elseif case=="unique" then path=path.."?key="..nonce.."-"..worker_id.."-"..sequence
   end
   return wrk.format("GET",path,headers)
 end
