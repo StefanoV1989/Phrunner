@@ -1,29 +1,32 @@
 //! Trusted loopback-only prototype supervisor. Optional distinct Linux UID/GID, no public bind or hot reload yet.
 use crate::handoff;
 use serde::Deserialize;
-use std::{collections::HashMap,io,net::SocketAddr,os::{fd::AsRawFd,unix::{fs::MetadataExt,net::UnixDatagram,process::CommandExt}},path::{Path,PathBuf},process::{Child,Command},sync::Arc,time::{Duration,Instant}};
+use std::{collections::HashMap,io,net::SocketAddr,os::{fd::AsRawFd,unix::{fs::MetadataExt,net::UnixDatagram,process::CommandExt}},path::{Path,PathBuf},process::{Child,Command},sync::{Arc,RwLock,atomic::{AtomicBool,Ordering}},time::{Duration,Instant}};
 type Result<T>=std::result::Result<T,Box<dyn std::error::Error>>;
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Config{listen:SocketAddr,sites:Vec<Site>,#[serde(default)] tls:bool,#[serde(default)] isolate_users:bool}
+struct Config{listen:SocketAddr,sites:Vec<Site>,#[serde(default)] tls:bool,#[serde(default)] isolate_users:bool,#[serde(default)] restart_workers:bool}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Site{hosts:Vec<String>,runtime:PathBuf,config:PathBuf,#[serde(default)] env:HashMap<String,String>,uid:Option<u32>,gid:Option<u32>}
-struct Children(Vec<Child>);
-impl Drop for Children{
-    fn drop(&mut self){
-        for child in &mut self.0{
-            if matches!(child.try_wait(),Ok(None)){unsafe{libc::kill(child.id() as i32,libc::SIGTERM);}}
-        }
+struct Managed {
+    site:Site, slot:handoff::RouteSlot, child:Option<Child>,
+    started:Instant, retry_at:Instant, attempts:u32,
+}
+fn terminate(child:&mut Child){
+    if matches!(child.try_wait(),Ok(None)){
+        unsafe{libc::kill(child.id() as i32,libc::SIGTERM);}
         let deadline=Instant::now()+Duration::from_secs(10);
-        loop{
-            if self.0.iter_mut().all(|c|matches!(c.try_wait(),Ok(Some(_)))){break}
-            if Instant::now()>=deadline{break}
+        while matches!(child.try_wait(),Ok(None))&&Instant::now()<deadline{
             std::thread::sleep(Duration::from_millis(25));
         }
-        for child in &mut self.0{
-            if !matches!(child.try_wait(),Ok(Some(_))){let _=child.kill();let _=child.wait();}
-        }
+        if !matches!(child.try_wait(),Ok(Some(_))){let _=child.kill();let _=child.wait();}
+    }
+}
+impl Drop for Managed {
+    fn drop(&mut self){
+        if let Ok(mut slot)=self.slot.write(){*slot=None;}
+        if let Some(mut child)=self.child.take(){terminate(&mut child);}
     }
 }
 fn read_toml(path:&Path)->Result<String>{
@@ -84,11 +87,78 @@ pub fn serve(path:&Path)->Result<()>{
         if hosts!=site.hosts{return Err("worker/master host allowlist mismatch".into())}
         sites.push(site);
     }
-    let mut children=Children(Vec::new());
+    let stop=Arc::new(AtomicBool::new(false));
     let mut routes=HashMap::new();
-    let mut channels=Vec::new();
-    let parent=std::process::id() as i32;
+    let mut managed=Vec::new();
     for site in sites{
+        let slot=Arc::new(RwLock::new(None));
+        let (child,channel)=launch(&site,&stop)?;
+        *slot.write().map_err(|_|"route lock poisoned")?=Some(channel);
+        for h in &site.hosts{routes.insert(h.clone(),slot.clone());}
+        managed.push(Managed{site,slot,child:Some(child),started:Instant::now(),retry_at:Instant::now(),attempts:0});
+    }
+    println!("PHRUNNER_MASTER_WORKERS_READY count={}",managed.len());
+    let rt=tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
+    let stop_worker=stop.clone();
+    let restart=cfg.restart_workers;
+    // Dedicated monitoring thread: readiness waits never block listener I/O.
+    let monitor=std::thread::Builder::new().name("saker-supervisor".into()).spawn(move||{
+        while !stop_worker.load(Ordering::Acquire){
+            for m in &mut managed{
+                if stop_worker.load(Ordering::Acquire){break}
+                if let Some(child)=m.child.as_mut(){
+                    match child.try_wait(){
+                        Ok(None)=>continue,
+                        Ok(Some(_))=>{
+                            eprintln!("PHRUNNER_WORKER_EXIT pid={} (other sites remain active)",child.id());
+                            if let Ok(mut slot)=m.slot.write(){*slot=None;}
+                            m.child.take();
+                            if m.started.elapsed()>=Duration::from_secs(60){m.attempts=0;}
+                            m.retry_at=Instant::now()+Duration::from_millis(250u64<<m.attempts.min(5));
+                        }
+                        Err(_)=>continue,
+                    }
+                }
+                if !restart||m.attempts>=5||Instant::now()<m.retry_at{continue}
+                m.attempts+=1;
+                match launch(&m.site,&stop_worker){
+                    Ok((child,channel))=>{
+                        let pid=child.id();m.child=Some(child);m.started=Instant::now();
+                        if let Ok(mut slot)=m.slot.write(){*slot=Some(channel);}
+                        println!("PHRUNNER_WORKER_RESTART pid={pid} attempt={}",m.attempts);
+                    }
+                    Err(_)=>{
+                        m.retry_at=Instant::now()+Duration::from_millis(250u64<<m.attempts.min(5));
+                        eprintln!("PHRUNNER_WORKER_RESTART_FAILED attempt={} circuit_open={}",m.attempts,m.attempts>=5);
+                    }
+                }
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        // Signal all live children before bounded cleanup.
+        for m in &mut managed{
+            if let Ok(mut slot)=m.slot.write(){*slot=None;}
+            if let Some(c)=m.child.as_mut(){if matches!(c.try_wait(),Ok(None)){unsafe{libc::kill(c.id() as i32,libc::SIGTERM);}}}
+        }
+        // A shared deadline prevents shutdown duration growing per site.
+        let deadline=Instant::now()+Duration::from_secs(10);
+        while Instant::now()<deadline{
+            if managed.iter_mut().all(|m|m.child.as_mut().is_none_or(|c|matches!(c.try_wait(),Ok(Some(_))))){break}
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        for m in &mut managed{if let Some(mut c)=m.child.take(){if !matches!(c.try_wait(),Ok(Some(_))){let _=c.kill();let _=c.wait();}}}
+    })?;
+    let result=rt.block_on(handoff::dispatch_live(cfg.listen,routes,cfg.tls));
+    stop.store(true,Ordering::Release);
+    monitor.join().map_err(|_|"supervisor panicked")?;
+    result?;
+    Ok(())
+}
+
+fn launch(site:&Site,stop:&AtomicBool)->Result<(Child,Arc<UnixDatagram>)>{
+    let parent=std::process::id() as i32;
+    if stop.load(Ordering::Acquire){return Err("shutdown requested".into())}
+    if site.uid.is_some(){protected(&site.runtime,false)?;protected(&site.config,false)?;}
         let (master,worker)=UnixDatagram::pair()?;
         let fd=worker.as_raw_fd();
         let identity=site.uid.zip(site.gid);
@@ -118,13 +188,15 @@ pub fn serve(path:&Path)->Result<()>{
             if libc::fcntl(fd,libc::F_SETFD,0)<0{return Err(io::Error::last_os_error())}
             Ok(())
         });}
-        children.0.push(cmd.spawn()?);
+        let mut child=cmd.spawn()?;
+        let ready=(||->Result<()>{
         drop(worker);
         master.set_read_timeout(Some(Duration::from_millis(100)))?;
         let deadline=Instant::now()+Duration::from_secs(15);
         let mut msg=[0u8;64];
         loop{
-            if children.0.last_mut().unwrap().try_wait()?.is_some(){return Err("worker exited before ready".into())}
+            if stop.load(Ordering::Acquire){return Err("shutdown requested".into())}
+            if child.try_wait()?.is_some(){return Err("worker exited before ready".into())}
             match master.recv(&mut msg){
                 Ok(n) if &msg[..n]==b"PHRUNNER-HANDOFF/1 READY"=>break,
                 Ok(_)=>return Err("invalid worker readiness acknowledgment".into()),
@@ -135,30 +207,7 @@ pub fn serve(path:&Path)->Result<()>{
         }
         master.set_read_timeout(None)?;
         master.set_nonblocking(true)?;
-        let master=Arc::new(master);
-        channels.push(master.clone());
-        for h in site.hosts{routes.insert(h,master.clone());}
-    }
-    println!("PHRUNNER_MASTER_WORKERS_READY count={}",children.0.len());
-    let rt=tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
-    let mut reported=std::collections::HashSet::new();
-    rt.block_on(async{
-        tokio::select!{
-            r=handoff::dispatch_mode(cfg.listen,routes,cfg.tls)=>r,
-            r=async{
-                loop{
-                    tokio::time::sleep(Duration::from_millis(200)).await;
-                    for (child,channel) in children.0.iter_mut().zip(&channels){
-                        if child.try_wait()?.is_some()&&reported.insert(child.id()){
-                            let _=channel.shutdown(std::net::Shutdown::Both);
-                            eprintln!("PHRUNNER_WORKER_EXIT pid={} (other sites remain active)",child.id());
-                        }
-                    }
-                    if reported.len()==children.0.len(){return Err(io::Error::other("all workers exited"))
-                    }
-                }
-            }=>r
-        }
-    })?;
-    Ok(())
+        Ok(())})();
+        if let Err(e)=ready{terminate(&mut child);return Err(e)}
+    Ok((child,Arc::new(master)))
 }
