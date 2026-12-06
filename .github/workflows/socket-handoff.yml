@@ -22,7 +22,8 @@ jobs:
           bash scripts/build-master.sh
           env -u PHP_CONFIG cargo test --release --manifest-path master/Cargo.toml --target-dir target/master
           if ldd target/master/release/phrunner-master | grep -E 'libphp|libpq|libmysql|libmariadb'; then exit 1; fi
-          if nm target/master/release/phrunner-master | grep -E ' [Tt] (php_module_startup|zend_execute|pr_init)
+          if nm target/master/release/phrunner-master | grep -E ' [Tt] (php_module_startup|zend_execute|pr_init)$'; then exit 1; fi
+      - name: Install build dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y build-essential pkg-config autoconf bison re2c curl xz-utils libxml2-dev libssl-dev libcurl4-openssl-dev libonig-dev libicu-dev libpq-dev libzip-dev libjpeg-dev libpng-dev libfreetype6-dev libsodium-dev libsqlite3-dev zlib1g-dev wrk gdb pgbouncer
@@ -113,93 +114,6 @@ jobs:
           path: |
             dist/phrunner-master-linux-x86_64.tar.gz
             dist/phrunner-master-linux-x86_64.tar.gz.sha256
-      - name: Remove disposable databases
-        if: always()
-        run: |
-          docker rm -f phrunner-ci-postgres phrunner-ci-mysql || true
-; then exit 1; fi
-      - name: Install build dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y build-essential pkg-config autoconf bison re2c curl xz-utils libxml2-dev libssl-dev libcurl4-openssl-dev libonig-dev libicu-dev libpq-dev libzip-dev libjpeg-dev libpng-dev libfreetype6-dev libsodium-dev libsqlite3-dev zlib1g-dev wrk gdb pgbouncer
-      - name: Start isolated CI MySQL on host loopback (no Docker NAT)
-        run: |
-          docker run -d --name phrunner-ci-mysql --network host \
-            -e MYSQL_ROOT_PASSWORD=phrunner-ci-root-only \
-            -e MYSQL_DATABASE=phrunner_ci \
-            -e MYSQL_USER=phrunner_ci \
-            -e MYSQL_PASSWORD=phrunner-ci-test-only \
-            mysql:8.4 --bind-address=127.0.0.1 --port=13306 --mysqlx=OFF
-          for i in {1..90}; do
-            if docker exec phrunner-ci-mysql sh -c 'MYSQL_PWD="$MYSQL_PASSWORD" mysql --protocol=TCP -h127.0.0.1 -P13306 -u"$MYSQL_USER" "$MYSQL_DATABASE" -N -e "SELECT 1"' 2>/dev/null | grep -qx 1; then
-              echo "MySQL ready on loopback"
-              exit 0
-            fi
-            sleep 2
-          done
-          docker logs --tail 100 phrunner-ci-mysql
-          exit 1
-      - name: Restore PHP SDK
-        id: php-cache
-        uses: actions/cache/restore@v4
-        with:
-          path: .build
-          key: php-embed-zts-ubuntu24-${{ hashFiles('scripts/build-php.sh') }}
-      - name: Build pinned PHP ZTS static embed SDK
-        run: bash scripts/build-php.sh
-      - name: Save PHP SDK even if later tests fail
-        if: steps.php-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
-        with:
-          path: .build
-          key: php-embed-zts-ubuntu24-${{ hashFiles('scripts/build-php.sh') }}
-      - name: Restore Rust build cache
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: rust-ubuntu24-${{ hashFiles('Cargo.toml', 'build.rs', 'scripts/build-php.sh') }}
-      - name: Build Rust release binary and package
-        run: |
-          rustup toolchain install stable --profile minimal
-          rustup override set stable
-          bash scripts/build.sh
-      - name: Start isolated PostgreSQL
-        run: |
-          docker run -d --name phrunner-ci-postgres --network host \
-            -e POSTGRES_USER=phrunner_ci -e POSTGRES_PASSWORD=phrunner-ci-test-only \
-            -e POSTGRES_DB=phrunner_ci -e 'POSTGRES_INITDB_ARGS=--auth-host=scram-sha-256 --auth-local=trust' postgres:17 \
-            -c listen_addresses=127.0.0.1 -c port=15432
-          for i in {1..60}; do
-            if docker exec -e PGPASSWORD=phrunner-ci-test-only phrunner-ci-postgres psql -w -h 127.0.0.1 -p 15432 -U phrunner_ci -d phrunner_ci -Atc 'SELECT 1' | grep -qx 1; then break; fi
-            sleep 1
-          done
-          docker exec -e PGPASSWORD=phrunner-ci-test-only phrunner-ci-postgres psql -w -h 127.0.0.1 -p 15432 -U phrunner_ci -d phrunner_ci -Atc 'SELECT 1' | grep -qx 1
-          if docker exec -e PGPASSWORD=wrong phrunner-ci-postgres psql -w -h 127.0.0.1 -p 15432 -U phrunner_ci -d phrunner_ci -Atc 'SELECT 1'; then exit 1; fi
-      - name: Verify gateway and direct response safety
-        run: |
-          PHP_CONFIG="$PWD/.build/php/bin/php-config" cargo test --release --bin phrunner handoff::tests::
-          python3 -u tests/socket_handoff.py
-          python3 -u tests/vhost_edge.py
-          python3 -u tests/direct_buffer_admission.py
-      - name: Record exact benchmark environment
-        run: |
-          mkdir -p benchmark-results/socket-handoff
-          (git rev-parse HEAD; sha256sum target/release/phrunner; lscpu; free -h; rustc --version; .build/php/bin/php -v) | tee benchmark-results/socket-handoff/environment.txt
-      - name: Measure direct vs HTTP proxy vs socket handoff (180 samples)
-        run: |
-          set -o pipefail
-          python3 -u benchmarks/socket_handoff.py | tee benchmark-results/socket-handoff/run.log
-          grep -q '^PHRUNNER_HANDOFF_BENCH_OK samples=180' benchmark-results/socket-handoff/run.log
-          cat benchmark-results/socket-handoff/report.md >> "$GITHUB_STEP_SUMMARY"
-      - name: Upload raw samples and report
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: socket-handoff-results
-          path: benchmark-results/socket-handoff/
       - name: Remove disposable databases
         if: always()
         run: |
