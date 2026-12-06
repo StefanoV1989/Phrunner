@@ -5,6 +5,7 @@ edition = "2021"
 license = "MIT"
 
 [dependencies]
+rustls = { version = "0.23", default-features = false, features = ["std", "tls12"] }
 axum = "0.8"
 libc = "0.2"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "signal", "time"] }
