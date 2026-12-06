@@ -160,8 +160,10 @@ PGconn *__wrap_PQconnectdb(const char *info) {
         if(kind==1){
             PGconn *conn=__real_PQconnectdb(info);
             if(!conn||PQstatus(conn)!=CONNECTION_OK){pr_pg_new_done(0);return conn;}
+            // Never retain a session authenticated through trust or another method
+            // that did not actually verify the configured password.
             const char *addr=PQhostaddr(conn);
-            if(!addr||(strcmp(addr,"127.0.0.1")&&strcmp(addr,"::1"))||PQsslInUse(conn)||!utf8(conn)){
+            if(!addr||(strcmp(addr,"127.0.0.1")&&strcmp(addr,"::1"))||PQsslInUse(conn)||!utf8(conn)||!PQconnectionUsedPassword(conn)){
                 __real_PQfinish(conn);pr_pg_new_done(0);return __real_PQconnectdb("phrunner_pool_unsupported_connection=1");
             }
             PQnoticeProcessor previous=__real_PQsetNoticeProcessor(conn,NULL,NULL),empty=NULL;
