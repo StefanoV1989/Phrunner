@@ -1,12 +1,12 @@
-name: Live PHP runtime switching and hosting regression
+name: PHP shared extensions and hosting regression
 on:
   push:
-    branches: [feat/php-hot-switch]
+    branches: [feat/php-extension-gate]
   workflow_dispatch:
 permissions:
   contents: read
 concurrency:
-  group: php-hot-switch-${{ github.ref }}
+  group: php-extension-gate-${{ github.ref }}
   cancel-in-progress: true
 jobs:
   linux-x86_64:
@@ -103,3 +103,7 @@ jobs:
         run: python3 -u tests/multi_php.py
       - name: Verify scoped PHP version hot switch, rollback and recovery
         run: sudo python3 -u tests/php_hot_switch.py
+      - name: Build independent shared ZTS test modules
+        run: bash scripts/build-test-extensions.sh
+      - name: Verify per-site extension enablement ABI mismatch and rollback
+        run: sudo python3 -u tests/php_extensions.py
