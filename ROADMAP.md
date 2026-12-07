@@ -161,3 +161,8 @@ Do not promote a stable release until the exact candidate has reproducible compa
 ## Managed extension INI inventory checkpoint
 
 Live catalog staging CI 47731939944 green. New candidate discovers built-in plus approved selected ordinary shared module INI names at exact target startup, with checksum and identity verification. Test native extension policy lock on activation and missing approved module rejection. Keep arbitrary nonportable override migration blocked pending reviewed semantics; no general extension validation or release claim. No per-request processing added.
+
+
+## Managed policy readback checkpoint
+
+Both managed inventory CI branches green. Retain parallel independent two-version test and command spelling, verify selected artifacts again before probe, and reject missing or mismatching explicitly locked registry values in actual worker startup. No new per-request checks. Full arbitrary extension semantics, verified baseline packages, and operator-approved publication remain open; release benchmark and security gates unchanged.

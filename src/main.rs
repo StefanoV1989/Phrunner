@@ -506,8 +506,8 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
         return Ok(())
     }
     // Disposable compatibility check, never run native extension code as root.
-    if matches!(args.get(1).map(String::as_str),Some("--probe-extension"|"--ini-inventory-managed")){
-        let inventory=args[1]=="--ini-inventory-managed";
+    if matches!(args.get(1).map(String::as_str),Some("--probe-extension"|"--ini-inventory-managed"|"--ini-extension-inventory")){
+        let inventory=args[1]!="--probe-extension";
         if args.len()<(if inventory{3}else{6})||args.len()>387||(args.len()-3)%3!=0{return Err("usage: saker --probe-extension|--ini-inventory-managed PHP_VERSION [NAME VERSION PATH ...]".into())}
         if unsafe{libc::geteuid()}==0||unsafe{libc::getuid()}==0{return Err("extension probe must be unprivileged".into())}
         if args[2]!=php_version{return Err("probe PHP version mismatch".into())}
@@ -629,6 +629,29 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
     if php_enabled && unsafe{pr_pg_pool_init()}==0{return Err("invalid experimental PostgreSQL pool configuration".into())}
     let threads=if php_enabled{threads}else{0};
     let ini_c=ini.as_ref().map(|p|p.to_str().ok_or("non-UTF8 ini path").map(c)).transpose()?;
+    // Opt-in managed policy readback, once per generation, before readiness.
+    // The master has already validated the protected INI path. Read only a
+    // bounded flat file, require every locked name to have an explicit value.
+    let verify_locked=std::env::var_os("PHRUNNER_VERIFY_LOCKED_INI");
+    std::env::remove_var("PHRUNNER_VERIFY_LOCKED_INI");
+    let expected_locks=if let Some(flag)=verify_locked{
+        if flag!="1"||handoff_sock.is_none(){return Err("locked INI readback requires managed startup".into())}
+        if locked_ini.is_empty(){Vec::new()}else{
+            use std::io::Read;
+            let file=std::fs::File::open(ini.as_ref().ok_or("locked INI requires PHP")?)?;
+            let mut input=String::new();
+            file.take(1024*1024+1).read_to_string(&mut input)?;
+            if input.len()>1024*1024{return Err("locked INI file too large".into())}
+            let settings=ini_portable::parse(&input)?;
+            let mut expected=Vec::with_capacity(locked_ini.len());
+            for name in &locked_ini{
+                let value=settings.get(name).ok_or("locked INI requires explicit configuration value")?;
+                let normalized=ini_portable::policy_value(name,value);
+                expected.push((CString::new(name.as_str())?,CString::new(normalized)?));
+            }
+            expected
+        }
+    }else{Vec::new()};
     let locked_names:Vec<CString>=locked_ini.iter().map(|name|c(name)).collect();
     let locked_ptrs:Vec<*const c_char>=locked_names.iter().map(|name|name.as_ptr()).collect();
     let binary_c=c(std::env::current_exe()?.to_str().ok_or("non-UTF8 binary path")?);
@@ -659,6 +682,10 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
         if unsafe{pr_require_extensions(required_ptrs.as_ptr(),required_ptrs.len())}!=0{
             unsafe{pr_shutdown()};phrunner::mysql_wire::stop_native();libpq_pool::shutdown();
             return Err("required PHP extension not loaded".into())
+        }
+        if !expected_locks.iter().all(|(name,value)|unsafe{pr_ini_matches(name.as_ptr(),value.as_ptr())}==0){
+            unsafe{pr_shutdown()};phrunner::mysql_wire::stop_native();libpq_pool::shutdown();
+            return Err("locked PHP INI startup readback mismatch".into())
         }
         if unsafe{pr_set_ini_locks(locked_ptrs.as_ptr(),locked_ptrs.len())}!=0{
             unsafe{pr_shutdown()};phrunner::mysql_wire::stop_native();libpq_pool::shutdown();

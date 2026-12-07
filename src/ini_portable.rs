@@ -26,6 +26,17 @@ pub fn parse(s:&str)->Result<Ini>{
     }
     Ok(out)
 }
+// Normalize the unquoted reserved INI literals that PHP itself parses.
+// Boolean registry representation for the two reviewed portable flags is
+// handled by the existing native matcher (empty string or zero is false).
+pub fn policy_value(k:&str,v:&str)->String{
+    match v.to_ascii_lowercase().as_str(){
+        "on"|"yes"|"true"=>"1".into(),
+        "off"|"no"|"false"|"none"|"null" if matches!(k,"display_errors"|"log_errors")=>"0".into(),
+        "off"|"no"|"false"|"none"|"null"=>String::new(),
+        _=>v.to_owned(),
+    }
+}
 pub fn portable(k:&str)->bool{
     matches!(k,"memory_limit"|"max_execution_time"|"max_input_time"|"max_input_vars"|
         "post_max_size"|"upload_max_filesize"|"max_file_uploads"|"date.timezone"|

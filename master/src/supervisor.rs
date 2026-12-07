@@ -212,7 +212,7 @@ pub fn serve(path:&Path)->Result<()>{
             return Err("portable INI guard requires isolated catalog-managed site".into())
         }
         if site.persist_sakerfile&&(!cfg.isolate_users||cgroup_parent.is_none()){return Err("protected SakerFile persistence requires isolated cgroups".into())}
-        if site.env.keys().any(|k|!k.starts_with("PHRUNNER_")||matches!(k.as_str(),"PHRUNNER_HANDOFF_READY_ACK"|"PHRUNNER_SAKERFILE_STATE_FD"|"PHRUNNER_EXPECTED_PHP_VERSION"|"PHRUNNER_MANAGED_EXTENSIONS")){return Err("invalid worker env key".into())}
+        if site.env.keys().any(|k|!k.starts_with("PHRUNNER_")||matches!(k.as_str(),"PHRUNNER_HANDOFF_READY_ACK"|"PHRUNNER_SAKERFILE_STATE_FD"|"PHRUNNER_EXPECTED_PHP_VERSION"|"PHRUNNER_MANAGED_EXTENSIONS"|"PHRUNNER_VERIFY_LOCKED_INI")){return Err("invalid worker env key".into())}
         site.hosts.sort();
         let watch=if let Some(d)=site.deploy.as_mut(){
             let lim=site.limits.as_ref().ok_or("hot deploy requires cgroup limits")?;
@@ -411,6 +411,7 @@ fn launch(site:&Site,config:&Path,catalog:&Catalog,stop:&AtomicBool,group:Option
         if let Some(state_fd)=state_fd{cmd.env("PHRUNNER_SAKERFILE_STATE_FD",state_fd.to_string());}
         if let Some(version)=&expected_php{cmd.env("PHRUNNER_EXPECTED_PHP_VERSION",version);}
         if !managed_extensions.is_empty(){cmd.env("PHRUNNER_MANAGED_EXTENSIONS",managed_extensions);}
+        if site.validate_portable_ini{cmd.env("PHRUNNER_VERIFY_LOCKED_INI","1");}
         // Only async-signal-safe system calls between fork and exec.
         unsafe{cmd.pre_exec(move||{
             // Enter the cgroup before dropping credentials and before exec.
@@ -546,6 +547,9 @@ fn discover_ini_inventory(runtime:&Runtime,selected:&str)->Result<String>{
     for line in selected.lines(){
         let fields:Vec<_>=line.split('\t').collect();
         if fields.len()!=3{return Err("invalid managed extension inventory selection".into())}
+        let module=runtime.extensions.get(fields[0]).ok_or("extension not approved for inventory")?;
+        verify_extension(module)?;
+        if module.version!=fields[1]||module.path.to_str()!=Some(fields[2]){return Err("extension inventory identity mismatch".into())}
         cmd.args(fields);
     }
     cmd.env_clear().current_dir("/")

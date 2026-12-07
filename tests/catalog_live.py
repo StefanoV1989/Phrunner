@@ -163,7 +163,7 @@ try:
                 # The desired catalog is a rejected change. Stage only against
                 # the committed catalog containing the dynamically added PHP 8.4.
                 old_defaults=base/'old-defaults.ini';old_defaults.write_text('memory_limit=128M\n')
-                defaults=base/'target-defaults.ini';defaults.write_text('memory_limit=256M\ndate.timezone=UTC\n')
+                defaults=base/'target-defaults.ini';defaults.write_text('memory_limit=256M\ndate.timezone=UTC\nsaker_test_ext.label=approved\n')
                 overrides=base/'overrides.ini';overrides.write_text('precision=12\n');overrides.chmod(0o600)
                 policy=base/'policy.ini';policy.write_text('display_errors=Off\nsaker_test_ext.label=managed\n');policy.chmod(0o600)
                 staged=base/'a-generated.toml'
@@ -188,6 +188,33 @@ try:
                 assert generated['php']=='8.4.28' and generated['ext']=='8.4.28' and generated['version']=='v2',generated
                 assert generated['label']=='managed' and generated['label_changed'] is False,generated
                 assert get('b.test')['ext']=='8.5.13'
+                # Unknown target directive is rejected during staging.
+                false_defaults=base/'unavailable-defaults.ini'
+                false_defaults.write_text('memory_limit=256M\nsaker_test_ext.unknown=bad\n')
+                bad_args=args.copy();bad_args[-4]=str(false_defaults);bad_args[-1]='a-bad-inventory.toml'
+                rejected=subprocess.run(bad_args,capture_output=True,text=True,timeout=20)
+                assert rejected.returncode!=0 and not (base/'a-bad-inventory.toml').exists(),rejected.stderr
+                # A staged baseline value is read back and a locked value must
+                # be explicit in the effective INI, never silently inherited.
+                missing_value_ini=base/'missing-locked-value.ini'
+                missing_value_ini.write_text((base/'a-generated.ini').read_text().replace('saker_test_ext.label=managed\n',''))
+                missing_value_ini.chmod(0o640);os.chown(missing_value_ini,0,23301)
+                missing_value_cfg=base/'a-missing-locked-value.toml'
+                missing_value_cfg.write_text(staged.read_text().replace(str(base/'a-generated.ini'),str(missing_value_ini)))
+                missing_value_cfg.chmod(0o640);os.chown(missing_value_cfg,0,23301)
+                count=logfile.read_text().count('PHRUNNER_DEPLOY_REJECTED')
+                publish(missing_value_cfg.name)
+                wait_for(lambda:logfile.read_text().count('PHRUNNER_DEPLOY_REJECTED')>count)
+                assert 'locked INI requires explicit configuration value' in logfile.read_text()
+                assert state.read_text().strip()==staged.name and get('a.test')==generated
+                # Keep the independently tested extension baseline case: a
+                # new unlocked value is applied when no policy lock exists.
+                # Existing locks cannot be removed through staging.
+                bad_policy=base/'missing-policy.ini';bad_policy.write_text('display_errors=Off\n');bad_policy.chmod(0o600)
+                bad_args=args.copy();bad_args[-2]=str(bad_policy);bad_args[-1]='a-missing-policy.toml'
+                rejected=subprocess.run(bad_args,capture_output=True,text=True,timeout=20)
+                assert rejected.returncode!=0 and 'omits an existing locked directive' in rejected.stderr,rejected.stderr
+                assert not (base/'a-missing-policy.toml').exists()
             finally:
                 if p.poll() is None:p.send_signal(signal.SIGTERM)
                 try:p.wait(timeout=30)
