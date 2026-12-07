@@ -21,6 +21,9 @@ mod sakerfile_state;
 use std::net::SocketAddr;
 fn main()->Result<(),Box<dyn std::error::Error>>{
     let args:Vec<String>=std::env::args().collect();
+    if args.get(1).map(String::as_str)==Some("php-config-approve"){
+        return supervisor::approve_php_revision(&args[2..])
+    }
     if args.get(1).map(String::as_str)==Some("php-config-stage"){
         return supervisor::stage_php_revision(&args[2..])
     }

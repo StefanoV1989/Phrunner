@@ -73,3 +73,6 @@ Owner confirmed hybrid packaging: default native embedded PHP with optional inst
 
 
 - Both [managed inventory CI 47736513464](https://github.com/StefanoV1989/Phrunner/actions/runs/47736513464) and [parallel extension inventory CI 47736492907](https://github.com/StefanoV1989/Phrunner/actions/runs/47736492907) green. Main candidate RPS +0.20%, -0.01%, +3.79%; p95 +5.03%, +2.31%, -2.89%; p99 +5.53%, +2.09%, -0.74%. Parallel RPS -1.78%, -1.05%, -0.83%; p95 -8.69%, +0.59%, +0.61%; p99 -23.52%, -1.23%, -0.33%. Initial screens pass, latency variability remains. Reconcile both branches' independently useful tests and CLI alias, add explicit locked-value readback before real worker readiness for opted-in managed sites. Combined CI pending; no request-handler changes or stable promotion.
+
+
+- [Consolidated policy readback CI 47740463920](https://github.com/StefanoV1989/Phrunner/actions/runs/47740463920), commit 8feb7257bf27e02eda24d46b0d9f76883ce13e21: all steps green. RPS -0.86%, +1.65%, +0.88%; p95 +4.94%, -0.83%, -0.55%; p99 +3.19%, +1.20%, +0.94% (ping C25/C100, route C25). New root-only stage receipt and explicit approval command checks staged hashes and committed source/catalog snapshot, serializes cooperating publication and requests activation; tests pending. No new HTTP path processing; complete arbitrary directive semantic validation remains limited.

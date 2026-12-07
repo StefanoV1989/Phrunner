@@ -166,3 +166,8 @@ Live catalog staging CI 47731939944 green. New candidate discovers built-in plus
 ## Managed policy readback checkpoint
 
 Both managed inventory CI branches green. Retain parallel independent two-version test and command spelling, verify selected artifacts again before probe, and reject missing or mismatching explicitly locked registry values in actual worker startup. No new per-request checks. Full arbitrary extension semantics, verified baseline packages, and operator-approved publication remain open; release benchmark and security gates unchanged.
+
+
+## Controlled PHP revision approval checkpoint
+
+Policy readback CI 47740463920 green. Add protected receipt only after successful stage, explicit root approval with stale-source/catalog and artifact digest checks, cooperative per-marker publication lock and atomic marker update. Supervisor retains authority for actual readiness/rollback. No request-path work. Continue toward verified runtime/default packages and reviewed directive policies, then public ingress/TLS/ACME. Full release benchmarks and audit still required.

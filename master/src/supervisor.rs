@@ -606,6 +606,44 @@ fn discover_ini_inventory(runtime:&Runtime,selected:&str)->Result<String>{
     result
 }
 
+#[derive(Deserialize,Serialize,PartialEq,Eq)]
+#[serde(deny_unknown_fields)]
+struct StageReceipt{
+    schema:u32,host:String,master_sha256:String,source:String,source_sha256:String,
+    catalog_revision:Option<String>,catalog_sha256:Option<String>,
+    revision:String,revision_sha256:String,ini_sha256:String,
+}
+fn stage_digest(s:&str)->String{
+    use sha2::{Digest,Sha256};
+    format!("{:x}",Sha256::digest(s.as_bytes()))
+}
+fn protected_digest(path:&Path,private:bool)->Result<String>{
+    protected(path,private)?;
+    Ok(stage_digest(&read_toml(path)?))
+}
+fn receipt_name(name:&str)->Result<String>{
+    if name.len()>100||!name.ends_with(".toml")||name.starts_with('.')||
+        !name.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'-'|b'_'|b'.')){
+        return Err("invalid new local revision filename".into())
+    }
+    Ok(format!(".{name}.stage-receipt"))
+}
+fn committed_catalog_snapshot(base:&Path,marker:Option<&Path>)->Result<Option<(PathBuf,PathBuf)>>{
+    let Some(marker)=marker else{return Ok(None)};
+    let marker=base.join(marker);
+    let dir=marker.parent().ok_or("missing catalog directory")?;
+    if std::fs::canonicalize(dir)?!=dir{return Err("catalog directory must be canonical".into())}
+    observer::check_dir(dir)?;
+    let name=marker.file_name().and_then(|n|n.to_str()).ok_or("invalid catalog marker")?;
+    if name.len()>128||name.starts_with('.')||!name.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'-'|b'_'|b'.')){return Err("invalid catalog marker".into())}
+    let state=dir.join(format!(".{name}.last-good"));
+    let revision=observer::revision(&state)?;
+    Ok(Some((state,revision)))
+}
+fn local_name(p:&Path)->Result<String>{
+    Ok(p.file_name().and_then(|v|v.to_str()).ok_or("invalid revision filename")?.to_owned())
+}
+
 // Explicit root-only management command. Prepare two new protected files,
 // never edit the live marker or existing generations.
 pub fn stage_php_revision(args:&[String])->Result<()>{
@@ -618,13 +656,13 @@ pub fn stage_php_revision(args:&[String])->Result<()>{
         if !p.is_absolute()||fs::canonicalize(&p)?!=p{return Err("staging inputs require canonical absolute paths".into())}
         protected(&p,private)?;Ok(p)
     }
-    fn create(dir:&Path,dest:&Path,body:&[u8],gid:u32)->Result<()>{
+    fn create(dir:&Path,dest:&Path,body:&[u8],gid:u32,mode:u32)->Result<()>{
         // Exclusive staging and publication in the protected deploy directory.
         let name=dir.join(format!(".saker-stage-{}-{}",std::process::id(),dest.file_name().and_then(|n|n.to_str()).ok_or("invalid staged filename")?));
         let mut file=OpenOptions::new().write(true).create_new(true).mode(0o600).custom_flags(libc::O_NOFOLLOW).open(&name)?;
         let result=(||->Result<()>{
             file.write_all(body)?;
-            if unsafe{libc::fchown(file.as_raw_fd(),0,gid)}!=0||unsafe{libc::fchmod(file.as_raw_fd(),0o640)}!=0{return Err(io::Error::last_os_error().into())}
+            if unsafe{libc::fchown(file.as_raw_fd(),0,gid)}!=0||unsafe{libc::fchmod(file.as_raw_fd(),mode)}!=0{return Err(io::Error::last_os_error().into())}
             file.sync_all()?;
             fs::hard_link(&name,dest)?;
             Ok(())
@@ -635,23 +673,15 @@ pub fn stage_php_revision(args:&[String])->Result<()>{
     }
     let path=trusted(&args[0],true)?;
     let base=path.parent().ok_or("missing master directory")?;
-    let cfg:Config=toml::from_str(&read_toml(&path)?)?;
+    let master_text=read_toml(&path)?;
+    let cfg:Config=toml::from_str(&master_text)?;
     if !cfg.isolate_users{return Err("staging requires isolated master".into())}
     let base_catalog=validate_catalog(cfg.runtimes,base,true)?;
     for entry in base_catalog.values(){validate_dependencies(entry)?;}
     // Only the supervisor's committed catalog is authoritative. A pending
     // marker may be invalid or not yet accepted; never stage against it.
-    let catalog_snapshot=if let Some(marker)=cfg.catalog_marker.as_ref(){
-        let marker=base.join(marker);
-        let dir=marker.parent().ok_or("missing catalog directory")?;
-        if fs::canonicalize(dir)?!=dir{return Err("catalog directory must be canonical".into())}
-        observer::check_dir(dir)?;
-        let name=marker.file_name().and_then(|n|n.to_str()).ok_or("invalid catalog marker")?;
-        if name.len()>128||name.starts_with('.')||!name.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'-'|b'_'|b'.')){return Err("invalid catalog marker".into())}
-        let state=dir.join(format!(".{name}.last-good"));
-        let revision=observer::revision(&state)?;
-        Some((state,revision))
-    }else{None};
+    let catalog_snapshot=committed_catalog_snapshot(base,cfg.catalog_marker.as_deref())?;
+    let catalog_sha256=catalog_snapshot.as_ref().map(|(_,r)|protected_digest(r,true)).transpose()?;
     let catalog=if let Some((_,revision))=&catalog_snapshot{load_catalog_revision(revision,&base_catalog)?}else{base_catalog};
     let host=args[1].to_ascii_lowercase();
     let mut matches=cfg.sites.into_iter().filter(|s|s.hosts.iter().any(|h|h.eq_ignore_ascii_case(&host)));
@@ -669,6 +699,7 @@ pub fn stage_php_revision(args:&[String])->Result<()>{
     let marker_name=marker.file_name().and_then(|n|n.to_str()).ok_or("invalid deploy marker")?;
     let state=dir.join(format!(".{marker_name}.last-good"));
     let active=observer::revision(&state)?;
+    let source_sha256=protected_digest(&active,false)?;
     validate_worker(&site,&active,cfg.listen,cfg.tls)?;
     let (source_runtime,source_version,_)=resolve_runtime(&site,&active,&catalog)?;
     if source_version.is_none()||!source_runtime.is_file(){return Err("invalid active catalog runtime".into())}
@@ -689,12 +720,10 @@ pub fn stage_php_revision(args:&[String])->Result<()>{
     }
     let policy=trusted(&args[7],true)?;
     let name=&args[8];
-    if name.len()>100||!name.ends_with(".toml")||name.starts_with('.')||!name.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'-'|b'_'|b'.')){
-        return Err("invalid new local revision filename".into())
-    }
+    let receipt_path=dir.join(receipt_name(name)?);
     let dest=dir.join(name);
     let ini=dir.join(format!("{}.ini",name.trim_end_matches(".toml")));
-    if fs::symlink_metadata(&dest).is_ok()||fs::symlink_metadata(&ini).is_ok(){return Err("revision destination already exists".into())}
+    if fs::symlink_metadata(&dest).is_ok()||fs::symlink_metadata(&ini).is_ok()||fs::symlink_metadata(&receipt_path).is_ok(){return Err("revision destination already exists".into())}
     let (effective,locked)=crate::php_ini_migration::compose_revision(&old,&overrides,&defaults,&inventory,&policy)?;
     if locked.len()>128{return Err("too many locked directives".into())}
     let php=worker.get_mut("php").and_then(toml::Value::as_table_mut).ok_or("active PHP configuration required")?;
@@ -715,12 +744,104 @@ pub fn stage_php_revision(args:&[String])->Result<()>{
     // Both files are inert until a separate administrator marker publication.
     // If the second creation fails, leave the first private file as an inert
     // orphan; never overwrite or delete a destination belonging to another run.
-    create(dir,&ini,effective.as_bytes(),gid)?;
-    create(dir,&dest,config.as_bytes(),gid)?;
+    create(dir,&ini,effective.as_bytes(),gid,0o640)?;
+    create(dir,&dest,config.as_bytes(),gid,0o640)?;
     validate_worker(&site,&dest,cfg.listen,cfg.tls)?;
     resolve_runtime(&site,&dest,&catalog)?;
     validate_portable_ini(&target.binary,&target.php_version,&dest)?;
+    if observer::revision(&state)?!=active||protected_digest(&active,false)?!=source_sha256||
+        protected_digest(&path,true)?!=stage_digest(&master_text){
+        return Err("source configuration changed during staging; retry".into())
+    }
+    if let Some((state,revision))=&catalog_snapshot{
+        if observer::revision(state)?!=*revision||Some(protected_digest(revision,true)?)!=catalog_sha256{
+            return Err("committed catalog changed during staging; retry".into())
+        }
+    }
+    let receipt=StageReceipt{schema:1,host,master_sha256:stage_digest(&master_text),
+        source:local_name(&active)?,source_sha256,
+        catalog_revision:catalog_snapshot.as_ref().map(|(_,r)|local_name(r)).transpose()?,
+        catalog_sha256,revision:name.clone(),revision_sha256:stage_digest(&config),
+        ini_sha256:stage_digest(&effective)};
+    // Receipt exists only after successful staging. Failed artifacts cannot
+    // be approved through the management command.
+    create(dir,&receipt_path,toml::to_string(&receipt)?.as_bytes(),0,0o600)?;
     println!("SAKER_PHP_REVISION_STAGED runtime={} revision={name}",args[2]);
+    Ok(())
+}
+
+// Publish an explicitly approved, successfully staged revision. Root-only,
+// cooperative writers serialize on the per-marker lock. The supervisor still
+// owns readiness, activation and last-good state; this command only requests it.
+pub fn approve_php_revision(args:&[String])->Result<()>{
+    use std::{fs::{self,File,OpenOptions},io::Write,os::unix::fs::OpenOptionsExt};
+    if unsafe{libc::geteuid()}!=0||args.len()!=3{
+        return Err("usage (root): saker-master php-config-approve MASTER_TOML HOST REVISION.toml".into())
+    }
+    let path=PathBuf::from(&args[0]);
+    if !path.is_absolute()||fs::canonicalize(&path)?!=path{return Err("master config must be canonical absolute path".into())}
+    protected(&path,true)?;
+    let master_text=read_toml(&path)?;
+    let cfg:Config=toml::from_str(&master_text)?;
+    if !cfg.isolate_users{return Err("approval requires isolated master".into())}
+    let base=path.parent().ok_or("missing master directory")?;
+    let host=args[1].to_ascii_lowercase();
+    let mut matches=cfg.sites.iter().filter(|s|s.hosts.iter().any(|h|h.eq_ignore_ascii_case(&host)));
+    let site=matches.next().ok_or("unknown site")?;
+    if matches.next().is_some()||!site.validate_portable_ini||site.runtime_id.is_none(){return Err("approval requires unambiguous managed site".into())}
+    let deploy=site.deploy.as_ref().ok_or("missing deploy marker")?;
+    let marker=base.join(&deploy.marker);
+    let dir=marker.parent().ok_or("missing deploy directory")?;
+    if fs::canonicalize(dir)?!=dir{return Err("deploy directory must be canonical".into())}
+    observer::check_dir(dir)?;
+    let marker_name=local_name(&marker)?;
+    if marker_name.len()>128||marker_name.starts_with('.')||!marker_name.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'-'|b'_'|b'.')){return Err("invalid deploy marker".into())}
+    let lock_path=dir.join(format!(".{marker_name}.publish-lock"));
+    let lock=OpenOptions::new().read(true).write(true).create(true).mode(0o600).custom_flags(libc::O_NOFOLLOW|libc::O_NONBLOCK).open(&lock_path)?;
+    let m=lock.metadata()?;
+    if !m.is_file()||m.uid()!=0||m.mode()&0o077!=0||m.nlink()!=1{return Err("invalid deploy publication lock".into())}
+    if unsafe{libc::flock(lock.as_raw_fd(),libc::LOCK_EX|libc::LOCK_NB)}!=0{return Err("deploy publication busy".into())}
+    let state=dir.join(format!(".{marker_name}.last-good"));
+    let name=&args[2];
+    let receipt_path=dir.join(receipt_name(name)?);
+    protected(&receipt_path,true)?;
+    let receipt:StageReceipt=toml::from_str(&read_toml(&receipt_path)?)?;
+    let dest=dir.join(name);
+    let ini=dir.join(format!("{}.ini",name.trim_end_matches(".toml")));
+    let verify=||->Result<()>{
+        let active=observer::revision(&state)?;
+        if observer::revision(&marker)?!=active{return Err("deploy publication pending or rejected; restore accepted marker first".into())}
+        if receipt.schema!=1||receipt.host!=host||receipt.revision!=*name||
+            receipt.source!=local_name(&active)?||receipt.source_sha256!=protected_digest(&active,false)?||
+            receipt.master_sha256!=protected_digest(&path,true)?{
+            return Err("staged receipt is stale or belongs to another site".into())
+        }
+        let snapshot=committed_catalog_snapshot(base,cfg.catalog_marker.as_deref())?;
+        let catalog_revision=snapshot.as_ref().map(|(_,r)|local_name(r)).transpose()?;
+        let catalog_sha256=snapshot.as_ref().map(|(_,r)|protected_digest(r,true)).transpose()?;
+        if receipt.catalog_revision!=catalog_revision||receipt.catalog_sha256!=catalog_sha256{
+            return Err("staged catalog snapshot is stale".into())
+        }
+        if receipt.revision_sha256!=protected_digest(&dest,false)?||receipt.ini_sha256!=protected_digest(&ini,false)?{
+            return Err("staged artifact checksum mismatch".into())
+        }
+        Ok(())
+    };
+    verify()?;
+    let tmp=dir.join(format!(".{marker_name}.approve-{}",std::process::id()));
+    let mut out=OpenOptions::new().write(true).create_new(true).mode(0o600).custom_flags(libc::O_NOFOLLOW).open(&tmp)?;
+    let result=(||->Result<()>{
+        writeln!(out,"{name}")?;out.sync_all()?;
+        verify()?;
+        fs::rename(&tmp,&marker)?;
+        Ok(())
+    })();
+    drop(out);
+    if result.is_err(){let _=fs::remove_file(&tmp);return result}
+    if let Err(e)=File::open(dir).and_then(|d|d.sync_all()){
+        eprintln!("SAKER_PHP_APPROVAL_DURABILITY_WARNING: {e}");
+    }
+    println!("SAKER_PHP_REVISION_REQUESTED revision={name}");
     Ok(())
 }
 

@@ -181,7 +181,10 @@ try:
                 result=subprocess.run(missing,capture_output=True,text=True,timeout=20)
                 assert result.returncode!=0 and 'extension not approved' in result.stderr,result.stderr
                 assert not (base/'a-missing-module.toml').exists()
-                publish(staged.name)
+                publish(new.name)
+                approval=subprocess.run([str(MASTER),'php-config-approve',str(cfg),'a.test',staged.name],capture_output=True,text=True,timeout=15)
+                assert approval.returncode==0 and 'SAKER_PHP_REVISION_REQUESTED' in approval.stdout,(approval.stdout,approval.stderr)
+                assert catalog_marker.read_bytes()==prior_catalog
                 wait_for(lambda:state.read_text().strip()==staged.name)
                 wait_for(lambda:get('a.test')['pid']!=restored['pid'])
                 generated=get('a.test')

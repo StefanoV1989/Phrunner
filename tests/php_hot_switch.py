@@ -139,13 +139,34 @@ try:
                 result=subprocess.run(invalid_args,capture_output=True,text=True,timeout=15)
                 assert result.returncode!=0 and 'provided inventory does not match' in result.stderr,result.stderr
                 assert not (base/'false-inventory.toml').exists() and not (base/'false-inventory.ini').exists()
-                publish(staged.name)
+                receipt=base/'.a-generated.toml.stage-receipt'
+                assert receipt.stat().st_uid==0 and receipt.stat().st_mode&0o777==0o600
+                approve=[str(MASTER),'php-config-approve',str(cfg),'a.test',staged.name]
+                # Malformed desired marker is not silently overwritten.
+                assert subprocess.run(approve,capture_output=True,timeout=15).returncode!=0
+                assert marker.read_bytes()==before and get('a.test')==restored
+                publish(new.name)
+                # Tampering with either staged artifact prevents publication.
+                original=staged_ini.read_bytes();staged_ini.write_bytes(original+b'\n; modified\n')
+                rejected=subprocess.run(approve,capture_output=True,text=True,timeout=15)
+                assert rejected.returncode!=0 and 'checksum mismatch' in rejected.stderr,rejected.stderr
+                assert marker.read_text().strip()==new.name
+                staged_ini.write_bytes(original)
+                # A second candidate prepared from the same source must become stale.
+                stale_args=args.copy();stale_args[-1]='a-stale.toml'
+                assert subprocess.run(stale_args,capture_output=True,timeout=15).returncode==0
+                result=subprocess.run(approve,capture_output=True,text=True,timeout=15)
+                assert result.returncode==0 and 'SAKER_PHP_REVISION_REQUESTED' in result.stdout,(result.stdout,result.stderr)
                 wait_for(lambda:state.read_text().strip()==staged.name)
                 wait_for(lambda:get('a.test')['php']=='8.5.13')
                 generated=get('a.test')
                 assert generated['memory']=='384M' and generated['precision']=='12' and generated['version']=='v2',generated
                 assert get('b.test')['version']=='b'
                 assert overrides.read_text()=='precision=12\n'
+                stale_approve=approve.copy();stale_approve[-1]='a-stale.toml'
+                rejected=subprocess.run(stale_approve,capture_output=True,text=True,timeout=15)
+                assert rejected.returncode!=0 and 'stale' in rejected.stderr,rejected.stderr
+                assert marker.read_text().strip()==staged.name and get('a.test')==generated
             finally:
                 if p.poll() is None:p.send_signal(signal.SIGTERM)
                 try:p.wait(timeout=30)
