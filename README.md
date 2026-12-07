@@ -175,3 +175,8 @@ Database search runtime CPU consumption: 3.715 versus 2.440 core-equivalents. RS
 | NoCache unique URL | 12,319.44 | 12,035.01 | 0.977x | 12,377.36 | 0.972x |
 
 The runner differs from #21; do not compare absolute RPS across runs. Hits improved, but unique-URL misses did not improve meaningfully against the original implementation, and several bypass workloads were slightly slower. Cache remains explicitly opt-in and public only; no automatic header-driven route selection and no private authenticated cache. #24 validated those final semantics; the performance results above are from the earlier optimization revision, not a benchmark of the later feature set. Use explicit route exclusions when appropriate. No claims comparing to other runtimes/frameworks.
+
+
+### Stable release benchmark policy
+
+The definitive comparative benchmark table will be published with the stable release and linked to its exact measured source commit, release tag, binary checksums and raw results. Existing numbers retain their original attribution; no final comparative results are claimed yet. See [release benchmark requirements](docs/RELEASE-BENCHMARKS.md).

@@ -151,3 +151,8 @@ Native portable startup CI 47722840698 passed including paired performance scree
 ## Managed revision staging checkpoint
 
 Pre-deploy guard CI 47726316403 green. Add explicit root-only staging of generated effective PHP.ini and worker revision without changing the live marker. Verify actual activation, retained custom values, new defaults, no-clobber and unchanged other site. Future work: live-catalog integration, verified inventory/baseline packages, full policy/extension checks and operator-approved publication. No per-request work.
+
+
+## Release benchmark publication (owner requirement)
+
+Do not promote a stable release until the exact candidate has reproducible comparative benchmarks. See docs/RELEASE-BENCHMARKS.md for matrix, provenance, raw data, feature-off/on and immutable release association. Report failures and limitations; maintain historical attribution. Live catalog staging and actual native inventory discovery candidate pending combined CI; remaining full semantic policy, runtime package identity, and approved activation integration remain separate.

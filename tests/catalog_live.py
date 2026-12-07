@@ -70,7 +70,7 @@ try:
                 digest=hashlib.sha256(module.read_bytes()).hexdigest()
                 config+=f'[runtimes.{rid}.extensions.saker_test_ext]\npath={json.dumps(str(module))}\nversion={json.dumps(ext_version)}\nsha256="{digest}"\n'
         for host,uid,cfg in [('a.test',23301,a),('b.test',23302,b)]:
-            config+=f'[[sites]]\nhosts=["{host}"]\nruntime_id="php85"\nconfig={json.dumps(str(cfg))}\nuid={uid}\ngid={uid}\n[sites.limits]\ncpu_millis=2000\nmemory_mib=1024\npids_max=128\n'
+            config+=f'[[sites]]\nhosts=["{host}"]\nruntime_id="php85"\nvalidate_portable_ini={str(host=="a.test").lower()}\nconfig={json.dumps(str(cfg))}\nuid={uid}\ngid={uid}\n[sites.limits]\ncpu_millis=2000\nmemory_mib=1024\npids_max=128\n'
             if host=='a.test':config+=f'[sites.deploy]\nmarker={json.dumps(str(marker))}\ngeneration_memory_mib=512\ngeneration_pids_max=64\n'
         cfg=base/'master.toml';cfg.write_text(config);cfg.chmod(0o600)
         invalid_cfg=base/'bad-checksum.toml';invalid_cfg.write_text(config.replace(hashlib.sha256(modules['8.5.13'].read_bytes()).hexdigest(),'0'*64));invalid_cfg.chmod(0o600)
@@ -160,6 +160,27 @@ try:
                 assert get('b.test')['version']=='b'
                 assert state.read_text().strip()==new.name
                 assert catalog_state.read_text().strip()==valid_catalog.name
+                # The desired catalog is a rejected change. Stage only against
+                # the committed catalog containing the dynamically added PHP 8.4.
+                old_defaults=base/'old-defaults.ini';old_defaults.write_text('memory_limit=128M\n')
+                defaults=base/'target-defaults.ini';defaults.write_text('memory_limit=256M\ndate.timezone=UTC\n')
+                overrides=base/'overrides.ini';overrides.write_text('precision=12\n');overrides.chmod(0o600)
+                policy=base/'policy.ini';policy.write_text('display_errors=Off\n');policy.chmod(0o600)
+                staged=base/'a-generated.toml'
+                args=[str(MASTER),'php-config-stage',str(cfg),'a.test','php84',str(old_defaults),str(overrides),str(defaults),'auto',str(policy),staged.name]
+                prior=marker.read_bytes();prior_catalog=catalog_marker.read_bytes()
+                result=subprocess.run(args,capture_output=True,text=True,timeout=20)
+                assert result.returncode==0,(result.stdout,result.stderr)
+                assert marker.read_bytes()==prior and catalog_marker.read_bytes()==prior_catalog
+                assert catalog_state.read_text().strip()==valid_catalog.name and get('a.test')==restored
+                assert 'precision=12' in (base/'a-generated.ini').read_text()
+                assert 'saker_test_ext' in staged.read_text()
+                publish(staged.name)
+                wait_for(lambda:state.read_text().strip()==staged.name)
+                wait_for(lambda:get('a.test')['pid']!=restored['pid'])
+                generated=get('a.test')
+                assert generated['php']=='8.4.28' and generated['ext']=='8.4.28' and generated['version']=='v2',generated
+                assert get('b.test')['ext']=='8.5.13'
             finally:
                 if p.poll() is None:p.send_signal(signal.SIGTERM)
                 try:p.wait(timeout=30)

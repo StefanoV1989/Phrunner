@@ -134,6 +134,11 @@ try:
                     assert artifact.stat().st_uid==0 and artifact.stat().st_gid==23301 and artifact.stat().st_mode&0o777==0o640
                 assert 'precision=12' in staged_ini.read_text() and 'memory_limit=384M' in staged_ini.read_text()
                 assert subprocess.run(args,capture_output=True,timeout=15).returncode!=0
+                false_inventory=base/'false-inventory.txt';false_inventory.write_text('made_up_directive\n')
+                invalid_args=args.copy();invalid_args[-3]=str(false_inventory);invalid_args[-1]='false-inventory.toml'
+                result=subprocess.run(invalid_args,capture_output=True,text=True,timeout=15)
+                assert result.returncode!=0 and 'provided inventory does not match' in result.stderr,result.stderr
+                assert not (base/'false-inventory.toml').exists() and not (base/'false-inventory.ini').exists()
                 publish(staged.name)
                 wait_for(lambda:state.read_text().strip()==staged.name)
                 wait_for(lambda:get('a.test')['php']=='8.5.13')

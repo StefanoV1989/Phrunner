@@ -532,12 +532,72 @@ fn validate_portable_ini(runtime:&Path,version:&str,config:&Path)->Result<()>{
     Err("portable INI startup validation timed out or failed".into())
 }
 
+// Discover actual built-in INI directive names from the registered binary.
+// Run only in the explicit management command, never in dispatch.
+fn discover_ini_inventory(runtime:&Runtime)->Result<String>{
+    use std::{io::Read,process::Stdio};
+    protected(&runtime.binary,false)?;
+    let mut cmd=Command::new(&runtime.binary);
+    cmd.arg("--ini-inventory").env_clear().current_dir("/")
+        .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+    let parent=std::process::id() as i32;
+    unsafe{cmd.pre_exec(move||{
+        if libc::setpgid(0,0)!=0||libc::setgroups(0,std::ptr::null())!=0||
+            libc::setresgid(65534,65534,65534)!=0||libc::setresuid(65534,65534,65534)!=0||
+            libc::prctl(libc::PR_SET_NO_NEW_PRIVS,1,0,0,0)!=0||
+            libc::prctl(libc::PR_SET_PDEATHSIG,libc::SIGKILL)!=0||libc::getppid()!=parent{
+            return Err(io::Error::from_raw_os_error(libc::EPERM))
+        }
+        for (resource,limit) in [(libc::RLIMIT_CORE,0),(libc::RLIMIT_CPU,5),(libc::RLIMIT_AS,1024*1024*1024),(libc::RLIMIT_NOFILE,64),(libc::RLIMIT_NPROC,32),(libc::RLIMIT_FSIZE,0)]{
+            let r=libc::rlimit{rlim_cur:limit,rlim_max:limit};
+            if libc::setrlimit(resource,&r)!=0{return Err(io::Error::last_os_error())}
+        }
+        Ok(())
+    });}
+    let mut child=cmd.spawn()?;
+    let result=(||->Result<String>{
+        let mut pipe=child.stdout.take().ok_or("missing INI inventory pipe")?;
+        let fd=pipe.as_raw_fd();
+        let flags=unsafe{libc::fcntl(fd,libc::F_GETFL)};
+        if flags<0||unsafe{libc::fcntl(fd,libc::F_SETFL,flags|libc::O_NONBLOCK)}<0{return Err(io::Error::last_os_error().into())}
+        let deadline=Instant::now()+Duration::from_secs(10);
+        let mut data=Vec::new();let mut buf=[0u8;8192];let mut eof=false;
+        loop{
+            if Instant::now()>=deadline{return Err("INI inventory probe timed out".into())}
+            if !eof{
+                match pipe.read(&mut buf){
+                    Ok(0)=>eof=true,
+                    Ok(n)=>{
+                        if data.len()+n>1024*1024{return Err("INI inventory exceeds output limit".into())}
+                        data.extend_from_slice(&buf[..n]);
+                    },
+                    Err(e) if matches!(e.kind(),io::ErrorKind::WouldBlock|io::ErrorKind::Interrupted)=>{},
+                    Err(e)=>return Err(e.into()),
+                }
+            }
+            if let Some(status)=child.try_wait()?{
+                if !status.success(){return Err("INI inventory probe failed".into())}
+                if eof{break}
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let output=String::from_utf8(data)?;
+        crate::php_ini_migration::catalog(&output)?;
+        Ok(output)
+    })();
+    if result.is_err(){
+        unsafe{libc::kill(-(child.id() as i32),libc::SIGKILL);}
+        let _=child.kill();let _=child.wait();
+    }
+    result
+}
+
 // Explicit root-only management command. Prepare two new protected files,
 // never edit the live marker or existing generations.
 pub fn stage_php_revision(args:&[String])->Result<()>{
     use std::{fs::{self,File,OpenOptions},io::Write,os::unix::fs::OpenOptionsExt};
     if unsafe{libc::geteuid()}!=0||args.len()!=9{
-        return Err("usage (root): saker-master php-config-stage MASTER_TOML HOST TARGET_RUNTIME OLD_DEFAULTS OVERRIDES TARGET_DEFAULTS TARGET_INVENTORY LOCKED_POLICY NEW_REVISION.toml".into())
+        return Err("usage (root): saker-master php-config-stage MASTER_TOML HOST TARGET_RUNTIME OLD_DEFAULTS OVERRIDES TARGET_DEFAULTS auto|TARGET_INVENTORY LOCKED_POLICY NEW_REVISION.toml".into())
     }
     fn trusted(s:&str,private:bool)->Result<PathBuf>{
         let p=PathBuf::from(s);
@@ -563,11 +623,22 @@ pub fn stage_php_revision(args:&[String])->Result<()>{
     let base=path.parent().ok_or("missing master directory")?;
     let cfg:Config=toml::from_str(&read_toml(&path)?)?;
     if !cfg.isolate_users{return Err("staging requires isolated master".into())}
-    // Initial stage uses only the protected static registry. Do not guess a
-    // live catalog revision or override its last-good state.
-    if cfg.catalog_marker.is_some(){return Err("staging with a live runtime catalog requires administrator integration".into())}
-    let catalog=validate_catalog(cfg.runtimes,base,true)?;
-    for entry in catalog.values(){validate_dependencies(entry)?;}
+    let base_catalog=validate_catalog(cfg.runtimes,base,true)?;
+    for entry in base_catalog.values(){validate_dependencies(entry)?;}
+    // Only the supervisor's committed catalog is authoritative. A pending
+    // marker may be invalid or not yet accepted; never stage against it.
+    let catalog_snapshot=if let Some(marker)=cfg.catalog_marker.as_ref(){
+        let marker=base.join(marker);
+        let dir=marker.parent().ok_or("missing catalog directory")?;
+        if fs::canonicalize(dir)?!=dir{return Err("catalog directory must be canonical".into())}
+        observer::check_dir(dir)?;
+        let name=marker.file_name().and_then(|n|n.to_str()).ok_or("invalid catalog marker")?;
+        if name.len()>128||name.starts_with('.')||!name.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'-'|b'_'|b'.')){return Err("invalid catalog marker".into())}
+        let state=dir.join(format!(".{name}.last-good"));
+        let revision=observer::revision(&state)?;
+        Some((state,revision))
+    }else{None};
+    let catalog=if let Some((_,revision))=&catalog_snapshot{load_catalog_revision(revision,&base_catalog)?}else{base_catalog};
     let host=args[1].to_ascii_lowercase();
     let mut matches=cfg.sites.into_iter().filter(|s|s.hosts.iter().any(|h|h.eq_ignore_ascii_case(&host)));
     let mut site=matches.next().ok_or("unknown site")?;
@@ -591,7 +662,15 @@ pub fn stage_php_revision(args:&[String])->Result<()>{
     let old=trusted(&args[3],false)?;
     let overrides=trusted(&args[4],true)?;
     let defaults=trusted(&args[5],false)?;
-    let inventory=trusted(&args[6],false)?;
+    // 'auto' uses actual built-in inventory; a supplied protected list is
+    // treated only as an additional assertion, not as a source of truth.
+    let asserted=if args[6]=="auto"{None}else{Some(trusted(&args[6],false)?)};
+    let inventory=discover_ini_inventory(target)?;
+    if let Some(p)=asserted{
+        let claimed=crate::php_ini_migration::catalog(&read_toml(&p)?)?;
+        let actual=crate::php_ini_migration::catalog(&inventory)?;
+        if !claimed.is_subset(&actual){return Err("provided inventory does not match target PHP runtime".into())}
+    }
     let policy=trusted(&args[7],true)?;
     let name=&args[8];
     if name.len()>100||!name.ends_with(".toml")||name.starts_with('.')||!name.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'-'|b'_'|b'.')){
@@ -614,6 +693,10 @@ pub fn stage_php_revision(args:&[String])->Result<()>{
     php.insert("ini".into(),toml::Value::String(ini.to_str().ok_or("invalid INI destination")?.to_owned()));
     php.insert("locked_ini".into(),toml::Value::Array(locked.into_iter().map(toml::Value::String).collect()));
     let config=toml::to_string(&worker)?;
+    if observer::revision(&state)?!=active{return Err("active site revision changed during staging; retry".into())}
+    if let Some((state,revision))=&catalog_snapshot{
+        if observer::revision(state)?!=*revision{return Err("committed runtime catalog changed during staging; retry".into())}
+    }
     // Both files are inert until a separate administrator marker publication.
     // If the second creation fails, leave the first private file as an inert
     // orphan; never overwrite or delete a destination belonging to another run.

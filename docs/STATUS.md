@@ -64,3 +64,6 @@ Owner confirmed hybrid packaging: default native embedded PHP with optional inst
 
 
 - [Managed INI guard CI 47726316403](https://github.com/StefanoV1989/Phrunner/actions/runs/47726316403) commit e3b377c1bc07282c1e066b1da25d5f51b81ac4c7 passed all steps including hot switch and paired direct performance gate. RPS +0.90%, +0.65%, +0.27%; p95 -2.51%, -1.27%, -0.47%; p99 -4.33%, -1.18%, -0.23% (ping C25/C100, route C25). New candidate stages managed INI and worker TOML from last-good revision with explicit approval separation; static catalog and trusted inputs only, no complete semantic validation claim. CI pending. No request-path changes or stable promotion.
+
+
+- [Revision staging CI 47729518565](https://github.com/StefanoV1989/Phrunner/actions/runs/47729518565), commit 8a7260a691393b5a900d4b1f96ced14548fc9684: all green. RPS +1.33%, +3.71%, +1.58%; p95 +0.56%, -1.81%, -2.02%; p99 +5.02%, +0.09%, -1.41% (ping C25/C100, route C25). Screen passed; no systematic slowdown demonstrated. Next candidate: staging from committed dynamic catalog and automatic actual built-in INI inventory, bounded isolated probe and integration tests, no HTTP-path edits. Full release comparative benchmark requirement recorded separately.

@@ -1,0 +1,15 @@
+# Stable release benchmark publication gate
+
+Owner decision (2026-12-07): no definitive stable release without comparative benchmarks associated with the exact immutable release source and binaries. Publish results in README and attach full evidence to the corresponding GitHub release. This is a requirement, not a claim that measurements already exist.
+
+## Required comparative matrix
+
+- Native SakerPHP classic, Nginx + PHP-FPM, FrankenPHP classic; persistent modes separately with FrankenPHP worker and Workerman where application semantics are equivalent. Document unsupported combinations instead of inventing results.
+- Minimal ping/routing, real Laravel application with representative middleware and queries, MySQL and PostgreSQL read/search/CRUD using equivalent fixtures and realistic connection configuration. Compare pooled and unpooled modes explicitly; no hidden response cache.
+- Static, reverse proxy and managed multi-site transport separately; optional HTTP features off/on (rate limiting, compression, access logs, TLS and others); verify mandatory security behavior stays active. Compare overload/rejection correctness independently of useful successful throughput.
+- Identical hardware/OS, exact PHP version/build/extensions when supported, app and dependencies, DB versions and dataset, worker/thread limits (include existing 32 worker baseline), connection concurrency, request mix, warmup and duration. Document unavoidable differences, including memory limits, opcache, lifecycle, transport, logging and pools. Never conflate cold/warm, cached/uncached or classic/persistent results.
+- Repeated alternating randomized or fixed AB/BA order; publish every sample, throughput, error/timeouts, p50/p95/p99, CPU and peak RSS (define process/cgroup scope), environment and measurement method. Verify status, body and application semantics. Investigate sustained regressions and noisy tail results before release. Do not use CI noise thresholds as permanent acceptable losses.
+
+## Release identity and README
+
+Run full acceptance on a fixed source commit and final release build artifacts. Record exact commit SHA, tag, PHP/ZTS and dependency versions, build flags, architecture, checksums, benchmark fixture commits and commands, comparison software versions/configs, host specs, date and raw logs/JSON/CSV in a versioned evidence archive. Retain historical benchmark attribution. Publish a concise README results table with a link to the exact tag/release, methodology and immutable evidence archive. Distinguish verified from unavailable comparisons; never claim universal speedup. The README-only publication may be a separate docs commit if needed to avoid circular benchmark provenance; do not modify executable inputs after measurement, and explicitly identify the measured source SHA and binary digests. If the release tag points to a docs-only commit, record and verify the measured code tree equivalence. Release assets must be the measured binaries or explicitly equivalent reproducible builds with verified digests. No stable promotion until the required comparisons and functional/security gates are complete and reviewed.

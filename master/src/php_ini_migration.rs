@@ -12,7 +12,7 @@ fn read(path:&Path)->Result<String>{
     if bytes.len()>1024*1024{return Err("INI input exceeds size limit".into())}
     Ok(String::from_utf8(bytes)?)
 }
-fn catalog(s:&str)->Result<BTreeSet<String>>{
+pub(crate) fn catalog(s:&str)->Result<BTreeSet<String>>{
     let mut out=BTreeSet::new();
     for k in s.lines().map(str::trim).filter(|k|!k.is_empty()){
         if !key_ok(k)||!out.insert(k.to_owned())||out.len()>8192{return Err("invalid target directive inventory".into())}
@@ -127,11 +127,11 @@ fn write_candidate(path:&Path,ini:&Ini)->Result<()>{
     result
 }
 // Management-only composition for an explicitly reviewed staging operation.
-pub(crate) fn compose_revision(old:&Path,overrides:&Path,target:&Path,inventory:&Path,policy:&Path)->Result<(String,Vec<String>)>{
+pub(crate) fn compose_revision(old:&Path,overrides:&Path,target:&Path,inventory:&str,policy:&Path)->Result<(String,Vec<String>)>{
     let old=parse(&read(old)?)?;
     let overrides=parse(&read(overrides)?)?;
     let target=parse(&read(target)?)?;
-    let inventory=catalog(&read(inventory)?)?;
+    let inventory=catalog(inventory)?;
     let policy=parse(&read(policy)?)?;
     let (mut report,mut ini)=plan("overrides",&old,&overrides,&target,&inventory)?;
     apply_policy(&mut report,&mut ini,&policy,&inventory);
