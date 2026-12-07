@@ -31,3 +31,8 @@ Owner confirms SakerPHP remains the project name and `saker` is the public serve
 ## Command collision research checkpoint
 
 Saker is used by unrelated software (including saker.build, Python Saker and a Rust crate), so global command uniqueness cannot be presumed. Their documented Java/Python invocation does not itself prove a bare CLI collision. Keep SakerPHP / saker provisional, perform local preflight and never overwrite another tool. Trademark clearance is separate: US registration 5985574 is a relevant software-services lead, not a completed validity or jurisdiction review. Adding PHP does not automatically resolve confusion. PHP's current license guidance and earlier-version license option must be reviewed alongside bundled PHP/Zend and logo terms before distribution: https://www.php.net/license/ . No legal clearance or rebrand declared.
+
+
+## 2026-12-07 final CLI namespace (owner decision)
+
+Only one public executable: `saker`. All PHP-related operations use `saker php ...`. The combined package contains both private implementation executables; the master-only archive offers the same launcher for management commands. No public `saker-master` alias in new packages. The launcher uses exec and exits into the actual native process at startup; no request-time wrapper. Keep underlying executable names and internal invocation protocols for compatibility and CI. Product/repository final naming and install ownership handling remain separate.

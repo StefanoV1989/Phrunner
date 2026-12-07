@@ -1,0 +1,73 @@
+#!/bin/sh
+# Management/startup launcher. No resident wrapper or HTTP request processing.
+set -eu
+self=$(/usr/bin/readlink -f -- "$0")
+dir=${self%/*}
+usage() {
+    /bin/cat <<'HELP'
+SakerPHP — public CLI
+  saker php run [APP PORT THREADS INFLIGHT | --config PATH]
+  saker php serve --config PATH
+  saker php host --config MASTER_TOML
+  saker php version
+  saker php versions MASTER_TOML
+  saker php install MASTER_TOML RUNTIME_ID MANIFEST_TOML STORE_DIR SHA256
+  saker php package check MANIFEST_TOML SHA256
+  saker php config check PATH
+  saker php config inventory
+  saker php config defaults
+  saker php config validate PHP_VERSION
+  saker php config capture OLD_DEFAULTS EDITED_INI NEW_OVERRIDES
+  saker php config plan ...
+  saker php config stage ...
+  saker php config approve MASTER_TOML HOST REVISION.toml
+  saker php extension install MASTER_TOML MANIFEST_TOML STORE_DIR SHA256
+  saker php extension import ...
+  saker php extension inventory PHP_VERSION [NAME VERSION PATH ...]
+HELP
+}
+native() {
+    if [ ! -x "$dir/phrunner" ]; then echo "Native PHP runtime missing from this package" >&2; exit 1; fi
+    exec "$dir/phrunner" "$@"
+}
+master() {
+    if [ ! -x "$dir/phrunner-master" ]; then echo "PHP management binary missing from this package" >&2; exit 1; fi
+    exec "$dir/phrunner-master" "$@"
+}
+if [ "$#" -eq 0 ] || [ "$1" = "--help" ] || [ "$1" = "-h" ]; then usage; exit 0; fi
+if [ "$1" != php ]; then usage >&2; exit 2; fi
+shift
+if [ "$#" -eq 0 ] || [ "$1" = "--help" ] || [ "$1" = "-h" ]; then usage; exit 0; fi
+command=$1; shift
+case "$command" in
+    run) native "$@" ;;
+    serve) native serve "$@" ;;
+    host) master "$@" ;;
+    version) [ "$#" -eq 0 ] || exit 2; native --php-version ;;
+    versions) master runtime-list "$@" ;;
+    install) master runtime-install "$@" ;;
+    package)
+        [ "$#" -gt 0 ] || exit 2
+        sub=$1; shift
+        case "$sub" in check) master runtime-package-check "$@" ;; *) usage >&2; exit 2 ;; esac ;;
+    config)
+        [ "$#" -gt 0 ] || exit 2
+        sub=$1; shift
+        case "$sub" in
+            check) native --check-config "$@" ;;
+            inventory) native --ini-inventory "$@" ;;
+            defaults) native --ini-defaults "$@" ;;
+            validate) native --ini-check "$@" ;;
+            capture|plan|stage|approve) master "php-config-$sub" "$@" ;;
+            *) usage >&2; exit 2 ;;
+        esac ;;
+    extension)
+        [ "$#" -gt 0 ] || exit 2
+        sub=$1; shift
+        case "$sub" in
+            install|import) master "extension-$sub" "$@" ;;
+            inventory) native --ini-inventory-managed "$@" ;;
+            *) usage >&2; exit 2 ;;
+        esac ;;
+    *) usage >&2; exit 2 ;;
+esac

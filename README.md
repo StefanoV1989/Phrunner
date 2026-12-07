@@ -12,7 +12,7 @@ Linux x86_64, Ubuntu 24.04 or compatible. Download the tarball and checksum from
 sha256sum -c phrunner-linux-x86_64.tar.gz.sha256
 tar -xzf phrunner-linux-x86_64.tar.gz
 cd phrunner-linux-x86_64
-./phrunner --config phrunner.toml
+./saker php run --config phrunner.toml
 ```
 
 Visit http://127.0.0.1:8080/ping. The demo is included. Run Composer installation separately for your own application. For dynamic library dependencies see `system-libraries.txt` and run `ldd ./phrunner`. Build from source: see [deployment](docs/DEPLOYMENT.md) and `scripts/build.sh`.
@@ -32,7 +32,7 @@ ini = "/opt/phrunner/php.ini"
 entrypoints = ["/index.php"]
 ```
 
-`./phrunner --config /etc/phrunner/myapp.toml`. Only explicitly approved PHP entrypoints execute; other PHP files are not static assets. Public must be a strict subdirectory of the app root. One application per process. For separate sites use separate loopback ports and service instances. See [service installation example](deployment/README.md). Classic mode remains the default and normal index.php is unchanged.
+`./saker php run --config /etc/phrunner/myapp.toml`. Only explicitly approved PHP entrypoints execute; other PHP files are not static assets. Public must be a strict subdirectory of the app root. One application per process. For separate sites use separate loopback ports and service instances. See [service installation example](deployment/README.md). Classic mode remains the default and normal index.php is unchanged.
 
 ## Isolated site instances
 
@@ -180,3 +180,8 @@ The runner differs from #21; do not compare absolute RPS across runs. Hits impro
 ### Stable release benchmark policy
 
 The definitive comparative benchmark table will be published with the stable release and linked to its exact measured source commit, release tag, binary checksums and raw results. Existing numbers retain their original attribution; no final comparative results are claimed yet. See [release benchmark requirements](docs/RELEASE-BENCHMARKS.md).
+
+
+## Public PHP CLI (candidate)
+
+One command, `saker php ...`. Use `saker php --help` for the current command list. The complete package includes the native runtime and PHP-free management binary; the launcher execs the chosen binary once at startup. `saker php versions MASTER_TOML` lists locally registered committed runtime identities, not remote versions. No public saker-master command is needed. Internal binary names remain for service/test compatibility. Regression screening uses the original fixed paired reference `4f446dc7006d7b8d6c10e1817e3bbeecc186c3db` in every run; see [release benchmark requirements](docs/RELEASE-BENCHMARKS.md).

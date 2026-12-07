@@ -1,7 +1,7 @@
 name: Native INI inventory and direct PHP performance gate
 on:
   push:
-    branches: [feat/runtime-package-install]
+    branches: [feat/unified-php-cli]
   workflow_dispatch:
 permissions:
   contents: read
@@ -56,6 +56,16 @@ jobs:
           rustup toolchain install stable --profile minimal
           rustup override set stable
           bash scripts/build.sh
+      - name: Verify packaged unified PHP CLI
+        run: |
+          bash tests/public_php_cli.sh
+          bash tests/cli_conflict_preflight.sh
+          test "$(dist/phrunner-linux-x86_64/saker php version)" = 8.5.13
+          test -x dist/phrunner-linux-x86_64/phrunner-master
+          test -x dist/phrunner-master-linux-x86_64/saker
+          test ! -e dist/phrunner-master-linux-x86_64/saker-master
+          dist/phrunner-linux-x86_64/saker php config inventory | grep -qx memory_limit
+          dist/phrunner-master-linux-x86_64/saker php --help
       - name: Verify gateway and direct response safety
         run: |
           PHP_CONFIG="$PWD/.build/php/bin/php-config" cargo test --release --bin phrunner handoff::tests::
@@ -136,12 +146,28 @@ jobs:
       - name: Build exact prior native baseline and run paired uncached screen
         run: |
           set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/saker-perf"
+          # Fixed original paired-screen baseline; NEVER advance with candidate.
+          BASELINE=4f446dc7006d7b8d6c10e1817e3bbeecc186c3db
+          git diff --exit-code "$BASELINE" -- applications/benchmark benchmarks/metrics.lua php.ini
+          mkdir -p "$RUNNER_TEMP/saker-perf" performance-gate-results
           cp target/release/phrunner "$RUNNER_TEMP/saker-perf/candidate"
-          git worktree add --detach "$RUNNER_TEMP/saker-baseline" 4f446dc7006d7b8d6c10e1817e3bbeecc186c3db
+          git worktree add --detach "$RUNNER_TEMP/saker-baseline" "$BASELINE"
+          test "$(git -C "$RUNNER_TEMP/saker-baseline" rev-parse HEAD)" = "$BASELINE"
           PHP_CONFIG="$PWD/.build/php/bin/php-config" CARGO_TARGET_DIR="$PWD/target" cargo build --release --manifest-path "$RUNNER_TEMP/saker-baseline/Cargo.toml"
           cp target/release/phrunner "$RUNNER_TEMP/saker-perf/baseline"
           cp "$RUNNER_TEMP/saker-perf/candidate" target/release/phrunner
+          {
+            printf 'baseline_commit=%s\ncandidate_commit=%s\n' "$BASELINE" "$(git rev-parse HEAD)"
+            sha256sum "$RUNNER_TEMP/saker-perf/baseline" "$RUNNER_TEMP/saker-perf/candidate"
+            printf 'php_version=%s\n' "$(target/release/phrunner --php-version)"
+            rustc --version
+            uname -a
+            lscpu
+            printf 'baseline_dependency_lock:\n'
+            sha256sum "$RUNNER_TEMP/saker-baseline/Cargo.lock"
+            printf 'candidate_dependency_lock:\n'
+            sha256sum Cargo.lock
+          } > performance-gate-results/provenance.txt
           python3 -u benchmarks/performance_gate.py --baseline "$RUNNER_TEMP/saker-perf/baseline" --candidate "$RUNNER_TEMP/saker-perf/candidate" --output performance-gate-results
       - name: Archive paired performance screening data
         if: always()

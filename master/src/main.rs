@@ -21,6 +21,9 @@ mod sakerfile_state;
 use std::net::SocketAddr;
 fn main()->Result<(),Box<dyn std::error::Error>>{
     let args:Vec<String>=std::env::args().collect();
+    if args.get(1).map(String::as_str)==Some("runtime-list"){
+        return supervisor::list_runtimes(&args[2..])
+    }
     if args.get(1).map(String::as_str)==Some("runtime-install"){
         return supervisor::install_runtime_package(&args[2..])
     }

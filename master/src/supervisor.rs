@@ -108,6 +108,27 @@ fn pinned_defaults(runtime:&Runtime)->Result<Option<PathBuf>>{
     }
     Ok(Some(defaults))
 }
+// Read-only committed runtime inventory; not a list of remote releases.
+pub fn list_runtimes(args:&[String])->Result<()>{
+    if args.len()!=1{return Err("usage: saker php versions MASTER_TOML".into())}
+    let path=std::fs::canonicalize(&args[0])?;
+    let cfg:Config=toml::from_str(&read_toml(&path)?)?;
+    if cfg.isolate_users{
+        if unsafe{libc::geteuid()}!=0{return Err("isolated catalog listing requires administrator".into())}
+        protected(&path,true)?;
+    }
+    let base=path.parent().ok_or("missing master directory")?;
+    let base_catalog=validate_catalog(cfg.runtimes,base,cfg.isolate_users)?;
+    let snapshot=committed_catalog_snapshot(base,cfg.catalog_marker.as_deref())?;
+    let catalog=if let Some((_,r))=snapshot{load_catalog_revision(&r,&base_catalog)?}else{base_catalog};
+    let mut ids:Vec<_>=catalog.keys().collect();ids.sort();
+    for id in ids{
+        let runtime=&catalog[id];
+        println!("{}\t{}\t{}",id,runtime.php_version,if runtime.package.is_some(){"pinned"}else{"legacy"});
+    }
+    Ok(())
+}
+
 // Install a previously acquired, checksum-pinned native runtime package.
 pub fn install_runtime_package(args:&[String])->Result<()>{
     use std::{fs::{self,File,OpenOptions,DirBuilder},io::{Read,Write},os::unix::fs::{OpenOptionsExt,DirBuilderExt}};

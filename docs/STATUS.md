@@ -82,3 +82,6 @@ Owner confirmed hybrid packaging: default native embedded PHP with optional inst
 
 
 - [Runtime package pins CI 47746845730](https://github.com/StefanoV1989/Phrunner/actions/runs/47746845730), commit 3610c761aaee2d143d3f7d8e504dd5d612a2d8a1: all steps green. RPS +2.51%, -0.09%, +0.98%; p95 -5.50%, +7.64%, -0.35%; p99 +8.11%, +5.53%, +0.12% (ping C25/C100, route C25). No consistent throughput regression; tail variability retained for release investigation. New candidate installs checksum-pinned local runtime packages into protected content-addressed storage and requests additive catalog publication; separate site stage/approve remains mandatory. CI pending; no native HTTP path changes.
+
+
+- Unified public PHP CLI candidate on top of runtime installation: one launcher in the complete and master-only packages, exec into the native or administrative implementation, public help and routing tests, local committed runtime list. Fixed regression baseline 4f446dc7006d7b8d6c10e1817e3bbeecc186c3db reaffirmed; verify benchmark fixture equality and archive binary/source/dependency/host provenance. No request-handler modifications and no change to thresholds. Runtime install CI pending at preparation, full inherited tests included.
