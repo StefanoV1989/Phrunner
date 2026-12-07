@@ -79,3 +79,6 @@ Owner confirmed hybrid packaging: default native embedded PHP with optional inst
 
 
 - [Approval CI 47743310469](https://github.com/StefanoV1989/Phrunner/actions/runs/47743310469), commit 97d18040de73b66afadd4db42cab5c5cf6a4190f: attempt 1 all functional tests green, ping C25 p95 +12.82%, p99 +27.76% failed screening; attempt 2 same commit and thresholds all green, RPS +0.86%, +0.79%, +0.12%; p95 -1.80%, -2.03%, -0.22%; p99 -10.24%, -2.73%, +0.09%. Retain failed attempt, no claim of eliminated variability. Candidate adds opt-in local checksum-pinned runtime/default package verification and automatic bound defaults, no runtime request path edits. No stable promotion; CI pending.
+
+
+- [Runtime package pins CI 47746845730](https://github.com/StefanoV1989/Phrunner/actions/runs/47746845730), commit 3610c761aaee2d143d3f7d8e504dd5d612a2d8a1: all steps green. RPS +2.51%, -0.09%, +0.98%; p95 -5.50%, +7.64%, -0.35%; p99 +8.11%, +5.53%, +0.12% (ping C25/C100, route C25). No consistent throughput regression; tail variability retained for release investigation. New candidate installs checksum-pinned local runtime packages into protected content-addressed storage and requests additive catalog publication; separate site stage/approve remains mandatory. CI pending; no native HTTP path changes.

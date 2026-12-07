@@ -108,6 +108,112 @@ fn pinned_defaults(runtime:&Runtime)->Result<Option<PathBuf>>{
     }
     Ok(Some(defaults))
 }
+// Install a previously acquired, checksum-pinned native runtime package.
+pub fn install_runtime_package(args:&[String])->Result<()>{
+    use std::{fs::{self,File,OpenOptions,DirBuilder},io::{Read,Write},os::unix::fs::{OpenOptionsExt,DirBuilderExt}};
+    if unsafe{libc::geteuid()}!=0||args.len()!=5{
+        return Err("usage (root): saker-master runtime-install MASTER_TOML RUNTIME_ID MANIFEST_TOML STORE_DIR MANIFEST_SHA256".into())
+    }
+    let id=&args[1];
+    if id.is_empty()||id.len()>64||!id.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'-'|b'_'|b'.')){
+        return Err("invalid runtime id".into())
+    }
+    let master=Path::new(&args[0]);
+    if !master.is_absolute()||fs::canonicalize(master)?!=master{return Err("master config must be canonical absolute path".into())}
+    protected(master,true)?;
+    let master_text=read_toml(master)?;
+    let cfg:Config=toml::from_str(&master_text)?;
+    if !cfg.isolate_users{return Err("runtime install requires isolated administrator mode".into())}
+    let base=master.parent().ok_or("missing master directory")?;
+    let marker=base.join(cfg.catalog_marker.as_ref().ok_or("live catalog marker required")?);
+    let dir=marker.parent().ok_or("missing catalog directory")?;
+    if fs::canonicalize(dir)?!=dir{return Err("catalog directory must be canonical".into())}
+    observer::check_dir(dir)?;
+    let name=local_name(&marker)?;
+    if name.is_empty()||name.len()>128||name.starts_with('.')||!name.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'-'|b'_'|b'.')){
+        return Err("invalid catalog marker name".into())
+    }
+    let lock=OpenOptions::new().read(true).write(true).create(true).mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW|libc::O_NONBLOCK).open(dir.join(format!(".{name}.publish-lock")))?;
+    let m=lock.metadata()?;
+    if !m.is_file()||m.uid()!=0||m.mode()&0o077!=0||m.nlink()!=1{return Err("invalid catalog publication lock".into())}
+    if unsafe{libc::flock(lock.as_raw_fd(),libc::LOCK_EX|libc::LOCK_NB)}!=0{return Err("catalog publication busy".into())}
+    let state=dir.join(format!(".{name}.last-good"));
+    let accepted=observer::revision(&state)?;
+    if observer::revision(&marker)?!=accepted{return Err("catalog publication pending or rejected; restore accepted marker first".into())}
+    let accepted_hash=protected_digest(&accepted,true)?;
+    let base_catalog=validate_catalog(cfg.runtimes,base,true)?;
+    let mut catalog=load_catalog_revision(&accepted,&base_catalog)?;
+    if catalog.contains_key(id){return Err("runtime already registered; use new runtime identity".into())}
+    if catalog.len()>=64{return Err("too many registered PHP runtimes".into())}
+
+    let source=RuntimePackagePin{manifest:PathBuf::from(&args[2]),sha256:args[4].clone()};
+    let (package,source_binary,source_defaults)=read_runtime_package(&source)?;
+    let store=Path::new(&args[3]);
+    if !store.is_absolute()||fs::canonicalize(store)?!=store{return Err("runtime store must be canonical absolute path".into())}
+    observer::check_dir(store)?;
+    let destination=store.join(&source.sha256);
+    // A directory is reserved exclusively. A crash can leave an unreferenced
+    // incomplete package; never replace or recursively remove an existing one.
+    match DirBuilder::new().mode(0o755).create(&destination){
+        Ok(())=>{
+            fs::set_permissions(&destination,std::os::unix::fs::PermissionsExt::from_mode(0o755))?;
+            fn copy_new(source:&Path,dest:&Path,limit:u64,mode:u32)->Result<()>{
+                protected(source,false)?;
+                let input=OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW|libc::O_NONBLOCK).open(source)?;
+                let metadata=input.metadata()?;
+                if !metadata.is_file()||metadata.uid()!=0||metadata.mode()&0o022!=0||metadata.len()>limit{return Err("invalid runtime package input".into())}
+                let mut output=OpenOptions::new().write(true).create_new(true).mode(0o600).custom_flags(libc::O_NOFOLLOW).open(dest)?;
+                if io::copy(&mut input.take(limit+1),&mut output)?>limit{return Err("runtime package input exceeds size limit".into())}
+                if unsafe{libc::fchmod(output.as_raw_fd(),mode)}!=0{return Err(io::Error::last_os_error().into())}
+                output.sync_all()?;Ok(())
+            }
+            copy_new(&source_binary,&destination.join("runtime"),512*1024*1024,0o555)?;
+            copy_new(&source_defaults,&destination.join("defaults.ini"),1024*1024,0o444)?;
+            copy_new(&source.manifest,&destination.join("manifest.toml"),65536,0o444)?;
+            File::open(&destination)?.sync_all()?;
+            File::open(store)?.sync_all()?;
+        },
+        Err(e) if e.kind()==io::ErrorKind::AlreadyExists=>{},
+        Err(e)=>return Err(e.into())
+    }
+    observer::check_dir(&destination)?;
+    let installed=RuntimePackagePin{manifest:destination.join("manifest.toml"),sha256:source.sha256};
+    let (verified,binary,defaults)=read_runtime_package(&installed)?;
+    if verified.php_version!=package.php_version{return Err("runtime package copy version mismatch".into())}
+    let runtime=Runtime{binary,php_version:verified.php_version,package:Some(installed),extensions:HashMap::new()};
+    // Native startup probe under the reserved unprivileged identity; also
+    // rejects defaults for directives absent from this exact build.
+    let names=crate::php_ini_migration::catalog(&discover_ini_inventory(&runtime,"")?)?;
+    let values=crate::ini_portable::parse(&read_toml(&defaults)?)?;
+    if values.keys().any(|k|!names.contains(k)){return Err("runtime package defaults contain unregistered directives".into())}
+    catalog.insert(id.clone(),runtime);
+    let serialized=toml::to_string(&CatalogRevision{runtimes:catalog})?;
+    if serialized.len()>1024*1024{return Err("catalog revision too large".into())}
+    let stamp=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos();
+    let revision_name=format!("catalog-runtime-{}-{stamp}.toml",std::process::id());
+    let revision=dir.join(&revision_name);
+    let mut file=OpenOptions::new().write(true).create_new(true).mode(0o600).custom_flags(libc::O_NOFOLLOW).open(&revision)?;
+    file.write_all(serialized.as_bytes())?;file.sync_all()?;drop(file);
+    load_catalog_revision(&revision,&base_catalog)?;
+    File::open(dir)?.sync_all()?;
+    let unchanged=||->Result<()>{
+        if observer::revision(&marker)?!=accepted||observer::revision(&state)?!=accepted||
+            protected_digest(&accepted,true)?!=accepted_hash||protected_digest(master,true)?!=stage_digest(&master_text){
+            return Err("catalog publication changed during runtime install".into())
+        }
+        Ok(())
+    };
+    unchanged()?;
+    let tmp=dir.join(format!(".catalog-runtime-publish-{}-{stamp}",std::process::id()));
+    let mut file=OpenOptions::new().write(true).create_new(true).mode(0o600).custom_flags(libc::O_NOFOLLOW).open(&tmp)?;
+    let result=(||->Result<()>{writeln!(file,"{revision_name}")?;file.sync_all()?;unchanged()?;fs::rename(&tmp,&marker)?;Ok(())})();
+    if result.is_err(){let _=fs::remove_file(&tmp);}result?;
+    if let Err(e)=File::open(dir).and_then(|f|f.sync_all()){eprintln!("SAKER_RUNTIME_INSTALL_DURABILITY_WARNING: {e}");}
+    println!("SAKER_RUNTIME_INSTALL_REQUESTED runtime={id} revision={revision_name}");
+    Ok(())
+}
+
 // Offline administrator check; no installation or catalog publication.
 pub fn check_runtime_package(args:&[String])->Result<()>{
     if unsafe{libc::geteuid()}!=0||args.len()!=2{return Err("usage (root): saker-master runtime-package-check MANIFEST_TOML MANIFEST_SHA256".into())}

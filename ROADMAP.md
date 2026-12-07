@@ -176,3 +176,8 @@ Policy readback CI 47740463920 green. Add protected receipt only after successfu
 ## Runtime package verification checkpoint
 
 Approval CI 47743310469 passed on identical retry; retain first latency failure. Add strict local runtime manifest, exact binary/default checksums, protected executable and version/inventory probe, immutable catalog package pin and automatic source/target baseline selection when pinned. Keep legacy unpinned explicit staging compatibility. Package installation/signing/download and complete semantic policy remain separate. No per-request work; comparative release benchmark gate unchanged.
+
+
+## Local runtime installation checkpoint
+
+Runtime pin CI 47746845730 green. Add trusted local package installer with content-addressed immutable files, native unprivileged startup validation, additive catalog lock and atomic desired revision publication. Verify pinned automatic defaults and rollback with real two-site integration. Signed distribution/download and broader semantic policy remain future work, not silently removed. Keep all prior gates and release benchmark provenance.
