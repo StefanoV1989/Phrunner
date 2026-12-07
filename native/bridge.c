@@ -264,6 +264,20 @@ int pr_ini_inventory(int defaults) {
     }
     return fflush(stdout)==0?0:-1;
 }
+/* Management-only comparison of the startup registry, not an HTTP hook.
+ * Values are restricted to the reviewed portable subset by the Rust caller.
+ */
+int pr_ini_matches(const char *name,const char *value) {
+    if(!EG(ini_directives))return -1;
+    zend_ini_entry *e=zend_hash_str_find_ptr(EG(ini_directives),name,strlen(name));
+    if(!e||!e->value)return -1;
+    const char *actual=ZSTR_VAL(e->value);
+    if(!strcmp(name,"display_errors")||!strcmp(name,"log_errors")){
+        if(!strcmp(value,"1"))return !strcmp(actual,"1")?0:-1;
+        return (!strcmp(actual,"0")||!actual[0])?0:-1;
+    }
+    return strcmp(actual,value)==0?0:-1;
+}
 /* PHP startup may succeed despite a failed shared module load.
  * Require the actual registered PHP modules before readiness publication.
  * Ordinary PHP modules only; Zend extension identities need separate handling.

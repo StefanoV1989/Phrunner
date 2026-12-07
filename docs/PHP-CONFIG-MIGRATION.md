@@ -71,3 +71,8 @@ Output now stages a complete mode-0600 file in the trusted destination directory
 
 
 Inventory regression correction: OPcache and other dynamic/Zend extensions are not necessarily registered in an empty-config startup. Do not infer extension availability from the PHP minor version. Compare the native inventory to a real empty-config embedded SAPI request, check core directive/default agreement and test actual presence/absence of opcache.enable. Managed extension-aware inventories remain future integration.
+
+
+## Disposable portable Zend startup check (candidate)
+
+`saker --ini-check EXACT_PHP_VERSION < portable-overrides.ini` accepts bounded stdin and the same restricted grammar/portable value checks as the offline planner. Only reviewed portable assignments are passed to the actual embedded Zend startup; arbitrary config paths, extension loading, app execution, duplicate keys and root invocation are rejected. After startup compare actual registered INI values to requested values (canonical booleans); exit nonzero on mismatch. No listener, request worker, DB pool or live configuration change. This is a narrow registry/startup check, not comprehensive semantic enforcement, and not a validator for the entire generated INI, administrator policy or dynamic extensions. Startup warnings may appear on stderr, and a raw registered value does not prove every directive's effective behavior. Future isolated supervisor integration must check diagnostics, effective behavior, extension identities, locked policy and site smoke tests before activation. CI tests PHP 8.4/8.5, wrong version, invalid timezone, disallowed directives, size and duplicate limits. No changes to normal HTTP dispatch.

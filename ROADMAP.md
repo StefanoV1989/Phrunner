@@ -131,3 +131,8 @@ First-install preflight must detect pre-existing `saker`/`saker-master` names in
 ## INI source preservation checkpoint
 
 Keep explicit site overrides in a stable private file instead of treating each generated effective PHP.ini as the next source. Legacy full-template capture, repeated upgrade tests, offline administrator-policy overlay/conflict rejection and atomic exclusive output are the next management-only candidate (see PHP-CONFIG-MIGRATION.md). Actual runtime validation/locked policy enforcement, managed version activation and rollback integration still required. Wait for native inventory and performance gate before advancing the runtime-dependent path.
+
+
+## Native INI validation checkpoint
+
+After combined inventory/override/performance CI 47717049748 passed, add an isolated native portable startup check with exact PHP version, shared restricted grammar and registry readback. Keep it outside HTTP dispatch. Initial screen passed throughput/p95, but ping C25 p99 increased 13.5%; repeat/profile as needed and add p99 acceptance to full release gate. Do not claim complete INI semantic validation or activate migrations yet.

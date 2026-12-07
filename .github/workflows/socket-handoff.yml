@@ -1,7 +1,7 @@
 name: Native INI inventory and direct PHP performance gate
 on:
   push:
-    branches: [feat/php-ini-inventory-fix]
+    branches: [feat/php-ini-native-validation]
   workflow_dispatch:
 permissions:
   contents: read
@@ -125,6 +125,8 @@ jobs:
         run: python3 -u tests/php_ini_overrides.py
       - name: Verify native INI inventory on both PHP builds
         run: python3 -u tests/php_ini_inventory.py
+      - name: Verify native portable INI startup validation
+        run: python3 -u tests/php_ini_native_validation.py
       - name: Build exact prior native baseline and run paired uncached screen
         run: |
           set -euo pipefail

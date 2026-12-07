@@ -10,6 +10,7 @@ mod sakerfile;
 mod http_cache;
 mod sakerfile_live;
 mod streaming;
+mod ini_portable;
 use axum::{body::{Body, Bytes, to_bytes}, extract::{Request, State, ConnectInfo}, http::{header, HeaderName, HeaderValue, Method, Response, StatusCode}, Router};
 use std::{collections::HashMap, ffi::{CString, c_char, c_int}, net::SocketAddr, path::{Path, PathBuf}, sync::Arc, time::{Duration,Instant}};
 use tokio::sync::{oneshot, Semaphore, OwnedSemaphorePermit};
@@ -43,6 +44,7 @@ extern "C" {
     fn pr_require_extensions(names:*const *const c_char,count:usize)->c_int;
     fn pr_php_version() -> *const c_char;
     fn pr_ini_inventory(defaults: c_int) -> c_int;
+    fn pr_ini_matches(name:*const c_char,value:*const c_char)->c_int;
     fn pr_init(ini: *const c_char, binary: *const c_char, inline_persistent:c_int, extra_ini:*const c_char) -> c_int;
     fn pr_verify_managed_extension(name:*const c_char,version:*const c_char,path:*const c_char)->c_int;
     fn pr_shutdown();
@@ -454,6 +456,41 @@ impl Persistent {
 fn main()->Result<(),Box<dyn std::error::Error>>{
     let mut args:Vec<String>=std::env::args().collect();
     let php_version=unsafe{std::ffi::CStr::from_ptr(pr_php_version())}.to_str()?;
+    // Validate a bounded portable subset at actual Zend module startup.
+    // Input via stdin, never an arbitrary path, application or extension.
+    if args.get(1).map(String::as_str)==Some("--ini-check"){
+        use std::io::Read;
+        if args.len()!=3||args[2]!=php_version{return Err("usage: saker --ini-check EXACT_PHP_VERSION (portable INI on stdin)".into())}
+        if unsafe{libc::geteuid()}==0||unsafe{libc::getuid()}==0{return Err("INI check must be unprivileged".into())}
+        let mut input=String::new();
+        std::io::stdin().lock().take(65537).read_to_string(&mut input)?;
+        if input.len()>65536{return Err("INI check input too large".into())}
+        let settings=ini_portable::parse(&input)?;
+        if settings.is_empty(){return Err("empty INI check".into())}
+        let mut extra=String::new();
+        let mut expected=Vec::new();
+        for (k,v) in settings{
+            if !ini_portable::portable(&k)||!ini_portable::valid(&k,&v){
+                return Err("unsupported or invalid portable INI directive".into())
+            }
+            let v=if matches!(k.as_str(),"display_errors"|"log_errors"){
+                if matches!(v.to_ascii_lowercase().as_str(),"on"|"true"|"1"){"1".to_owned()}else{"0".to_owned()}
+            }else{v};
+            extra.push_str(&format!("{k}={v}\n"));
+            expected.push((CString::new(k)?,CString::new(v)?));
+        }
+        let extra=CString::new(extra)?;
+        let binary=CString::new(std::env::current_exe()?.to_str().ok_or("invalid binary path")?)?;
+        let ini=c("/dev/null");
+        std::env::set_var("PHP_INI_SCAN_DIR","");
+        std::env::set_current_dir("/")?;
+        if unsafe{pr_init(ini.as_ptr(),binary.as_ptr(),0,extra.as_ptr())}!=0{return Err("INI check PHP startup failed".into())}
+        let ok=expected.iter().all(|(k,v)|unsafe{pr_ini_matches(k.as_ptr(),v.as_ptr())}==0);
+        unsafe{pr_shutdown()};
+        if !ok{return Err("PHP startup directive mismatch".into())}
+        println!("SAKER_INI_CHECK_OK");
+        return Ok(())
+    }
     // Management-only mode: no listener, PHP workers, database pools or app code.
     if matches!(args.get(1).map(String::as_str),Some("--ini-inventory"|"--ini-defaults")){
         if args.len()!=2{return Err("usage: phrunner --ini-inventory | --ini-defaults".into())}

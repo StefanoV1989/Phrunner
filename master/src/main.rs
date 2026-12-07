@@ -4,6 +4,8 @@
 mod handoff;
 mod supervisor;
 mod php_ini_migration;
+#[path="../../src/ini_portable.rs"]
+mod ini_portable;
 mod cgroup;
 mod observer;
 #[allow(dead_code)]
