@@ -1,7 +1,7 @@
 name: Native INI inventory and direct PHP performance gate
 on:
   push:
-    branches: [feat/php-ini-approval]
+    branches: [feat/runtime-package-pins]
   workflow_dispatch:
 permissions:
   contents: read
@@ -99,6 +99,8 @@ jobs:
           PHP_CONFIG="$PWD/.build/sdk-8.4.28/bin/php-config" cargo build --release --target-dir target/php84
           test "$(target/php84/release/phrunner --php-version)" = 8.4.28
           test "$(target/release/phrunner --php-version)" = 8.5.13
+      - name: Verify checksum pinned runtime packages
+        run: sudo python3 -u tests/runtime_package.py
       - name: Verify both native PHP versions under one master
         run: python3 -u tests/multi_php.py
       - name: Verify scoped PHP version hot switch, rollback and recovery

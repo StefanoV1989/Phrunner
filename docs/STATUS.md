@@ -76,3 +76,6 @@ Owner confirmed hybrid packaging: default native embedded PHP with optional inst
 
 
 - [Consolidated policy readback CI 47740463920](https://github.com/StefanoV1989/Phrunner/actions/runs/47740463920), commit 8feb7257bf27e02eda24d46b0d9f76883ce13e21: all steps green. RPS -0.86%, +1.65%, +0.88%; p95 +4.94%, -0.83%, -0.55%; p99 +3.19%, +1.20%, +0.94% (ping C25/C100, route C25). New root-only stage receipt and explicit approval command checks staged hashes and committed source/catalog snapshot, serializes cooperating publication and requests activation; tests pending. No new HTTP path processing; complete arbitrary directive semantic validation remains limited.
+
+
+- [Approval CI 47743310469](https://github.com/StefanoV1989/Phrunner/actions/runs/47743310469), commit 97d18040de73b66afadd4db42cab5c5cf6a4190f: attempt 1 all functional tests green, ping C25 p95 +12.82%, p99 +27.76% failed screening; attempt 2 same commit and thresholds all green, RPS +0.86%, +0.79%, +0.12%; p95 -1.80%, -2.03%, -0.22%; p99 -10.24%, -2.73%, +0.09%. Retain failed attempt, no claim of eliminated variability. Candidate adds opt-in local checksum-pinned runtime/default package verification and automatic bound defaults, no runtime request path edits. No stable promotion; CI pending.

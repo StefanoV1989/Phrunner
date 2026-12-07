@@ -171,3 +171,8 @@ Both managed inventory CI branches green. Retain parallel independent two-versio
 ## Controlled PHP revision approval checkpoint
 
 Policy readback CI 47740463920 green. Add protected receipt only after successful stage, explicit root approval with stale-source/catalog and artifact digest checks, cooperative per-marker publication lock and atomic marker update. Supervisor retains authority for actual readiness/rollback. No request-path work. Continue toward verified runtime/default packages and reviewed directive policies, then public ingress/TLS/ACME. Full release benchmarks and audit still required.
+
+
+## Runtime package verification checkpoint
+
+Approval CI 47743310469 passed on identical retry; retain first latency failure. Add strict local runtime manifest, exact binary/default checksums, protected executable and version/inventory probe, immutable catalog package pin and automatic source/target baseline selection when pinned. Keep legacy unpinned explicit staging compatibility. Package installation/signing/download and complete semantic policy remain separate. No per-request work; comparative release benchmark gate unchanged.

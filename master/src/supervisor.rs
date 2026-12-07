@@ -45,7 +45,81 @@ fn verify_extension(e:&Extension)->Result<()>{
 struct Config{listen:SocketAddr,sites:Vec<Site>,#[serde(default)] tls:bool,#[serde(default)] isolate_users:bool,#[serde(default)] restart_workers:bool,cgroup_parent:Option<PathBuf>,#[serde(default)] runtimes:HashMap<String,Runtime>,catalog_marker:Option<PathBuf>}
 #[derive(Deserialize,Serialize,Clone,PartialEq,Eq)]
 #[serde(deny_unknown_fields)]
-struct Runtime{binary:PathBuf,php_version:String,#[serde(default)] extensions:HashMap<String,Extension>}
+struct Runtime{binary:PathBuf,php_version:String,#[serde(default,skip_serializing_if="Option::is_none")] package:Option<RuntimePackagePin>,#[serde(default)] extensions:HashMap<String,Extension>}
+#[derive(Deserialize,Serialize,Clone,PartialEq,Eq)]
+#[serde(deny_unknown_fields)]
+struct RuntimePackagePin{manifest:PathBuf,sha256:String}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RuntimePackageManifest{schema:u32,php_version:String,architecture:String,binary_sha256:String,defaults_sha256:String}
+fn digest_valid(s:&str)->bool{s.len()==64&&s.bytes().all(|b|b.is_ascii_digit()||matches!(b,b'a'..=b'f'))}
+fn verify_runtime_binary(path:&Path,digest:&str)->Result<()>{
+    use sha2::{Digest,Sha256};
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    protected(path,false)?;
+    let mut file=std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW|libc::O_NONBLOCK).open(path)?;
+    let m=file.metadata()?;
+    if !m.is_file()||m.uid()!=0||m.mode()&0o6222!=0||m.mode()&0o111==0||m.len()>512*1024*1024{
+        return Err("invalid immutable runtime executable".into())
+    }
+    let mut header=[0u8;64];file.read_exact(&mut header)?;
+    let machine=if cfg!(target_arch="x86_64"){62}else if cfg!(target_arch="aarch64"){183}else{return Err("unsupported runtime package architecture".into())};
+    if &header[..4]!=b"\x7fELF"||header[4]!=2||header[5]!=1||header[6]!=1||
+        !matches!(u16::from_le_bytes([header[16],header[17]]),2|3)||u16::from_le_bytes([header[18],header[19]])!=machine{
+        return Err("runtime package requires native ELF executable".into())
+    }
+    let mut hash=Sha256::new();hash.update(header);let mut total=64usize;let mut buf=[0u8;65536];
+    loop{let n=file.read(&mut buf)?;if n==0{break}total+=n;if total>512*1024*1024{return Err("runtime package binary too large".into())}hash.update(&buf[..n]);}
+    if format!("{:x}",hash.finalize())!=digest{return Err("runtime package binary checksum mismatch".into())}
+    Ok(())
+}
+fn read_runtime_package(pin:&RuntimePackagePin)->Result<(RuntimePackageManifest,PathBuf,PathBuf)>{
+    if !pin.manifest.is_absolute()||pin.manifest.file_name().and_then(|x|x.to_str())!=Some("manifest.toml")||
+        std::fs::canonicalize(&pin.manifest)?!=pin.manifest||!digest_valid(&pin.sha256){
+        return Err("invalid canonical runtime package manifest or digest".into())
+    }
+    protected(&pin.manifest,false)?;
+    let text=read_toml(&pin.manifest)?;
+    if text.len()>65536||stage_digest(&text)!=pin.sha256{return Err("runtime package manifest checksum mismatch".into())}
+    let package:RuntimePackageManifest=toml::from_str(&text)?;
+    let parts:Vec<_>=package.php_version.split('.').collect();
+    if package.schema!=1||package.architecture!=std::env::consts::ARCH||parts.len()!=3||
+        parts.iter().any(|p|p.is_empty()||p.len()>3||!p.bytes().all(|b|b.is_ascii_digit()))||
+        !digest_valid(&package.binary_sha256)||!digest_valid(&package.defaults_sha256){
+        return Err("unsupported runtime package schema, version, architecture or digest".into())
+    }
+    let binary=pin.manifest.with_file_name("runtime");
+    let defaults=pin.manifest.with_file_name("defaults.ini");
+    verify_runtime_binary(&binary,&package.binary_sha256)?;
+    if protected_digest(&defaults,false)?!=package.defaults_sha256{return Err("runtime package defaults checksum mismatch".into())}
+    let values=crate::ini_portable::parse(&read_toml(&defaults)?)?;
+    if values.is_empty()||values.keys().any(|k|matches!(k.as_str(),"extension"|"zend_extension"|"extension_dir"))||
+        values.iter().any(|(k,v)|crate::ini_portable::portable(k)&&!crate::ini_portable::valid(k,v)){
+        return Err("invalid runtime package defaults".into())
+    }
+    Ok((package,binary,defaults))
+}
+fn pinned_defaults(runtime:&Runtime)->Result<Option<PathBuf>>{
+    let Some(pin)=runtime.package.as_ref()else{return Ok(None)};
+    let (package,binary,defaults)=read_runtime_package(pin)?;
+    if package.php_version!=runtime.php_version||binary!=runtime.binary{
+        return Err("catalog runtime does not match pinned package".into())
+    }
+    Ok(Some(defaults))
+}
+// Offline administrator check; no installation or catalog publication.
+pub fn check_runtime_package(args:&[String])->Result<()>{
+    if unsafe{libc::geteuid()}!=0||args.len()!=2{return Err("usage (root): saker-master runtime-package-check MANIFEST_TOML MANIFEST_SHA256".into())}
+    let pin=RuntimePackagePin{manifest:PathBuf::from(&args[0]),sha256:args[1].clone()};
+    let (package,binary,defaults)=read_runtime_package(&pin)?;
+    let runtime=Runtime{binary,php_version:package.php_version,package:Some(pin),extensions:HashMap::new()};
+    let names=crate::php_ini_migration::catalog(&discover_ini_inventory(&runtime,"")?)?;
+    let values=crate::ini_portable::parse(&read_toml(&defaults)?)?;
+    if values.keys().any(|k|!names.contains(k)){return Err("runtime package defaults contain unregistered directives".into())}
+    println!("SAKER_RUNTIME_PACKAGE_VERIFIED php={}",runtime.php_version);
+    Ok(())
+}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Site{hosts:Vec<String>,#[serde(default)] runtime:PathBuf,runtime_id:Option<String>,#[serde(skip)] expected_php:Option<String>,config:PathBuf,#[serde(default)] env:HashMap<String,String>,uid:Option<u32>,gid:Option<u32>,limits:Option<cgroup::Limits>,deploy:Option<observer::DeployConfig>,#[serde(default)] persist_sakerfile:bool,#[serde(default)] validate_portable_ini:bool}
@@ -104,6 +178,10 @@ fn validate_catalog(entries:Catalog,base:&Path,isolated:bool)->Result<Catalog>{
         if !binary.is_file()||std::fs::metadata(&binary)?.mode()&0o111==0{return Err("invalid registered runtime executable".into())}
         if isolated{protected(&binary,false)?;}
         entry.binary=binary;
+        if entry.package.is_some(){
+            if !isolated{return Err("pinned runtime packages require isolated administrator mode".into())}
+            pinned_defaults(&entry)?;
+        }
         if entry.extensions.len()>128{return Err("too many registered extensions".into())}
         if !entry.extensions.is_empty()&&!isolated{return Err("managed extensions require isolated root launcher".into())}
         for (name,e) in &mut entry.extensions{
@@ -126,7 +204,7 @@ fn load_catalog_revision(path:&Path,base:&Catalog)->Result<Catalog>{
     let mut combined=base.clone();
     for (id,entry) in additions{
         if let Some(old)=combined.get_mut(&id){
-            if old.binary!=entry.binary||old.php_version!=entry.php_version{return Err("catalog runtime identity cannot change".into())}
+            if old.binary!=entry.binary||old.php_version!=entry.php_version||old.package!=entry.package{return Err("catalog runtime identity cannot change".into())}
             for (name,module) in entry.extensions{
                 if old.extensions.get(&name).is_some_and(|existing|existing!=&module){return Err("catalog extension identity cannot change".into())}
                 old.extensions.insert(name,module);
@@ -141,7 +219,7 @@ fn load_catalog_revision(path:&Path,base:&Catalog)->Result<Catalog>{
 // Additive-only revisions: old runtime/extension identities are retained
 // so committed site revisions can always restart and roll back.
 fn retains_catalog(old:&Catalog,new:&Catalog)->bool{
-    old.iter().all(|(id,e)|new.get(id).is_some_and(|n|n.binary==e.binary&&n.php_version==e.php_version&&e.extensions.iter().all(|(name,x)|n.extensions.get(name)==Some(x))))
+    old.iter().all(|(id,e)|new.get(id).is_some_and(|n|n.binary==e.binary&&n.php_version==e.php_version&&n.package==e.package&&e.extensions.iter().all(|(name,x)|n.extensions.get(name)==Some(x))))
 }
 pub fn serve(path:&Path)->Result<()>{
     let path=std::fs::canonicalize(path)?;
@@ -360,6 +438,7 @@ fn resolve_runtime(site:&Site,config:&Path,catalog:&Catalog)->Result<(PathBuf,Op
     let entry=id.map(|id|catalog.get(id).ok_or("unknown revision PHP runtime id")).transpose()?;
     let (binary,version)=match entry{Some(e)=>(e.binary.clone(),Some(e.php_version.clone())),None=>(site.runtime.clone(),site.expected_php.clone())};
     if site.uid.is_some(){protected(&binary,false)?;}
+    if let Some(e)=entry{pinned_defaults(e)?;}
     let selected=selected_extensions(entry,php)?;
     Ok((binary,version,selected))
 }
@@ -649,7 +728,7 @@ fn local_name(p:&Path)->Result<String>{
 pub fn stage_php_revision(args:&[String])->Result<()>{
     use std::{fs::{self,File,OpenOptions},io::Write,os::unix::fs::OpenOptionsExt};
     if unsafe{libc::geteuid()}!=0||args.len()!=9{
-        return Err("usage (root): saker-master php-config-stage MASTER_TOML HOST TARGET_RUNTIME OLD_DEFAULTS OVERRIDES TARGET_DEFAULTS auto|TARGET_INVENTORY LOCKED_POLICY NEW_REVISION.toml".into())
+        return Err("usage (root): saker-master php-config-stage MASTER_TOML HOST TARGET_RUNTIME auto|OLD_DEFAULTS OVERRIDES auto|TARGET_DEFAULTS auto|TARGET_INVENTORY LOCKED_POLICY NEW_REVISION.toml".into())
     }
     fn trusted(s:&str,private:bool)->Result<PathBuf>{
         let p=PathBuf::from(s);
@@ -704,13 +783,25 @@ pub fn stage_php_revision(args:&[String])->Result<()>{
     let (source_runtime,source_version,_)=resolve_runtime(&site,&active,&catalog)?;
     if source_version.is_none()||!source_runtime.is_file(){return Err("invalid active catalog runtime".into())}
     let target=catalog.get(&args[2]).ok_or("unknown target runtime")?;
-    let old=trusted(&args[3],false)?;
+    let mut worker:toml::Value=toml::from_str(&read_toml(&active)?)?;
+    let source_id=worker.get("php").and_then(|p|p.get("runtime_id")).and_then(|v|v.as_str()).or(site.runtime_id.as_deref()).ok_or("missing active runtime id")?;
+    let source=catalog.get(source_id).ok_or("unknown active runtime id")?;
+    let defaults_path=|runtime:&Runtime,input:&str|->Result<PathBuf>{
+        match pinned_defaults(runtime)?{
+            Some(p)=>{
+                if input!="auto"&&trusted(input,false)?!=p{return Err("defaults path does not match pinned runtime package".into())}
+                Ok(p)
+            },
+            None if input=="auto"=>Err("automatic defaults require pinned runtime package".into()),
+            None=>trusted(input,false),
+        }
+    };
+    let old=defaults_path(source,&args[3])?;
     let overrides=trusted(&args[4],true)?;
-    let defaults=trusted(&args[5],false)?;
+    let defaults=defaults_path(target,&args[5])?;
     // The exact target and approved dependency closure determine inventory.
     // A supplied list is an assertion, never an authority.
     let asserted=if args[6]=="auto"{None}else{Some(trusted(&args[6],false)?)};
-    let mut worker:toml::Value=toml::from_str(&read_toml(&active)?)?;
     let selection=selected_extensions(Some(target),worker.get("php"))?;
     let inventory=discover_ini_inventory(target,&selection)?;
     if let Some(p)=asserted{
@@ -1096,7 +1187,7 @@ fn probe_extension(runtime:&Runtime,name:&str)->Result<()>{
 mod extension_dependency_tests{
     use super::*;
     fn runtime(graph:&[(&str,&[&str])])->Runtime{
-        Runtime{binary:PathBuf::from("/runtime"),php_version:"8.4.28".into(),extensions:graph.iter().map(|(name,deps)|((*name).to_owned(),Extension{path:PathBuf::from("/module.so"),version:"1.0".into(),sha256:"0".repeat(64),requires:deps.iter().map(|x|(*x).to_owned()).collect()})).collect()}
+        Runtime{binary:PathBuf::from("/runtime"),php_version:"8.4.28".into(),package:None,extensions:graph.iter().map(|(name,deps)|((*name).to_owned(),Extension{path:PathBuf::from("/module.so"),version:"1.0".into(),sha256:"0".repeat(64),requires:deps.iter().map(|x|(*x).to_owned()).collect()})).collect()}
     }
     #[test]
     fn dependency_order_deduplicates_shared_transitive_requirements(){
