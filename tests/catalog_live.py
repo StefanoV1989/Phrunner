@@ -21,7 +21,7 @@ try:
             modules[version]=module
         def revision(name,host,uid,version,invalid=False,runtime_id=None,extension=None):
             app=base/name;(app/'public').mkdir(parents=True)
-            (app/'public/index.php').write_text('<?php if(isset($_GET["slow"])){file_put_contents("/tmp/saker-deploy-'+str(os.getpid())+'","started"); usleep(2000000);} echo json_encode(["version"=>'+json.dumps(version)+',"php"=>PHP_VERSION,"ext"=>extension_loaded("saker_test_ext")?saker_test_version():null,"pid"=>getmypid()]);')
+            (app/'public/index.php').write_text('<?php if(isset($_GET["slow"])){file_put_contents("/tmp/saker-deploy-'+str(os.getpid())+'","started"); usleep(2000000);} echo json_encode(["version"=>'+json.dumps(version)+',"php"=>PHP_VERSION,"ext"=>extension_loaded("saker_test_ext")?saker_test_version():null,"pid"=>getmypid(),"label"=>ini_get("saker_test_ext.label"),"label_changed"=>ini_set("saker_test_ext.label","changed")!==false]);')
             for path in (app,app/'public',app/'public/index.php'):os.chown(path,uid,uid)
             app.chmod(0o700);(app/'public').chmod(0o700);(app/'public/index.php').chmod(0o600)
             cfg=base/(name+'.toml')
@@ -165,7 +165,7 @@ try:
                 old_defaults=base/'old-defaults.ini';old_defaults.write_text('memory_limit=128M\n')
                 defaults=base/'target-defaults.ini';defaults.write_text('memory_limit=256M\ndate.timezone=UTC\n')
                 overrides=base/'overrides.ini';overrides.write_text('precision=12\n');overrides.chmod(0o600)
-                policy=base/'policy.ini';policy.write_text('display_errors=Off\n');policy.chmod(0o600)
+                policy=base/'policy.ini';policy.write_text('display_errors=Off\nsaker_test_ext.label=managed\n');policy.chmod(0o600)
                 staged=base/'a-generated.toml'
                 args=[str(MASTER),'php-config-stage',str(cfg),'a.test','php84',str(old_defaults),str(overrides),str(defaults),'auto',str(policy),staged.name]
                 prior=marker.read_bytes();prior_catalog=catalog_marker.read_bytes()
@@ -175,11 +175,18 @@ try:
                 assert catalog_state.read_text().strip()==valid_catalog.name and get('a.test')==restored
                 assert 'precision=12' in (base/'a-generated.ini').read_text()
                 assert 'saker_test_ext' in staged.read_text()
+                assert 'saker_test_ext.label=managed' in (base/'a-generated.ini').read_text()
+                # A target with no approved selected module cannot stage.
+                missing=args.copy();missing[4]='mismatch';missing[-1]='a-missing-module.toml'
+                result=subprocess.run(missing,capture_output=True,text=True,timeout=20)
+                assert result.returncode!=0 and 'extension not approved' in result.stderr,result.stderr
+                assert not (base/'a-missing-module.toml').exists()
                 publish(staged.name)
                 wait_for(lambda:state.read_text().strip()==staged.name)
                 wait_for(lambda:get('a.test')['pid']!=restored['pid'])
                 generated=get('a.test')
                 assert generated['php']=='8.4.28' and generated['ext']=='8.4.28' and generated['version']=='v2',generated
+                assert generated['label']=='managed' and generated['label_changed'] is False,generated
                 assert get('b.test')['ext']=='8.5.13'
             finally:
                 if p.poll() is None:p.send_signal(signal.SIGTERM)

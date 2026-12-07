@@ -156,3 +156,8 @@ Pre-deploy guard CI 47726316403 green. Add explicit root-only staging of generat
 ## Release benchmark publication (owner requirement)
 
 Do not promote a stable release until the exact candidate has reproducible comparative benchmarks. See docs/RELEASE-BENCHMARKS.md for matrix, provenance, raw data, feature-off/on and immutable release association. Report failures and limitations; maintain historical attribution. Live catalog staging and actual native inventory discovery candidate pending combined CI; remaining full semantic policy, runtime package identity, and approved activation integration remain separate.
+
+
+## Managed extension INI inventory checkpoint
+
+Live catalog staging CI 47731939944 green. New candidate discovers built-in plus approved selected ordinary shared module INI names at exact target startup, with checksum and identity verification. Test native extension policy lock on activation and missing approved module rejection. Keep arbitrary nonportable override migration blocked pending reviewed semantics; no general extension validation or release claim. No per-request processing added.

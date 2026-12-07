@@ -360,6 +360,10 @@ fn resolve_runtime(site:&Site,config:&Path,catalog:&Catalog)->Result<(PathBuf,Op
     let entry=id.map(|id|catalog.get(id).ok_or("unknown revision PHP runtime id")).transpose()?;
     let (binary,version)=match entry{Some(e)=>(e.binary.clone(),Some(e.php_version.clone())),None=>(site.runtime.clone(),site.expected_php.clone())};
     if site.uid.is_some(){protected(&binary,false)?;}
+    let selected=selected_extensions(entry,php)?;
+    Ok((binary,version,selected))
+}
+fn selected_extensions(entry:Option<&Runtime>,php:Option<&toml::Value>)->Result<String>{
     let mut selected=String::new();
     if let Some(value)=php.and_then(|p|p.get("extensions")){
         let names=value.as_array().ok_or("extensions must be an array")?;
@@ -378,7 +382,7 @@ fn resolve_runtime(site:&Site,config:&Path,catalog:&Catalog)->Result<(PathBuf,Op
             }
         }
     }
-    Ok((binary,version,selected))
+    Ok(selected)
 }
 fn launch(site:&Site,config:&Path,catalog:&Catalog,stop:&AtomicBool,group:Option<&cgroup::Group>)->Result<(Child,Arc<UnixDatagram>)>{
     let parent=std::process::id() as i32;
@@ -534,11 +538,17 @@ fn validate_portable_ini(runtime:&Path,version:&str,config:&Path)->Result<()>{
 
 // Discover actual built-in INI directive names from the registered binary.
 // Run only in the explicit management command, never in dispatch.
-fn discover_ini_inventory(runtime:&Runtime)->Result<String>{
+fn discover_ini_inventory(runtime:&Runtime,selected:&str)->Result<String>{
     use std::{io::Read,process::Stdio};
     protected(&runtime.binary,false)?;
     let mut cmd=Command::new(&runtime.binary);
-    cmd.arg("--ini-inventory").env_clear().current_dir("/")
+    cmd.arg("--ini-inventory-managed").arg(&runtime.php_version);
+    for line in selected.lines(){
+        let fields:Vec<_>=line.split('\t').collect();
+        if fields.len()!=3{return Err("invalid managed extension inventory selection".into())}
+        cmd.args(fields);
+    }
+    cmd.env_clear().current_dir("/")
         .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
     let parent=std::process::id() as i32;
     unsafe{cmd.pre_exec(move||{
@@ -662,10 +672,12 @@ pub fn stage_php_revision(args:&[String])->Result<()>{
     let old=trusted(&args[3],false)?;
     let overrides=trusted(&args[4],true)?;
     let defaults=trusted(&args[5],false)?;
-    // 'auto' uses actual built-in inventory; a supplied protected list is
-    // treated only as an additional assertion, not as a source of truth.
+    // The exact target and approved dependency closure determine inventory.
+    // A supplied list is an assertion, never an authority.
     let asserted=if args[6]=="auto"{None}else{Some(trusted(&args[6],false)?)};
-    let inventory=discover_ini_inventory(target)?;
+    let mut worker:toml::Value=toml::from_str(&read_toml(&active)?)?;
+    let selection=selected_extensions(Some(target),worker.get("php"))?;
+    let inventory=discover_ini_inventory(target,&selection)?;
     if let Some(p)=asserted{
         let claimed=crate::php_ini_migration::catalog(&read_toml(&p)?)?;
         let actual=crate::php_ini_migration::catalog(&inventory)?;
@@ -681,7 +693,6 @@ pub fn stage_php_revision(args:&[String])->Result<()>{
     if fs::symlink_metadata(&dest).is_ok()||fs::symlink_metadata(&ini).is_ok(){return Err("revision destination already exists".into())}
     let (effective,locked)=crate::php_ini_migration::compose_revision(&old,&overrides,&defaults,&inventory,&policy)?;
     if locked.len()>128{return Err("too many locked directives".into())}
-    let mut worker:toml::Value=toml::from_str(&read_toml(&active)?)?;
     let php=worker.get_mut("php").and_then(toml::Value::as_table_mut).ok_or("active PHP configuration required")?;
     if let Some(existing)=php.get("locked_ini"){
         for k in existing.as_array().ok_or("invalid active locked_ini")?{
