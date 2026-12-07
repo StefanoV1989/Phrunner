@@ -36,3 +36,8 @@ Saker is used by unrelated software (including saker.build, Python Saker and a R
 ## 2026-12-07 final CLI namespace (owner decision)
 
 Only one public executable: `saker`. All PHP-related operations use `saker php ...`. The combined package contains both private implementation executables; the master-only archive offers the same launcher for management commands. No public `saker-master` alias in new packages. The launcher uses exec and exits into the actual native process at startup; no request-time wrapper. Keep underlying executable names and internal invocation protocols for compatibility and CI. Product/repository final naming and install ownership handling remain separate.
+
+
+## 2026-12-07 corrected owner CLI decision (supersedes all earlier CLI proposals)
+
+Project name: **SakerPHP**. Single public executable: **`sakerphp`**, all lowercase, no space. Commands are `sakerphp install`, `sakerphp versions`, `sakerphp config stage`, `sakerphp extension install`, `sakerphp run`, and `sakerphp --help`. Do not publish `saker`, `saker php` or `saker-master` as public commands. Historical naming entries above are retained only for provenance. Internal executable, repository and archive names remain unchanged for now. The launcher execs the selected implementation once, with no request-time wrapper. Collision preflight checks only the actual new public command. No change to the approved brand mark or benchmark reference.

@@ -1,7 +1,7 @@
 name: Saker public PHP CLI
 on:
   push:
-    branches: [feat/unified-php-cli]
+    branches: [feat/sakerphp-cli]
   workflow_dispatch:
 permissions:
   contents: read
@@ -14,6 +14,6 @@ jobs:
       - name: Verify unified CLI routing and collision preflight
         run: |
           bash -n scripts/build.sh scripts/build-master.sh deployment/check-cli-conflicts.sh tests/cli_conflict_preflight.sh tests/public_php_cli.sh
-          sh -n scripts/saker
+          sh -n scripts/sakerphp
           bash tests/public_php_cli.sh
           bash tests/cli_conflict_preflight.sh

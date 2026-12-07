@@ -186,3 +186,8 @@ Runtime pin CI 47746845730 green. Add trusted local package installer with conte
 ## Unified CLI and immutable performance reference
 
 Owner requires only `saker php ...` for public PHP commands. Combined package dispatches to internal runtime or management binary via startup-only exec; retain internal compatibility. Keep the original fixed paired regression baseline 4f446dc7006d7b8d6c10e1817e3bbeecc186c3db, never advance it per feature. Check fixture equality and archive provenance. Final release comparison and README results remain mandatory. Runtime-install CI still pending when this candidate was prepared.
+
+
+## Corrected single public CLI name (owner clarification)
+
+SakerPHP is the project name; `sakerphp` is the executable, without a space. Supersedes historical `saker`, `saker php` and `saker-master` public naming proposals. Keep all implemented subcommands, internal binaries, and fixed original benchmark gate. Updated launcher, packaging, tests, preflight and user documentation; CI pending.

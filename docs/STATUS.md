@@ -85,3 +85,6 @@ Owner confirmed hybrid packaging: default native embedded PHP with optional inst
 
 
 - Unified public PHP CLI candidate on top of runtime installation: one launcher in the complete and master-only packages, exec into the native or administrative implementation, public help and routing tests, local committed runtime list. Fixed regression baseline 4f446dc7006d7b8d6c10e1817e3bbeecc186c3db reaffirmed; verify benchmark fixture equality and archive binary/source/dependency/host provenance. No request-handler modifications and no change to thresholds. Runtime install CI pending at preparation, full inherited tests included.
+
+
+- Owner correction: public command is `sakerphp`, not `saker php` or `saker-master`. Renamed launcher and packaging destinations, removed namespace token, retained all subcommands and internal implementation protocols; updated collision preflight and tests. Original baseline remains 4f446dc7006d7b8d6c10e1817e3bbeecc186c3db; no runtime hot-path changes. CI pending.

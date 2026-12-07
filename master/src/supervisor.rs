@@ -110,7 +110,7 @@ fn pinned_defaults(runtime:&Runtime)->Result<Option<PathBuf>>{
 }
 // Read-only committed runtime inventory; not a list of remote releases.
 pub fn list_runtimes(args:&[String])->Result<()>{
-    if args.len()!=1{return Err("usage: saker php versions MASTER_TOML".into())}
+    if args.len()!=1{return Err("usage: sakerphp versions MASTER_TOML".into())}
     let path=std::fs::canonicalize(&args[0])?;
     let cfg:Config=toml::from_str(&read_toml(&path)?)?;
     if cfg.isolate_users{
@@ -133,7 +133,7 @@ pub fn list_runtimes(args:&[String])->Result<()>{
 pub fn install_runtime_package(args:&[String])->Result<()>{
     use std::{fs::{self,File,OpenOptions,DirBuilder},io::{Read,Write},os::unix::fs::{OpenOptionsExt,DirBuilderExt}};
     if unsafe{libc::geteuid()}!=0||args.len()!=5{
-        return Err("usage (root): saker-master runtime-install MASTER_TOML RUNTIME_ID MANIFEST_TOML STORE_DIR MANIFEST_SHA256".into())
+        return Err("usage (root): sakerphp install MASTER_TOML RUNTIME_ID MANIFEST_TOML STORE_DIR MANIFEST_SHA256".into())
     }
     let id=&args[1];
     if id.is_empty()||id.len()>64||!id.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'-'|b'_'|b'.')){
@@ -237,7 +237,7 @@ pub fn install_runtime_package(args:&[String])->Result<()>{
 
 // Offline administrator check; no installation or catalog publication.
 pub fn check_runtime_package(args:&[String])->Result<()>{
-    if unsafe{libc::geteuid()}!=0||args.len()!=2{return Err("usage (root): saker-master runtime-package-check MANIFEST_TOML MANIFEST_SHA256".into())}
+    if unsafe{libc::geteuid()}!=0||args.len()!=2{return Err("usage (root): sakerphp package check MANIFEST_TOML MANIFEST_SHA256".into())}
     let pin=RuntimePackagePin{manifest:PathBuf::from(&args[0]),sha256:args[1].clone()};
     let (package,binary,defaults)=read_runtime_package(&pin)?;
     let runtime=Runtime{binary,php_version:package.php_version,package:Some(pin),extensions:HashMap::new()};
@@ -855,7 +855,7 @@ fn local_name(p:&Path)->Result<String>{
 pub fn stage_php_revision(args:&[String])->Result<()>{
     use std::{fs::{self,File,OpenOptions},io::Write,os::unix::fs::OpenOptionsExt};
     if unsafe{libc::geteuid()}!=0||args.len()!=9{
-        return Err("usage (root): saker-master php-config-stage MASTER_TOML HOST TARGET_RUNTIME auto|OLD_DEFAULTS OVERRIDES auto|TARGET_DEFAULTS auto|TARGET_INVENTORY LOCKED_POLICY NEW_REVISION.toml".into())
+        return Err("usage (root): sakerphp config stage MASTER_TOML HOST TARGET_RUNTIME auto|OLD_DEFAULTS OVERRIDES auto|TARGET_DEFAULTS auto|TARGET_INVENTORY LOCKED_POLICY NEW_REVISION.toml".into())
     }
     fn trusted(s:&str,private:bool)->Result<PathBuf>{
         let p=PathBuf::from(s);
@@ -994,7 +994,7 @@ pub fn stage_php_revision(args:&[String])->Result<()>{
 pub fn approve_php_revision(args:&[String])->Result<()>{
     use std::{fs::{self,File,OpenOptions},io::Write,os::unix::fs::OpenOptionsExt};
     if unsafe{libc::geteuid()}!=0||args.len()!=3{
-        return Err("usage (root): saker-master php-config-approve MASTER_TOML HOST REVISION.toml".into())
+        return Err("usage (root): sakerphp config approve MASTER_TOML HOST REVISION.toml".into())
     }
     let path=PathBuf::from(&args[0]);
     if !path.is_absolute()||fs::canonicalize(&path)?!=path{return Err("master config must be canonical absolute path".into())}

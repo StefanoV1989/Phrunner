@@ -10,8 +10,8 @@ cp target/release/phrunner php.ini phrunner.toml README.md ROADMAP.md dist/phrun
 # One public launcher; exec replaces it immediately with the selected internal binary.
 bash scripts/build-master.sh
 cp target/master/release/phrunner-master dist/phrunner-linux-x86_64/
-rm -f dist/phrunner-linux-x86_64/saker
-install -m 0755 scripts/saker dist/phrunner-linux-x86_64/saker
+rm -f dist/phrunner-linux-x86_64/saker dist/phrunner-linux-x86_64/sakerphp
+install -m 0755 scripts/sakerphp dist/phrunner-linux-x86_64/sakerphp
 cp -r applications extensions docs deployment compat examples dist/phrunner-linux-x86_64/
 mkdir -p dist/phrunner-linux-x86_64/licenses
 cp .build/php-8.5.13/LICENSE dist/phrunner-linux-x86_64/licenses/PHP-LICENSE

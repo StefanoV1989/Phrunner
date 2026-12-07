@@ -1,7 +1,7 @@
 name: Native INI inventory and direct PHP performance gate
 on:
   push:
-    branches: [feat/unified-php-cli]
+    branches: [feat/sakerphp-cli]
   workflow_dispatch:
 permissions:
   contents: read
@@ -60,12 +60,15 @@ jobs:
         run: |
           bash tests/public_php_cli.sh
           bash tests/cli_conflict_preflight.sh
-          test "$(dist/phrunner-linux-x86_64/saker php version)" = 8.5.13
+          test "$(dist/phrunner-linux-x86_64/sakerphp version)" = 8.5.13
           test -x dist/phrunner-linux-x86_64/phrunner-master
-          test -x dist/phrunner-master-linux-x86_64/saker
+          test -x dist/phrunner-master-linux-x86_64/sakerphp
           test ! -e dist/phrunner-master-linux-x86_64/saker-master
-          dist/phrunner-linux-x86_64/saker php config inventory | grep -qx memory_limit
-          dist/phrunner-master-linux-x86_64/saker php --help
+          test ! -e dist/phrunner-master-linux-x86_64/saker
+          test ! -e dist/phrunner-linux-x86_64/saker
+          test ! -e dist/phrunner-linux-x86_64/saker-master
+          dist/phrunner-linux-x86_64/sakerphp config inventory | grep -qx memory_limit
+          dist/phrunner-master-linux-x86_64/sakerphp --help
       - name: Verify gateway and direct response safety
         run: |
           PHP_CONFIG="$PWD/.build/php/bin/php-config" cargo test --release --bin phrunner handoff::tests::
