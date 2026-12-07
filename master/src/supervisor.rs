@@ -532,6 +532,100 @@ fn validate_portable_ini(runtime:&Path,version:&str,config:&Path)->Result<()>{
     Err("portable INI startup validation timed out or failed".into())
 }
 
+// Explicit root-only management command. Prepare two new protected files,
+// never edit the live marker or existing generations.
+pub fn stage_php_revision(args:&[String])->Result<()>{
+    use std::{fs::{self,File,OpenOptions},io::Write,os::unix::fs::OpenOptionsExt};
+    if unsafe{libc::geteuid()}!=0||args.len()!=9{
+        return Err("usage (root): saker-master php-config-stage MASTER_TOML HOST TARGET_RUNTIME OLD_DEFAULTS OVERRIDES TARGET_DEFAULTS TARGET_INVENTORY LOCKED_POLICY NEW_REVISION.toml".into())
+    }
+    fn trusted(s:&str,private:bool)->Result<PathBuf>{
+        let p=PathBuf::from(s);
+        if !p.is_absolute()||fs::canonicalize(&p)?!=p{return Err("staging inputs require canonical absolute paths".into())}
+        protected(&p,private)?;Ok(p)
+    }
+    fn create(dir:&Path,dest:&Path,body:&[u8],gid:u32)->Result<()>{
+        // Exclusive staging and publication in the protected deploy directory.
+        let name=dir.join(format!(".saker-stage-{}-{}",std::process::id(),dest.file_name().and_then(|n|n.to_str()).ok_or("invalid staged filename")?));
+        let mut file=OpenOptions::new().write(true).create_new(true).mode(0o600).custom_flags(libc::O_NOFOLLOW).open(&name)?;
+        let result=(||->Result<()>{
+            file.write_all(body)?;
+            if unsafe{libc::fchown(file.as_raw_fd(),0,gid)}!=0||unsafe{libc::fchmod(file.as_raw_fd(),0o640)}!=0{return Err(io::Error::last_os_error().into())}
+            file.sync_all()?;
+            fs::hard_link(&name,dest)?;
+            Ok(())
+        })();
+        drop(file);
+        let cleanup=fs::remove_file(&name);
+        result?;cleanup?;File::open(dir)?.sync_all()?;Ok(())
+    }
+    let path=trusted(&args[0],true)?;
+    let base=path.parent().ok_or("missing master directory")?;
+    let cfg:Config=toml::from_str(&read_toml(&path)?)?;
+    if !cfg.isolate_users{return Err("staging requires isolated master".into())}
+    // Initial stage uses only the protected static registry. Do not guess a
+    // live catalog revision or override its last-good state.
+    if cfg.catalog_marker.is_some(){return Err("staging with a live runtime catalog requires administrator integration".into())}
+    let catalog=validate_catalog(cfg.runtimes,base,true)?;
+    for entry in catalog.values(){validate_dependencies(entry)?;}
+    let host=args[1].to_ascii_lowercase();
+    let mut matches=cfg.sites.into_iter().filter(|s|s.hosts.iter().any(|h|h.eq_ignore_ascii_case(&host)));
+    let mut site=matches.next().ok_or("unknown site")?;
+    if matches.next().is_some(){return Err("ambiguous site".into())}
+    if !site.validate_portable_ini||site.runtime_id.is_none(){return Err("site requires managed portable INI guard".into())}
+    let uid=site.uid.ok_or("missing site UID")?;let gid=site.gid.ok_or("missing site GID")?;
+    if uid<1000||gid<1000||uid==65534||gid==65534||uid==u32::MAX||gid==u32::MAX{return Err("invalid site identity".into())}
+    site.hosts.iter_mut().for_each(|h|*h=h.to_ascii_lowercase());site.hosts.sort();
+    let deploy=site.deploy.as_ref().ok_or("site has no deployment marker")?;
+    let marker=base.join(&deploy.marker);
+    let dir=marker.parent().ok_or("missing deploy directory")?;
+    if fs::canonicalize(dir)?!=dir{return Err("deploy directory must be canonical".into())}
+    observer::check_dir(dir)?;
+    let marker_name=marker.file_name().and_then(|n|n.to_str()).ok_or("invalid deploy marker")?;
+    let state=dir.join(format!(".{marker_name}.last-good"));
+    let active=observer::revision(&state)?;
+    validate_worker(&site,&active,cfg.listen,cfg.tls)?;
+    let (source_runtime,source_version,_)=resolve_runtime(&site,&active,&catalog)?;
+    if source_version.is_none()||!source_runtime.is_file(){return Err("invalid active catalog runtime".into())}
+    let target=catalog.get(&args[2]).ok_or("unknown target runtime")?;
+    let old=trusted(&args[3],false)?;
+    let overrides=trusted(&args[4],true)?;
+    let defaults=trusted(&args[5],false)?;
+    let inventory=trusted(&args[6],false)?;
+    let policy=trusted(&args[7],true)?;
+    let name=&args[8];
+    if name.len()>100||!name.ends_with(".toml")||name.starts_with('.')||!name.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'-'|b'_'|b'.')){
+        return Err("invalid new local revision filename".into())
+    }
+    let dest=dir.join(name);
+    let ini=dir.join(format!("{}.ini",name.trim_end_matches(".toml")));
+    if fs::symlink_metadata(&dest).is_ok()||fs::symlink_metadata(&ini).is_ok(){return Err("revision destination already exists".into())}
+    let (effective,locked)=crate::php_ini_migration::compose_revision(&old,&overrides,&defaults,&inventory,&policy)?;
+    if locked.len()>128{return Err("too many locked directives".into())}
+    let mut worker:toml::Value=toml::from_str(&read_toml(&active)?)?;
+    let php=worker.get_mut("php").and_then(toml::Value::as_table_mut).ok_or("active PHP configuration required")?;
+    if let Some(existing)=php.get("locked_ini"){
+        for k in existing.as_array().ok_or("invalid active locked_ini")?{
+            if !locked.iter().any(|v|Some(v.as_str())==k.as_str()){return Err("staged policy omits an existing locked directive".into())}
+        }
+    }
+    // Preserve all application, resource, routing and module settings.
+    php.insert("runtime_id".into(),toml::Value::String(args[2].clone()));
+    php.insert("ini".into(),toml::Value::String(ini.to_str().ok_or("invalid INI destination")?.to_owned()));
+    php.insert("locked_ini".into(),toml::Value::Array(locked.into_iter().map(toml::Value::String).collect()));
+    let config=toml::to_string(&worker)?;
+    // Both files are inert until a separate administrator marker publication.
+    // If the second creation fails, leave the first private file as an inert
+    // orphan; never overwrite or delete a destination belonging to another run.
+    create(dir,&ini,effective.as_bytes(),gid)?;
+    create(dir,&dest,config.as_bytes(),gid)?;
+    validate_worker(&site,&dest,cfg.listen,cfg.tls)?;
+    resolve_runtime(&site,&dest,&catalog)?;
+    validate_portable_ini(&target.binary,&target.php_version,&dest)?;
+    println!("SAKER_PHP_REVISION_STAGED runtime={} revision={name}",args[2]);
+    Ok(())
+}
+
 fn validate_worker(site:&Site,config:&Path,master_listen:SocketAddr,tls:bool)->Result<()>{
     if site.uid.is_some(){
         protected(config,false)?;

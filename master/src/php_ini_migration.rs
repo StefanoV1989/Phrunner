@@ -126,6 +126,25 @@ fn write_candidate(path:&Path,ini:&Ini)->Result<()>{
     }
     result
 }
+// Management-only composition for an explicitly reviewed staging operation.
+pub(crate) fn compose_revision(old:&Path,overrides:&Path,target:&Path,inventory:&Path,policy:&Path)->Result<(String,Vec<String>)>{
+    let old=parse(&read(old)?)?;
+    let overrides=parse(&read(overrides)?)?;
+    let target=parse(&read(target)?)?;
+    let inventory=catalog(&read(inventory)?)?;
+    let policy=parse(&read(policy)?)?;
+    let (mut report,mut ini)=plan("overrides",&old,&overrides,&target,&inventory)?;
+    apply_policy(&mut report,&mut ini,&policy,&inventory);
+    if report.blocked{return Err("INI revision composition requires administrator review".into())}
+    // A removed override requires review at this stage, even when the offline
+    // planner knows how to omit it. Never silently activate a deletion.
+    if report.entries.iter().any(|e|e.status=="removed-reviewed"){
+        return Err("removed override requires explicit administrator review".into())
+    }
+    let mut text=String::from("; SakerPHP staged effective configuration\n[PHP]\n");
+    for (k,v) in ini{text.push_str(&format!("{k}={v}\n"));}
+    Ok((text,policy.into_keys().collect()))
+}
 pub fn capture_run(args:&[String])->Result<()>{
     if args.len()!=3{return Err("usage: saker-master php-config-capture OLD_DEFAULTS EDITED_INI NEW_OVERRIDES".into())}
     let old=parse(&read(Path::new(&args[0]))?)?;

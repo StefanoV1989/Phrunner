@@ -61,3 +61,6 @@ Owner confirmed hybrid packaging: default native embedded PHP with optional inst
 
 
 - [Native INI validation CI 47722840698](https://github.com/StefanoV1989/Phrunner/actions/runs/47722840698), commit 0323b7812949cc314efa29967ff59bb49bea9020: all steps green. Paired RPS changes -0.75%, -0.96%, -0.48%; p95 -8.91%, -3.95%, -0.20%; p99 -12.22%, -14.17%, -0.65% (ping C25/C100, route C25). Prior p99 increase did not recur; full framework/database benchmark gates still required. New opt-in isolated site portable INI pre-launch validation guard with actual runtime and protected configuration, bounded unprivileged subprocess and hot-switch rollback test. Combined CI pending. Does not yet auto-compose revisions or validate nonportable policy/extension semantics. No request-path changes.
+
+
+- [Managed INI guard CI 47726316403](https://github.com/StefanoV1989/Phrunner/actions/runs/47726316403) commit e3b377c1bc07282c1e066b1da25d5f51b81ac4c7 passed all steps including hot switch and paired direct performance gate. RPS +0.90%, +0.65%, +0.27%; p95 -2.51%, -1.27%, -0.47%; p99 -4.33%, -1.18%, -0.23% (ping C25/C100, route C25). New candidate stages managed INI and worker TOML from last-good revision with explicit approval separation; static catalog and trusted inputs only, no complete semantic validation claim. CI pending. No request-path changes or stable promotion.

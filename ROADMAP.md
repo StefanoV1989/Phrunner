@@ -146,3 +146,8 @@ Before spawning a generation, the isolated catalog-managed site may set `validat
 ## Managed INI guard checkpoint
 
 Native portable startup CI 47722840698 passed including paired performance screen. Opt-in pre-generation validation now under test; invalid portable values must leave active generation unchanged. Retain separate configuration composition/approval and full-policy/extension checks; no validation inside HTTP dispatch.
+
+
+## Managed revision staging checkpoint
+
+Pre-deploy guard CI 47726316403 green. Add explicit root-only staging of generated effective PHP.ini and worker revision without changing the live marker. Verify actual activation, retained custom values, new defaults, no-clobber and unchanged other site. Future work: live-catalog integration, verified inventory/baseline packages, full policy/extension checks and operator-approved publication. No per-request work.
