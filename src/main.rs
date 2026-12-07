@@ -506,8 +506,9 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
         return Ok(())
     }
     // Disposable compatibility check, never run native extension code as root.
-    if args.get(1).map(String::as_str)==Some("--probe-extension"){
-        if args.len()<6||args.len()>387||(args.len()-3)%3!=0{return Err("usage: phrunner --probe-extension PHP_VERSION NAME VERSION PATH [NAME VERSION PATH ...]".into())}
+    if matches!(args.get(1).map(String::as_str),Some("--probe-extension"|"--ini-extension-inventory")){
+        let inventory=args[1]=="--ini-extension-inventory";
+        if args.len()<(if inventory{3}else{6})||args.len()>387||(args.len()-3)%3!=0{return Err("usage: phrunner --probe-extension PHP_VERSION NAME VERSION PATH [NAME VERSION PATH ...]".into())}
         if unsafe{libc::geteuid()}==0||unsafe{libc::getuid()}==0{return Err("extension probe must be unprivileged".into())}
         if args[2]!=php_version{return Err("probe PHP version mismatch".into())}
         let mut extra=String::new();let mut modules=Vec::new();let mut seen=std::collections::HashSet::new();
@@ -524,9 +525,10 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
         std::env::set_var("PHP_INI_SCAN_DIR","");
         if unsafe{pr_init(ini.as_ptr(),binary.as_ptr(),0,extra.as_ptr())}!=0{return Err("probe PHP startup failed".into())}
         let ok=modules.iter().all(|(name,version,module)|unsafe{pr_verify_managed_extension(name.as_ptr(),version.as_ptr(),module.as_ptr())}==0);
+        let inventory_ok=!inventory||(ok&&unsafe{pr_ini_inventory(0)}==0);
         unsafe{pr_shutdown()};
-        if !ok{return Err("probe extension identity or ABI mismatch".into())}
-        println!("PHRUNNER_EXTENSION_PROBE_OK");
+        if !ok||!inventory_ok{return Err("probe extension identity, ABI or inventory mismatch".into())}
+        if !inventory{println!("PHRUNNER_EXTENSION_PROBE_OK");}
         return Ok(())
     }
     if args.len()==2&&args[1]=="--php-version"{println!("{php_version}");return Ok(())}

@@ -1,7 +1,7 @@
 name: Native INI inventory and direct PHP performance gate
 on:
   push:
-    branches: [feat/php-ini-live-catalog]
+    branches: [feat/php-ini-extension-inventory]
   workflow_dispatch:
 permissions:
   contents: read
@@ -105,6 +105,8 @@ jobs:
         run: sudo python3 -u tests/php_hot_switch.py
       - name: Build independent shared ZTS test modules
         run: bash scripts/build-test-extensions.sh
+      - name: Verify extension-aware native INI inventory
+        run: python3 -u tests/php_ini_extension_inventory.py
       - name: Verify per-site extension enablement ABI mismatch and rollback
         run: sudo python3 -u tests/php_extensions.py
       - name: Verify checksum protected per-runtime extension catalog

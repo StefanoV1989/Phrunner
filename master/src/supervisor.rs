@@ -534,11 +534,22 @@ fn validate_portable_ini(runtime:&Path,version:&str,config:&Path)->Result<()>{
 
 // Discover actual built-in INI directive names from the registered binary.
 // Run only in the explicit management command, never in dispatch.
-fn discover_ini_inventory(runtime:&Runtime)->Result<String>{
+fn discover_ini_inventory(runtime:&Runtime,selected:&str)->Result<String>{
     use std::{io::Read,process::Stdio};
     protected(&runtime.binary,false)?;
     let mut cmd=Command::new(&runtime.binary);
-    cmd.arg("--ini-inventory").env_clear().current_dir("/")
+    // Resolve_runtime has already verified the dependency closure, digests,
+    // paths and identities. Verify again before executing the exact modules.
+    cmd.arg("--ini-extension-inventory").arg(&runtime.php_version);
+    for line in selected.lines(){
+        let fields:Vec<_>=line.split('\t').collect();
+        if fields.len()!=3{return Err("invalid resolved extension inventory selection".into())}
+        let module=runtime.extensions.get(fields[0]).ok_or("extension not approved for inventory")?;
+        verify_extension(module)?;
+        if module.version!=fields[1]||module.path.to_str()!=Some(fields[2]){return Err("extension inventory identity mismatch".into())}
+        cmd.arg(fields[0]).arg(fields[1]).arg(fields[2]);
+    }
+    cmd.env_clear().current_dir("/")
         .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
     let parent=std::process::id() as i32;
     unsafe{cmd.pre_exec(move||{
@@ -665,7 +676,25 @@ pub fn stage_php_revision(args:&[String])->Result<()>{
     // 'auto' uses actual built-in inventory; a supplied protected list is
     // treated only as an additional assertion, not as a source of truth.
     let asserted=if args[6]=="auto"{None}else{Some(trusted(&args[6],false)?)};
-    let inventory=discover_ini_inventory(target)?;
+    // Preserve exactly the active site's extension roots, selecting the
+    // corresponding target-runtime artifacts and their transitive dependencies.
+    let active_worker:toml::Value=toml::from_str(&read_toml(&active)?)?;
+    let mut selected=String::new();
+    if let Some(value)=active_worker.get("php").and_then(|p|p.get("extensions")){
+        let names=value.as_array().ok_or("extensions must be an array")?;
+        if names.len()>128{return Err("too many selected extensions".into())}
+        let mut roots=Vec::new();let mut seen=std::collections::HashSet::new();
+        for v in names{
+            let name=v.as_str().filter(|n|safe_module_name(n)).ok_or("invalid extension selection")?;
+            if !seen.insert(name){return Err("duplicate selected extension".into())}
+            roots.push(name.to_owned());
+        }
+        for name in extension_order(target,&roots)?{
+            let ext=&target.extensions[&name];verify_extension(ext)?;
+            selected.push_str(&format!("{}\t{}\t{}\n",name,ext.version,ext.path.to_str().ok_or("invalid extension path")?));
+        }
+    }
+    let inventory=discover_ini_inventory(target,&selected)?;
     if let Some(p)=asserted{
         let claimed=crate::php_ini_migration::catalog(&read_toml(&p)?)?;
         let actual=crate::php_ini_migration::catalog(&inventory)?;

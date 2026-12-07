@@ -156,3 +156,8 @@ Pre-deploy guard CI 47726316403 green. Add explicit root-only staging of generat
 ## Release benchmark publication (owner requirement)
 
 Do not promote a stable release until the exact candidate has reproducible comparative benchmarks. See docs/RELEASE-BENCHMARKS.md for matrix, provenance, raw data, feature-off/on and immutable release association. Report failures and limitations; maintain historical attribution. Live catalog staging and actual native inventory discovery candidate pending combined CI; remaining full semantic policy, runtime package identity, and approved activation integration remain separate.
+
+
+## Extension-aware inventory checkpoint
+
+Committed catalog staging CI 47731939944 green. Discover registered names from exactly the selected ordinary native module dependency closure, validate actual artifact identity and retain selection at deploy. Keep reviewed override/policy semantics separate; module presence does not prove setting validity. No per-request work; full release benchmarks remain mandatory.

@@ -21,7 +21,7 @@ try:
             modules[version]=module
         def revision(name,host,uid,version,invalid=False,runtime_id=None,extension=None):
             app=base/name;(app/'public').mkdir(parents=True)
-            (app/'public/index.php').write_text('<?php if(isset($_GET["slow"])){file_put_contents("/tmp/saker-deploy-'+str(os.getpid())+'","started"); usleep(2000000);} echo json_encode(["version"=>'+json.dumps(version)+',"php"=>PHP_VERSION,"ext"=>extension_loaded("saker_test_ext")?saker_test_version():null,"pid"=>getmypid()]);')
+            (app/'public/index.php').write_text('<?php if(isset($_GET["slow"])){file_put_contents("/tmp/saker-deploy-'+str(os.getpid())+'","started"); usleep(2000000);} echo json_encode(["version"=>'+json.dumps(version)+',"php"=>PHP_VERSION,"ext"=>extension_loaded("saker_test_ext")?saker_test_version():null,"pid"=>getmypid(),"label"=>ini_get("saker_test_ext.label")]);')
             for path in (app,app/'public',app/'public/index.php'):os.chown(path,uid,uid)
             app.chmod(0o700);(app/'public').chmod(0o700);(app/'public/index.php').chmod(0o600)
             cfg=base/(name+'.toml')
@@ -163,7 +163,7 @@ try:
                 # The desired catalog is a rejected change. Stage only against
                 # the committed catalog containing the dynamically added PHP 8.4.
                 old_defaults=base/'old-defaults.ini';old_defaults.write_text('memory_limit=128M\n')
-                defaults=base/'target-defaults.ini';defaults.write_text('memory_limit=256M\ndate.timezone=UTC\n')
+                defaults=base/'target-defaults.ini';defaults.write_text('memory_limit=256M\ndate.timezone=UTC\nsaker_test_ext.label=approved\n')
                 overrides=base/'overrides.ini';overrides.write_text('precision=12\n');overrides.chmod(0o600)
                 policy=base/'policy.ini';policy.write_text('display_errors=Off\n');policy.chmod(0o600)
                 staged=base/'a-generated.toml'
@@ -180,7 +180,14 @@ try:
                 wait_for(lambda:get('a.test')['pid']!=restored['pid'])
                 generated=get('a.test')
                 assert generated['php']=='8.4.28' and generated['ext']=='8.4.28' and generated['version']=='v2',generated
+                assert generated['label']=='approved',generated
                 assert get('b.test')['ext']=='8.5.13'
+                # An unselected module cannot lend its directives to a site.
+                false_defaults=base/'unavailable-defaults.ini'
+                false_defaults.write_text('memory_limit=256M\nsaker_test_ext.unknown=bad\n')
+                bad_args=args.copy();bad_args[-4]=str(false_defaults);bad_args[-1]='a-bad-inventory.toml'
+                rejected=subprocess.run(bad_args,capture_output=True,text=True,timeout=20)
+                assert rejected.returncode!=0 and not (base/'a-bad-inventory.toml').exists(),rejected.stderr
             finally:
                 if p.poll() is None:p.send_signal(signal.SIGTERM)
                 try:p.wait(timeout=30)

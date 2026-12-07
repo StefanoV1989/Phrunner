@@ -67,3 +67,6 @@ Owner confirmed hybrid packaging: default native embedded PHP with optional inst
 
 
 - [Revision staging CI 47729518565](https://github.com/StefanoV1989/Phrunner/actions/runs/47729518565), commit 8a7260a691393b5a900d4b1f96ced14548fc9684: all green. RPS +1.33%, +3.71%, +1.58%; p95 +0.56%, -1.81%, -2.02%; p99 +5.02%, +0.09%, -1.41% (ping C25/C100, route C25). Screen passed; no systematic slowdown demonstrated. Next candidate: staging from committed dynamic catalog and automatic actual built-in INI inventory, bounded isolated probe and integration tests, no HTTP-path edits. Full release comparative benchmark requirement recorded separately.
+
+
+- [Live catalog staging CI 47731939944](https://github.com/StefanoV1989/Phrunner/actions/runs/47731939944), commit 349187f1aa1b0dce5fca125037f784ff8a148581: all steps green. Paired RPS +0.08%, +0.76%, +0.15%; p95 -1.63%, -1.23%, 0.00%; p99 -0.25%, -1.17%, -0.09% (ping C25/C100, route C25). Next candidate discovers actual ordinary managed extension directives for target dependency closure in isolated management probe; no new HTTP handler changes, semantic validation still limited. Combined CI pending.

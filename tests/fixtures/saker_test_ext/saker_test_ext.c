@@ -2,6 +2,7 @@
 #include "config.h"
 #endif
 #include "php.h"
+#include "php_ini.h"
 #ifndef ZTS
 #error This fixture requires ZTS
 #endif
@@ -15,10 +16,21 @@ static const zend_function_entry saker_test_functions[] = {
     PHP_FE(saker_test_version,arginfo_saker_test_version)
     PHP_FE_END
 };
+PHP_INI_BEGIN()
+    PHP_INI_ENTRY("saker_test_ext.label","default",PHP_INI_ALL,NULL)
+PHP_INI_END()
+PHP_MINIT_FUNCTION(saker_test_ext) {
+    REGISTER_INI_ENTRIES();
+    return SUCCESS;
+}
+PHP_MSHUTDOWN_FUNCTION(saker_test_ext) {
+    UNREGISTER_INI_ENTRIES();
+    return SUCCESS;
+}
 zend_module_entry saker_test_ext_module_entry = {
     STANDARD_MODULE_HEADER,
     "saker_test_ext", saker_test_functions,
-    NULL,NULL,NULL,NULL,NULL,
+    PHP_MINIT(saker_test_ext),PHP_MSHUTDOWN(saker_test_ext),NULL,NULL,NULL,
     "1.0.0",STANDARD_MODULE_PROPERTIES
 };
 ZEND_GET_MODULE(saker_test_ext)
