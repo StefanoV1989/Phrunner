@@ -1,7 +1,7 @@
 name: Native INI inventory and direct PHP performance gate
 on:
   push:
-    branches: [feat/php-ini-native-validation]
+    branches: [feat/php-ini-deploy-guard]
   workflow_dispatch:
 permissions:
   contents: read

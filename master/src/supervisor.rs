@@ -48,7 +48,7 @@ struct Config{listen:SocketAddr,sites:Vec<Site>,#[serde(default)] tls:bool,#[ser
 struct Runtime{binary:PathBuf,php_version:String,#[serde(default)] extensions:HashMap<String,Extension>}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Site{hosts:Vec<String>,#[serde(default)] runtime:PathBuf,runtime_id:Option<String>,#[serde(skip)] expected_php:Option<String>,config:PathBuf,#[serde(default)] env:HashMap<String,String>,uid:Option<u32>,gid:Option<u32>,limits:Option<cgroup::Limits>,deploy:Option<observer::DeployConfig>,#[serde(default)] persist_sakerfile:bool}
+struct Site{hosts:Vec<String>,#[serde(default)] runtime:PathBuf,runtime_id:Option<String>,#[serde(skip)] expected_php:Option<String>,config:PathBuf,#[serde(default)] env:HashMap<String,String>,uid:Option<u32>,gid:Option<u32>,limits:Option<cgroup::Limits>,deploy:Option<observer::DeployConfig>,#[serde(default)] persist_sakerfile:bool,#[serde(default)] validate_portable_ini:bool}
 struct Managed {
     site:Site, slot:handoff::RouteSlot, child:Option<Child>,generation:Option<cgroup::Group>,retired:Option<Retired>,group:Option<cgroup::Group>,watch:Option<observer::Observer>,sequence:u64,
     started:Instant, retry_at:Instant, attempts:u32,
@@ -207,6 +207,9 @@ pub fn serve(path:&Path)->Result<()>{
             (Some(_),Some(limits))=>limits.validate()?,
             (None,None)=>{},
             _=>return Err("cgroup parent and every site resource limit must be configured together".into()),
+        }
+        if site.validate_portable_ini&&(!cfg.isolate_users||site.runtime_id.is_none()){
+            return Err("portable INI guard requires isolated catalog-managed site".into())
         }
         if site.persist_sakerfile&&(!cfg.isolate_users||cgroup_parent.is_none()){return Err("protected SakerFile persistence requires isolated cgroups".into())}
         if site.env.keys().any(|k|!k.starts_with("PHRUNNER_")||matches!(k.as_str(),"PHRUNNER_HANDOFF_READY_ACK"|"PHRUNNER_SAKERFILE_STATE_FD"|"PHRUNNER_EXPECTED_PHP_VERSION"|"PHRUNNER_MANAGED_EXTENSIONS")){return Err("invalid worker env key".into())}
@@ -385,6 +388,9 @@ fn launch(site:&Site,config:&Path,catalog:&Catalog,stop:&AtomicBool,group:Option
     let attach=if let Some(g)=group{g.clear()?;Some(g.attach_file()?)}else{None};
     let (runtime,expected_php,managed_extensions)=resolve_runtime(site,config,catalog)?;
     if site.uid.is_some(){protected(&runtime,false)?;protected(config,false)?;}
+    if site.validate_portable_ini{
+        validate_portable_ini(&runtime,expected_php.as_deref().ok_or("INI guard requires exact runtime version")?,config)?;
+    }
         let state=if site.persist_sakerfile{
             if group.is_none(){return Err("missing state broker cgroup".into())}
             let state=sakerfile_state::State::open(config,site.uid.ok_or("missing site uid")?)?;
@@ -463,6 +469,67 @@ fn launch(site:&Site,config:&Path,catalog:&Catalog,stop:&AtomicBool,group:Option
         Ok(())})();
         if let Err(e)=ready{terminate(&mut child);if let Some(g)=group{g.clear()?;}return Err(e)}
     Ok((child,Arc::new(master)))
+}
+
+// Opt-in management guard, before spawning a new generation, never on dispatch.
+// Trusted root-owned INI paths; the probe receives only reviewed scalar values,
+// not the actual config path or arbitrary extension/application code.
+fn validate_portable_ini(runtime:&Path,version:&str,config:&Path)->Result<()>{
+    use std::io::Write;
+    use std::process::Stdio;
+    use crate::ini_portable::{parse,portable,valid};
+    let worker:toml::Value=toml::from_str(&read_toml(config)?)?;
+    let php=worker.get("php").ok_or("INI guard requires PHP configuration")?;
+    let ini=php.get("ini").and_then(|v|v.as_str()).unwrap_or("php.ini");
+    let path=config.parent().ok_or("missing worker config directory")?.join(ini);
+    protected(&path,false)?;
+    let settings=parse(&read_toml(&path)?)?;
+    let mut input=String::new();
+    for (k,v) in settings{
+        if portable(&k){
+            if !valid(&k,&v){return Err("portable INI guard rejected directive".into())}
+            input.push_str(&format!("{k}={v}\n"));
+        }
+    }
+    if input.is_empty()||input.len()>4096{return Err("INI guard requires a nonempty bounded portable subset".into())}
+    // At most PIPE_BUF bytes; a newly created blocking pipe can hold the
+    // complete input even if the trusted probe has not begun reading.
+    let mut cmd=Command::new(runtime);
+    cmd.arg("--ini-check").arg(version).env_clear().current_dir("/")
+        .stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null());
+    let parent=std::process::id() as i32;
+    unsafe{cmd.pre_exec(move||{
+        if libc::setpgid(0,0)!=0||libc::setgroups(0,std::ptr::null())!=0||
+            libc::setresgid(65534,65534,65534)!=0||libc::setresuid(65534,65534,65534)!=0||
+            libc::prctl(libc::PR_SET_NO_NEW_PRIVS,1,0,0,0)!=0||
+            libc::prctl(libc::PR_SET_PDEATHSIG,libc::SIGKILL)!=0||libc::getppid()!=parent{
+            return Err(io::Error::from_raw_os_error(libc::EPERM))
+        }
+        for (resource,limit) in [(libc::RLIMIT_CORE,0),(libc::RLIMIT_CPU,5),(libc::RLIMIT_AS,1024*1024*1024),(libc::RLIMIT_NOFILE,64),(libc::RLIMIT_NPROC,32),(libc::RLIMIT_FSIZE,0)]{
+            let r=libc::rlimit{rlim_cur:limit,rlim_max:limit};
+            if libc::setrlimit(resource,&r)!=0{return Err(io::Error::last_os_error())}
+        }
+        Ok(())
+    });}
+    let mut child=cmd.spawn()?;
+    let written=child.stdin.take().ok_or("missing INI probe pipe").and_then(|mut pipe|pipe.write_all(input.as_bytes()).map_err(|_|"INI probe input failed"));
+    let deadline=Instant::now()+Duration::from_secs(10);
+    if written.is_ok(){
+        loop{
+            match child.try_wait(){
+                Ok(Some(status))=>{
+                    unsafe{libc::kill(-(child.id() as i32),libc::SIGKILL);}
+                    if status.success(){return Ok(())}
+                    return Err("portable INI startup validation rejected candidate".into())
+                },
+                Ok(None) if Instant::now()<deadline=>std::thread::sleep(Duration::from_millis(25)),
+                _=>break
+            }
+        }
+    }
+    unsafe{libc::kill(-(child.id() as i32),libc::SIGKILL);}
+    let _=child.kill();let _=child.wait();
+    Err("portable INI startup validation timed out or failed".into())
 }
 
 fn validate_worker(site:&Site,config:&Path,master_listen:SocketAddr,tls:bool)->Result<()>{

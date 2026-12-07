@@ -136,3 +136,13 @@ Keep explicit site overrides in a stable private file instead of treating each g
 ## Native INI validation checkpoint
 
 After combined inventory/override/performance CI 47717049748 passed, add an isolated native portable startup check with exact PHP version, shared restricted grammar and registry readback. Keep it outside HTTP dispatch. Initial screen passed throughput/p95, but ping C25 p99 increased 13.5%; repeat/profile as needed and add p99 acceptance to full release gate. Do not claim complete INI semantic validation or activate migrations yet.
+
+
+## Opt-in managed pre-deploy portable INI guard
+
+Before spawning a generation, the isolated catalog-managed site may set `validate_portable_ini=true` in its master site record. It parses the protected administrator-owned INI using the restricted flat grammar, passes only reviewed portable settings to the exact registered PHP runtime's `--ini-check` through bounded stdin, drops to reserved UID/GID 65534, clears environment, limits resources, and imposes a ten-second wall deadline. Failed validation prevents readiness/publication and leaves the previous healthy generation active. The initial launch and restart also use the guard when enabled. Existing default behavior is unchanged when false. Require an actual PHP configuration and nonempty portable subset; do not enable on static-only sites. Nonportable settings are not semantically checked by this guard; native extensions, full policy enforcement and integrated generation of migration revisions remain separate. Trusted runtime artifacts only; not a hostile-code sandbox. No per-request work. Hot-switch regression now checks preserved prior generation after invalid timezone, changed memory/precision on success, rollback and other-site isolation.
+
+
+## Managed INI guard checkpoint
+
+Native portable startup CI 47722840698 passed including paired performance screen. Opt-in pre-generation validation now under test; invalid portable values must leave active generation unchanged. Retain separate configuration composition/approval and full-policy/extension checks; no validation inside HTTP dispatch.

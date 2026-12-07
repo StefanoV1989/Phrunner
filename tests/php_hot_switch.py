@@ -14,20 +14,23 @@ try:
         runtime=base/'runtime';shutil.copy2(ROOT/'target/release/phrunner',runtime);runtime.chmod(0o755)
         runtime84=base/'runtime84';shutil.copy2(ROOT/'target/php84/release/phrunner',runtime84);runtime84.chmod(0o755)
         ini=base/'php.ini';shutil.copy2(ROOT/'php.ini',ini);ini.chmod(0o644)
-        def revision(name,host,uid,version,invalid=False,runtime_id=None):
+        def revision(name,host,uid,version,invalid=False,runtime_id=None,ini_path=ini):
             app=base/name;(app/'public').mkdir(parents=True)
-            (app/'public/index.php').write_text('<?php if(isset($_GET["slow"])){file_put_contents("/tmp/saker-deploy-'+str(os.getpid())+'","started"); usleep(2000000);} echo json_encode(["version"=>'+json.dumps(version)+',"php"=>PHP_VERSION,"pid"=>getmypid()]);')
+            (app/'public/index.php').write_text('<?php if(isset($_GET["slow"])){file_put_contents("/tmp/saker-deploy-'+str(os.getpid())+'","started"); usleep(2000000);} echo json_encode(["version"=>'+json.dumps(version)+',"php"=>PHP_VERSION,"pid"=>getmypid(),"memory"=>ini_get("memory_limit"),"precision"=>ini_get("precision")]);')
             for path in (app,app/'public',app/'public/index.php'):os.chown(path,uid,uid)
             app.chmod(0o700);(app/'public').chmod(0o700);(app/'public/index.php').chmod(0o600)
             cfg=base/(name+'.toml')
-            cfg.write_text(f'[server]\nlisten="127.0.0.1:{PORT}"\nphp_threads=2\nmax_inflight=16\nhosts=["{host}"]\n[application]\nroot={json.dumps(str(app if not invalid else base/"missing-app"))}\n[php]\nini={json.dumps(str(ini))}\n')
+            cfg.write_text(f'[server]\nlisten="127.0.0.1:{PORT}"\nphp_threads=2\nmax_inflight=16\nhosts=["{host}"]\n[application]\nroot={json.dumps(str(app if not invalid else base/"missing-app"))}\n[php]\nini={json.dumps(str(ini_path))}\n')
             if runtime_id:
                 with cfg.open('a') as stream:stream.write('runtime_id='+json.dumps(runtime_id)+'\n')
             os.chown(cfg,0,uid);cfg.chmod(0o640)
             return cfg
         a=revision('a-v1','a.test',23301,'v1')
         b=revision('b-v1','b.test',23302,'b')
-        new=revision('a-v2','a.test',23301,'v2',runtime_id='php84')
+        migrated=base/'migrated.ini';migrated.write_text(ini.read_text().replace('memory_limit=128M','memory_limit=256M')+'\nprecision=12\n');migrated.chmod(0o644)
+        invalid_ini=base/'invalid.ini';invalid_ini.write_text(migrated.read_text().replace('date.timezone=UTC','date.timezone=Invalid/Timezone'));invalid_ini.chmod(0o644)
+        new=revision('a-v2','a.test',23301,'v2',runtime_id='php84',ini_path=migrated)
+        bad_ini=revision('a-bad-ini','a.test',23301,'invalid-ini',runtime_id='php84',ini_path=invalid_ini)
         bad=revision('a-bad','a.test',23301,'bad',True)
         wrong=revision('a-wrong','b.test',23301,'wrong')
         unknown=revision('a-unknown','a.test',23301,'unknown',runtime_id='unknown')
@@ -39,7 +42,7 @@ try:
         config=f'listen="127.0.0.1:{PORT}"\nisolate_users=true\nrestart_workers=true\ncgroup_parent={json.dumps(str(parent))}\n'
         config+=f'[runtimes.php85]\nbinary={json.dumps(str(runtime))}\nphp_version="8.5.13"\n[runtimes.php84]\nbinary={json.dumps(str(runtime84))}\nphp_version="8.4.28"\n[runtimes.mismatch]\nbinary={json.dumps(str(runtime84))}\nphp_version="8.5.13"\n'
         for host,uid,cfg in [('a.test',23301,a),('b.test',23302,b)]:
-            config+=f'[[sites]]\nhosts=["{host}"]\nruntime_id="php85"\nconfig={json.dumps(str(cfg))}\nuid={uid}\ngid={uid}\n[sites.limits]\ncpu_millis=2000\nmemory_mib=1024\npids_max=128\n'
+            config+=f'[[sites]]\nhosts=["{host}"]\nruntime_id="php85"\nvalidate_portable_ini={str(host=="a.test").lower()}\nconfig={json.dumps(str(cfg))}\nuid={uid}\ngid={uid}\n[sites.limits]\ncpu_millis=2000\nmemory_mib=1024\npids_max=128\n'
             if host=='a.test':config+=f'[sites.deploy]\nmarker={json.dumps(str(marker))}\ngeneration_memory_mib=512\ngeneration_pids_max=64\n'
         cfg=base/'master.toml';cfg.write_text(config);cfg.chmod(0o600)
         logfile=base/'master.log'
@@ -76,18 +79,21 @@ try:
                 wait_for(lambda:'PHRUNNER_DEPLOY_ACTIVATED' in logfile.read_text())
                 current=get('a.test')
                 assert current['version']=='v2' and current['php']=='8.4.28' and current['pid']!=old['pid']
+                assert current['memory']=='256M' and current['precision']=='12',current
                 assert get('b.test')==other
                 t.join(8)
                 assert result==[old] and not errors,(result,errors)
                 wait_for(lambda:not (group/'generation-0').exists())
-                for index,revision_path in enumerate([bad,wrong,unknown,mismatch]):
+                for index,revision_path in enumerate([bad_ini,bad,wrong,unknown,mismatch]):
                     publish(revision_path.name)
                     wait_for(lambda:logfile.read_text().count('PHRUNNER_DEPLOY_REJECTED')>=index+1)
                     assert get('a.test')==current and get('b.test')==other
+                assert 'portable INI startup validation rejected candidate' in logfile.read_text(),logfile.read_text()
                 publish(a.name)
                 wait_for(lambda:logfile.read_text().count('PHRUNNER_DEPLOY_ACTIVATED')==2)
                 rollback=get('a.test')
                 assert rollback['version']=='v1' and rollback['php']=='8.5.13' and rollback['pid']!=current['pid']
+                assert rollback['memory']=='128M',rollback
                 assert get('b.test')==other
                 state=base/'.deploy.marker.last-good'
                 assert state.read_text().strip()==a.name
