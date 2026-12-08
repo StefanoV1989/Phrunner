@@ -236,3 +236,8 @@ Dual ingress CI 48071322580 green. Add per-TLS-site HTTP-01 webroot and optional
 ## First certificate issuance checkpoint
 
 Unified HTTP policy CI 48081471034 and CLI 48081471026 green. Add explicit root-only `sakerphp tls issue` for an already running dual-ingress TLS site with a short-lived bootstrap certificate; derive all DNS aliases from protected master config, use the external Certbot webroot client with fixed CA endpoints, offline plan and staging dry-run, and reuse guarded renewal publication. No automatic live request in CI; actual public CA, native ACME client, HTTP-only-to-HTTPS activation and same-host dual application transport remain open. No request-path changes or stable promotion. Fixed benchmark baseline unchanged.
+
+
+## Same-site dual application transport checkpoint
+
+First issuance orchestration CI 48166768213 and CLI 48166768223 green. Add explicit transport="both" in dual public master, one site process/cgroup/route slot and both original TCP sockets. Distinct readiness protocol prevents legacy worker acceptance; scheme and local port derived from socket, never forwarded headers; cache entries segregated by scheme/port. Initial checkpoint deliberately rejects redirect and ACME policy on dual application sites until per-request challenge arbitration is implemented. No stable promotion. Full fixed baseline gate and dual-site integration pending.

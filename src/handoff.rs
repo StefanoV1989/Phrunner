@@ -202,7 +202,7 @@ impl axum::extract::connect_info::Connected<axum::serve::IncomingStream<'_,Hando
         Self(*stream.remote_addr())
     }
 }
-pub struct HandoffListener{sock:AsyncFd<UnixDatagram>,local:SocketAddr,public_tls:bool}
+pub struct HandoffListener{sock:AsyncFd<UnixDatagram>,local:SocketAddr,secondary:Option<SocketAddr>,public_tls:bool}
 impl HandoffListener{
     pub fn new(sock:UnixDatagram,local:SocketAddr)->io::Result<Self>{
         Self::new_mode(sock,local,false)
@@ -212,9 +212,16 @@ impl HandoffListener{
     }
     pub fn new_public_mode(sock:UnixDatagram,local:SocketAddr,public_tls:bool,public_http:bool)->io::Result<Self>{
         if public_tls&&public_http{return Err(invalid("conflicting public handoff modes"))}
-        let listener=Self{sock:AsyncFd::new(sock)?,local,public_tls:public_tls||public_http};
+        Self::new_inner(sock,local,None,public_tls,public_http)
+    }
+    pub fn new_dual(sock:UnixDatagram,local:SocketAddr,http:SocketAddr)->io::Result<Self>{
+        if local.port()==http.port()||http.port()==0||(http.port()<1024&&http.port()!=80){return Err(invalid("invalid secondary HTTP endpoint"))}
+        Self::new_inner(sock,local,Some(http),true,false)
+    }
+    fn new_inner(sock:UnixDatagram,local:SocketAddr,secondary:Option<SocketAddr>,public_tls:bool,public_http:bool)->io::Result<Self>{
+        let listener=Self{sock:AsyncFd::new(sock)?,local,secondary,public_tls:public_tls||public_http};
         if std::env::var("PHRUNNER_HANDOFF_READY_ACK").as_deref()==Ok("1"){
-            let ack:&[u8]=if public_tls{b"SAKER-HANDOFF/2 PUBLIC TLS READY"}else if public_http{b"SAKER-HANDOFF/2 PUBLIC HTTP READY"}else{b"PHRUNNER-HANDOFF/1 READY"};
+            let ack:&[u8]=if secondary.is_some(){b"SAKER-HANDOFF/3 DUAL READY"}else if public_tls{b"SAKER-HANDOFF/2 PUBLIC TLS READY"}else if public_http{b"SAKER-HANDOFF/2 PUBLIC HTTP READY"}else{b"PHRUNNER-HANDOFF/1 READY"};
             let n=listener.sock.get_ref().send(ack)?;
             if n!=ack.len(){return Err(invalid("short worker readiness message"))}
         }
@@ -234,8 +241,9 @@ impl Listener for HandoffListener{
             if unsafe{libc::getsockopt(fd.as_raw_fd(),libc::SOL_SOCKET,libc::SO_TYPE,(&mut kind as *mut i32).cast(),&mut len)}!=0||kind!=libc::SOCK_STREAM{continue}
             let stream=std::net::TcpStream::from(fd);
             let Ok(local)=stream.local_addr()else{continue};
-            if local!=self.local&&!(self.public_tls&&self.local.ip().is_unspecified()&&
-                local.port()==self.local.port()&&local.is_ipv4()==self.local.is_ipv4()){continue}
+            let matches=|expected:SocketAddr|local==expected||(self.public_tls&&expected.ip().is_unspecified()&&
+                local.port()==expected.port()&&local.is_ipv4()==expected.is_ipv4());
+            if !matches(self.local)&&!self.secondary.is_some_and(matches){continue}
             let Ok(peer)=stream.peer_addr()else{continue};
             if (!self.public_tls&&!peer.ip().is_loopback())||stream.set_nonblocking(true).is_err()||stream.set_nodelay(true).is_err(){continue}
             if let Ok(stream)=TcpStream::from_std(stream){return (stream,peer)}

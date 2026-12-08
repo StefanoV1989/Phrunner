@@ -249,13 +249,13 @@ pub fn check_runtime_package(args:&[String])->Result<()>{
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Site{hosts:Vec<String>,transport:Option<String>,#[serde(default)] redirect_https:bool,acme_webroot:Option<PathBuf>,#[serde(skip)] active_listener:Option<SocketAddr>,#[serde(default)] runtime:PathBuf,runtime_id:Option<String>,#[serde(skip)] expected_php:Option<String>,#[serde(skip)] public_tls:bool,#[serde(skip)] public_http:bool,config:PathBuf,#[serde(default)] env:HashMap<String,String>,uid:Option<u32>,gid:Option<u32>,limits:Option<cgroup::Limits>,deploy:Option<observer::DeployConfig>,#[serde(default)] persist_sakerfile:bool,#[serde(default)] validate_portable_ini:bool}
+struct Site{hosts:Vec<String>,transport:Option<String>,#[serde(default)] redirect_https:bool,acme_webroot:Option<PathBuf>,#[serde(skip)] active_listener:Option<SocketAddr>,#[serde(skip)] secondary_http:Option<SocketAddr>,#[serde(default)] runtime:PathBuf,runtime_id:Option<String>,#[serde(skip)] expected_php:Option<String>,#[serde(skip)] public_tls:bool,#[serde(skip)] public_http:bool,config:PathBuf,#[serde(default)] env:HashMap<String,String>,uid:Option<u32>,gid:Option<u32>,limits:Option<cgroup::Limits>,deploy:Option<observer::DeployConfig>,#[serde(default)] persist_sakerfile:bool,#[serde(default)] validate_portable_ini:bool}
 fn site_endpoint(site:&Site,listen:SocketAddr,tls:bool,http_listen:Option<SocketAddr>)->Result<(SocketAddr,bool)>{
     match (http_listen,site.transport.as_deref()){
         (None,None)=>Ok((listen,tls)),
-        (Some(_),Some("https"))=>Ok((listen,true)),
+        (Some(_),Some("https"|"both"))=>Ok((listen,true)),
         (Some(http),Some("http"))=>Ok((http,false)),
-        _=>Err("explicit http or https site transport required only in dual-listener mode".into())
+        _=>Err("explicit http, https or both site transport required only in dual-listener mode".into())
     }
 }
 struct Managed {
@@ -382,8 +382,8 @@ pub fn serve(path:&Path)->Result<()>{
             http.port()==cfg.listen.port()||(http.port()<1024&&http.port()!=80){
             return Err("dual ingress requires primary public TLS and distinct secondary HTTP port".into())
         }
-        if !cfg.sites.iter().any(|s|s.transport.as_deref()==Some("https"))||
-            !cfg.sites.iter().any(|s|s.transport.as_deref()==Some("http")||s.redirect_https||s.acme_webroot.is_some()){
+        if !cfg.sites.iter().any(|s|matches!(s.transport.as_deref(),Some("https"|"both")))||
+            !cfg.sites.iter().any(|s|matches!(s.transport.as_deref(),Some("http"|"both"))||s.redirect_https||s.acme_webroot.is_some()){
             return Err("dual ingress requires TLS sites and at least one HTTP application or policy".into())
         }
     }
@@ -412,6 +412,7 @@ pub fn serve(path:&Path)->Result<()>{
     for mut site in cfg.sites{
         let (address,uses_tls)=site_endpoint(&site,cfg.listen,cfg.tls,cfg.http_listen)?;
         site.active_listener=Some(address);
+        if site.transport.as_deref()==Some("both"){site.secondary_http=cfg.http_listen;}
         site.public_tls=cfg.public_tls&&uses_tls;
         site.public_http=cfg.public_http||(cfg.http_listen.is_some()&&!uses_tls);
         if (cfg.public_tls||cfg.public_http)&&(site.runtime_id.is_none()||site.deploy.is_none()){
@@ -425,6 +426,7 @@ pub fn serve(path:&Path)->Result<()>{
         }
         if known.len()>256{return Err("too many hosts".into())}
         if site.redirect_https||site.acme_webroot.is_some(){
+            if site.secondary_http.is_some(){return Err("dual application transport does not yet support ACME or redirect policies".into())}
             if cfg.http_listen.is_none()||!uses_tls{
                 return Err("HTTP redirect/ACME policy requires a TLS site in dual ingress mode".into())
             }
@@ -459,7 +461,7 @@ pub fn serve(path:&Path)->Result<()>{
             return Err("portable INI guard requires isolated catalog-managed site".into())
         }
         if site.persist_sakerfile&&(!cfg.isolate_users||cgroup_parent.is_none()){return Err("protected SakerFile persistence requires isolated cgroups".into())}
-        if site.env.keys().any(|k|!k.starts_with("PHRUNNER_")||matches!(k.as_str(),"PHRUNNER_HANDOFF_READY_ACK"|"PHRUNNER_PUBLIC_TLS_HANDOFF"|"PHRUNNER_PUBLIC_HTTP_HANDOFF"|"PHRUNNER_SAKERFILE_STATE_FD"|"PHRUNNER_EXPECTED_PHP_VERSION"|"PHRUNNER_MANAGED_EXTENSIONS"|"PHRUNNER_VERIFY_LOCKED_INI")){return Err("invalid worker env key".into())}
+        if site.env.keys().any(|k|!k.starts_with("PHRUNNER_")||matches!(k.as_str(),"PHRUNNER_HANDOFF_READY_ACK"|"PHRUNNER_PUBLIC_TLS_HANDOFF"|"PHRUNNER_PUBLIC_HTTP_HANDOFF"|"PHRUNNER_DUAL_HTTP_HANDOFF"|"PHRUNNER_SAKERFILE_STATE_FD"|"PHRUNNER_EXPECTED_PHP_VERSION"|"PHRUNNER_MANAGED_EXTENSIONS"|"PHRUNNER_VERIFY_LOCKED_INI")){return Err("invalid worker env key".into())}
         site.hosts.sort();
         let watch=if let Some(d)=site.deploy.as_mut(){
             let lim=site.limits.as_ref().ok_or("hot deploy requires cgroup limits")?;
@@ -504,6 +506,7 @@ pub fn serve(path:&Path)->Result<()>{
         *slot.write().map_err(|_|"route lock poisoned")?=Some(channel);
         let table=if cfg.http_listen.is_some()&&site.public_http{&mut http_routes}else{&mut routes};
         for h in &site.hosts{table.insert(h.clone(),slot.clone());}
+        if site.secondary_http.is_some(){for h in &site.hosts{http_routes.insert(h.clone(),slot.clone());}}
         managed.push(Managed{site,slot,child:Some(child),generation,retired:None,group,watch,sequence:0,started:Instant::now(),retry_at:Instant::now(),attempts:0});
     }
     println!("PHRUNNER_MASTER_WORKERS_READY count={}",managed.len());
@@ -675,6 +678,7 @@ fn launch(site:&Site,config:&Path,catalog:&Catalog,stop:&AtomicBool,group:Option
             .env_clear().envs(&site.env).env("PHRUNNER_HANDOFF_READY_ACK","1");
         if site.public_tls{cmd.env("PHRUNNER_PUBLIC_TLS_HANDOFF","1");}
         if site.public_http{cmd.env("PHRUNNER_PUBLIC_HTTP_HANDOFF","1");}
+        if let Some(http)=site.secondary_http{cmd.env("PHRUNNER_DUAL_HTTP_HANDOFF",http.to_string());}
         if let Some(state_fd)=state_fd{cmd.env("PHRUNNER_SAKERFILE_STATE_FD",state_fd.to_string());}
         if let Some(version)=&expected_php{cmd.env("PHRUNNER_EXPECTED_PHP_VERSION",version);}
         if !managed_extensions.is_empty(){cmd.env("PHRUNNER_MANAGED_EXTENSIONS",managed_extensions);}
@@ -729,7 +733,7 @@ fn launch(site:&Site,config:&Path,catalog:&Catalog,stop:&AtomicBool,group:Option
             if stop.load(Ordering::Acquire){return Err("shutdown requested".into())}
             if child.try_wait()?.is_some(){return Err("worker exited before ready".into())}
             match master.recv(&mut msg){
-                Ok(n) if &msg[..n]==(if site.public_tls{&b"SAKER-HANDOFF/2 PUBLIC TLS READY"[..]}else if site.public_http{&b"SAKER-HANDOFF/2 PUBLIC HTTP READY"[..]}else{&b"PHRUNNER-HANDOFF/1 READY"[..]})=>break,
+                Ok(n) if &msg[..n]==(if site.secondary_http.is_some(){&b"SAKER-HANDOFF/3 DUAL READY"[..]}else if site.public_tls{&b"SAKER-HANDOFF/2 PUBLIC TLS READY"[..]}else if site.public_http{&b"SAKER-HANDOFF/2 PUBLIC HTTP READY"[..]}else{&b"PHRUNNER-HANDOFF/1 READY"[..]})=>break,
                 Ok(_)=>return Err("invalid worker readiness acknowledgment".into()),
                 Err(e) if matches!(e.kind(),io::ErrorKind::WouldBlock|io::ErrorKind::TimedOut)=>{},
                 Err(e)=>return Err(e.into())

@@ -36,22 +36,33 @@ try:
             marker=base/(host+'.marker');marker.write_text(worker.name+'\n');marker.chmod(0o600)
             text+=f'[[sites]]\nhosts=["{host}"]\ntransport="{transport}"\nruntime_id="php85"\nconfig={json.dumps(str(worker))}\nuid={uid}\ngid={uid}\n[sites.limits]\ncpu_millis=2000\nmemory_mib=1024\npids_max=128\n[sites.deploy]\nmarker={json.dumps(str(marker))}\ngeneration_memory_mib=512\ngeneration_pids_max=64\n'
         POLICY=os.environ.get('SAKER_TEST_HTTP_POLICY')=='1'
+        DUAL=os.environ.get('SAKER_TEST_DUAL_SITE')=='1'
+        assert not (POLICY and DUAL)
+        if DUAL:
+            text=text.replace('transport="https"','transport="both"')
+            app=base/'b.test';rules=app/'SakerFile'
+            rules.write_text('Cache On\nCache Exact /cached TTL=60\n');os.chown(rules,23302,23302);rules.chmod(0o600)
+            script=app/'public/index.php'
+            script.write_text('<?php if ($_SERVER["REQUEST_URI"]==="/cached") header("Cache-Control: public, s-maxage=60"); echo json_encode(["host"=>"b.test","pid"=>getmypid(),"ip"=>$_SERVER["REMOTE_ADDR"],"https"=>$_SERVER["HTTPS"]??"off","scheme"=>$_SERVER["REQUEST_SCHEME"],"port"=>$_SERVER["SERVER_PORT"],"nonce"=>$_SERVER["REQUEST_URI"]==="/cached"?bin2hex(random_bytes(8)):null]);')
         token='abcDEF0123456789_abcdefghijklmnop'
         challenge=base/'acme-b'/'.well-known/acme-challenge';challenge.mkdir(parents=True)
         (challenge/token).write_text(token+'.'+'x'*43)
         if POLICY:
             text=text.replace('transport="https"\n','transport="https"\nredirect_https=true\nacme_webroot='+json.dumps(str(challenge.parent.parent))+'\n')
         cfg=base/'master.toml';cfg.write_text(text);cfg.chmod(0o600)
-        for label,bad in [('missing-mode',text.replace('transport="http"\n','')),('same-port',text.replace(f'http_listen="0.0.0.0:{HTTP}"',f'http_listen="0.0.0.0:{HTTPS}"')),('invalid-mode',text.replace('transport="http"','transport="both"'))]:
+        for label,bad in [('missing-mode',text.replace('transport="http"\n','')),('same-port',text.replace(f'http_listen="0.0.0.0:{HTTP}"',f'http_listen="0.0.0.0:{HTTPS}"')),('invalid-mode',text.replace('transport="http"','transport="invalid"'))]:
             path=base/(label+'.toml');path.write_text(bad);path.chmod(0o600)
             r=subprocess.run([str(MASTER),'--config',str(path)],capture_output=True,timeout=10)
             assert r.returncode!=0,(label,r.stdout,r.stderr)
+        if DUAL:
+            invalid=base/'dual-policy.toml';invalid.write_text(text.replace('transport="both"','transport="both"\nredirect_https=true'));invalid.chmod(0o600)
+            r=subprocess.run([str(MASTER),'--config',str(invalid)],capture_output=True,timeout=10);assert r.returncode!=0
         ctx=ssl.create_default_context(cafile=str(cert))
-        def get(host,tls):
+        def get(host,tls,path='/',extra=''):
             with socket.create_connection((ADDRESS,HTTPS if tls else HTTP),timeout=3) as raw:
                 s=ctx.wrap_socket(raw,server_hostname=host) if tls else raw
                 try:
-                    s.sendall(f'GET / HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n'.encode())
+                    s.sendall(f'GET {path} HTTP/1.1\r\nHost: {host}\r\n{extra}Connection: close\r\n\r\n'.encode())
                     r=http.client.HTTPResponse(s);r.begin();assert r.status==200
                     return json.loads(r.read())
                 finally:
@@ -72,9 +83,17 @@ try:
                 a=get('a.test',False);b=get('b.test',True)
                 assert a['host']=='a.test' and a['https']=='off' and b['host']=='b.test' and b['https']=='on'
                 assert a['ip']==b['ip']==ADDRESS
-                for host,tls in ([('a.test',True)] if POLICY else [('a.test',True),('b.test',False)]):
+                for host,tls in ([('a.test',True)] if POLICY or DUAL else [('a.test',True),('b.test',False)]):
                     try:get(host,tls);raise AssertionError('wrong transport routed')
                     except (OSError,http.client.HTTPException):pass
+                if DUAL:
+                    plain=get('b.test',False,extra='X-Forwarded-Proto: https\r\n')
+                    secure=get('b.test',True,extra='X-Forwarded-Proto: http\r\n')
+                    assert plain['pid']==secure['pid']==b['pid'] and plain['https']=='off' and secure['https']=='on'
+                    assert plain['scheme']=='http' and secure['scheme']=='https' and int(plain['port'])==HTTP and int(secure['port'])==HTTPS
+                    clear=get('b.test',False,'/cached');encrypted=get('b.test',True,'/cached')
+                    assert clear['https']=='off' and encrypted['https']=='on' and clear['nonce']!=encrypted['nonce']
+                    assert get('b.test',False,'/cached')==clear and get('b.test',True,'/cached')==encrypted
                 if POLICY:
                     def response(host,path,method='GET',headers=None):
                         c=http.client.HTTPConnection(ADDRESS,HTTP,timeout=3)
@@ -113,6 +132,8 @@ try:
                     state=base/('.'+host+'.marker.last-good')
                     wait(lambda:state.read_text().strip()==revision.name and get(host,tls)['pid']!=before['pid'])
                     assert get(other,other_tls)==other_before
+                    if DUAL and host=='b.test':
+                        assert get(host,False)['pid']==get(host,True)['pid']!=before['pid']
                 assert p.poll() is None
             finally:
                 if p.poll() is None:p.send_signal(signal.SIGTERM)

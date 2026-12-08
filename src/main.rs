@@ -209,6 +209,13 @@ async fn handle_handoff(State(app):State<Arc<App>>,ConnectInfo(peer):ConnectInfo
     handle(State(app),ConnectInfo(peer.0),req).await
 }
 async fn handle(State(app):State<Arc<App>>,ConnectInfo(peer):ConnectInfo<SocketAddr>,req:Request)->Reply{
+    let local=app.local;let tls=app.tls;
+    handle_transport(app,peer,local,tls,req).await
+}
+async fn handle_dual(State(app):State<Arc<App>>,ConnectInfo(peer):ConnectInfo<handoff_tls::DualPeer>,req:Request)->Reply{
+    handle_transport(app,peer.peer,peer.local,peer.tls,req).await
+}
+async fn handle_transport(app:Arc<App>,peer:SocketAddr,local:SocketAddr,tls:bool,req:Request)->Reply{
     // Validate Host before even static dispatch. Explicit allowlists provide
     // defense in depth when several isolated backend instances share an edge.
     let mut host_values=req.headers().get_all(header::HOST).iter();
@@ -341,7 +348,7 @@ async fn handle(State(app):State<Arc<App>>,ConnectInfo(peer):ConnectInfo<SocketA
     let cookie=req.headers().get_all(header::COOKIE).iter().filter_map(|v|v.to_str().ok()).collect::<Vec<_>>().join("; ");
     let host=value(&req,"host");
     let authority=if host.is_empty(){req.uri().authority().cloned()}else{host.parse::<axum::http::uri::Authority>().ok()};
-    let server_name=authority.as_ref().map(|a|a.host().to_owned()).unwrap_or_else(||app.local.ip().to_string());
+    let server_name=authority.as_ref().map(|a|a.host().to_owned()).unwrap_or_else(||local.ip().to_string());
     let (protocol,proto_num)=protocol(req.version());
     // Reject ambiguous connection-nominated core metadata rather than pass it to PHP.
     let nominated=connection_tokens(req.headers());
@@ -359,7 +366,7 @@ async fn handle(State(app):State<Arc<App>>,ConnectInfo(peer):ConnectInfo<SocketA
                 if let Some(original)=if rewritten_path{routing::normalize(req.uri().path())}else{Some(std::borrow::Cow::Borrowed(path.as_ref()))}{
                     if let Some(eligibility)=p.cache().select(&original,&path){
                         if let Some(variant)=(!p.cache().denied(&[script.name.as_str()])).then(||http_cache::request_variant(req.headers(),protocol)).flatten(){
-                            if let Some(key)=http_cache::Key::new(authority.as_str(),req.uri().path(),&path,Some(&query)).and_then(|k|k.with_request(req.uri().query(),variant)){
+                            if let Some(key)=http_cache::Key::new(authority.as_str(),req.uri().path(),&path,Some(&query)).and_then(|k|k.with_request(req.uri().query(),format!("{}:{}:{variant}",if tls{"https"}else{"http"},local.port()))){
                                 let epoch=if mode==http_cache::RequestMode::Refresh{app.cache.refresh(&key,epoch)}else{Some(epoch)};
                                 if let Some(epoch)=epoch{
                                     if mode==http_cache::RequestMode::Normal{
@@ -388,12 +395,12 @@ async fn handle(State(app):State<Arc<App>>,ConnectInfo(peer):ConnectInfo<SocketA
         ("SCRIPT_FILENAME".into(),script.filename.clone()),("SCRIPT_NAME".into(),script.name.clone()),
         ("PHP_SELF".into(),script.name.clone()),("DOCUMENT_ROOT".into(),app.public.to_string_lossy().into_owned()),
         ("SERVER_PROTOCOL".into(),protocol.into()),("SERVER_SOFTWARE".into(),"PHrunner/0.1".into()),
-        ("SERVER_NAME".into(),server_name),("SERVER_PORT".into(),app.local.port().to_string()),
+        ("SERVER_NAME".into(),server_name),("SERVER_PORT".into(),local.port().to_string()),
         ("REMOTE_ADDR".into(),peer.ip().to_string()),("REMOTE_PORT".into(),peer.port().to_string()),
-        ("REQUEST_SCHEME".into(),if app.tls{"https"}else{"http"}.into()),("HTTP_HOST".into(),authority.as_ref().map(|a|a.as_str().to_owned()).unwrap_or_default()),("CONTENT_TYPE".into(),content_type.clone()),
+        ("REQUEST_SCHEME".into(),if tls{"https"}else{"http"}.into()),("HTTP_HOST".into(),authority.as_ref().map(|a|a.as_str().to_owned()).unwrap_or_default()),("CONTENT_TYPE".into(),content_type.clone()),
         ("HTTP_COOKIE".into(),cookie.clone()),
     ];
-    if app.tls{vars.push(("HTTPS".into(),"on".into()));}
+    if tls{vars.push(("HTTPS".into(),"on".into()));}
     if forward_authorization&&!authorization.is_empty(){vars.push(("HTTP_AUTHORIZATION".into(),authorization.clone()));}
     // HeaderMap keys are unique; combine repeated field values in wire order.
     // Underscores would collide with CGI's dash-to-underscore conversion.
@@ -558,6 +565,12 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
         Some(_)=>return Err("public HTTP requires managed handoff".into())
     };
     std::env::remove_var("PHRUNNER_PUBLIC_HTTP_HANDOFF");
+    let dual_http=match std::env::var_os("PHRUNNER_DUAL_HTTP_HANDOFF"){
+        None=>None,
+        Some(value) if public_tls&&!public_http=>Some(value.to_str().ok_or("invalid dual HTTP endpoint")?.parse::<SocketAddr>()?),
+        Some(_)=>return Err("dual HTTP requires managed public TLS handoff".into())
+    };
+    std::env::remove_var("PHRUNNER_DUAL_HTTP_HANDOFF");
     if let Some(expected)=std::env::var_os("PHRUNNER_EXPECTED_PHP_VERSION"){
         if handoff_sock.is_none()||expected.to_str()!=Some(php_version){return Err("embedded PHP version does not match registered runtime".into())}
         std::env::remove_var("PHRUNNER_EXPECTED_PHP_VERSION");
@@ -740,6 +753,15 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
                 config.alpn_protocols=vec![b"h2".to_vec(),b"http/1.1".to_vec()];
                 config.max_early_data_size=0;
                 // Readiness acknowledgement follows successful TLS config load.
+                if let Some(http)=dual_http{
+                    let inner=handoff::HandoffListener::new_dual(sock,local,http)?;
+                    let listener=handoff_tls::DualHandoffListener::new(inner,Arc::new(config),handoff_hosts,http);
+                    println!("SAKER_DUAL_HANDOFF_WORKER_READY {local} {http}");
+                    return axum::serve(listener,Router::new().fallback(handle_dual).with_state(app).into_make_service_with_connect_info::<handoff_tls::DualPeer>())
+                        .with_graceful_shutdown(async move{
+                            if shutdown::wait(shutdown_fd).await.is_err(){std::process::abort()}
+                        }).await
+                }
                 let inner=handoff::HandoffListener::new_mode(sock,local,public_tls)?;
                 let listener=handoff_tls::TlsHandoffListener::new(inner,Arc::new(config),handoff_hosts);
                 println!("PHRUNNER_HANDOFF_TLS_WORKER_READY {local}");
