@@ -196,3 +196,8 @@ SakerPHP is the project name; `sakerphp` is the executable, without a space. Sup
 ## TLS rotation checkpoint
 
 Runtime install and sakerphp CLI green. Begin TLS lifecycle with root-only validated certificate rotation through existing generation handoff, preserving rollback and other sites; see docs/TLS-ROTATION.md. ACME account, challenge, issuance, automatic renewal and public ingress remain open. Signed PHP distribution and nonportable semantic policy remain on roadmap. Fixed baseline unchanged.
+
+
+## ACME lineage reconciliation checkpoint
+
+TLS rotation CI green. Add idempotent renewal deployment against trusted existing ACME/Certbot lineage, refuse stale or unchanged issuance under site lock, example scheduled renewal service/timer. No native ACME account/challenge/first issuance yet; public ingress and real ACME end-to-end testing remain required. No automatic timer installation or HTTP-path work. Preserve all PHP distribution and security/benchmark requirements.

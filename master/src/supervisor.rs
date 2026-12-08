@@ -1066,6 +1066,26 @@ pub fn approve_php_revision(args:&[String])->Result<()>{
 // Trusted administrator certificate rotation, via existing generation handoff.
 // No changes to TLS handshake or HTTP request processing.
 pub fn rotate_tls(args:&[String])->Result<()>{
+    rotate_tls_checked(args,false)
+}
+// Reconcile the current committed certificate with an external ACME client's
+// completed issuance. Exit successfully without a deployment when unchanged.
+pub fn reconcile_tls(args:&[String])->Result<()>{
+    if unsafe{libc::geteuid()}!=0||args.len()!=5{
+        return Err("usage (root): sakerphp tls reconcile MASTER_TOML HOST FULLCHAIN_PEM PRIVATE_KEY_PEM TRUST_CA_PEM".into())
+    }
+    let mut resolved=args.to_vec();
+    // Certbot's live paths are symlinks into its archive. Only the final
+    // canonical administrator-owned files may pass the normal rotation checks.
+    for p in &mut resolved[2..5]{
+        if !Path::new(p).is_absolute(){return Err("TLS inputs must be absolute".into())}
+        *p=std::fs::canonicalize(&*p)?.to_str().ok_or("invalid TLS path")?.to_owned();
+    }
+    let stamp=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos();
+    resolved.push(format!("tls-renew-{}-{stamp}.toml",std::process::id()));
+    rotate_tls_checked(&resolved,true)
+}
+fn rotate_tls_checked(args:&[String],renewal:bool)->Result<()>{
     use std::{fs::{self,File,OpenOptions},io::Write,os::unix::fs::OpenOptionsExt,process::Stdio};
     if unsafe{libc::geteuid()}!=0||args.len()!=6{
         return Err("usage (root): sakerphp tls rotate MASTER_TOML HOST FULLCHAIN_PEM PRIVATE_KEY_PEM TRUST_CA_PEM NEW_REVISION.toml".into())
@@ -1156,6 +1176,33 @@ pub fn rotate_tls(args:&[String])->Result<()>{
     let cert=trusted(&args[2],false,1024*1024)?;
     let key=trusted(&args[3],true,65536)?;
     let ca=trusted(&args[4],false,1024*1024)?;
+    // A successful ACME client exit does not imply issuance. Compare the
+    // leaf certificate, not its PEM formatting, and never downgrade expiry.
+    // This comparison is inside the same site publication lock as rotation.
+    if renewal{
+        let current_path=dir.join(tls.get("certificate").and_then(|v|v.as_str()).ok_or("missing current TLS certificate")?);
+        let current=trusted(strpath(&current_path)?,false,1024*1024)?;
+        let old_der=openssl(&["x509","-in",strpath(&current)?,"-outform","DER"])?;
+        let new_der=openssl(&["x509","-in",strpath(&cert)?,"-outform","DER"])?;
+        // Validate the supplied key and trust even for an unchanged leaf.
+        check(&cert,&key,&ca,&hosts)?;
+        if old_der==new_der{
+            println!("SAKER_TLS_RENEWAL_UNCHANGED host={host}");
+            return Ok(())
+        }
+        fn expiry(p:&Path)->Result<String>{
+            let out=openssl(&["x509","-in",strpath(p)?,"-noout","-enddate","-dateopt","iso_8601"])?;
+            let s=std::str::from_utf8(&out)?.trim().strip_prefix("notAfter=").ok_or("invalid certificate expiration")?;
+            // OpenSSL ISO output is UTC and lexicographically chronological.
+            let b=s.as_bytes();
+            if b.len()!=20||b[4]!=b'-'||b[7]!=b'-'||b[10]!=b' '||b[13]!=b':'||b[16]!=b':'||b[19]!=b'Z'||
+                b.iter().enumerate().any(|(i,x)|![4,7,10,13,16,19].contains(&i)&&!x.is_ascii_digit()){
+                return Err("unexpected certificate expiration format".into())
+            }
+            Ok(s.to_owned())
+        }
+        if expiry(&cert)?<=expiry(&current)?{return Err("renewed certificate must extend active expiration".into())}
+    }
     let name=&args[5];
     receipt_name(name)?;
     let dest=dir.join(name);

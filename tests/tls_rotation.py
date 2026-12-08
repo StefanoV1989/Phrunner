@@ -12,12 +12,12 @@ try:
     with tempfile.TemporaryDirectory(prefix='saker-tls-',dir='/var/lib') as td:
         base=pathlib.Path(td);base.chmod(0o755)
         runtime=base/'runtime';shutil.copyfile(ROOT/'target/release/phrunner',runtime);runtime.chmod(0o755)
-        def certificate(label,host):
+        def certificate(label,host,days=2):
             cert=base/(label+'.crt');key=base/(label+'.key')
-            subprocess.run(['openssl','req','-x509','-newkey','rsa:2048','-nodes','-days','2','-subj',f'/CN={host}','-addext',f'subjectAltName=DNS:{host}','-keyout',str(key),'-out',str(cert)],check=True,capture_output=True)
+            subprocess.run(['openssl','req','-x509','-newkey','rsa:2048','-nodes','-days',str(days),'-subj',f'/CN={host}','-addext',f'subjectAltName=DNS:{host}','-keyout',str(key),'-out',str(cert)],check=True,capture_output=True)
             key.chmod(0o600);return cert,key
         old,oldkey=certificate('old','a.test')
-        new,newkey=certificate('new','a.test')
+        new,newkey=certificate('new','a.test',days=3)
         other,otherkey=certificate('other','b.test')
         trust=base/'trust.pem';trust.write_text(old.read_text()+new.read_text()+other.read_text())
         ini=base/'php.ini';shutil.copyfile(ROOT/'php.ini',ini);ini.chmod(0o644)
@@ -74,6 +74,26 @@ try:
                 assert rotate(new,newkey,'renewed.toml').returncode!=0
                 tmp=base/'rollback.tmp';tmp.write_text('a.test.toml\n');tmp.chmod(0o600);tmp.replace(marker)
                 wait(lambda:state.read_text().strip()=='a.test.toml' and get('a.test')[0]==before[0])
+                assert get('b.test')==unchanged and p.poll() is None
+                # Model the stable Certbot live symlinks into a trusted archive.
+                live=base/'live';live.mkdir()
+                (live/'fullchain.pem').symlink_to(new)
+                (live/'privkey.pem').symlink_to(newkey)
+                def reconcile(cert,key):
+                    return subprocess.run([str(MASTER),'tls-reconcile',str(cfg),'a.test',str(cert),str(key),str(trust)],capture_output=True,text=True,timeout=30)
+                r=reconcile(live/'fullchain.pem',live/'privkey.pem')
+                assert r.returncode==0 and 'SAKER_TLS_ROTATION_REQUESTED' in r.stdout,(r.stdout,r.stderr)
+                wait(lambda:state.read_bytes()==marker.read_bytes() and state.read_text().startswith('tls-renew-') and get('a.test')[0]==active[0])
+                renewed=get('a.test');published=marker.read_bytes()
+                # Repeated scheduled runs and Certbot no-op must not restart
+                # the satellite or write a new revision.
+                r=reconcile(live/'fullchain.pem',live/'privkey.pem')
+                assert r.returncode==0 and 'SAKER_TLS_RENEWAL_UNCHANGED' in r.stdout,(r.stdout,r.stderr)
+                assert marker.read_bytes()==published and get('a.test')==renewed
+                r=reconcile(old,oldkey)
+                assert r.returncode!=0 and 'extend active expiration' in r.stderr,r.stderr
+                assert marker.read_bytes()==published and get('a.test')==renewed
+                assert reconcile(new,oldkey).returncode!=0
                 assert get('b.test')==unchanged and p.poll() is None
             finally:
                 if p.poll() is None:p.send_signal(signal.SIGTERM)

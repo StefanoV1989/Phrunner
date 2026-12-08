@@ -22,6 +22,7 @@ SakerPHP — public CLI
   sakerphp config stage ...
   sakerphp config approve MASTER_TOML HOST REVISION.toml
   sakerphp tls rotate MASTER_TOML HOST FULLCHAIN_PEM PRIVATE_KEY_PEM TRUST_CA_PEM NEW_REVISION.toml
+  sakerphp tls reconcile MASTER_TOML HOST FULLCHAIN_PEM PRIVATE_KEY_PEM TRUST_CA_PEM
   sakerphp extension install MASTER_TOML MANIFEST_TOML STORE_DIR SHA256
   sakerphp extension import ...
   sakerphp extension inventory PHP_VERSION [NAME VERSION PATH ...]
@@ -62,7 +63,7 @@ case "$command" in
     tls)
         [ "$#" -gt 0 ] || exit 2
         sub=$1; shift
-        case "$sub" in rotate) master tls-rotate "$@" ;; *) usage >&2; exit 2 ;; esac ;;
+        case "$sub" in rotate|reconcile) master "tls-$sub" "$@" ;; *) usage >&2; exit 2 ;; esac ;;
     extension)
         [ "$#" -gt 0 ] || exit 2
         sub=$1; shift

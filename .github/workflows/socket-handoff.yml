@@ -1,7 +1,7 @@
 name: Native INI inventory and direct PHP performance gate
 on:
   push:
-    branches: [feat/tls-certificate-rotation]
+    branches: [feat/tls-acme-reconcile]
   workflow_dispatch:
 permissions:
   contents: read

@@ -94,3 +94,6 @@ Owner confirmed hybrid packaging: default native embedded PHP with optional inst
 
 
 - TLS rotation CI 47965576515 / 47965576500 failed at the public CLI test, after successful compilation of both binaries. Test script was corrupted by string replacement when inserting TLS command assertion; restore exact previously green test and add TLS assertion literally, with explicit failure diagnostics. SSL integration tests and fixed-baseline performance gate were skipped, so neither is validated yet. All prior tests retained.
+
+
+- TLS rotation CI [47967643394](https://github.com/StefanoV1989/Phrunner/actions/runs/47967643394) and CLI 47967643189 green (commit 1e250de561027fca520cfe859f32c8a1d316be36). Fixed-baseline RPS +0.27%, +0.56%, +0.18%; p95 +0.21%, +0.16%, +0.57%; p99 -5.86%, -0.22%, +0.50%. New candidate adds idempotent ACME lineage reconciliation and example Certbot renewal systemd units, without request-path changes. Native issuance, public challenge routing and actual ACME integration test still open. CI pending.
