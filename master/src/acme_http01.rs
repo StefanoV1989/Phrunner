@@ -10,7 +10,7 @@ const MAX_BODY:usize=512;
 const DEADLINE:Duration=Duration::from_secs(3);
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Config{listen:SocketAddr,hosts:HashMap<String,PathBuf>}
+struct Config{listen:SocketAddr,hosts:HashMap<String,PathBuf>,#[serde(default)] public_http:bool,#[serde(default)] redirect_https:bool}
 fn bad(msg:&'static str)->io::Error{io::Error::new(io::ErrorKind::InvalidData,msg)}
 fn protected(path:&Path,dir:bool)->io::Result<()>{
     if !path.is_absolute()||fs::canonicalize(path)?!=path{return Err(bad("ACME path must be canonical absolute"))}
@@ -28,17 +28,32 @@ fn token(s:&str)->bool{
 }
 // Parse exactly one bodyless origin-form GET. No decoding, redirects,
 // proxy headers, generic file service or application fallback.
-fn request(data:&[u8])->io::Result<(String,&str)>{
+#[derive(Debug,PartialEq,Eq)]
+enum Target<'a>{Challenge(&'a str),Redirect(&'a str)}
+fn parse_request(data:&[u8],redirect:bool)->io::Result<(String,Target<'_>)>{
     let text=std::str::from_utf8(data).map_err(|_|bad("invalid header"))?;
     let (head,tail)=text.split_once("\r\n\r\n").ok_or_else(||bad("incomplete header"))?;
     if !tail.is_empty(){return Err(bad("unexpected request body or pipeline"))}
     let mut lines=head.split("\r\n");
     let first=lines.next().ok_or_else(||bad("missing request line"))?;
     let mut parts=first.split(' ');
-    if parts.next()!=Some("GET"){return Err(bad("GET required"))}
+    let method=parts.next().ok_or_else(||bad("missing method"))?;
+    if method!="GET"&&!(redirect&&method=="HEAD"){return Err(bad("GET or enabled HEAD required"))}
     let target=parts.next().ok_or_else(||bad("missing target"))?;
     if !matches!(parts.next(),Some("HTTP/1.1"|"HTTP/1.0"))||parts.next().is_some(){return Err(bad("invalid HTTP version"))}
-    let t=target.strip_prefix(PREFIX).filter(|s|token(s)).ok_or_else(||bad("invalid challenge token"))?;
+    let t=if let Some(t)=target.strip_prefix(PREFIX){
+        if method!="GET"||!token(t){return Err(bad("invalid challenge token"))}
+        Target::Challenge(t)
+    }else{
+        // Fixed HTTPS scheme and host from the configured allowlist;
+        // origin-form paths only, no absolute URLs, fragments or backslashes.
+        if !redirect||!target.starts_with('/')||target.starts_with("//")||
+            target.bytes().any(|b|!b.is_ascii_graphic()||matches!(b,b'\\'|b'#'))||
+            target.parse::<axum::http::uri::PathAndQuery>().is_err(){
+            return Err(bad("invalid redirect target"))
+        }
+        Target::Redirect(target)
+    };
     let mut host=None;let mut length=false;
     for line in lines{
         let (k,v)=line.split_once(':').ok_or_else(||bad("invalid header field"))?;
@@ -47,6 +62,7 @@ fn request(data:&[u8])->io::Result<(String,&str)>{
         let v=v.trim_matches([' ','\t']);
         if name==axum::http::header::HOST{
             if host.is_some(){return Err(bad("duplicate Host"))}
+            if v.contains('@'){return Err(bad("userinfo not allowed"))}
             let a=v.parse::<axum::http::uri::Authority>().map_err(|_|bad("invalid Host"))?;
             if !crate::handoff::valid_host(a.host()){return Err(bad("invalid host name"))}
             host=Some(a.host().to_ascii_lowercase());
@@ -72,7 +88,14 @@ fn read_token(dir:&Path,t:&str)->io::Result<Vec<u8>>{
     if data.len()>MAX_BODY||prefix!=t||thumbprint.len()!=43||!token(thumbprint){return Err(bad("invalid key authorization"))}
     Ok(data)
 }
-async fn handle(mut stream:TcpStream,hosts:Arc<HashMap<String,PathBuf>>)->io::Result<()>{
+#[cfg(test)]
+fn request(data:&[u8])->io::Result<(String,&str)>{
+    match parse_request(data,false)?{
+        (host,Target::Challenge(t))=>Ok((host,t)),
+        _=>Err(bad("challenge required"))
+    }
+}
+async fn handle(mut stream:TcpStream,hosts:Arc<HashMap<String,PathBuf>>,redirect:bool)->io::Result<()>{
     let mut buf=[0u8;MAX_HEADER];let mut n=0;
     loop{
         if n==buf.len(){return Err(bad("header too large"))}
@@ -80,16 +103,20 @@ async fn handle(mut stream:TcpStream,hosts:Arc<HashMap<String,PathBuf>>)->io::Re
         if got==0{return Ok(())}n+=got;
         if buf[..n].windows(4).any(|x|x==b"\r\n\r\n"){break}
     }
-    let (status,body)=match request(&buf[..n]){
-        Ok((host,t))=>{
-            match hosts.get(&host).and_then(|dir|read_token(dir,t).ok()){
-                Some(body)=>("200 OK",body),
-                None=>("404 Not Found",Vec::new())
-            }
+    let (status,body,location)=match parse_request(&buf[..n],redirect){
+        Ok((host,target))=>match hosts.get(&host){
+            Some(dir)=>match target{
+                Target::Challenge(t)=>match read_token(dir,t){
+                    Ok(body)=>("200 OK",body,String::new()),
+                    Err(_)=>("404 Not Found",Vec::new(),String::new())
+                },
+                Target::Redirect(path)=>("308 Permanent Redirect",Vec::new(),format!("Location: https://{host}{path}\r\n"))
+            },
+            None=>("404 Not Found",Vec::new(),String::new())
         },
-        Err(_)=>("400 Bad Request",Vec::new())
+        Err(_)=>("400 Bad Request",Vec::new(),String::new())
     };
-    let head=format!("HTTP/1.1 {status}\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",body.len());
+    let head=format!("HTTP/1.1 {status}\r\n{location}Content-Type: application/octet-stream\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",body.len());
     stream.write_all(head.as_bytes()).await?;stream.write_all(&body).await?;stream.shutdown().await
 }
 pub fn run(args:&[String])->Result<()>{
@@ -100,8 +127,10 @@ pub fn run(args:&[String])->Result<()>{
     let mut text=String::new();file.take(65537).read_to_string(&mut text)?;
     if text.len()>65536{return Err("ACME config too large".into())}
     let cfg:Config=toml::from_str(&text)?;
-    if !cfg.listen.ip().is_loopback()||cfg.listen.port()<1024||cfg.hosts.is_empty()||cfg.hosts.len()>256{
-        return Err("ACME responder requires loopback high port and 1..256 hosts".into())
+    if cfg.listen.port()==0||cfg.hosts.is_empty()||cfg.hosts.len()>256||
+        (!cfg.public_http&&(!cfg.listen.ip().is_loopback()||cfg.listen.port()<1024))||
+        (cfg.public_http&&cfg.listen.port()<1024&&cfg.listen.port()!=80){
+        return Err("HTTP-01 responder requires explicit public_http for non-loopback or port 80, and 1..256 hosts".into())
     }
     let mut hosts=HashMap::new();
     for (host,webroot) in cfg.hosts{
@@ -113,9 +142,9 @@ pub fn run(args:&[String])->Result<()>{
     let rt=tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
     rt.block_on(async move{
         let listener=TcpListener::bind(cfg.listen).await?;
-        let hosts=Arc::new(hosts);let slots=Arc::new(Semaphore::new(64));
+        let hosts=Arc::new(hosts);let slots=Arc::new(Semaphore::new(64));let redirect=cfg.redirect_https;
         let mut term=tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-        println!("SAKER_ACME_HTTP01_READY {}",cfg.listen);
+        println!("SAKER_ACME_HTTP01_READY {} public={} redirect_https={}",cfg.listen,cfg.public_http,redirect);
         loop{
             tokio::select!{
                 _=term.recv()=>break,
@@ -123,7 +152,7 @@ pub fn run(args:&[String])->Result<()>{
                     let (stream,_)=accepted?;
                     let Ok(permit)=slots.clone().try_acquire_owned()else{continue};
                     let hosts=hosts.clone();
-                    tokio::spawn(async move{let _permit=permit;let _=timeout(DEADLINE,handle(stream,hosts)).await;});
+                    tokio::spawn(async move{let _permit=permit;let _=timeout(DEADLINE,handle(stream,hosts,redirect)).await;});
                 }
             }
         }
@@ -134,6 +163,17 @@ pub fn run(args:&[String])->Result<()>{
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]
+    fn redirect_origin_and_host(){
+        let valid=b"GET /path?x=1 HTTP/1.1\r\nHost: A.test:8080\r\n\r\n";
+        assert_eq!(parse_request(valid,true).unwrap(),("a.test".into(),Target::Redirect("/path?x=1")));
+        for target in ["//evil.test","https://evil.test/","/\\evil.test","/a#b","/.well-known/acme-challenge/../secret"]{
+            let req=format!("GET {target} HTTP/1.1\r\nHost: a.test\r\n\r\n");
+            assert!(parse_request(req.as_bytes(),true).is_err(),"{target}");
+        }
+        assert!(parse_request(b"GET / HTTP/1.1\r\nHost: attacker@a.test\r\n\r\n",true).is_err());
+        assert!(parse_request(valid,false).is_err());
+    }
     #[test]
     fn strict_origin_request(){
         let t="abcdefghijklmnopqrstuvwxyz0123456789";

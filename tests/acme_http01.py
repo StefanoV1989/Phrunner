@@ -74,4 +74,44 @@ with tempfile.TemporaryDirectory(prefix='saker-acme-',dir='/var/lib') as td:
     cfg.write_text(cfg.read_text().replace('0.0.0.0','127.0.0.1'))
     roots['a.test'].chmod(0o777)
     p=spawn();assert p.wait(timeout=5)!=0,p.stdout.read()
+    roots['a.test'].chmod(0o755)
+    # Public listener is explicitly enabled; use a high port in disposable CI.
+    cfg.write_text(cfg.read_text().replace('127.0.0.1','0.0.0.0').replace('[hosts]','public_http=true\nredirect_https=true\n[hosts]'))
+    (roots['a.test']/TOKEN).write_text(TOKEN+'.'+THUMB)
+    p=spawn()
+    try:
+        for _ in range(100):
+            if p.poll() is not None:raise AssertionError(p.stdout.read())
+            try:
+                if get('a.test')[0]==200:break
+            except OSError:pass
+            time.sleep(.05)
+        else:raise AssertionError('public HTTP startup timeout')
+        # Use a non-loopback source/destination when available.
+        with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as probe:
+            probe.connect(('192.0.2.1',80));ip=probe.getsockname()[0]
+        assert not ip.startswith('127.'),ip
+        def response(host,path,method='GET'):
+            c=http.client.HTTPConnection(ip,PORT,timeout=4)
+            try:
+                c.request(method,path,headers={'Host':host});r=c.getresponse()
+                return r.status,r.getheader('Location'),r.read()
+            finally:c.close()
+        assert response('A.test:9999','/shop?q=1')==(308,'https://a.test/shop?q=1',b'')
+        assert response('b.test','/','HEAD')==(308,'https://b.test/',b'')
+        assert response('a.test',PREFIX+TOKEN)==(200,None,(TOKEN+'.'+THUMB).encode())
+        assert response('a.test',PREFIX+'z'*32)==(404,None,b'')
+        assert response('unknown.test','/')[0:2]==(404,None)
+        for path in ('//evil.test','https://evil.test/','/a#b','/\\evil.test'):
+            # http.client may normalize //; exercise raw request bytes.
+            with socket.create_connection((ip,PORT),timeout=4) as s:
+                s.sendall(f'GET {path} HTTP/1.1\r\nHost: a.test\r\n\r\n'.encode())
+                assert b'400 Bad Request' in s.recv(4096),path
+        assert response('evil.test@a.test','/')[0:2]==(400,None)
+        assert response('a.test','/',method='POST')[0:2]==(400,None)
+    finally:
+        if p.poll() is None:p.send_signal(signal.SIGTERM)
+        try:p.wait(timeout=10)
+        except subprocess.TimeoutExpired:p.kill();p.wait()
+    assert p.returncode==0,p.stdout.read()
 print('SAKER_ACME_HTTP01_OK protected per-host tokens, dynamic publication, bounded non-root listener and rejection',flush=True)

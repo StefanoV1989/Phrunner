@@ -1,7 +1,7 @@
 name: Native INI inventory and direct PHP performance gate
 on:
   push:
-    branches: [feat/acme-http01]
+    branches: [feat/public-http-ingress]
   workflow_dispatch:
 permissions:
   contents: read

@@ -206,3 +206,8 @@ TLS rotation CI green. Add idempotent renewal deployment against trusted existin
 ## HTTP-01 challenge checkpoint
 
 ACME reconciliation CI 47989419219 green. Add unprivileged dedicated HTTP-01 responder with explicit host/webroot mapping, protected bounded token files and strict request framing, separate loopback listener and systemd example. Certbot webroot issuance can use a separately configured external public edge; built-in public ingress, initial TLS activation and native ACME account/issuance still open. Test local token publication/removal and isolation, no actual CA claim. Keep original fixed native regression baseline and all prior functionality.
+
+
+## Public HTTP ingress checkpoint
+
+HTTP-01 CI 48000739680 green. First ingress step: explicit opt-in public port 80 on independent unprivileged bounded challenge listener with optional HTTPS redirect, strict configured host and origin target, no PHP or proxy fallback. Keep loopback default. Direct public HTTPS socket handoff and ordinary HTTP site routing next; retain security audit gate and original fixed benchmark reference. No production readiness assertion.
