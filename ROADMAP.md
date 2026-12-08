@@ -226,3 +226,8 @@ Public HTTPS CI 48018223234 green. Add explicit public_http mode with isolated c
 ## Dual public ingress checkpoint
 
 Public HTTP handoff CI green. One supervisor now supports primary public HTTPS plus distinct secondary HTTP listener; explicit per-site http/https transport, isolated separate generations, bind both before readiness, management uses site endpoint. Next: per-host HTTP ACME/redirect arbitration and same-host HTTP+HTTPS with shared application configuration and safe generation publication, then first issuance and staging-CA end-to-end. Retain all signed runtime distribution, HTTP features and fixed baseline/audit requirements.
+
+
+## Unified HTTP policy checkpoint
+
+Dual ingress CI 48071322580 green. Add per-TLS-site HTTP-01 webroot and optional HTTPS redirect on shared HTTP listener, no PHP fallback, original application descriptor fast path preserved. Same-host HTTP+HTTPS application transport, HTTP-site ACME and initial issuance remain next steps. Preserve fixed baseline, security audit and all other roadmap features.

@@ -23,14 +23,20 @@ fn protected(path:&Path,dir:bool)->io::Result<()>{
     }
     Ok(())
 }
+pub(crate) fn challenge_dir(webroot:&Path)->io::Result<PathBuf>{
+    protected(webroot,true)?;
+    let dir=webroot.join(".well-known/acme-challenge");
+    protected(&dir,true)?;
+    Ok(dir)
+}
 fn token(s:&str)->bool{
     (22..=MAX_TOKEN).contains(&s.len())&&s.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'-'|b'_'))
 }
 // Parse exactly one bodyless origin-form GET. No decoding, redirects,
 // proxy headers, generic file service or application fallback.
 #[derive(Debug,PartialEq,Eq)]
-enum Target<'a>{Challenge(&'a str),Redirect(&'a str)}
-fn parse_request(data:&[u8],redirect:bool)->io::Result<(String,Target<'_>)>{
+pub(crate) enum Target<'a>{Challenge(&'a str),Redirect(&'a str)}
+pub(crate) fn parse_request(data:&[u8],redirect:bool)->io::Result<(String,Target<'_>)>{
     let text=std::str::from_utf8(data).map_err(|_|bad("invalid header"))?;
     let (head,tail)=text.split_once("\r\n\r\n").ok_or_else(||bad("incomplete header"))?;
     if !tail.is_empty(){return Err(bad("unexpected request body or pipeline"))}
@@ -74,7 +80,7 @@ fn parse_request(data:&[u8],redirect:bool)->io::Result<(String,Target<'_>)>{
     }
     Ok((host.ok_or_else(||bad("missing Host"))?,t))
 }
-fn read_token(dir:&Path,t:&str)->io::Result<Vec<u8>>{
+pub(crate) fn read_token(dir:&Path,t:&str)->io::Result<Vec<u8>>{
     if !token(t){return Err(bad("invalid token"))}
     // Every ancestor was verified during startup. Only trusted root can
     // change the directories; recheck before opening to reject symlinks.

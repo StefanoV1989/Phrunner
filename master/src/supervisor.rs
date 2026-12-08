@@ -249,7 +249,7 @@ pub fn check_runtime_package(args:&[String])->Result<()>{
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Site{hosts:Vec<String>,transport:Option<String>,#[serde(skip)] active_listener:Option<SocketAddr>,#[serde(default)] runtime:PathBuf,runtime_id:Option<String>,#[serde(skip)] expected_php:Option<String>,#[serde(skip)] public_tls:bool,#[serde(skip)] public_http:bool,config:PathBuf,#[serde(default)] env:HashMap<String,String>,uid:Option<u32>,gid:Option<u32>,limits:Option<cgroup::Limits>,deploy:Option<observer::DeployConfig>,#[serde(default)] persist_sakerfile:bool,#[serde(default)] validate_portable_ini:bool}
+struct Site{hosts:Vec<String>,transport:Option<String>,#[serde(default)] redirect_https:bool,acme_webroot:Option<PathBuf>,#[serde(skip)] active_listener:Option<SocketAddr>,#[serde(default)] runtime:PathBuf,runtime_id:Option<String>,#[serde(skip)] expected_php:Option<String>,#[serde(skip)] public_tls:bool,#[serde(skip)] public_http:bool,config:PathBuf,#[serde(default)] env:HashMap<String,String>,uid:Option<u32>,gid:Option<u32>,limits:Option<cgroup::Limits>,deploy:Option<observer::DeployConfig>,#[serde(default)] persist_sakerfile:bool,#[serde(default)] validate_portable_ini:bool}
 fn site_endpoint(site:&Site,listen:SocketAddr,tls:bool,http_listen:Option<SocketAddr>)->Result<(SocketAddr,bool)>{
     match (http_listen,site.transport.as_deref()){
         (None,None)=>Ok((listen,tls)),
@@ -382,11 +382,12 @@ pub fn serve(path:&Path)->Result<()>{
             http.port()==cfg.listen.port()||(http.port()<1024&&http.port()!=80){
             return Err("dual ingress requires primary public TLS and distinct secondary HTTP port".into())
         }
-        if !cfg.sites.iter().any(|s|s.transport.as_deref()==Some("http"))||
-            !cfg.sites.iter().any(|s|s.transport.as_deref()==Some("https")){
-            return Err("dual ingress requires at least one site of each transport".into())
+        if !cfg.sites.iter().any(|s|s.transport.as_deref()==Some("https"))||
+            !cfg.sites.iter().any(|s|s.transport.as_deref()==Some("http")||s.redirect_https||s.acme_webroot.is_some()){
+            return Err("dual ingress requires TLS sites and at least one HTTP application or policy".into())
         }
     }
+    let mut http_policies=HashMap::new();
     let mut known=std::collections::HashSet::new();
     let mut sites=Vec::new();
     let mut markers=std::collections::HashSet::new();
@@ -423,6 +424,15 @@ pub fn serve(path:&Path)->Result<()>{
             if !known.insert(h.clone()){return Err("duplicate site host".into())}
         }
         if known.len()>256{return Err("too many hosts".into())}
+        if site.redirect_https||site.acme_webroot.is_some(){
+            if cfg.http_listen.is_none()||!uses_tls{
+                return Err("HTTP redirect/ACME policy requires a TLS site in dual ingress mode".into())
+            }
+            let challenge_dir=site.acme_webroot.as_ref().map(|p|crate::acme_http01::challenge_dir(p)).transpose()?;
+            for host in &site.hosts{
+                http_policies.insert(host.clone(),crate::http_ingress::Policy{redirect:site.redirect_https,challenge_dir:challenge_dir.clone()});
+            }
+        }
         if let Some(id)=site.runtime_id.as_ref(){
             if !site.runtime.as_os_str().is_empty(){return Err("choose runtime or runtime_id, not both".into())}
             let entry=runtimes.get(id).ok_or("unknown PHP runtime id")?;
@@ -590,7 +600,7 @@ pub fn serve(path:&Path)->Result<()>{
             let http_listener=tokio::net::TcpListener::bind(http).await?;
             tokio::select!{
                 result=handoff::dispatch_bound(https_listener,cfg.listen,routes,true)=>result,
-                result=handoff::dispatch_bound(http_listener,http,http_routes,false)=>result
+                result=crate::http_ingress::dispatch(http_listener,http,http_routes,http_policies,cfg.listen.port())=>result
             }
         }else{
             handoff::dispatch_live_mode(cfg.listen,routes,cfg.tls,cfg.public_tls||cfg.public_http).await

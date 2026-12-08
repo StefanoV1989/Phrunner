@@ -71,7 +71,7 @@ fn recv_fd(sock:&UnixDatagram)->io::Result<OwnedFd>{
 }
 // Non-consuming strict routing subset. Hyper still parses actual HTTP and
 // the worker enforces its own host allowlist on every request.
-fn classify(buf:&[u8])->io::Result<Option<String>>{
+pub(crate) fn classify(buf:&[u8])->io::Result<Option<String>>{
     let Some(end)=buf.windows(4).position(|x|x==b"\r\n\r\n")else{return Ok(None)};
     let head=&buf[..end];let mut lines=head.split(|&b|b==b'\n');
     let first=lines.next().unwrap_or_default().strip_suffix(b"\r").unwrap_or_default();
@@ -100,7 +100,7 @@ fn classify(buf:&[u8])->io::Result<Option<String>>{
 // Stable host slots: a generation is published only after readiness.
 pub type RouteSlot=Arc<RwLock<Option<Arc<UnixDatagram>>>>;
 pub type LiveRoutes=HashMap<String,RouteSlot>;
-fn transfer(routes:&LiveRoutes,host:&str,fd:RawFd)->io::Result<()>{
+pub(crate) fn transfer(routes:&LiveRoutes,host:&str,fd:RawFd)->io::Result<()>{
     let slot=routes.get(host).ok_or_else(||invalid("unknown host"))?;
     let guard=slot.read().map_err(|_|invalid("route state poisoned"))?;
     let sock=guard.as_ref().ok_or_else(||invalid("worker unavailable"))?;

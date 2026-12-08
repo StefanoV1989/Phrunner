@@ -35,6 +35,12 @@ try:
             os.chown(worker,0,uid);worker.chmod(0o640)
             marker=base/(host+'.marker');marker.write_text(worker.name+'\n');marker.chmod(0o600)
             text+=f'[[sites]]\nhosts=["{host}"]\ntransport="{transport}"\nruntime_id="php85"\nconfig={json.dumps(str(worker))}\nuid={uid}\ngid={uid}\n[sites.limits]\ncpu_millis=2000\nmemory_mib=1024\npids_max=128\n[sites.deploy]\nmarker={json.dumps(str(marker))}\ngeneration_memory_mib=512\ngeneration_pids_max=64\n'
+        POLICY=os.environ.get('SAKER_TEST_HTTP_POLICY')=='1'
+        token='abcDEF0123456789_abcdefghijklmnop'
+        challenge=base/'acme-b'/'.well-known/acme-challenge';challenge.mkdir(parents=True)
+        (challenge/token).write_text(token+'.'+'x'*43)
+        if POLICY:
+            text=text.replace('transport="https"\n','transport="https"\nredirect_https=true\nacme_webroot='+json.dumps(str(challenge.parent.parent))+'\n')
         cfg=base/'master.toml';cfg.write_text(text);cfg.chmod(0o600)
         for label,bad in [('missing-mode',text.replace('transport="http"\n','')),('same-port',text.replace(f'http_listen="0.0.0.0:{HTTP}"',f'http_listen="0.0.0.0:{HTTPS}"')),('invalid-mode',text.replace('transport="http"','transport="both"'))]:
             path=base/(label+'.toml');path.write_text(bad);path.chmod(0o600)
@@ -66,9 +72,25 @@ try:
                 a=get('a.test',False);b=get('b.test',True)
                 assert a['host']=='a.test' and a['https']=='off' and b['host']=='b.test' and b['https']=='on'
                 assert a['ip']==b['ip']==ADDRESS
-                for host,tls in [('a.test',True),('b.test',False)]:
+                for host,tls in ([('a.test',True)] if POLICY else [('a.test',True),('b.test',False)]):
                     try:get(host,tls);raise AssertionError('wrong transport routed')
                     except (OSError,http.client.HTTPException):pass
+                if POLICY:
+                    def response(host,path,method='GET',headers=None):
+                        c=http.client.HTTPConnection(ADDRESS,HTTP,timeout=3)
+                        try:
+                            c.request(method,path,headers={'Host':host,**(headers or {})})
+                            r=c.getresponse();return r.status,r.getheader('Location'),r.read()
+                        finally:c.close()
+                    prefix='/.well-known/acme-challenge/'
+                    assert response('b.test','/shop?q=1')==(308,f'https://b.test:{HTTPS}/shop?q=1',b'')
+                    assert response('b.test',prefix+token)==(200,None,(token+'.'+'x'*43).encode())
+                    assert response('b.test',prefix+'z'*32)==(404,None,b'')
+                    assert response('b.test',prefix+token,headers={'Content-Length':'1'})[0]==400
+                    assert response('b.test','/',method='POST')[0]==400
+                    (challenge/token).unlink()
+                    assert response('b.test',prefix+token)==(404,None,b'')
+                    assert get('a.test',False)==a and get('b.test',True)==b
                 for host,uid,tls in [('a.test',23301,False),('b.test',23302,True)]:
                     other='b.test' if host=='a.test' else 'a.test'
                     other_tls=not tls;other_before=get(other,other_tls);before=get(host,tls)

@@ -1,7 +1,7 @@
 name: Native INI inventory and direct PHP performance gate
 on:
   push:
-    branches: [feat/dual-public-ingress]
+    branches: [feat/dual-http-policy]
   workflow_dispatch:
 permissions:
   contents: read
@@ -103,6 +103,8 @@ jobs:
         run: sudo python3 -u tests/public_http_handoff.py
       - name: Verify simultaneous public HTTP and HTTPS site routing
         run: sudo python3 -u tests/dual_public_ingress.py
+      - name: Verify per-site ACME and redirect on unified HTTP ingress
+        run: sudo env SAKER_TEST_HTTP_POLICY=1 python3 -u tests/dual_public_ingress.py
       - name: Restore independent PHP 8.4 SDK
         id: php84-cache
         uses: actions/cache/restore@v4
