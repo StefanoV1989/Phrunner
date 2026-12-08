@@ -115,3 +115,6 @@ Owner confirmed hybrid packaging: default native embedded PHP with optional inst
 
 
 - [Dual ingress CI 48071322580](https://github.com/StefanoV1989/Phrunner/actions/runs/48071322580) and CLI 48071322398 green, commit 7ebe232086f6d1b39f77079295bbc641ab08b2d1. Fixed baseline RPS -0.35%, +2.07%, +0.99%; p95 -10.63%, -2.82%, -1.71%; p99 -10.13%, -11.99%, -1.83%. Candidate adds disjoint TLS-site HTTP policies with ACME priority and redirect, retains HTTP application socket fast path and standalone responder. CI pending. Same-host dual application transport and initial issuance remain open. No stable promotion.
+
+
+- [Unified HTTP policy CI 48081471034](https://github.com/StefanoV1989/Phrunner/actions/runs/48081471034) and CLI 48081471026 green, commit b68b41652c765ca760486a1837b11f24d1a46469. Fixed baseline RPS -0.02%, -0.42%, -0.03%; p95 -15.02%, +0.34%, +0.43%; p99 -24.40%, +0.37%, +0.58%. Candidate adds explicit external Certbot issuance orchestration for bootstrapped TLS site with plan, staging dry-run and guarded public trust reconciliation; offline tests and inherited CI pending. No live CA or stable-release claim; no PHP request-path changes.

@@ -1,7 +1,7 @@
 name: Saker public PHP CLI
 on:
   push:
-    branches: [feat/dual-http-policy]
+    branches: [feat/acme-certbot-issue]
   workflow_dispatch:
 permissions:
   contents: read

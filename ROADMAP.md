@@ -231,3 +231,8 @@ Public HTTP handoff CI green. One supervisor now supports primary public HTTPS p
 ## Unified HTTP policy checkpoint
 
 Dual ingress CI 48071322580 green. Add per-TLS-site HTTP-01 webroot and optional HTTPS redirect on shared HTTP listener, no PHP fallback, original application descriptor fast path preserved. Same-host HTTP+HTTPS application transport, HTTP-site ACME and initial issuance remain next steps. Preserve fixed baseline, security audit and all other roadmap features.
+
+
+## First certificate issuance checkpoint
+
+Unified HTTP policy CI 48081471034 and CLI 48081471026 green. Add explicit root-only `sakerphp tls issue` for an already running dual-ingress TLS site with a short-lived bootstrap certificate; derive all DNS aliases from protected master config, use the external Certbot webroot client with fixed CA endpoints, offline plan and staging dry-run, and reuse guarded renewal publication. No automatic live request in CI; actual public CA, native ACME client, HTTP-only-to-HTTPS activation and same-host dual application transport remain open. No request-path changes or stable promotion. Fixed benchmark baseline unchanged.

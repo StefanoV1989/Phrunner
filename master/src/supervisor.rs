@@ -1125,6 +1125,94 @@ pub fn approve_php_revision(args:&[String])->Result<()>{
     Ok(())
 }
 
+// Explicit first issuance for an already running TLS site with a short-lived
+// bootstrap certificate. No issuance or network access during normal serving.
+pub fn issue_tls(args:&[String])->Result<()>{
+    use std::process::Stdio;
+    if unsafe{libc::geteuid()}!=0||!(args.len()==3||args.len()==4){
+        return Err("usage (root): sakerphp tls issue MASTER_TOML HOST EMAIL [--plan|--dry-run]".into())
+    }
+    let mode=args.get(3).map(String::as_str).unwrap_or("");
+    if !matches!(mode,""|"--plan"|"--dry-run"){return Err("invalid ACME issue mode".into())}
+    fn dns_name(h:&str)->bool{
+        h.len()<=253&&h.contains('.')&&h.parse::<std::net::IpAddr>().is_err()&&
+        h.split('.').all(|label|!label.is_empty()&&label.len()<=63&&
+            !label.starts_with('-')&&!label.ends_with('-')&&
+            label.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'-'))
+    }
+    let email=&args[2];
+    let (local,domain)=email.split_once('@').ok_or("invalid ACME contact email")?;
+    if email.len()>254||local.is_empty()||local.len()>64||local.starts_with('-')||
+        !local.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'.'|b'_'|b'+'|b'-'))||
+        !dns_name(domain){return Err("invalid ACME contact email".into())}
+    let master=PathBuf::from(&args[0]);
+    if !master.is_absolute()||std::fs::canonicalize(&master)?!=master{return Err("ACME master must be canonical absolute".into())}
+    protected(&master,true)?;
+    let master_text=read_toml(&master)?;
+    let cfg:Config=toml::from_str(&master_text)?;
+    if !cfg.isolate_users||!cfg.public_tls||!cfg.tls||
+        cfg.http_listen.map(|a|a.port())!=Some(80)||cfg.listen.port()!=443{
+        return Err("ACME issuance requires isolated dual public HTTP:80 and HTTPS:443".into())
+    }
+    let host=args[1].to_ascii_lowercase();
+    if !dns_name(&host){return Err("ACME requires DNS hostname".into())}
+    let mut matches=cfg.sites.iter().filter(|s|s.hosts.iter().any(|h|h.eq_ignore_ascii_case(&host)));
+    let site=matches.next().ok_or("unknown ACME site")?;
+    if matches.next().is_some()||site.runtime_id.is_none()||!site_endpoint(site,cfg.listen,cfg.tls,cfg.http_listen)?.1{
+        return Err("ACME requires an unambiguous catalog-managed TLS site".into())
+    }
+    let webroot=site.acme_webroot.as_ref().ok_or("missing ACME webroot")?;
+    crate::acme_http01::challenge_dir(webroot)?;
+    let mut hosts=site.hosts.iter().map(|h|h.to_ascii_lowercase()).collect::<Vec<_>>();
+    hosts.sort();
+    if hosts.is_empty()||hosts.len()>100||hosts.iter().any(|h|!dns_name(h))||
+        hosts.windows(2).any(|w|w[0]==w[1]){return Err("invalid ACME DNS allowlist".into())}
+    // Reject overlap with another configured site even when requesting an alias.
+    if cfg.sites.iter().filter(|s|s.hosts.iter().any(|h|hosts.iter().any(|a|a.eq_ignore_ascii_case(h)))).count()!=1{
+        return Err("overlapping ACME site allowlists".into())
+    }
+    let deploy=site.deploy.as_ref().ok_or("ACME requires hot deploy")?;
+    let marker=master.parent().ok_or("missing master parent")?.join(&deploy.marker);
+    let dir=marker.parent().ok_or("missing deployment directory")?;
+    observer::check_dir(dir)?;
+    let state=dir.join(format!(".{}.last-good",local_name(&marker)?));
+    let active=observer::revision(&state)?;
+    if observer::revision(&marker)?!=active{return Err("deployment pending; restore accepted marker before ACME".into())}
+    // Stable across aliases; hash avoids filesystem name length problems.
+    let lineage=format!("sakerphp-{}",stage_digest(&hosts.join(",")));
+    println!("SAKER_ACME_ISSUE_PLAN lineage={lineage} domains={}",hosts.join(","));
+    if mode=="--plan"{return Ok(())}
+    // The external client and administrator-owned Certbot state remain trusted.
+    // Fixed executable, explicit webroot plugin, no shell, no directory hooks.
+    let client=std::fs::canonicalize("/usr/bin/certbot")?;
+    protected(&client,false)?;
+    let mut cmd=Command::new("/usr/bin/timeout");
+    cmd.args(["--kill-after=10s","10m"]).arg(client)
+        .args(["certonly","--config","/dev/null","--config-dir","/etc/letsencrypt",
+            "--work-dir","/var/lib/letsencrypt","--logs-dir","/var/log/letsencrypt",
+            "--webroot","--non-interactive","--agree-tos","--no-directory-hooks",
+            "--keep-until-expiring","--email"]).arg(email)
+        .arg("--cert-name").arg(&lineage).arg("--webroot-path").arg(webroot);
+    if mode=="--dry-run"{
+        cmd.args(["--dry-run","--server","https://acme-staging-v02.api.letsencrypt.org/directory"]);
+    }else{
+        cmd.args(["--server","https://acme-v02.api.letsencrypt.org/directory"]);
+    }
+    for h in &hosts{cmd.arg("-d").arg(h);}
+    let status=cmd.env_clear().env("PATH","/usr/bin:/bin").env("HOME","/root")
+        .env("LC_ALL","C").current_dir("/").stdin(Stdio::null()).status()?;
+    if !status.success(){return Err("ACME Certbot issuance failed; no TLS revision requested".into())}
+    if mode=="--dry-run"{println!("SAKER_ACME_DRY_RUN_OK no deployment");return Ok(())}
+    // Never deploy a staging certificate or publish after the master changed.
+    if protected_digest(&master,true)?!=stage_digest(&master_text){
+        return Err("ACME master changed; certificate retained for manual reconciliation".into())
+    }
+    let live=PathBuf::from("/etc/letsencrypt/live").join(&lineage);
+    let fullchain=live.join("fullchain.pem");let key=live.join("privkey.pem");
+    reconcile_tls(&[args[0].clone(),host,fullchain.to_str().ok_or("invalid ACME path")?.to_owned(),
+        key.to_str().ok_or("invalid ACME path")?.to_owned(),"/etc/ssl/certs/ca-certificates.crt".into()])
+}
+
 // Trusted administrator certificate rotation, via existing generation handoff.
 // No changes to TLS handshake or HTTP request processing.
 pub fn rotate_tls(args:&[String])->Result<()>{

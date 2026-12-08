@@ -90,6 +90,20 @@ try:
                     assert response('b.test','/',method='POST')[0]==400
                     (challenge/token).unlink()
                     assert response('b.test',prefix+token)==(404,None,b'')
+                    # Offline issuance plan derives only configured domains and
+                    # never executes Certbot. Use public standard ports in a
+                    # separate protected config; no sockets are opened by plan.
+                    plan=base/'issue-plan.toml'
+                    plan_text=text.replace(f'0.0.0.0:{HTTP}','0.0.0.0:80').replace(f'0.0.0.0:{HTTPS}','0.0.0.0:443')
+                    plan.write_text(plan_text);plan.chmod(0o600)
+                    def issue(host='b.test',email='admin@example.com',mode='--plan',config=plan):
+                        return subprocess.run([str(MASTER),'tls-issue',str(config),host,email,mode],capture_output=True,text=True,timeout=5)
+                    marker_before=(base/'b.test.marker').read_bytes()
+                    good=issue();assert good.returncode==0,(good.stdout,good.stderr)
+                    assert 'domains=b.test' in good.stdout and 'lineage=sakerphp-' in good.stdout
+                    for denied in [issue('a.test'),issue('unknown.test'),issue(email='--force-renewal'),issue(mode='--unexpected'),issue(config=cfg)]:
+                        assert denied.returncode!=0,(denied.stdout,denied.stderr)
+                    assert (base/'b.test.marker').read_bytes()==marker_before
                     assert get('a.test',False)==a and get('b.test',True)==b
                 for host,uid,tls in [('a.test',23301,False),('b.test',23302,True)]:
                     other='b.test' if host=='a.test' else 'a.test'
