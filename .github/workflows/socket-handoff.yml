@@ -1,7 +1,7 @@
 name: Native INI inventory and direct PHP performance gate
 on:
   push:
-    branches: [feat/public-http-ingress]
+    branches: [feat/public-https-handoff]
   workflow_dispatch:
 permissions:
   contents: read
@@ -97,6 +97,8 @@ jobs:
         run: sudo python3 -u tests/acme_http01.py
       - name: Verify isolated TLS certificate rotation and rollback
         run: sudo python3 -u tests/tls_rotation.py
+      - name: Verify direct public HTTPS handoff with non-loopback client
+        run: sudo env SAKER_TEST_PUBLIC_TLS=1 python3 -u tests/tls_rotation.py
       - name: Restore independent PHP 8.4 SDK
         id: php84-cache
         uses: actions/cache/restore@v4

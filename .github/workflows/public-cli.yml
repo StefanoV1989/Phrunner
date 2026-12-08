@@ -1,7 +1,7 @@
 name: Saker public PHP CLI
 on:
   push:
-    branches: [feat/public-http-ingress]
+    branches: [feat/public-https-handoff]
   workflow_dispatch:
 permissions:
   contents: read

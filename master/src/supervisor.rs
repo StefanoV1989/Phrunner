@@ -42,7 +42,7 @@ fn verify_extension(e:&Extension)->Result<()>{
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Config{listen:SocketAddr,sites:Vec<Site>,#[serde(default)] tls:bool,#[serde(default)] isolate_users:bool,#[serde(default)] restart_workers:bool,cgroup_parent:Option<PathBuf>,#[serde(default)] runtimes:HashMap<String,Runtime>,catalog_marker:Option<PathBuf>}
+struct Config{listen:SocketAddr,sites:Vec<Site>,#[serde(default)] tls:bool,#[serde(default)] public_tls:bool,#[serde(default)] isolate_users:bool,#[serde(default)] restart_workers:bool,cgroup_parent:Option<PathBuf>,#[serde(default)] runtimes:HashMap<String,Runtime>,catalog_marker:Option<PathBuf>}
 #[derive(Deserialize,Serialize,Clone,PartialEq,Eq)]
 #[serde(deny_unknown_fields)]
 struct Runtime{binary:PathBuf,php_version:String,#[serde(default,skip_serializing_if="Option::is_none")] package:Option<RuntimePackagePin>,#[serde(default)] extensions:HashMap<String,Extension>}
@@ -249,7 +249,7 @@ pub fn check_runtime_package(args:&[String])->Result<()>{
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Site{hosts:Vec<String>,#[serde(default)] runtime:PathBuf,runtime_id:Option<String>,#[serde(skip)] expected_php:Option<String>,config:PathBuf,#[serde(default)] env:HashMap<String,String>,uid:Option<u32>,gid:Option<u32>,limits:Option<cgroup::Limits>,deploy:Option<observer::DeployConfig>,#[serde(default)] persist_sakerfile:bool,#[serde(default)] validate_portable_ini:bool}
+struct Site{hosts:Vec<String>,#[serde(default)] runtime:PathBuf,runtime_id:Option<String>,#[serde(skip)] expected_php:Option<String>,#[serde(skip)] public_tls:bool,config:PathBuf,#[serde(default)] env:HashMap<String,String>,uid:Option<u32>,gid:Option<u32>,limits:Option<cgroup::Limits>,deploy:Option<observer::DeployConfig>,#[serde(default)] persist_sakerfile:bool,#[serde(default)] validate_portable_ini:bool}
 struct Managed {
     site:Site, slot:handoff::RouteSlot, child:Option<Child>,generation:Option<cgroup::Group>,retired:Option<Retired>,group:Option<cgroup::Group>,watch:Option<observer::Observer>,sequence:u64,
     started:Instant, retry_at:Instant, attempts:u32,
@@ -361,7 +361,12 @@ pub fn serve(path:&Path)->Result<()>{
         Some(_)=>return Err("cgroups require isolated root launcher".into()),
         None=>None,
     };
-    if !cfg.listen.ip().is_loopback()||cfg.listen.port()==0||cfg.sites.is_empty()||cfg.sites.len()>64{return Err("loopback and 1..64 sites required".into())}
+    if cfg.listen.port()==0||cfg.sites.is_empty()||cfg.sites.len()>64||
+        (!cfg.public_tls&&!cfg.listen.ip().is_loopback())||
+        (cfg.public_tls&&(!cfg.tls||!cfg.isolate_users||cgroup_parent.is_none()||
+            (cfg.listen.port()<1024&&cfg.listen.port()!=443))){
+        return Err("loopback or isolated cgroup-managed public TLS and 1..64 sites required".into())
+    }
     let mut known=std::collections::HashSet::new();
     let mut sites=Vec::new();
     let mut markers=std::collections::HashSet::new();
@@ -384,6 +389,10 @@ pub fn serve(path:&Path)->Result<()>{
     }
     // Validate the entire configuration before starting any worker.
     for mut site in cfg.sites{
+        site.public_tls=cfg.public_tls;
+        if cfg.public_tls&&(site.runtime_id.is_none()||site.deploy.is_none()){
+            return Err("public TLS requires catalog runtime and hot-deploy resource reserve for every site".into())
+        }
         if site.hosts.is_empty()||site.hosts.len()>128{return Err("invalid site hosts".into())}
         for h in &mut site.hosts{
             if !handoff::valid_host(h){return Err("invalid site host".into())}
@@ -403,7 +412,7 @@ pub fn serve(path:&Path)->Result<()>{
         if !site.runtime.is_file(){return Err("invalid runtime executable".into())}
         if cfg.isolate_users{
             let uid=site.uid.ok_or("isolated site uid required")?;let gid=site.gid.ok_or("isolated site gid required")?;
-            if uid<1000||gid<1000||uid==u32::MAX||gid==u32::MAX||!uids.insert(uid)||!gids.insert(gid){return Err("distinct nonprivileged site uid/gid required".into())}
+            if uid<1000||gid<1000||uid==65534||gid==65534||uid==u32::MAX||gid==u32::MAX||!uids.insert(uid)||!gids.insert(gid){return Err("distinct nonprivileged site uid/gid required".into())}
             protected(&site.runtime,false)?;protected(&site.config,false)?;
             let m=std::fs::metadata(&site.config)?;
             if m.gid()!=gid||m.mode()&0o007!=0{return Err("worker config must be root-owned and private to its site group".into())}
@@ -417,7 +426,7 @@ pub fn serve(path:&Path)->Result<()>{
             return Err("portable INI guard requires isolated catalog-managed site".into())
         }
         if site.persist_sakerfile&&(!cfg.isolate_users||cgroup_parent.is_none()){return Err("protected SakerFile persistence requires isolated cgroups".into())}
-        if site.env.keys().any(|k|!k.starts_with("PHRUNNER_")||matches!(k.as_str(),"PHRUNNER_HANDOFF_READY_ACK"|"PHRUNNER_SAKERFILE_STATE_FD"|"PHRUNNER_EXPECTED_PHP_VERSION"|"PHRUNNER_MANAGED_EXTENSIONS"|"PHRUNNER_VERIFY_LOCKED_INI")){return Err("invalid worker env key".into())}
+        if site.env.keys().any(|k|!k.starts_with("PHRUNNER_")||matches!(k.as_str(),"PHRUNNER_HANDOFF_READY_ACK"|"PHRUNNER_PUBLIC_TLS_HANDOFF"|"PHRUNNER_SAKERFILE_STATE_FD"|"PHRUNNER_EXPECTED_PHP_VERSION"|"PHRUNNER_MANAGED_EXTENSIONS"|"PHRUNNER_VERIFY_LOCKED_INI")){return Err("invalid worker env key".into())}
         site.hosts.sort();
         let watch=if let Some(d)=site.deploy.as_mut(){
             let lim=site.limits.as_ref().ok_or("hot deploy requires cgroup limits")?;
@@ -546,7 +555,7 @@ pub fn serve(path:&Path)->Result<()>{
         }
         for m in &mut managed{if let Some(mut c)=m.child.take(){if !matches!(c.try_wait(),Ok(Some(_))){let _=c.kill();let _=c.wait();}}}
     })?;
-    let result=rt.block_on(handoff::dispatch_live(cfg.listen,routes,cfg.tls));
+    let result=rt.block_on(handoff::dispatch_live_mode(cfg.listen,routes,cfg.tls,cfg.public_tls));
     stop.store(true,Ordering::Release);
     monitor.join().map_err(|_|"supervisor panicked")?;
     result?;
@@ -614,6 +623,7 @@ fn launch(site:&Site,config:&Path,catalog:&Catalog,stop:&AtomicBool,group:Option
         let mut cmd=Command::new(&runtime);
         cmd.arg("--handoff-fd").arg(fd.to_string()).arg("--config").arg(config)
             .env_clear().envs(&site.env).env("PHRUNNER_HANDOFF_READY_ACK","1");
+        if site.public_tls{cmd.env("PHRUNNER_PUBLIC_TLS_HANDOFF","1");}
         if let Some(state_fd)=state_fd{cmd.env("PHRUNNER_SAKERFILE_STATE_FD",state_fd.to_string());}
         if let Some(version)=&expected_php{cmd.env("PHRUNNER_EXPECTED_PHP_VERSION",version);}
         if !managed_extensions.is_empty(){cmd.env("PHRUNNER_MANAGED_EXTENSIONS",managed_extensions);}
@@ -668,7 +678,7 @@ fn launch(site:&Site,config:&Path,catalog:&Catalog,stop:&AtomicBool,group:Option
             if stop.load(Ordering::Acquire){return Err("shutdown requested".into())}
             if child.try_wait()?.is_some(){return Err("worker exited before ready".into())}
             match master.recv(&mut msg){
-                Ok(n) if &msg[..n]==b"PHRUNNER-HANDOFF/1 READY"=>break,
+                Ok(n) if &msg[..n]==(if site.public_tls{&b"SAKER-HANDOFF/2 PUBLIC TLS READY"[..]}else{&b"PHRUNNER-HANDOFF/1 READY"[..]})=>break,
                 Ok(_)=>return Err("invalid worker readiness acknowledgment".into()),
                 Err(e) if matches!(e.kind(),io::ErrorKind::WouldBlock|io::ErrorKind::TimedOut)=>{},
                 Err(e)=>return Err(e.into())

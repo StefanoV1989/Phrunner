@@ -158,7 +158,15 @@ pub async fn dispatch_mode(listen:SocketAddr,routes:HashMap<String,Arc<UnixDatag
     dispatch_live(listen,routes,tls).await
 }
 pub async fn dispatch_live(listen:SocketAddr,routes:LiveRoutes,tls:bool)->io::Result<()>{
-    if !listen.ip().is_loopback()||listen.port()==0||routes.is_empty()||routes.len()>256{return Err(invalid("loopback handoff config required"))}
+    dispatch_live_mode(listen,routes,tls,false).await
+}
+// Only the isolated supervisor can explicitly select this mode. Keep the
+// existing dispatcher entry points loopback-only.
+pub async fn dispatch_live_mode(listen:SocketAddr,routes:LiveRoutes,tls:bool,public_tls:bool)->io::Result<()>{
+    if listen.port()==0||routes.is_empty()||routes.len()>256||
+        (!public_tls&&!listen.ip().is_loopback())||(public_tls&&(!tls||(listen.port()<1024&&listen.port()!=443))){
+        return Err(invalid("loopback or explicitly enabled public TLS handoff required"))
+    }
     let listener=TcpListener::bind(listen).await?;
     let routes=Arc::new(routes);let slots=Arc::new(Semaphore::new(MAX_CLASSIFY));
     let fast=!tls&&std::env::var("PHRUNNER_HANDOFF_FAST").as_deref()!=Ok("0");
@@ -187,13 +195,17 @@ impl axum::extract::connect_info::Connected<axum::serve::IncomingStream<'_,Hando
         Self(*stream.remote_addr())
     }
 }
-pub struct HandoffListener{sock:AsyncFd<UnixDatagram>,local:SocketAddr}
+pub struct HandoffListener{sock:AsyncFd<UnixDatagram>,local:SocketAddr,public_tls:bool}
 impl HandoffListener{
     pub fn new(sock:UnixDatagram,local:SocketAddr)->io::Result<Self>{
-        let listener=Self{sock:AsyncFd::new(sock)?,local};
+        Self::new_mode(sock,local,false)
+    }
+    pub fn new_mode(sock:UnixDatagram,local:SocketAddr,public_tls:bool)->io::Result<Self>{
+        let listener=Self{sock:AsyncFd::new(sock)?,local,public_tls};
         if std::env::var("PHRUNNER_HANDOFF_READY_ACK").as_deref()==Ok("1"){
-            let n=listener.sock.get_ref().send(b"PHRUNNER-HANDOFF/1 READY")?;
-            if n!=b"PHRUNNER-HANDOFF/1 READY".len(){return Err(invalid("short worker readiness message"))}
+            let ack:&[u8]=if public_tls{b"SAKER-HANDOFF/2 PUBLIC TLS READY"}else{b"PHRUNNER-HANDOFF/1 READY"};
+            let n=listener.sock.get_ref().send(ack)?;
+            if n!=ack.len(){return Err(invalid("short worker readiness message"))}
         }
         Ok(listener)
     }
@@ -210,9 +222,11 @@ impl Listener for HandoffListener{
             let mut kind=0i32;let mut len=std::mem::size_of::<i32>() as libc::socklen_t;
             if unsafe{libc::getsockopt(fd.as_raw_fd(),libc::SOL_SOCKET,libc::SO_TYPE,(&mut kind as *mut i32).cast(),&mut len)}!=0||kind!=libc::SOCK_STREAM{continue}
             let stream=std::net::TcpStream::from(fd);
-            if stream.local_addr().ok()!=Some(self.local){continue}
+            let Ok(local)=stream.local_addr()else{continue};
+            if local!=self.local&&!(self.public_tls&&self.local.ip().is_unspecified()&&
+                local.port()==self.local.port()&&local.is_ipv4()==self.local.is_ipv4()){continue}
             let Ok(peer)=stream.peer_addr()else{continue};
-            if !peer.ip().is_loopback()||stream.set_nonblocking(true).is_err()||stream.set_nodelay(true).is_err(){continue}
+            if (!self.public_tls&&!peer.ip().is_loopback())||stream.set_nonblocking(true).is_err()||stream.set_nodelay(true).is_err(){continue}
             if let Ok(stream)=TcpStream::from_std(stream){return (stream,peer)}
         }
     }

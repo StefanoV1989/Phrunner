@@ -55,13 +55,14 @@ pub struct Config {
     pub tls:Option<(PathBuf,PathBuf)>,
     pub hosts:Vec<String>,
 }
-fn finish(base:&Path, raw:FileConfig)->Result<Config> {
+fn finish(base:&Path, raw:FileConfig, public_tls:bool)->Result<Config> {
     let hosts=raw.server.hosts.iter().map(|name|name.to_ascii_lowercase()).collect::<Vec<_>>();
     if hosts.len()>128 || hosts.iter().any(|name|name.is_empty() || name.len()>253 || !name.split('.').all(|part|!part.is_empty() && part.len()<=63 && !part.starts_with('-') && !part.ends_with('-') && part.bytes().all(|b|b.is_ascii_alphanumeric() || b==b'-'))){return Err("server.hosts must contain valid DNS names or IPv4 literals".into())}
     let threads=raw.server.php_threads;
     let listen=raw.server.listen;
-    if !listen.ip().is_loopback() || listen.port()==0 {
-        return Err("experimental PHrunner requires a nonzero loopback listener; public listeners are not supported yet".into());
+    if listen.port()==0||(!public_tls&&!listen.ip().is_loopback())||
+        (public_tls&&(raw.server.tls.is_none()||hosts.is_empty()||(listen.port()<1024&&listen.port()!=443))){
+        return Err("nonzero loopback listener or explicitly managed public TLS handoff required".into());
     }
     if !(1..=128).contains(&threads) {return Err("PHP threads must be 1..128".into());}
     let inflight=raw.server.max_inflight.unwrap_or_else(||128.max(threads*4));
@@ -123,14 +124,16 @@ fn finish(base:&Path, raw:FileConfig)->Result<Config> {
     }else{None};
     Ok(Config{listen,threads,inflight,root,public,entrypoints:scripts,ini,locked_ini:raw.php.locked_ini,required_extensions:raw.php.required_extensions,extensions:raw.php.extensions,forward_authorization:raw.php.forward_authorization,persistent_bootstrap:raw.php.persistent_bootstrap,persistent:raw.php.persistent,tls,hosts})
 }
-pub fn load(args:&[String])->Result<Config> {
+pub fn load(args:&[String])->Result<Config> {load_mode(args,false)}
+pub fn load_mode(args:&[String],public_tls:bool)->Result<Config> {
     if args.first().map(String::as_str)==Some("--config") {
         if args.len()!=2 {return Err("usage: phrunner --config PATH".into());}
         let path=std::fs::canonicalize(&args[1])?;
         let raw:FileConfig=toml::from_str(&std::fs::read_to_string(&path)?)
             .map_err(|_| "invalid PHrunner TOML (unknown/missing fields or invalid values)")?;
-        return finish(path.parent().ok_or("configuration directory missing")?,raw);
+        return finish(path.parent().ok_or("configuration directory missing")?,raw,public_tls);
     }
+    if public_tls{return Err("public TLS handoff requires explicit worker configuration".into())}
     if args.len()>4 || args.iter().any(|x|x.starts_with("--")) {return Err("invalid arguments; use --help".into());}
     let base=std::env::current_dir()?;
     let port:u16=args.get(1).map(|v|v.parse()).transpose()?.unwrap_or(8080);
@@ -144,5 +147,5 @@ pub fn load(args:&[String])->Result<Config> {
         },
         application:Application {root:args.first().map(PathBuf::from).unwrap_or_else(||"applications/demo".into()),public:default_public()},
         php:Php::default(),
-    })
+    },false)
 }

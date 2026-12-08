@@ -4,6 +4,13 @@ import http.client,json,os,pathlib,shutil,signal,socket,ssl,subprocess,tempfile,
 ROOT=pathlib.Path(__file__).resolve().parents[1]
 MASTER=ROOT/'target/master/release/phrunner-master'
 PORT=18147
+PUBLIC=os.environ.get('SAKER_TEST_PUBLIC_TLS')=='1'
+LISTEN='0.0.0.0' if PUBLIC else '127.0.0.1'
+ADDRESS='127.0.0.1'
+if PUBLIC:
+    with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as probe:
+        probe.connect(('192.0.2.1',80));ADDRESS=probe.getsockname()[0]
+    assert not ADDRESS.startswith('127.'),ADDRESS
 assert os.geteuid()==0
 parent=pathlib.Path('/sys/fs/cgroup')/f'saker-tls-rotation-{os.getpid()}'
 parent.mkdir()
@@ -21,26 +28,36 @@ try:
         other,otherkey=certificate('other','b.test')
         trust=base/'trust.pem';trust.write_text(old.read_text()+new.read_text()+other.read_text())
         ini=base/'php.ini';shutil.copyfile(ROOT/'php.ini',ini);ini.chmod(0o644)
-        config=f'listen="127.0.0.1:{PORT}"\ntls=true\nisolate_users=true\nrestart_workers=true\ncgroup_parent={json.dumps(str(parent))}\n[runtimes.php85]\nbinary={json.dumps(str(runtime))}\nphp_version="8.5.13"\n'
+        config=f'listen="{LISTEN}:{PORT}"\ntls=true\npublic_tls={str(PUBLIC).lower()}\nisolate_users=true\nrestart_workers=true\ncgroup_parent={json.dumps(str(parent))}\n[runtimes.php85]\nbinary={json.dumps(str(runtime))}\nphp_version="8.5.13"\n'
         marker=base/'a.marker';state=base/'.a.marker.last-good'
         for host,uid,cert,key in [('a.test',23301,old,oldkey),('b.test',23302,other,otherkey)]:
             app=base/host;(app/'public').mkdir(parents=True);script=app/'public/index.php'
-            script.write_text('<?php echo json_encode(["pid"=>getmypid(),"https"=>$_SERVER["HTTPS"]??"off"]);')
+            script.write_text('<?php echo json_encode(["pid"=>getmypid(),"https"=>$_SERVER["HTTPS"]??"off","remote"=>$_SERVER["REMOTE_ADDR"]]);')
             for p in (app,app/'public',script):os.chown(p,uid,uid)
             app.chmod(0o700);(app/'public').chmod(0o700);script.chmod(0o600)
             worker_key=base/(host+'.key');shutil.copyfile(key,worker_key);os.chown(worker_key,0,uid);worker_key.chmod(0o640)
             worker=base/(host+'.toml')
-            worker.write_text(f'[server]\nlisten="127.0.0.1:{PORT}"\nphp_threads=2\nmax_inflight=16\nhosts=["{host}"]\n[server.tls]\ncertificate={json.dumps(str(cert))}\nprivate_key={json.dumps(str(worker_key))}\n[application]\nroot={json.dumps(str(app))}\n[php]\nini={json.dumps(str(ini))}\n')
+            worker.write_text(f'[server]\nlisten="{LISTEN}:{PORT}"\nphp_threads=2\nmax_inflight=16\nhosts=["{host}"]\n[server.tls]\ncertificate={json.dumps(str(cert))}\nprivate_key={json.dumps(str(worker_key))}\n[application]\nroot={json.dumps(str(app))}\n[php]\nini={json.dumps(str(ini))}\n')
             os.chown(worker,0,uid);worker.chmod(0o640)
             config+=f'[[sites]]\nhosts=["{host}"]\nruntime_id="php85"\nconfig={json.dumps(str(worker))}\nuid={uid}\ngid={uid}\n[sites.limits]\ncpu_millis=2000\nmemory_mib=1024\npids_max=128\n'
-            if host=='a.test':
-                marker.write_text(worker.name+'\n');marker.chmod(0o600)
-                config+=f'[sites.deploy]\nmarker={json.dumps(str(marker))}\ngeneration_memory_mib=512\ngeneration_pids_max=64\n'
+            if host=='a.test' or PUBLIC:
+                site_marker=marker if host=='a.test' else base/'b.marker'
+                site_marker.write_text(worker.name+'\n');site_marker.chmod(0o600)
+                config+=f'[sites.deploy]\nmarker={json.dumps(str(site_marker))}\ngeneration_memory_mib=512\ngeneration_pids_max=64\n'
         cfg=base/'master.toml';cfg.write_text(config);cfg.chmod(0o600)
+        if PUBLIC:
+            for label,bad in [('no-opt-in',config.replace('public_tls=true','public_tls=false')),
+                              ('no-tls',config.replace('tls=true','tls=false',1)),
+                              ('reserved-uid',config.replace('uid=23301','uid=65534'))]:
+                bad_path=base/(label+'.toml');bad_path.write_text(bad);bad_path.chmod(0o600)
+                assert subprocess.run([str(MASTER),'--config',str(bad_path)],capture_output=True,timeout=15).returncode!=0,label
+            # Direct native invocation remains unable to bind public addresses.
+            r=subprocess.run([str(runtime),'--config',str(base/'a.test.toml')],user=23301,group=23301,extra_groups=[],cwd='/',capture_output=True,timeout=10)
+            assert r.returncode!=0,(r.stdout,r.stderr)
         logfile=base/'master.log'
         context=ssl.create_default_context(cafile=str(trust));context.set_alpn_protocols(['http/1.1'])
         def get(host):
-            with socket.create_connection(('127.0.0.1',PORT),timeout=3) as raw:
+            with socket.create_connection((ADDRESS,PORT),timeout=3) as raw:
                 with context.wrap_socket(raw,server_hostname=host) as s:
                     der=s.getpeercert(binary_form=True)
                     s.sendall(f'GET / HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n'.encode())
@@ -62,6 +79,7 @@ try:
                 wait(lambda:'PHRUNNER_HANDOFF_READY' in logfile.read_text())
                 before=get('a.test');unchanged=get('b.test');prior=marker.read_bytes()
                 assert before[0]==ssl.PEM_cert_to_DER_cert(old.read_text())
+                assert before[1]['remote']==ADDRESS,(before,ADDRESS)
                 assert rotate(new,oldkey,'mismatch.toml').returncode!=0
                 assert rotate(other,otherkey,'wrong-host.toml').returncode!=0
                 assert marker.read_bytes()==prior and get('a.test')==before
@@ -95,6 +113,19 @@ try:
                 assert marker.read_bytes()==published and get('a.test')==renewed
                 assert reconcile(new,oldkey).returncode!=0
                 assert get('b.test')==unchanged and p.poll() is None
+                if PUBLIC:
+                    # SNI remains authoritative; arbitrary Host cannot select
+                    # another tenant after handoff.
+                    with socket.create_connection((ADDRESS,PORT),timeout=3) as raw:
+                        with context.wrap_socket(raw,server_hostname='a.test') as sock:
+                            sock.sendall(b'GET / HTTP/1.1\r\nHost: b.test\r\nConnection: close\r\n\r\n')
+                            r=http.client.HTTPResponse(sock);r.begin();assert r.status==421,r.status
+                    unverified=ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT);unverified.check_hostname=False;unverified.verify_mode=ssl.CERT_NONE
+                    for host in ('unknown.test',None):
+                        with socket.create_connection((ADDRESS,PORT),timeout=3) as raw:
+                            try:
+                                with unverified.wrap_socket(raw,server_hostname=host):raise AssertionError('unexpected SNI route')
+                            except (ssl.SSLError,OSError):pass
             finally:
                 if p.poll() is None:p.send_signal(signal.SIGTERM)
                 try:p.wait(timeout=30)

@@ -211,3 +211,8 @@ ACME reconciliation CI 47989419219 green. Add unprivileged dedicated HTTP-01 res
 ## Public HTTP ingress checkpoint
 
 HTTP-01 CI 48000739680 green. First ingress step: explicit opt-in public port 80 on independent unprivileged bounded challenge listener with optional HTTPS redirect, strict configured host and origin target, no PHP or proxy fallback. Keep loopback default. Direct public HTTPS socket handoff and ordinary HTTP site routing next; retain security audit gate and original fixed benchmark reference. No production readiness assertion.
+
+
+## Public HTTPS handoff checkpoint
+
+Public HTTP ingress CI 48004712400 green. Add explicit public_tls supervisor mode requiring isolated catalog-managed hot-deploy sites with resource limits; original TCP descriptor delivered to worker, no reverse proxy. Separate readiness acknowledgment prevents older incompatible runtime from silently passing. Direct native listeners and raw handoff remain loopback-only. Test non-loopback client, source address, certificate rotation, SNI/Host isolation and negative config; no per-request optional middleware. Ordinary HTTP application forwarding, initial ACME issuance, public CA end-to-end, IPv6 and security audit remain open. Fixed original benchmark gate unchanged.
