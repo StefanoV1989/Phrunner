@@ -88,3 +88,6 @@ Owner confirmed hybrid packaging: default native embedded PHP with optional inst
 
 
 - Owner correction: public command is `sakerphp`, not `saker php` or `saker-master`. Renamed launcher and packaging destinations, removed namespace token, retained all subcommands and internal implementation protocols; updated collision preflight and tests. Original baseline remains 4f446dc7006d7b8d6c10e1817e3bbeecc186c3db; no runtime hot-path changes. CI pending.
+
+
+- Runtime installation CI 47755654974 and corrected CLI CI [47756566112](https://github.com/StefanoV1989/Phrunner/actions/runs/47756566112) / [47756566062](https://github.com/StefanoV1989/Phrunner/actions/runs/47756566062) green. Latest fixed-baseline RPS +0.11%, +0.04%, -0.33%; p95 +0.52%, +0.21%, +0.76%; p99 +2.47%, +0.58%, +0.31%. New TLS rotation candidate uses protected immutable cert/key generation files and existing supervisor handoff; manual issuance inputs only, ACME not yet implemented. CI pending, no HTTP-path changes.

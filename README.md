@@ -185,3 +185,8 @@ The definitive comparative benchmark table will be published with the stable rel
 ## Public PHP CLI (candidate)
 
 One command, `sakerphp ...`. Use `sakerphp --help` for the current command list. The complete package includes the native runtime and PHP-free management binary; the launcher execs the chosen binary once at startup. `sakerphp versions MASTER_TOML` lists locally registered committed runtime identities, not remote versions. No public saker-master command is needed. Internal binary names remain for service/test compatibility. Regression screening uses the original fixed paired reference `4f446dc7006d7b8d6c10e1817e3bbeecc186c3db` in every run; see [release benchmark requirements](docs/RELEASE-BENCHMARKS.md).
+
+
+### Managed certificate rotation (candidate)
+
+See [TLS rotation](docs/TLS-ROTATION.md) for the administrative `sakerphp tls rotate` command. Uses existing isolated hot-deploy generations, not per-request certificate checks. Automatic ACME issuance and renewal remain planned.

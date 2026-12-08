@@ -191,3 +191,8 @@ Owner requires only `saker php ...` for public PHP commands. Combined package di
 ## Corrected single public CLI name (owner clarification)
 
 SakerPHP is the project name; `sakerphp` is the executable, without a space. Supersedes historical `saker`, `saker php` and `saker-master` public naming proposals. Keep all implemented subcommands, internal binaries, and fixed original benchmark gate. Updated launcher, packaging, tests, preflight and user documentation; CI pending.
+
+
+## TLS rotation checkpoint
+
+Runtime install and sakerphp CLI green. Begin TLS lifecycle with root-only validated certificate rotation through existing generation handoff, preserving rollback and other sites; see docs/TLS-ROTATION.md. ACME account, challenge, issuance, automatic renewal and public ingress remain open. Signed PHP distribution and nonportable semantic policy remain on roadmap. Fixed baseline unchanged.

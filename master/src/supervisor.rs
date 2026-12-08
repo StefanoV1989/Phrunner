@@ -1063,6 +1063,136 @@ pub fn approve_php_revision(args:&[String])->Result<()>{
     Ok(())
 }
 
+// Trusted administrator certificate rotation, via existing generation handoff.
+// No changes to TLS handshake or HTTP request processing.
+pub fn rotate_tls(args:&[String])->Result<()>{
+    use std::{fs::{self,File,OpenOptions},io::Write,os::unix::fs::OpenOptionsExt,process::Stdio};
+    if unsafe{libc::geteuid()}!=0||args.len()!=6{
+        return Err("usage (root): sakerphp tls rotate MASTER_TOML HOST FULLCHAIN_PEM PRIVATE_KEY_PEM TRUST_CA_PEM NEW_REVISION.toml".into())
+    }
+    fn trusted(s:&str,private:bool,limit:u64)->Result<PathBuf>{
+        let p=PathBuf::from(s);
+        if !p.is_absolute()||fs::canonicalize(&p)?!=p{return Err("TLS inputs must be canonical absolute paths".into())}
+        protected(&p,private)?;
+        let m=fs::metadata(&p)?;
+        if m.len()==0||m.len()>limit{return Err("TLS input size invalid".into())}
+        Ok(p)
+    }
+    // Only administrator-provided bounded PEM inputs; do not use PATH or
+    // inherit provider configuration. A failed validation never publishes.
+    fn openssl(args:&[&str])->Result<Vec<u8>>{
+        let out=Command::new("/usr/bin/timeout").args(["--kill-after=1s","10s","/usr/bin/openssl"])
+            .args(args).env_clear().env("LC_ALL","C").env("OPENSSL_CONF","/dev/null")
+            .current_dir("/").stdin(Stdio::null()).output()?;
+        if !out.status.success()||out.stdout.len()>131072||out.stderr.len()>131072{
+            return Err("TLS certificate validation failed".into())
+        }
+        Ok(out.stdout)
+    }
+    fn strpath(p:&Path)->Result<&str>{p.to_str().ok_or_else(||"invalid TLS path".into())}
+    fn check(cert:&Path,key:&Path,ca:&Path,hosts:&[String])->Result<()>{
+        let (cert,key,ca)=(strpath(cert)?,strpath(key)?,strpath(ca)?);
+        // Reject expired or nearly expired certificates, encrypted keys,
+        // mismatched key pairs, invalid chain and uncovered host aliases.
+        openssl(&["x509","-in",cert,"-noout","-checkend","300"])?;
+        let public=openssl(&["x509","-in",cert,"-pubkey","-noout"])?;
+        let key_public=openssl(&["pkey","-in",key,"-passin","pass:","-pubout"])?;
+        if public!=key_public{return Err("TLS certificate and key mismatch".into())}
+        for host in hosts{
+            openssl(&["verify","-purpose","sslserver","-verify_hostname",host,
+                "-CAfile",ca,"-no-CApath","-no-CAstore","-untrusted",cert,cert])?;
+        }
+        Ok(())
+    }
+    fn create(path:&Path,data:&[u8],gid:u32)->Result<()>{
+        let mut file=OpenOptions::new().write(true).create_new(true).mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW).open(path)?;
+        file.write_all(data)?;
+        if unsafe{libc::fchown(file.as_raw_fd(),0,gid)}!=0||unsafe{libc::fchmod(file.as_raw_fd(),0o640)}!=0{return Err(io::Error::last_os_error().into())}
+        file.sync_all()?;Ok(())
+    }
+    let master=trusted(&args[0],true,1024*1024)?;
+    let master_text=read_toml(&master)?;
+    let cfg:Config=toml::from_str(&master_text)?;
+    if !cfg.isolate_users||!cfg.tls{return Err("TLS rotation requires isolated TLS-enabled master".into())}
+    let base=master.parent().ok_or("missing master directory")?;
+    let host=args[1].to_ascii_lowercase();
+    let mut matches=cfg.sites.iter().filter(|s|s.hosts.iter().any(|h|h.eq_ignore_ascii_case(&host)));
+    let site=matches.next().ok_or("unknown TLS site")?;
+    if matches.next().is_some()||site.runtime_id.is_none(){return Err("TLS rotation requires unambiguous catalog-managed site".into())}
+    let gid=site.gid.ok_or("missing site group")?;
+    if gid<1000||gid==65534||gid==u32::MAX{return Err("invalid TLS site group".into())}
+    let deploy=site.deploy.as_ref().ok_or("TLS rotation requires hot deploy")?;
+    let marker=base.join(&deploy.marker);
+    let dir=marker.parent().ok_or("missing deploy directory")?;
+    if fs::canonicalize(dir)?!=dir{return Err("deploy directory must be canonical".into())}
+    observer::check_dir(dir)?;
+    let marker_name=local_name(&marker)?;
+    if marker_name.is_empty()||marker_name.len()>128||marker_name.starts_with('.')||
+        !marker_name.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'-'|b'_'|b'.')){
+        return Err("invalid TLS deployment marker".into())
+    }
+    let lock=OpenOptions::new().read(true).write(true).create(true).mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW|libc::O_NONBLOCK).open(dir.join(format!(".{marker_name}.publish-lock")))?;
+    let m=lock.metadata()?;
+    if !m.is_file()||m.uid()!=0||m.mode()&0o077!=0||m.nlink()!=1{return Err("invalid deployment publication lock".into())}
+    if unsafe{libc::flock(lock.as_raw_fd(),libc::LOCK_EX|libc::LOCK_NB)}!=0{return Err("deploy publication busy".into())}
+    let state=dir.join(format!(".{marker_name}.last-good"));
+    let active=observer::revision(&state)?;
+    if observer::revision(&marker)?!=active{return Err("deploy publication pending or rejected; restore accepted marker first".into())}
+    let source_hash=protected_digest(&active,false)?;
+    // Master configuration defines the immutable allowlist; normalize it just
+    // as serve() does, including aliases.
+    let mut hosts=site.hosts.iter().map(|h|h.to_ascii_lowercase()).collect::<Vec<_>>();
+    hosts.sort();
+    if hosts.is_empty()||hosts.iter().any(|h|!handoff::valid_host(h)){return Err("invalid TLS site host".into())}
+    let mut worker:toml::Value=toml::from_str(&read_toml(&active)?)?;
+    let server=worker.get_mut("server").and_then(toml::Value::as_table_mut).ok_or("missing server config")?;
+    let mut worker_hosts=server.get("hosts").and_then(|v|v.as_array()).ok_or("missing worker hosts")?.iter()
+        .map(|v|v.as_str().map(str::to_ascii_lowercase).ok_or("invalid worker host")).collect::<std::result::Result<Vec<_>,_>>()?;
+    worker_hosts.sort();
+    if hosts!=worker_hosts{return Err("TLS worker host allowlist mismatch".into())}
+    let tls=server.get_mut("tls").and_then(toml::Value::as_table_mut).ok_or("missing worker TLS config")?;
+    let cert=trusted(&args[2],false,1024*1024)?;
+    let key=trusted(&args[3],true,65536)?;
+    let ca=trusted(&args[4],false,1024*1024)?;
+    let name=&args[5];
+    receipt_name(name)?;
+    let dest=dir.join(name);
+    let stem=name.trim_end_matches(".toml");
+    let cert_dest=dir.join(format!("{stem}.fullchain.pem"));
+    let key_dest=dir.join(format!("{stem}.key.pem"));
+    for p in [&dest,&cert_dest,&key_dest]{
+        match fs::symlink_metadata(p){Err(e) if e.kind()==io::ErrorKind::NotFound=>{},Ok(_)=>return Err("TLS revision destination already exists".into()),Err(e)=>return Err(e.into())}
+    }
+    check(&cert,&key,&ca,&hosts)?;
+    // Copy rather than symlink: old generations and rollback retain their
+    // original certificate and key. Never replace a prior revision.
+    create(&cert_dest,&fs::read(&cert)?,gid)?;
+    create(&key_dest,&fs::read(&key)?,gid)?;
+    check(&cert_dest,&key_dest,&ca,&hosts)?;
+    tls.insert("certificate".into(),toml::Value::String(strpath(&cert_dest)?.to_owned()));
+    tls.insert("private_key".into(),toml::Value::String(strpath(&key_dest)?.to_owned()));
+    create(&dest,toml::to_string(&worker)?.as_bytes(),gid)?;
+    File::open(dir)?.sync_all()?;
+    let unchanged=||->Result<()>{
+        if observer::revision(&marker)?!=active||observer::revision(&state)?!=active||
+            protected_digest(&active,false)?!=source_hash||protected_digest(&master,true)?!=stage_digest(&master_text){
+            return Err("source changed during TLS rotation".into())
+        }
+        Ok(())
+    };
+    unchanged()?;
+    let tmp=dir.join(format!(".{marker_name}.tls-{}",std::process::id()));
+    let mut out=OpenOptions::new().write(true).create_new(true).mode(0o600).custom_flags(libc::O_NOFOLLOW).open(&tmp)?;
+    let result=(||->Result<()>{writeln!(out,"{name}")?;out.sync_all()?;unchanged()?;fs::rename(&tmp,&marker)?;Ok(())})();
+    drop(out);
+    if result.is_err(){let _=fs::remove_file(&tmp);return result}
+    if let Err(e)=File::open(dir).and_then(|d|d.sync_all()){eprintln!("SAKER_TLS_ROTATION_DURABILITY_WARNING: {e}")}
+    println!("SAKER_TLS_ROTATION_REQUESTED revision={name}");
+    Ok(())
+}
+
 fn validate_worker(site:&Site,config:&Path,master_listen:SocketAddr,tls:bool)->Result<()>{
     if site.uid.is_some(){
         protected(config,false)?;
@@ -1085,6 +1215,18 @@ fn validate_worker(site:&Site,config:&Path,master_listen:SocketAddr,tls:bool)->R
         let server=worker.get("server").ok_or("worker server required")?;
         let listen:SocketAddr=server.get("listen").and_then(|v|v.as_str()).ok_or("worker listen required")?.parse()?;
         if listen!=master_listen||server.get("tls").is_some()!=tls{return Err("worker must share master address and TLS mode".into())}
+        if site.uid.is_some(){
+            if let Some(t)=server.get("tls"){
+                for field in ["certificate","private_key"]{
+                    let path=config.parent().ok_or("missing worker config directory")?.join(t.get(field).and_then(|v|v.as_str()).ok_or("missing TLS file")?);
+                    protected(&path,false)?;
+                    if field=="private_key"{
+                        let m=std::fs::metadata(&path)?;
+                        if Some(m.gid())!=site.gid||m.mode()&0o007!=0||m.mode()&0o040==0{return Err("TLS private key must be protected and readable only by site group".into())}
+                    }
+                }
+            }
+        }
         let mut hosts=server.get("hosts").and_then(|v|v.as_array()).ok_or("worker hosts required")?.iter().map(|v|v.as_str().map(str::to_ascii_lowercase).ok_or("invalid worker host")).collect::<std::result::Result<Vec<_>,_>>()?;
         hosts.sort();
         if hosts!=site.hosts{return Err("worker/master host allowlist mismatch".into())}

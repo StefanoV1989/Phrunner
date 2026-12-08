@@ -23,7 +23,36 @@ assert $'phrunner\n--ini-inventory' config inventory
 assert $'phrunner\n--ini-defaults' config defaults
 assert $'phrunner\n--ini-check\n8.5.13' config validate 8.5.13
 assert $'phrunner\n--check-config\nfile.toml' config check file.toml
-assert $'phrunner-master\nextension-install\narg' extension install arg
+assert  extension install arg
+assert $'phrunner-master\nextension-import\narg' extension import arg
+assert $'phrunner\n--ini-inventory-managed\n8.5.13' extension inventory 8.5.13
+assert $'phrunner-master\n--config\nmaster.toml' host --config master.toml
+assert $'phrunner\nserve\n--config\nsites.toml' serve --config sites.toml
+assert $'phrunner\n--config\npath with spaces' run --config 'path with spaces'
+if "$s" runtime-install; then exit 1; fi
+if "$s" php version; then exit 1; fi
+"$s" --help | grep -q "sakerphp install"
+if "$s" config unsupported; then exit 1; fi
+rm "$tmp/package/phrunner"
+if "$s" version; then exit 1; fi
+assert $'phrunner-master\nruntime-list\nmaster.toml' versions master.toml
+echo SAKER_PUBLIC_PHP_CLI_OK
+phrunner-master\ntls-rotate\narg with spaces' tls rotate 'arg with spaces'
+assert  extension install arg
+assert $'phrunner-master\nextension-import\narg' extension import arg
+assert $'phrunner\n--ini-inventory-managed\n8.5.13' extension inventory 8.5.13
+assert $'phrunner-master\n--config\nmaster.toml' host --config master.toml
+assert $'phrunner\nserve\n--config\nsites.toml' serve --config sites.toml
+assert $'phrunner\n--config\npath with spaces' run --config 'path with spaces'
+if "$s" runtime-install; then exit 1; fi
+if "$s" php version; then exit 1; fi
+"$s" --help | grep -q "sakerphp install"
+if "$s" config unsupported; then exit 1; fi
+rm "$tmp/package/phrunner"
+if "$s" version; then exit 1; fi
+assert $'phrunner-master\nruntime-list\nmaster.toml' versions master.toml
+echo SAKER_PUBLIC_PHP_CLI_OK
+phrunner-master\nextension-install\narg' extension install arg
 assert $'phrunner-master\nextension-import\narg' extension import arg
 assert $'phrunner\n--ini-inventory-managed\n8.5.13' extension inventory 8.5.13
 assert $'phrunner-master\n--config\nmaster.toml' host --config master.toml

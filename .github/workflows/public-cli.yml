@@ -1,7 +1,7 @@
 name: Saker public PHP CLI
 on:
   push:
-    branches: [feat/sakerphp-cli]
+    branches: [feat/tls-certificate-rotation]
   workflow_dispatch:
 permissions:
   contents: read

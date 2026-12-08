@@ -1,7 +1,7 @@
 name: Native INI inventory and direct PHP performance gate
 on:
   push:
-    branches: [feat/sakerphp-cli]
+    branches: [feat/tls-certificate-rotation]
   workflow_dispatch:
 permissions:
   contents: read
@@ -93,6 +93,8 @@ jobs:
           /usr/bin/curl -V
           /usr/bin/curl -V | grep -q HTTP2
           PATH=/usr/bin:/bin:$PATH python3 -u tests/handoff_tls.py
+      - name: Verify isolated TLS certificate rotation and rollback
+        run: sudo python3 -u tests/tls_rotation.py
       - name: Restore independent PHP 8.4 SDK
         id: php84-cache
         uses: actions/cache/restore@v4
