@@ -221,3 +221,8 @@ Public HTTP ingress CI 48004712400 green. Add explicit public_tls supervisor mod
 ## Public HTTP application handoff checkpoint
 
 Public HTTPS CI 48018223234 green. Add explicit public_http mode with isolated catalog-managed hot-deploy site constraints and distinct worker readiness, preserving original TCP descriptor and real client IP. Public HTTP/TLS currently mutually exclusive per master instance; integrate dual listener and ACME/redirect per-host routing next. No automatic port takeover or production promotion. Retain fixed original benchmark and audit gate.
+
+
+## Dual public ingress checkpoint
+
+Public HTTP handoff CI green. One supervisor now supports primary public HTTPS plus distinct secondary HTTP listener; explicit per-site http/https transport, isolated separate generations, bind both before readiness, management uses site endpoint. Next: per-host HTTP ACME/redirect arbitration and same-host HTTP+HTTPS with shared application configuration and safe generation publication, then first issuance and staging-CA end-to-end. Retain all signed runtime distribution, HTTP features and fixed baseline/audit requirements.

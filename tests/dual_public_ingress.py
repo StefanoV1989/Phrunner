@@ -1,0 +1,97 @@
+#!/usr/bin/env python3
+"""One master, distinct public HTTP and TLS sites, independent generation swap."""
+import http.client,json,os,pathlib,shutil,signal,socket,ssl,subprocess,tempfile,time
+ROOT=pathlib.Path(__file__).resolve().parents[1]
+MASTER=ROOT/'target/master/release/phrunner-master'
+HTTP=18183
+HTTPS=18184
+assert os.geteuid()==0
+with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as probe:
+    probe.connect(('192.0.2.1',80));ADDRESS=probe.getsockname()[0]
+assert not ADDRESS.startswith('127.')
+parent=pathlib.Path('/sys/fs/cgroup')/f'saker-dual-{os.getpid()}'
+parent.mkdir()
+try:
+    (parent/'cgroup.subtree_control').write_text('+cpu +memory +pids')
+    with tempfile.TemporaryDirectory(prefix='saker-dual-',dir='/var/lib') as td:
+        base=pathlib.Path(td);base.chmod(0o755)
+        runtime=base/'runtime';shutil.copyfile(ROOT/'target/release/phrunner',runtime);runtime.chmod(0o755)
+        ini=base/'php.ini';shutil.copyfile(ROOT/'php.ini',ini);ini.chmod(0o644)
+        cert=base/'b.crt';key=base/'b.key'
+        subprocess.run(['openssl','req','-x509','-newkey','rsa:2048','-nodes','-days','2','-subj','/CN=b.test','-addext','subjectAltName=DNS:b.test','-keyout',str(key),'-out',str(cert)],check=True,capture_output=True)
+        os.chown(key,0,23302);key.chmod(0o640)
+        text=f'listen="0.0.0.0:{HTTPS}"\nhttp_listen="0.0.0.0:{HTTP}"\ntls=true\npublic_tls=true\nisolate_users=true\nrestart_workers=true\ncgroup_parent={json.dumps(str(parent))}\n[runtimes.php85]\nbinary={json.dumps(str(runtime))}\nphp_version="8.5.13"\n'
+        for host,uid,port,transport in [('a.test',23301,HTTP,'http'),('b.test',23302,HTTPS,'https')]:
+            app=base/host;(app/'public').mkdir(parents=True)
+            script=app/'public/index.php'
+            script.write_text('<?php echo json_encode(["host"=>'+json.dumps(host)+',"pid"=>getmypid(),"ip"=>$_SERVER["REMOTE_ADDR"],"https"=>$_SERVER["HTTPS"]??"off"]);')
+            for p in (app,app/'public',script):os.chown(p,uid,uid)
+            app.chmod(0o700);(app/'public').chmod(0o700);script.chmod(0o600)
+            worker=base/(host+'.toml')
+            worker_text=f'[server]\nlisten="0.0.0.0:{port}"\nphp_threads=2\nmax_inflight=16\nhosts=["{host}"]\n'
+            if transport=='https':
+                worker_text+=f'[server.tls]\ncertificate={json.dumps(str(cert))}\nprivate_key={json.dumps(str(key))}\n'
+            worker.write_text(worker_text+f'[application]\nroot={json.dumps(str(app))}\n[php]\nini={json.dumps(str(ini))}\n')
+            os.chown(worker,0,uid);worker.chmod(0o640)
+            marker=base/(host+'.marker');marker.write_text(worker.name+'\n');marker.chmod(0o600)
+            text+=f'[[sites]]\nhosts=["{host}"]\ntransport="{transport}"\nruntime_id="php85"\nconfig={json.dumps(str(worker))}\nuid={uid}\ngid={uid}\n[sites.limits]\ncpu_millis=2000\nmemory_mib=1024\npids_max=128\n[sites.deploy]\nmarker={json.dumps(str(marker))}\ngeneration_memory_mib=512\ngeneration_pids_max=64\n'
+        cfg=base/'master.toml';cfg.write_text(text);cfg.chmod(0o600)
+        for label,bad in [('missing-mode',text.replace('transport="http"\n','')),('same-port',text.replace(f'http_listen="0.0.0.0:{HTTP}"',f'http_listen="0.0.0.0:{HTTPS}"')),('invalid-mode',text.replace('transport="http"','transport="both"'))]:
+            path=base/(label+'.toml');path.write_text(bad);path.chmod(0o600)
+            r=subprocess.run([str(MASTER),'--config',str(path)],capture_output=True,timeout=10)
+            assert r.returncode!=0,(label,r.stdout,r.stderr)
+        ctx=ssl.create_default_context(cafile=str(cert))
+        def get(host,tls):
+            with socket.create_connection((ADDRESS,HTTPS if tls else HTTP),timeout=3) as raw:
+                s=ctx.wrap_socket(raw,server_hostname=host) if tls else raw
+                try:
+                    s.sendall(f'GET / HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n'.encode())
+                    r=http.client.HTTPResponse(s);r.begin();assert r.status==200
+                    return json.loads(r.read())
+                finally:
+                    if tls:s.close()
+        logfile=base/'master.log'
+        def wait(fn):
+            end=time.monotonic()+30
+            while time.monotonic()<end:
+                try:
+                    if fn():return
+                except (OSError,http.client.HTTPException):pass
+                time.sleep(.05)
+            raise AssertionError(logfile.read_text())
+        with logfile.open('wb') as log:
+            p=subprocess.Popen([str(MASTER),'--config',str(cfg)],cwd='/',stdout=log,stderr=subprocess.STDOUT)
+            try:
+                wait(lambda:logfile.read_text().count('PHRUNNER_HANDOFF_READY')==2)
+                a=get('a.test',False);b=get('b.test',True)
+                assert a['host']=='a.test' and a['https']=='off' and b['host']=='b.test' and b['https']=='on'
+                assert a['ip']==b['ip']==ADDRESS
+                for host,tls in [('a.test',True),('b.test',False)]:
+                    try:get(host,tls);raise AssertionError('wrong transport routed')
+                    except (OSError,http.client.HTTPException):pass
+                for host,uid,tls in [('a.test',23301,False),('b.test',23302,True)]:
+                    other='b.test' if host=='a.test' else 'a.test'
+                    other_tls=not tls;other_before=get(other,other_tls);before=get(host,tls)
+                    revision=base/(host+'.next.toml');shutil.copyfile(base/(host+'.toml'),revision);os.chown(revision,0,uid);revision.chmod(0o640)
+                    tmp=base/'publish.tmp';tmp.write_text(revision.name+'\n');tmp.chmod(0o600);tmp.replace(base/(host+'.marker'))
+                    state=base/('.'+host+'.marker.last-good')
+                    wait(lambda:state.read_text().strip()==revision.name and get(host,tls)['pid']!=before['pid'])
+                    assert get(other,other_tls)==other_before
+                assert p.poll() is None
+            finally:
+                if p.poll() is None:p.send_signal(signal.SIGTERM)
+                try:p.wait(timeout=25)
+                except subprocess.TimeoutExpired:p.kill();p.wait()
+            assert p.returncode==0,logfile.read_text()
+    print('SAKER_DUAL_PUBLIC_INGRESS_OK simultaneous protocol-specific listeners and isolated site deployments',flush=True)
+finally:
+    for group in parent.glob('saker-site-*'):
+        (group/'cgroup.kill').write_text('1')
+        for leaf in group.glob('generation-*'):
+            for _ in range(100):
+                try:leaf.rmdir();break
+                except OSError:time.sleep(.05)
+        for _ in range(100):
+            try:group.rmdir();break
+            except OSError:time.sleep(.05)
+    parent.rmdir()

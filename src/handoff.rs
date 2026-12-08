@@ -170,6 +170,11 @@ pub async fn dispatch_live_mode(listen:SocketAddr,routes:LiveRoutes,tls:bool,pub
         return Err(invalid("loopback or explicitly enabled public handoff required"))
     }
     let listener=TcpListener::bind(listen).await?;
+    dispatch_bound(listener,listen,routes,tls).await
+}
+// Supervisor may bind both listeners before either announces readiness.
+pub async fn dispatch_bound(listener:TcpListener,listen:SocketAddr,routes:LiveRoutes,tls:bool)->io::Result<()>{
+    if routes.is_empty()||routes.len()>256||listener.local_addr()?!=listen{return Err(invalid("invalid bound dispatcher"))}
     let routes=Arc::new(routes);let slots=Arc::new(Semaphore::new(MAX_CLASSIFY));
     let fast=!tls&&std::env::var("PHRUNNER_HANDOFF_FAST").as_deref()!=Ok("0");
     println!("PHRUNNER_HANDOFF_READY {listen}");

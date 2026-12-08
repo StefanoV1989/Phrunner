@@ -42,7 +42,7 @@ fn verify_extension(e:&Extension)->Result<()>{
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Config{listen:SocketAddr,sites:Vec<Site>,#[serde(default)] tls:bool,#[serde(default)] public_tls:bool,#[serde(default)] public_http:bool,#[serde(default)] isolate_users:bool,#[serde(default)] restart_workers:bool,cgroup_parent:Option<PathBuf>,#[serde(default)] runtimes:HashMap<String,Runtime>,catalog_marker:Option<PathBuf>}
+struct Config{listen:SocketAddr,http_listen:Option<SocketAddr>,sites:Vec<Site>,#[serde(default)] tls:bool,#[serde(default)] public_tls:bool,#[serde(default)] public_http:bool,#[serde(default)] isolate_users:bool,#[serde(default)] restart_workers:bool,cgroup_parent:Option<PathBuf>,#[serde(default)] runtimes:HashMap<String,Runtime>,catalog_marker:Option<PathBuf>}
 #[derive(Deserialize,Serialize,Clone,PartialEq,Eq)]
 #[serde(deny_unknown_fields)]
 struct Runtime{binary:PathBuf,php_version:String,#[serde(default,skip_serializing_if="Option::is_none")] package:Option<RuntimePackagePin>,#[serde(default)] extensions:HashMap<String,Extension>}
@@ -249,7 +249,15 @@ pub fn check_runtime_package(args:&[String])->Result<()>{
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Site{hosts:Vec<String>,#[serde(default)] runtime:PathBuf,runtime_id:Option<String>,#[serde(skip)] expected_php:Option<String>,#[serde(skip)] public_tls:bool,#[serde(skip)] public_http:bool,config:PathBuf,#[serde(default)] env:HashMap<String,String>,uid:Option<u32>,gid:Option<u32>,limits:Option<cgroup::Limits>,deploy:Option<observer::DeployConfig>,#[serde(default)] persist_sakerfile:bool,#[serde(default)] validate_portable_ini:bool}
+struct Site{hosts:Vec<String>,transport:Option<String>,#[serde(skip)] active_listener:Option<SocketAddr>,#[serde(default)] runtime:PathBuf,runtime_id:Option<String>,#[serde(skip)] expected_php:Option<String>,#[serde(skip)] public_tls:bool,#[serde(skip)] public_http:bool,config:PathBuf,#[serde(default)] env:HashMap<String,String>,uid:Option<u32>,gid:Option<u32>,limits:Option<cgroup::Limits>,deploy:Option<observer::DeployConfig>,#[serde(default)] persist_sakerfile:bool,#[serde(default)] validate_portable_ini:bool}
+fn site_endpoint(site:&Site,listen:SocketAddr,tls:bool,http_listen:Option<SocketAddr>)->Result<(SocketAddr,bool)>{
+    match (http_listen,site.transport.as_deref()){
+        (None,None)=>Ok((listen,tls)),
+        (Some(_),Some("https"))=>Ok((listen,true)),
+        (Some(http),Some("http"))=>Ok((http,false)),
+        _=>Err("explicit http or https site transport required only in dual-listener mode".into())
+    }
+}
 struct Managed {
     site:Site, slot:handoff::RouteSlot, child:Option<Child>,generation:Option<cgroup::Group>,retired:Option<Retired>,group:Option<cgroup::Group>,watch:Option<observer::Observer>,sequence:u64,
     started:Instant, retry_at:Instant, attempts:u32,
@@ -369,6 +377,16 @@ pub fn serve(path:&Path)->Result<()>{
             (cfg.listen.port()<1024&&cfg.listen.port()!=80))){
         return Err("loopback or isolated cgroup-managed public handoff and 1..64 sites required".into())
     }
+    if let Some(http)=cfg.http_listen{
+        if !cfg.public_tls||!cfg.tls||cfg.public_http||http==cfg.listen||http.port()==0||
+            http.port()==cfg.listen.port()||(http.port()<1024&&http.port()!=80){
+            return Err("dual ingress requires primary public TLS and distinct secondary HTTP port".into())
+        }
+        if !cfg.sites.iter().any(|s|s.transport.as_deref()==Some("http"))||
+            !cfg.sites.iter().any(|s|s.transport.as_deref()==Some("https")){
+            return Err("dual ingress requires at least one site of each transport".into())
+        }
+    }
     let mut known=std::collections::HashSet::new();
     let mut sites=Vec::new();
     let mut markers=std::collections::HashSet::new();
@@ -391,8 +409,10 @@ pub fn serve(path:&Path)->Result<()>{
     }
     // Validate the entire configuration before starting any worker.
     for mut site in cfg.sites{
-        site.public_tls=cfg.public_tls;
-        site.public_http=cfg.public_http;
+        let (address,uses_tls)=site_endpoint(&site,cfg.listen,cfg.tls,cfg.http_listen)?;
+        site.active_listener=Some(address);
+        site.public_tls=cfg.public_tls&&uses_tls;
+        site.public_http=cfg.public_http||(cfg.http_listen.is_some()&&!uses_tls);
         if (cfg.public_tls||cfg.public_http)&&(site.runtime_id.is_none()||site.deploy.is_none()){
             return Err("public handoff requires catalog runtime and hot-deploy resource reserve for every site".into())
         }
@@ -445,7 +465,7 @@ pub fn serve(path:&Path)->Result<()>{
             site.config=initial;
             Some(watch)
         }else{None};
-        validate_worker(&site,&site.config,cfg.listen,cfg.tls)?;
+        validate_worker(&site,&site.config,address,uses_tls)?;
         resolve_runtime(&site,&site.config,&runtimes)?;
         sites.push((site,watch));
 
@@ -454,6 +474,7 @@ pub fn serve(path:&Path)->Result<()>{
     if let (Some(w),Some(initial))=(&catalog_watch,&catalog_initial){w.commit(initial)?;}
     let stop=Arc::new(AtomicBool::new(false));
     let mut routes=HashMap::new();
+    let mut http_routes=HashMap::new();
     let mut managed=Vec::new();
     for (site,watch) in sites{
         let slot=Arc::new(RwLock::new(None));
@@ -471,7 +492,8 @@ pub fn serve(path:&Path)->Result<()>{
             if let Err(e)=w.commit(&site.config){terminate(&mut child);return Err(e.into())}
         }
         *slot.write().map_err(|_|"route lock poisoned")?=Some(channel);
-        for h in &site.hosts{routes.insert(h.clone(),slot.clone());}
+        let table=if cfg.http_listen.is_some()&&site.public_http{&mut http_routes}else{&mut routes};
+        for h in &site.hosts{table.insert(h.clone(),slot.clone());}
         managed.push(Managed{site,slot,child:Some(child),generation,retired:None,group,watch,sequence:0,started:Instant::now(),retry_at:Instant::now(),attempts:0});
     }
     println!("PHRUNNER_MASTER_WORKERS_READY count={}",managed.len());
@@ -508,7 +530,9 @@ pub fn serve(path:&Path)->Result<()>{
                             if m.retired.is_none(){
                                 if let Some(next)=m.watch.as_mut().and_then(|w|w.changed()){
                                     if next!=m.site.config{
-                                        if let Err(e)=deploy(m,next,&runtimes,&stop_worker,listen,tls){
+                                        let address=m.site.active_listener.unwrap_or(listen);
+                                        let uses_tls=if m.site.public_http{false}else{tls};
+                                        if let Err(e)=deploy(m,next,&runtimes,&stop_worker,address,uses_tls){
                                             eprintln!("PHRUNNER_DEPLOY_REJECTED host={} error={e}",m.site.hosts[0]);
                                         }
                                     }
@@ -558,7 +582,20 @@ pub fn serve(path:&Path)->Result<()>{
         }
         for m in &mut managed{if let Some(mut c)=m.child.take(){if !matches!(c.try_wait(),Ok(Some(_))){let _=c.kill();let _=c.wait();}}}
     })?;
-    let result=rt.block_on(handoff::dispatch_live_mode(cfg.listen,routes,cfg.tls,cfg.public_tls||cfg.public_http));
+    let result=rt.block_on(async{
+        if let Some(http)=cfg.http_listen{
+            // Bind both before publishing either readiness event. A failure
+            // on either listener stops the entire ingress, not a partial host.
+            let https_listener=tokio::net::TcpListener::bind(cfg.listen).await?;
+            let http_listener=tokio::net::TcpListener::bind(http).await?;
+            tokio::select!{
+                result=handoff::dispatch_bound(https_listener,cfg.listen,routes,true)=>result,
+                result=handoff::dispatch_bound(http_listener,http,http_routes,false)=>result
+            }
+        }else{
+            handoff::dispatch_live_mode(cfg.listen,routes,cfg.tls,cfg.public_tls||cfg.public_http).await
+        }
+    });
     stop.store(true,Ordering::Release);
     monitor.join().map_err(|_|"supervisor panicked")?;
     result?;
@@ -920,7 +957,8 @@ pub fn stage_php_revision(args:&[String])->Result<()>{
     let state=dir.join(format!(".{marker_name}.last-good"));
     let active=observer::revision(&state)?;
     let source_sha256=protected_digest(&active,false)?;
-    validate_worker(&site,&active,cfg.listen,cfg.tls)?;
+    let (site_listen,site_tls)=site_endpoint(&site,cfg.listen,cfg.tls,cfg.http_listen)?;
+    validate_worker(&site,&active,site_listen,site_tls)?;
     let (source_runtime,source_version,_)=resolve_runtime(&site,&active,&catalog)?;
     if source_version.is_none()||!source_runtime.is_file(){return Err("invalid active catalog runtime".into())}
     let target=catalog.get(&args[2]).ok_or("unknown target runtime")?;
@@ -978,7 +1016,7 @@ pub fn stage_php_revision(args:&[String])->Result<()>{
     // orphan; never overwrite or delete a destination belonging to another run.
     create(dir,&ini,effective.as_bytes(),gid,0o640)?;
     create(dir,&dest,config.as_bytes(),gid,0o640)?;
-    validate_worker(&site,&dest,cfg.listen,cfg.tls)?;
+    validate_worker(&site,&dest,site_listen,site_tls)?;
     resolve_runtime(&site,&dest,&catalog)?;
     validate_portable_ini(&target.binary,&target.php_version,&dest)?;
     if observer::revision(&state)?!=active||protected_digest(&active,false)?!=source_sha256||
@@ -1153,6 +1191,7 @@ fn rotate_tls_checked(args:&[String],renewal:bool)->Result<()>{
     let host=args[1].to_ascii_lowercase();
     let mut matches=cfg.sites.iter().filter(|s|s.hosts.iter().any(|h|h.eq_ignore_ascii_case(&host)));
     let site=matches.next().ok_or("unknown TLS site")?;
+    if !site_endpoint(site,cfg.listen,cfg.tls,cfg.http_listen)?.1{return Err("site does not use TLS".into())}
     if matches.next().is_some()||site.runtime_id.is_none(){return Err("TLS rotation requires unambiguous catalog-managed site".into())}
     let gid=site.gid.ok_or("missing site group")?;
     if gid<1000||gid==65534||gid==u32::MAX{return Err("invalid TLS site group".into())}
