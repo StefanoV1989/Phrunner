@@ -1,0 +1,16 @@
+[Unit]
+Description=SakerPHP isolated ACME HTTP-01 responder
+After=network.target
+
+[Service]
+User=saker-acme
+Group=saker-acme
+ExecStart=/opt/sakerphp/bin/sakerphp tls challenge-serve /etc/sakerphp/acme-http01.toml
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target

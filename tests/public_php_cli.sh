@@ -32,6 +32,7 @@ assert $'phrunner\n--ini-check\n8.5.13' config validate 8.5.13
 assert $'phrunner\n--check-config\nfile.toml' config check file.toml
 assert $'phrunner-master\ntls-rotate\narg with spaces' tls rotate 'arg with spaces'
 assert $'phrunner-master\ntls-reconcile\narg with spaces' tls reconcile 'arg with spaces'
+assert $'phrunner-master\ntls-challenge-serve\nacme.toml' tls challenge-serve acme.toml
 assert $'phrunner-master\nextension-install\narg' extension install arg
 assert $'phrunner-master\nextension-import\narg' extension import arg
 assert $'phrunner\n--ini-inventory-managed\n8.5.13' extension inventory 8.5.13

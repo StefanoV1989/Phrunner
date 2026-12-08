@@ -97,3 +97,6 @@ Owner confirmed hybrid packaging: default native embedded PHP with optional inst
 
 
 - TLS rotation CI [47967643394](https://github.com/StefanoV1989/Phrunner/actions/runs/47967643394) and CLI 47967643189 green (commit 1e250de561027fca520cfe859f32c8a1d316be36). Fixed-baseline RPS +0.27%, +0.56%, +0.18%; p95 +0.21%, +0.16%, +0.57%; p99 -5.86%, -0.22%, +0.50%. New candidate adds idempotent ACME lineage reconciliation and example Certbot renewal systemd units, without request-path changes. Native issuance, public challenge routing and actual ACME integration test still open. CI pending.
+
+
+- [ACME reconcile CI 47989419219](https://github.com/StefanoV1989/Phrunner/actions/runs/47989419219) and CLI 47989419230 green, commit cbb80e06b96d06d4bb812ece1ca708477456206a. Fixed baseline RPS +0.52%, -0.24%, +0.69%; p95 -11.30%, -3.94%, -1.81%; p99 -7.11%, -5.43%, -1.08%. Candidate implements isolated bounded HTTP-01 listener for protected Certbot webroots, strict exact host/token routing and dedicated service example; external public port 80 forwarding and live CA issuance still required. CI pending; normal PHP HTTP path unchanged.

@@ -201,3 +201,8 @@ Runtime install and sakerphp CLI green. Begin TLS lifecycle with root-only valid
 ## ACME lineage reconciliation checkpoint
 
 TLS rotation CI green. Add idempotent renewal deployment against trusted existing ACME/Certbot lineage, refuse stale or unchanged issuance under site lock, example scheduled renewal service/timer. No native ACME account/challenge/first issuance yet; public ingress and real ACME end-to-end testing remain required. No automatic timer installation or HTTP-path work. Preserve all PHP distribution and security/benchmark requirements.
+
+
+## HTTP-01 challenge checkpoint
+
+ACME reconciliation CI 47989419219 green. Add unprivileged dedicated HTTP-01 responder with explicit host/webroot mapping, protected bounded token files and strict request framing, separate loopback listener and systemd example. Certbot webroot issuance can use a separately configured external public edge; built-in public ingress, initial TLS activation and native ACME account/issuance still open. Test local token publication/removal and isolation, no actual CA claim. Keep original fixed native regression baseline and all prior functionality.
