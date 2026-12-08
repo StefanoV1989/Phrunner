@@ -87,6 +87,7 @@ fn classify(buf:&[u8])->io::Result<Option<String>>{
         if name==axum::http::header::HOST{
             if host.is_some(){return Err(invalid("duplicate host"))}
             let v=std::str::from_utf8(v).map_err(|_|invalid("invalid host"))?.trim_matches([' ','\t']);
+            if v.contains('@'){return Err(invalid("host userinfo not allowed"))}
             let a=v.parse::<Authority>().map_err(|_|invalid("invalid host"))?;
             if !valid_host(a.host()){return Err(invalid("invalid hostname"))}
             host=Some(a.host().to_ascii_lowercase());
@@ -162,10 +163,11 @@ pub async fn dispatch_live(listen:SocketAddr,routes:LiveRoutes,tls:bool)->io::Re
 }
 // Only the isolated supervisor can explicitly select this mode. Keep the
 // existing dispatcher entry points loopback-only.
-pub async fn dispatch_live_mode(listen:SocketAddr,routes:LiveRoutes,tls:bool,public_tls:bool)->io::Result<()>{
+pub async fn dispatch_live_mode(listen:SocketAddr,routes:LiveRoutes,tls:bool,public:bool)->io::Result<()>{
+    let standard_port=if tls{443}else{80};
     if listen.port()==0||routes.is_empty()||routes.len()>256||
-        (!public_tls&&!listen.ip().is_loopback())||(public_tls&&(!tls||(listen.port()<1024&&listen.port()!=443))){
-        return Err(invalid("loopback or explicitly enabled public TLS handoff required"))
+        (!public&&!listen.ip().is_loopback())||(public&&listen.port()<1024&&listen.port()!=standard_port){
+        return Err(invalid("loopback or explicitly enabled public handoff required"))
     }
     let listener=TcpListener::bind(listen).await?;
     let routes=Arc::new(routes);let slots=Arc::new(Semaphore::new(MAX_CLASSIFY));
@@ -201,9 +203,13 @@ impl HandoffListener{
         Self::new_mode(sock,local,false)
     }
     pub fn new_mode(sock:UnixDatagram,local:SocketAddr,public_tls:bool)->io::Result<Self>{
-        let listener=Self{sock:AsyncFd::new(sock)?,local,public_tls};
+        Self::new_public_mode(sock,local,public_tls,false)
+    }
+    pub fn new_public_mode(sock:UnixDatagram,local:SocketAddr,public_tls:bool,public_http:bool)->io::Result<Self>{
+        if public_tls&&public_http{return Err(invalid("conflicting public handoff modes"))}
+        let listener=Self{sock:AsyncFd::new(sock)?,local,public_tls:public_tls||public_http};
         if std::env::var("PHRUNNER_HANDOFF_READY_ACK").as_deref()==Ok("1"){
-            let ack:&[u8]=if public_tls{b"SAKER-HANDOFF/2 PUBLIC TLS READY"}else{b"PHRUNNER-HANDOFF/1 READY"};
+            let ack:&[u8]=if public_tls{b"SAKER-HANDOFF/2 PUBLIC TLS READY"}else if public_http{b"SAKER-HANDOFF/2 PUBLIC HTTP READY"}else{b"PHRUNNER-HANDOFF/1 READY"};
             let n=listener.sock.get_ref().send(ack)?;
             if n!=ack.len(){return Err(invalid("short worker readiness message"))}
         }

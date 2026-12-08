@@ -552,6 +552,12 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
         Some(_)=>return Err("public TLS requires managed handoff".into())
     };
     std::env::remove_var("PHRUNNER_PUBLIC_TLS_HANDOFF");
+    let public_http=match std::env::var_os("PHRUNNER_PUBLIC_HTTP_HANDOFF"){
+        None=>false,
+        Some(flag) if flag=="1"&&handoff_sock.is_some()&&!public_tls&&std::env::var("PHRUNNER_HANDOFF_READY_ACK").as_deref()==Ok("1")=>true,
+        Some(_)=>return Err("public HTTP requires managed handoff".into())
+    };
+    std::env::remove_var("PHRUNNER_PUBLIC_HTTP_HANDOFF");
     if let Some(expected)=std::env::var_os("PHRUNNER_EXPECTED_PHP_VERSION"){
         if handoff_sock.is_none()||expected.to_str()!=Some(php_version){return Err("embedded PHP version does not match registered runtime".into())}
         std::env::remove_var("PHRUNNER_EXPECTED_PHP_VERSION");
@@ -585,7 +591,7 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
     if args.iter().any(|x|x=="--help"||x=="-h"){
         println!("Usage: phrunner serve --config PATH (virtual hosts)\n       phrunner check-sites --config PATH\n       phrunner --config PATH\n       phrunner [application directory] [port] [PHP threads] [max in-flight PHP requests]\nDefault: applications/demo 8080 available CPU threads, max(128, threads*4) in-flight");return Ok(())
     }
-    let config::Config{listen:local,threads,inflight,root,public,entrypoints,ini,locked_ini,required_extensions,extensions,forward_authorization,persistent_bootstrap,persistent: inline_persistent,tls,hosts}=config::load_mode(&args[1..],public_tls)?;
+    let config::Config{listen:local,threads,inflight,root,public,entrypoints,ini,locked_ini,required_extensions,extensions,forward_authorization,persistent_bootstrap,persistent: inline_persistent,tls,hosts}=config::load_mode(&args[1..],public_tls,public_http)?;
     if handoff_sock.is_some()&&hosts.is_empty(){return Err("experimental handoff requires explicit site hosts".into())}
     let handoff_hosts=hosts.clone();
     let public_fd=Arc::new(std::fs::File::open(&public)?);
@@ -742,7 +748,7 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
                         if shutdown::wait(shutdown_fd).await.is_err(){std::process::abort()}
                     }).await
             }
-            let listener=handoff::HandoffListener::new(sock,local)?;
+            let listener=handoff::HandoffListener::new_public_mode(sock,local,false,public_http)?;
             println!("PHRUNNER_HANDOFF_WORKER_READY {local}");
             return axum::serve(listener,Router::new().fallback(handle_handoff).with_state(app).into_make_service_with_connect_info::<handoff::HandoffPeer>())
                 .with_graceful_shutdown(async move{

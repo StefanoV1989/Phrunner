@@ -106,3 +106,6 @@ Owner confirmed hybrid packaging: default native embedded PHP with optional inst
 
 
 - [Public HTTP CI 48004712400](https://github.com/StefanoV1989/Phrunner/actions/runs/48004712400) and CLI 48004712422 green, commit 9c0ac2a4d35e0d0c40380cee681127e78c40e4b8. Fixed baseline RPS +0.87%, -0.22%, +0.90%; p95 -1.40%, +0.61%, -1.74%; p99 +7.40%, +1.92%, -1.84%. Previous C25 tail outlier smaller, not eliminated as a general risk. Public TLS handoff candidate uses explicit isolation, cgroup reserve, startup-only mode and versioned readiness; native direct default unchanged. New non-loopback integration test and previous fixed benchmark retained. CI pending; public security review still required.
+
+
+- [Public HTTPS CI 48018223234](https://github.com/StefanoV1989/Phrunner/actions/runs/48018223234) and CLI 48018223024 green, commit db317b3d2cc50d82ce91e6cf09ee92a096ff3a29. Fixed baseline RPS +2.49%, +3.33%, +1.80%; p95 -1.65%, -2.17%, -1.18%; p99 +3.28%, -0.77%, -1.11%. New candidate adds opt-in public plaintext HTTP handoff with distinct readiness, original source/body, negative config and isolation tests. Single protocol per master for now; unified dual listener, ACME arbitration and public security audit pending. CI pending. No optional per-request middleware added.

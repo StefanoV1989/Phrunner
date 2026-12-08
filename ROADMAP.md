@@ -216,3 +216,8 @@ HTTP-01 CI 48000739680 green. First ingress step: explicit opt-in public port 80
 ## Public HTTPS handoff checkpoint
 
 Public HTTP ingress CI 48004712400 green. Add explicit public_tls supervisor mode requiring isolated catalog-managed hot-deploy sites with resource limits; original TCP descriptor delivered to worker, no reverse proxy. Separate readiness acknowledgment prevents older incompatible runtime from silently passing. Direct native listeners and raw handoff remain loopback-only. Test non-loopback client, source address, certificate rotation, SNI/Host isolation and negative config; no per-request optional middleware. Ordinary HTTP application forwarding, initial ACME issuance, public CA end-to-end, IPv6 and security audit remain open. Fixed original benchmark gate unchanged.
+
+
+## Public HTTP application handoff checkpoint
+
+Public HTTPS CI 48018223234 green. Add explicit public_http mode with isolated catalog-managed hot-deploy site constraints and distinct worker readiness, preserving original TCP descriptor and real client IP. Public HTTP/TLS currently mutually exclusive per master instance; integrate dual listener and ACME/redirect per-host routing next. No automatic port takeover or production promotion. Retain fixed original benchmark and audit gate.
