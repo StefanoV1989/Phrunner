@@ -1,0 +1,60 @@
+# TLS, native ACME and certificate lifecycle
+
+[Manual index](README.md) · [Historical implementation checkpoints](../TLS-ROTATION.md)
+
+Public TLS/HTTP descriptor handoff and certificate rotation have green regression checkpoints, but final public security review and actual ACME CA lifecycle validation remain open. Configurable renewal policy/ARI is the current candidate under CI. Do not expose experimental deployments as production-ready.
+
+## Manual certificates
+
+Worker [server.tls] certificate and private_key point to protected PEM files outside app root. Standalone listens only loopback; public master controls exact SNI/Host routing and each satellite terminates TLS. In dual mode choose https-only or both; redirect_https on TLS-only site handles bodyless HTTP GET/HEAD. No automatic redirect on both. See [configuration](configuration.md). For administrator rotation:
+
+```sh
+sudo sakerphp tls rotate /etc/sakerphp/master.toml shop.example.com /root/certs/fullchain.pem /root/certs/key.pem /etc/ssl/certs/ca-certificates.crt site-cert-v2.toml
+```
+
+Absolute canonical protected root paths; source key private 0600, validate matching key, trust chain, hostname aliases and remaining validity. New immutable site-group-readable copy and revision, guarded publication and readiness; old certificate remains until successful generation change. Reconcile is idempotent on same leaf, requires later expiry for distinct leaf except initial pending mode. Rotate can intentionally replace with a shorter valid cert. Inspect accepted state; command success means publication requested.
+
+## Let's Encrypt
+
+Use dual public HTTP:80 / HTTPS:443, isolated runtime catalog, protected hot deploy, unique root-owned ACME webroot and valid public DNS aliases. Ensure external challenge reachability and CAA authorization. Create .well-known/acme-challenge under webroot with root-owned traversable nonwritable directories, token files 0644. Reserved GET challenge path before SakerFile/cache/PHP, validates token, no-store, no PHP fallback. HTTPS-only site challenge handled on shared HTTP ingress; dual application site handled per HTTP request including keepalive.
+
+For first issuance without any certificate use site transport="both", initial_tls=true, acme_webroot, worker server.listen equal to HTTPS endpoint but omit server.tls. HTTP works, HTTPS rejects until validated certificate revision. Once active a certificate-free revision is rejected. See complete example in configuration.md. Do not use this mode for an application that cannot serve HTTP before TLS activation.
+
+```sh
+sudo sakerphp tls issue /etc/sakerphp/master.toml shop.example.com admin@example.com --plan
+sudo sakerphp tls issue /etc/sakerphp/master.toml shop.example.com admin@example.com --dry-run
+sudo sakerphp tls issue /etc/sakerphp/master.toml shop.example.com admin@example.com
+```
+
+Plan offline; dry-run contacts staging, never deploys; normal command requests production certificate for all aliases, agrees to CA terms. Native Rust instant-acme pinned 0.8.5, no Certbot required; system OpenSSL and CA bundle remain used for certificate validation. --certbot and --certbot-dry-run explicitly use separately installed Certbot. State is private mode 0700 per-lineage directory adjacent to deploy revisions; account files 0600 separated production/staging, bounded order, exclusive webroot lock, challenge cleanup, unique issued key/cert. Hard kill can leave token file requiring administrator cleanup. Never serve the private state directory. Failed issuance/activation does not overwrite accepted generation. Real CA issuance not yet verified in CI.
+
+## Automatic renewal
+
+acme_email on site enrolls ACME management; manual certs not enrolled by default. Administrator installs example sakerphp-acme-renew.service/.timer and enables timer after verifying paths:
+
+```sh
+sudo sakerphp tls renew-all /etc/sakerphp/master.toml --plan
+sudo systemctl daemon-reload
+sudo systemctl enable --now sakerphp-acme-renew.timer
+sudo journalctl -u sakerphp-acme-renew.service
+```
+
+The timer unit files must first be copied into /etc/systemd/system, paths checked; installer automation is pending. renew-all checks enrolled sites, isolates per-site failure and reports aggregate exit status. Current policy candidate changes timer to hourly with jitter. Older verified checkpoint uses 30 days before expiry and twice-daily timer.
+
+Candidate root policy, one-line inline TOML:
+
+```toml
+acme_renewal = { enabled = true, strategy = "ari", percent = 67 }
+```
+
+Optional site override:
+
+```toml
+acme_renewal = { enabled = true, strategy = "percent", percent = 75 }
+```
+
+Global off vetoes site on; default on for enrolled sites. percent is elapsed validity, 50–90, default 67. 75% of 90-day validity is 67.5 days after notBefore; 75% of 45 days is 33.75. Safety margin scales with actual validity. ARI for receipt-backed production leaves uses persisted randomized target and CA retry-after, replacement identifier; other certificates use fractional fallback. ARI failure uses cached schedule or percent. No guarantee of public CA success; verify DNS/CAA, system time, account state and journal, accepted revision and served cert. Retry/backoff and alerts remain pending.
+
+## Planned — not valid configuration yet
+
+Automatic Certificate Failover: explicit manual-primary + native ACME standby; prepare before expiry (proposed 14 days configurable), keep manual priority until needed, separate renewal and validation, restore valid manual replacement automatically by default. No plaintext downgrade, fail closed if neither valid. Future SakerPanel can manage global/site renewal and delegate scoped settings to authorized customers; no existing panel API/controls. No DNS-01/wildcards or full end-to-end CA tests yet. These items must be documented here with exact implemented parameters and CI before being called complete.

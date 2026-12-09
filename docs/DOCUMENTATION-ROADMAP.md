@@ -1,3 +1,18 @@
+# Documentation gate — mandatory for every feature
+
+The canonical current implementation manual is [docs/manual/README.md](manual/README.md). Owner decision: maintain it during development, never postpone parameter documentation until release. The historical checklist below remains for coverage.
+
+Every roadmap implementation commit/PR must:
+1. Update the matching current manual section and index if needed in the same change.
+2. Document every added, changed, deprecated or removed TOML key, SakerFile directive/flag, CLI argument, PHP API, environment variable, limit, default, allowed value, scope and conflicts; include required permissions, dependencies, precedence and reload/restart impact.
+3. Include a realistic minimal example and, where useful, complete configuration, expected behavior, failure handling, migration/rollback, security limits and troubleshooting.
+4. Link exact source and applicable CI/tests; distinguish planned, implemented candidate and verified. Never describe proposal syntax as supported. Use English-first Markdown consistent with repository; translated manuals may follow.
+5. Add or update automated example/contract tests (parse/compile SakerFile and TOML, check CLI routing and actual behavior where feasible). Ensure doc examples use current names; no unsupported placeholder feature. Keep a manual/schema coverage checklist. Before stable release add CI verification of example and reference coverage; track omissions explicitly, don't claim completeness without review.
+
+A feature is not "done" until implementation, tests/regression/performance gate and corresponding documentation are present. Update roadmap/status with manual path and verification. New release packaging must ship matching docs. Documentation-only changes may skip expensive native CI if they do not change executable examples/tests; the example validation status must be explicit.
+
+## Historical requirements and coverage checklist
+
 # Documentation release requirements
 Publish versioned, English-first documentation (README quick start, reference and guides), with a clear supported/experimental/planned distinction. Future dedicated docs site optional; source Markdown in repository is canonical. Keep commands/config examples runnable on supported Linux releases, test examples in CI, show exact version and prerequisites, troubleshooting and migration/rollback. Each feature PR updates docs and tests together. No marketing speed claims beyond verified matched benchmarks.
 

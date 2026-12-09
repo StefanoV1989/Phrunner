@@ -4,6 +4,10 @@ PHrunner embeds PHP 8.5 ZTS (Zend Engine) in a Rust/Tokio/Axum HTTP server. Run 
 
 **Release candidate, experimental / trusted loopback deployments only.** Public Internet exposure, arbitrary application-state isolation in persistent mode, full multi-tenant virtual hosting, production-grade transparent PostgreSQL pooling and security review are not complete. Do not use it as a production Nginx replacement yet.
 
+## Current SakerPHP manual
+
+Start with the [current implementation manual](docs/manual/README.md): [SakerFile syntax](docs/manual/sakerfile.md), [TOML configuration](docs/manual/configuration.md), [CLI](docs/manual/cli.md), [PHP and databases](docs/manual/php-databases.md), and [TLS/ACME](docs/manual/tls.md). The manual describes the current candidate; older design notes below retain historical context. See its status labels before deploying.
+
 ## Quick start
 
 Linux x86_64, Ubuntu 24.04 or compatible. Download the tarball and checksum from [Releases](https://github.com/StefanoV1989/Phrunner/releases), or unzip the `phrunner-linux-x86_64` artifact from a fully successful [build](https://github.com/StefanoV1989/Phrunner/actions). Verify the tarball checksum and extract.
@@ -189,4 +193,4 @@ One command, `sakerphp ...`. Use `sakerphp --help` for the current command list.
 
 ### Managed certificate rotation (candidate)
 
-See [TLS rotation](docs/TLS-ROTATION.md) for the administrative `sakerphp tls rotate` command. Uses existing isolated hot-deploy generations, not per-request certificate checks. Automatic ACME issuance and renewal remain planned.
+See [TLS rotation](docs/TLS-ROTATION.md) for the administrative `sakerphp tls rotate` command. Uses existing isolated hot-deploy generations, not per-request certificate checks. Native ACME issuance and scheduled renewal are implemented candidates; configurable ARI is under CI and real CA lifecycle validation remains open. See [current TLS manual](docs/manual/tls.md).

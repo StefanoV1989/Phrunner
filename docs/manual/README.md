@@ -1,0 +1,17 @@
+# SakerPHP — current implementation manual
+
+Source snapshot: [4b7c450](https://github.com/StefanoV1989/Phrunner/commit/4b7c450839fe2459660b49bdac9f48bb438ce21a). Development candidate, not a production release. Public ingress, isolated hosting and native ACME are implemented candidates; the final security and compatibility gates remain open. The configurable ARI policy is under CI, not yet verified end-to-end. This manual describes the source as of the snapshot, not promises for later releases. Historical design notes may use older names or describe features before implementation.
+
+| Reference | Contents |
+|---|---|
+| [Quick start and architecture](quick-start.md) | Standalone, static and PHP applications, isolated hosting, deployment and rollback |
+| [SakerFile language](sakerfile.md) | Complete current grammar, flags, conditions, cache, examples, errors |
+| [TOML configuration](configuration.md) | Worker/master, runtime catalog, deploy, resource limits, TLS and ACME |
+| [CLI reference](cli.md) | Public commands, arguments, permissions and usage |
+| [PHP and databases](php-databases.md) | Native PHP, INI and extensions, persistent mode, MySQL/PostgreSQL |
+| [Certificates and ACME](tls.md) | Manual TLS, first issuance, renewal and policy, planned failover |
+| [Documentation requirements](../DOCUMENTATION-ROADMAP.md) | Documentation gate for every development milestone |
+
+Status sources: [STATUS.md](../STATUS.md) and [ROADMAP.md](../../ROADMAP.md). Detailed historical design and individual CI checkpoints remain in the surrounding docs directory. The complete build script already includes docs in the main archive. The new examples are source-reviewed, not independently executed in this documentation-only commit.
+
+Conventions: `sakerphp` is the public command; `phrunner` and `phrunner-master` are internal executables. `SakerFile` is case-sensitive, without extension. Examples use illustrative paths, users, domains and placeholders; provision actual files, permissions and DNS before running them. Do not copy placeholders as secrets or assume global installation. Never expose experimental builds as production-ready.

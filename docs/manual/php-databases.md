@@ -1,0 +1,58 @@
+# PHP runtime, INI, extensions and database pools
+
+[Manual index](README.md)
+
+## Classic and persistent PHP
+
+Classic is default: embedded Zend ZTS runs a fresh PHP request lifecycle, with OPcache as configured. No PHP-FPM required, no translation to Rust. Native pooled physical database connections are independent of persistent PHP application objects. Exact runtimes 8.5.13 and 8.4.28 have previous CI coverage; other versions, broader extension compatibility and release distribution are not yet certified.
+
+Experimental persistent mode: set [php] persistent=true, exactly one /index.php, private .phrunner-generation marker, and use phrunner_run_once / phrunner_on_request adapter. See [working contract and examples](../PERSISTENT-CALLBACK-EXPERIMENT.md) and [README](../../README.md). It initializes stable objects once per worker and runs registered callbacks per request (recycle 10000). Explicitly clean mutable request state and DB leases in finally; do not assume arbitrary globals/statics reset. Native sessions, uploads, php://input, arbitrary output/exit and streaming are not supported by the callback mode. Replace generation/process after persistent code/vendor/INI changes. Legacy persistent_bootstrap is separate private PHP file, conflicts with persistent=true and legacy env PHRUNNER_EXPERIMENTAL_PERSISTENT_BOOTSTRAP. Prefer classic for unadapted frameworks.
+
+## INI and modules
+
+Each site chooses its INI outside app root; startup does not automatically discover arbitrary PHP_INI_SCAN_DIR files. Store explicit user overrides separately from effective generated INI. Capture differences against exact old defaults, migrate supported directives against target runtime inventory and locked admin policy, stage and approve immutable revision. Removed or unsupported keys reported/blocked rather than silently treated as safe. Required module and selected catalog extension gates verify startup; no arbitrary native module executes as root. Built-in extensions cannot be unloaded by a checkbox; ordinary approved shared modules supported, Zend-extension gate and full common-module packaging remain future. See [configuration](configuration.md), [CLI](cli.md), [PHP config migration](../PHP-CONFIG-MIGRATION.md), [extension reference](../EXTENSIONS.md). Avoid treating narrow INI readback as proof of every directive's semantic behavior.
+
+## MySQL experimental native pool
+
+Stock PDO/MySQLi remain available. The native mysqlnd interception uses one exact configured loopback endpoint/account/schema per process, physical lease/reset/discard; no application SQL replay. The default native physical path requires direct handshake, legacy actor alternative is explicit. No remote/TLS/native persistent PDO claim. Other profiles use stock mysqlnd; matching unsupported options or acquisition failure fail closed. See [MYSQL-PROTOCOL.md](../MYSQL-PROTOCOL.md) for limitations.
+
+Example environment (place secrets through administrator-protected configuration, never commit them):
+
+```sh
+export PHRUNNER_NATIVE_MYSQL=1
+export PHRUNNER_PROXY_UPSTREAM=127.0.0.1:3306
+export PHRUNNER_PROXY_USER=shop
+export PHRUNNER_PROXY_DB=shop
+export PHRUNNER_PROXY_PASSWORD='<secret>'
+export PHRUNNER_PROXY_UPSTREAM_PASSWORD='<secret>'
+export PHRUNNER_PROXY_MAX=16
+sakerphp run --config /etc/sakerphp/shop.toml
+```
+
+Use same ordinary PDO DSN and credentials as configured. Native pool max 1–64, username/database 1–64 bytes, nonempty passwords <=1024 bytes, numeric loopback socket nonzero. No secret logging. Master [sites.env] can carry the exact PHRUNNER_ string values in root-private master config. Documented native options:
+
+| Variable | Behavior |
+|---|---|
+| PHRUNNER_NATIVE_MYSQL=1 | Explicit opt-in |
+| PHRUNNER_NATIVE_LEGACY_HANDSHAKE=1 | Legacy synthetic handshake/actor |
+| PHRUNNER_NATIVE_PHYSICAL=0/1 | Explicit actor/physical override; defaults to physical with direct handshake |
+| PHRUNNER_NATIVE_BATCH_RESET=1 | Experimental MySQL 8.4 batch restoration; mandatory reset still required |
+| PHRUNNER_PROXY_PROFILE=1 | Sampled aggregate diagnostics |
+| PHRUNNER_EXPERIMENTAL_MYSQL_PROXY=1 | Separate older TCP proxy opt-in |
+| PHRUNNER_PROXY_LISTEN | Required only for older TCP proxy, distinct loopback socket |
+
+For separate TCP proxy use internal phrunner mysql-proxy and documented proxy settings; not the standard direct native deployment. No silent retry of writes, session reset required, discard uncertain connections. Pool size is per process, not global tenant/database cap.
+
+## PostgreSQL
+
+Ordinary PDO_PGSQL/pgsql uses libpq, direct connection by default. Optional native Rust-owned libpq session pool for one exact loopback connection profile:
+
+```sh
+export PHRUNNER_PG_POOL_DSN='host=127.0.0.1 port=5432 dbname=shop user=shop password=<secret> sslmode=disable connect_timeout=5'
+export PHRUNNER_PG_POOL_SIZE=16
+sakerphp run --config /etc/sakerphp/shop.toml
+```
+
+Application uses matching standard PDO DSN with sslmode=disable, timeout 5 and same credentials. Require explicit trusted local plaintext profile and password authentication; unrelated profiles remain direct, matching failures do not silently bypass. Do not use persistent PDO or pg_pconnect. Reset/discard on uncertainty; no SQL replay. For remote direct libpq use verified TLS and appropriate trusted CA; native loopback pool is not remote TLS pooling. Separate internal tokio-postgres service is not wired to PDO. External PgBouncer is optional, see [POSTGRESQL.md](../POSTGRESQL.md) for exact behavior, configuration and verified checkpoint; example in deployment/pgbouncer.ini.example. Other database engines not covered.
+
+Performance profiling PHRUNNER_SAPI_PROFILE=1 is opt-in diagnostics only; benchmark without profiler and without response cache for comparative baseline. See [release benchmarks](../RELEASE-BENCHMARKS.md).

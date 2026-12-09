@@ -1,0 +1,163 @@
+# TOML configuration reference
+
+[Manual index](README.md) · Sources: src/config.rs, master/src/supervisor.rs, master/src/cgroup.rs, master/src/observer.rs, master/src/acme_policy.rs, src/edge.rs. Unknown keys rejected by the current schemas. Use exact names; no speculative keys. Paths resolved relative to the containing config unless noted. Inline tables must be on one line in the currently used TOML parser.
+
+## Worker / standalone TOML
+
+| Key | Type and default | Rules |
+|---|---|---|
+| server | table, optional | Defaults below |
+| server.listen | socket string, 127.0.0.1:8080 | Nonzero loopback for standalone; managed public endpoint matches master |
+| server.php_threads | integer, available CPU count capped 128 (fallback 4) | 1–128; static-only does not start PHP threads |
+| server.max_inflight | integer, max(128, threads*4) | threads–4096 |
+| server.hosts | string array, [] | Up to 128 valid DNS/IPv4 names; managed explicit nonempty exact allowlist |
+| server.tls | optional table | certificate + private_key required if present |
+| server.tls.certificate | path | PEM, regular file outside application root |
+| server.tls.private_key | path | PEM, regular file outside application root |
+| application | required table | |
+| application.root | required path | Existing private app directory |
+| application.public | path, "public" | Resolved from app root; strict child directory |
+| php | table, optional | |
+| php.ini | path, "php.ini" | Required existing file outside app root when entrypoints exist |
+| php.entrypoints | optional string array | Default /index.php if present, else []; up to 128 explicit normalized existing .php paths |
+| php.forward_authorization | bool, true | Admin forwarding policy |
+| php.runtime_id | optional string | Managed deploy revision runtime override; not runtime installer in standalone |
+| php.extensions | string array, [] | Catalog module selection, max 128 unique lowercase names; managed only |
+| php.required_extensions | string array, [] | Zend startup presence gate, max 128 unique lowercase names |
+| php.locked_ini | string array, [] | Managed INI readback names, max 128, ASCII alnum/underscore/dot |
+| php.persistent | bool, false | Experimental callback mode, single /index.php |
+| php.persistent_bootstrap | optional path | Legacy separate private PHP bootstrap, relative to app root; conflicts with persistent=true |
+
+Extension and locked lists require PHP entrypoints. Classic default supports normal PHP; persistent mode requires its adapter and private .phrunner-generation marker, see [PHP guide](php-databases.md). TLS settings for first pending managed ACME site differ: omit server.tls initially while server.listen remains primary HTTPS endpoint.
+
+## Master / supervisor TOML
+
+| Key | Type / default | Meaning |
+|---|---|---|
+| listen | required socket | Primary endpoint |
+| http_listen | optional socket | Secondary HTTP, distinct port, public TLS primary required |
+| tls | bool, false | Primary TLS |
+| public_tls | bool, false | Opt-in public TLS descriptor handoff |
+| public_http | bool, false | Opt-in public single HTTP handoff; incompatible with public_tls/tls |
+| isolate_users | bool, false | Root-controlled distinct UID/GID workers |
+| restart_workers | bool, false | Bounded supervised restart attempts |
+| cgroup_parent | optional path | Dedicated delegated cgroup v2 directory, cpu/memory/pids controllers enabled |
+| sites | required array of tables | 1–64 sites, <=256 hosts total |
+| runtimes | map, {} | Runtime catalog |
+| catalog_marker | optional path | Protected live catalog marker; isolated mode |
+| acme_renewal | optional table | Candidate global policy; see below |
+
+Single-listener mode omit site.transport. Dual-listener mode requires site.transport exactly http, https or both. Public handoff requires isolated cgroups, catalog runtime and hot deploy for every site; privileged listener port must be 80 for HTTP or 443 for HTTPS, nonprivileged test ports permitted. ACME scheduling/issuance specifically requires standard ports 80 and 443.
+
+### Each [[sites]]
+
+| Key | Type / default | Rules |
+|---|---|---|
+| hosts | required string array | 1–128 exact names, globally unique case-insensitively |
+| transport | optional string | http / https / both in dual mode only |
+| runtime | path, absent by default | Direct executable; mutually exclusive with runtime_id |
+| runtime_id | optional string | Registered runtime, required for public handoff |
+| config | required path | Existing worker TOML; deploy marker selects accepted revision |
+| uid, gid | optional integers | Required isolated mode, distinct per site, >=1000, not 65534 or u32::MAX |
+| env | string map, {} | Admin-controlled PHRUNNER_ variables only; internal handoff flags reserved |
+| limits | optional table | Required with cgroup_parent |
+| deploy | optional table | Protected hot-deploy marker and resource reserve |
+| persist_sakerfile | bool, false | Durable protected rules, isolated cgroups required |
+| validate_portable_ini | bool, false | Managed portable INI guard, isolated catalog site |
+| redirect_https | bool, false | TLS-only site dual HTTP policy; not both |
+| acme_webroot | optional absolute path | Unique protected challenge root with .well-known/acme-challenge |
+| initial_tls | bool, false | Dual both + ACME root; permits first revision without TLS; no downgrade after activation |
+| acme_email | optional string | Enroll managed ACME; standard ports, catalog/deploy required |
+| acme_renewal | optional table | Candidate per-site overrides; no enrollment by itself |
+
+Resource limits [sites.limits]: `cpu_millis` 10–128000 (1000 ≈ one logical CPU quota); `memory_mib` 64–1048576; `pids_max` 16–4096. All required if limits configured. [sites.deploy]: required `marker` path, `generation_memory_mib` 64 to half site memory and `generation_pids_max` 16 to half site PID budget. Reserve permits simultaneous active and candidate generations. Root-owned protected directory, root-private marker containing only local .toml basename, immutable revisions. Never re-use an old revision filename with changed contents. Master keeps .MARKER.last-good. Site config/private key mode 0640 root:site-group is a suitable convention; root master and marker 0600. Protected parent directories must not be group/world writable.
+
+### Runtime catalog and packages
+
+```toml
+[runtimes.php85]
+binary = "/opt/sakerphp/runtimes/8.5.13/runtime"
+php_version = "8.5.13"
+```
+
+Each runtime requires binary and exact php_version, optional package table (manifest absolute path, sha256 trusted lowercase hex digest) and extensions map. Package manifest keys: schema=1, php_version, architecture, binary_sha256, defaults_sha256; adjacent files runtime and defaults.ini. Verify trusted digest independently; hash is not a signature. Each [runtimes.ID.extensions.NAME] requires path, version, sha256; requires defaults to [] module dependencies. Extension paths are protected approved .so files, dependency closure checked, no arbitrary tenant loading. Live catalog revisions retain previous identities and use root-private marker, structure [runtimes.ID] as above. See [CLI](cli.md), [extensions](../EXTENSIONS.md), [runtime architecture](../MULTI-PHP.md).
+
+### ACME renewal policy (candidate under CI)
+
+```toml
+acme_renewal = { enabled = true, strategy = "ari", percent = 67 }
+```
+
+At root or inside [[sites]] before its child tables. enabled defaults true at both levels, effective global AND site; global false vetoes site true. strategy = "ari" (default) or "percent"; site overrides global. percent = integer 50–90, default 67 of elapsed certificate lifetime, site overrides global. Only acme_email enrolled sites are included in periodic renewal. Explicit administrator issuance remains available; no automatic enrollment of manual certs. [TLS guide](tls.md).
+
+### Full dual public candidate example
+
+Not an install script. Create/protect all paths, cgroups, users, markers and actual DNS first; run in a test environment. Master TOML:
+
+```toml
+listen = "0.0.0.0:443"
+http_listen = "0.0.0.0:80"
+tls = true
+public_tls = true
+isolate_users = true
+restart_workers = true
+cgroup_parent = "/sys/fs/cgroup/sakerphp"
+acme_renewal = { enabled = true, strategy = "ari", percent = 67 }
+
+[runtimes.php85]
+binary = "/opt/sakerphp/runtimes/8.5.13/runtime"
+php_version = "8.5.13"
+
+[[sites]]
+hosts = ["shop.example.com"]
+transport = "both"
+initial_tls = true
+runtime_id = "php85"
+config = "/etc/sakerphp/shop/site-v1.toml"
+uid = 12001
+gid = 12001
+persist_sakerfile = true
+acme_webroot = "/var/lib/sakerphp/acme/shop"
+acme_email = "admin@example.com"
+acme_renewal = { strategy = "percent", percent = 75 }
+
+[sites.limits]
+cpu_millis = 2000
+memory_mib = 1024
+pids_max = 128
+
+[sites.deploy]
+marker = "/etc/sakerphp/shop/active.marker"
+generation_memory_mib = 512
+generation_pids_max = 64
+```
+
+First worker TOML site-v1.toml:
+
+```toml
+[server]
+listen = "0.0.0.0:443"
+hosts = ["shop.example.com"]
+php_threads = 4
+max_inflight = 128
+
+[application]
+root = "/srv/sites/shop"
+public = "public"
+
+[php]
+ini = "/etc/sakerphp/shop/php.ini"
+entrypoints = ["/index.php"]
+```
+
+Marker contains site-v1.toml. Omit server.tls only for explicit initial_tls pending mode. After issuance reconcile publishes TLS fields and a new immutable revision. Manual TLS site: remove initial_tls and acme_email, add [server.tls] to worker, set transport="https" and optionally redirect_https=true on site. Keep challenge root only when ACME is actually required. No manual-certificate fallback setting exists yet. For an HTTP-only site under dual master use transport="http", worker listen matching port 80, no TLS/redirect/ACME.
+
+## Legacy buffered edge TOML
+
+Used by sakerphp serve, not host. `listen` required loopback socket; `max_inflight` default 128, 1–4096; `max_buffered_mib` default 512, 24–4096; optional [tls] certificate/private_key; [[sites]] hosts array, upstream loopback socket. Max 256 sites. Example in deployment/phrunner-edge.toml. SIGHUP reloads host routes only. No WebSockets/SSE/CONNECT. 8 MiB request/16 MiB response budget; each request reserves 24 MiB. Separate from descriptor-handoff supervisor.
+
+## Standalone ACME challenge responder
+
+sakerphp tls challenge-serve uses separate TOML: required listen socket, [hosts] hostname-to-protected-webroot map, optional public_http=false and redirect_https=false. Dedicated reserved HTTP-01 path only; prefer unified ingress for ordinary hosting. See [TLS reference](../TLS-ROTATION.md).
+
+Database environment settings are listed in [PHP and databases](php-databases.md); internal PHRUNNER_HANDOFF*, PUBLIC_*_HANDOFF, DUAL_* and other reserved startup flags are not operator parameters. Never set them to bypass security. Future failover, compression, access policy and process-manager config must be added here only when implemented.

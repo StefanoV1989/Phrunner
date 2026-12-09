@@ -1,3 +1,5 @@
+> Historical design record. For the actual implemented SakerFile syntax and examples, use [the current reference](manual/sakerfile.md). Older PHrunnerFile names and proposed flags below are not the current grammar.
+
 # PHrunnerFile — language design draft
 Status: design proposal only, parser not implemented. User decision 2026-12-04 supersedes earlier uppercase and .phrunner-routes proposals. Exact filename PHrunnerFile (uppercase PH, lowercase runner, uppercase F), no leading dot or extension. Title-case directives and keywords (Rewrite, Redirect, Deny, Return, When, Not, File, Directory, And, Or); uppercase bracket flags [L,QSA]. No Apache/Nginx/Caddy drop-in compatibility claim.
 
