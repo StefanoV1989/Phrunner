@@ -1306,6 +1306,7 @@ pub fn issue_tls(args:&[String])->Result<()>{
         protected_digest(&master,true)?!=stage_digest(&master_text){return Err("ACME configuration changed before issuance".into())}
     let mut replaces=None;
     let mut attempt=None;
+    let mut recovery=None;
     if mode=="--renew"{
         let now=crate::acme_policy::now()?;
         let mut leaf_key="pending".to_owned();
@@ -1335,6 +1336,7 @@ pub fn issue_tls(args:&[String])->Result<()>{
                 return Ok(())
             }
         }
+        recovery=Some(crate::acme_client::RecoveryScope{leaf:leaf_key.clone(),master_sha256:stage_digest(&master_text),source_sha256:protected_digest(&active,false)?});
         attempt=crate::acme_client::renewal_begin(dir,&lineage,&leaf_key,now)?;
         if attempt.is_none(){return Err("ACME renewal backoff changed unexpectedly".into())}
     }
@@ -1342,14 +1344,23 @@ pub fn issue_tls(args:&[String])->Result<()>{
         let result=(||->Result<()>{
             let staging=mode=="--dry-run";
             let source_hash=protected_digest(&active,false)?;
-            let output=crate::acme_client::issue(&challenge_dir,dir,&lineage,&hosts,email,staging,replaces)?;
+            let reusable=if let Some(scope)=recovery.as_ref(){
+                crate::acme_client::recover_issued(dir,&lineage,scope,crate::acme_policy::now()?)?
+            }else{None};
+            let output=if let Some(material)=reusable{
+                println!("SAKER_ACME_RECOVER_ISSUED host={host}");
+                Some(material)
+            }else{
+                crate::acme_client::issue(&challenge_dir,dir,&lineage,&hosts,email,staging,replaces,recovery.as_ref())?
+            };
             let Some((cert,key))=output else{println!("SAKER_ACME_DRY_RUN_OK no deployment");return Ok(())};
             if protected_digest(&master,true)?!=stage_digest(&master_text)||
                 observer::revision(&state)?!=active||observer::revision(&marker)?!=active||protected_digest(&active,false)?!=source_hash{
                 return Err("ACME configuration changed; certificate retained for manual reconciliation".into())
             }
-            reconcile_tls(&[args[0].clone(),host.clone(),cert.to_str().ok_or("invalid ACME certificate path")?.to_owned(),
-                key.to_str().ok_or("invalid ACME key path")?.to_owned(),"/etc/ssl/certs/ca-certificates.crt".into()])
+            reconcile_tls_expected(&[args[0].clone(),host.clone(),cert.to_str().ok_or("invalid ACME certificate path")?.to_owned(),
+                key.to_str().ok_or("invalid ACME key path")?.to_owned(),"/etc/ssl/certs/ca-certificates.crt".into()],
+                Some((&active,&source_hash,&stage_digest(&master_text))))
     
         })();
         if let Some(r)=attempt{
@@ -1395,11 +1406,12 @@ pub fn issue_tls(args:&[String])->Result<()>{
 // Trusted administrator certificate rotation, via existing generation handoff.
 // No changes to TLS handshake or HTTP request processing.
 pub fn rotate_tls(args:&[String])->Result<()>{
-    rotate_tls_checked(args,false)
+    rotate_tls_checked(args,false,None)
 }
 // Reconcile the current committed certificate with an external ACME client's
 // completed issuance. Exit successfully without a deployment when unchanged.
-pub fn reconcile_tls(args:&[String])->Result<()>{
+pub fn reconcile_tls(args:&[String])->Result<()>{reconcile_tls_expected(args,None)}
+fn reconcile_tls_expected(args:&[String],expected:Option<(&Path,&str,&str)>)->Result<()>{
     if unsafe{libc::geteuid()}!=0||args.len()!=5{
         return Err("usage (root): sakerphp tls reconcile MASTER_TOML HOST FULLCHAIN_PEM PRIVATE_KEY_PEM TRUST_CA_PEM".into())
     }
@@ -1412,9 +1424,9 @@ pub fn reconcile_tls(args:&[String])->Result<()>{
     }
     let stamp=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos();
     resolved.push(format!("tls-renew-{}-{stamp}.toml",std::process::id()));
-    rotate_tls_checked(&resolved,true)
+    rotate_tls_checked(&resolved,true,expected)
 }
-fn rotate_tls_checked(args:&[String],renewal:bool)->Result<()>{
+fn rotate_tls_checked(args:&[String],renewal:bool,expected:Option<(&Path,&str,&str)>)->Result<()>{
     use std::{fs::{self,File,OpenOptions},io::Write,os::unix::fs::OpenOptionsExt,process::Stdio};
     if unsafe{libc::geteuid()}!=0||args.len()!=6{
         return Err("usage (root): sakerphp tls rotate MASTER_TOML HOST FULLCHAIN_PEM PRIVATE_KEY_PEM TRUST_CA_PEM NEW_REVISION.toml".into())
@@ -1491,6 +1503,9 @@ fn rotate_tls_checked(args:&[String],renewal:bool)->Result<()>{
     let active=observer::revision(&state)?;
     if observer::revision(&marker)?!=active{return Err("deploy publication pending or rejected; restore accepted marker first".into())}
     let source_hash=protected_digest(&active,false)?;
+    if let Some((revision,hash,master_hash))=expected{
+        if active!=revision||source_hash!=hash||stage_digest(&master_text)!=master_hash{return Err("ACME expected source changed before publication lock".into())}
+    }
     // Master configuration defines the immutable allowlist; normalize it just
     // as serve() does, including aliases.
     let mut hosts=site.hosts.iter().map(|h|h.to_ascii_lowercase()).collect::<Vec<_>>();

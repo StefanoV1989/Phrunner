@@ -1,4 +1,5 @@
 //! Management-only ACME client. No PHP, request-path hooks or arbitrary CA URLs.
+use sha2::{Digest,Sha256};
 use instant_acme::{Account,AccountCredentials,CertificateIdentifier,AuthorizationStatus,ChallengeType,Identifier,NewAccount,NewOrder,OrderStatus,RetryPolicy};
 use std::{collections::HashSet,fs::{self,File,OpenOptions},io::{self,Read,Write},os::{fd::AsRawFd,unix::fs::{DirBuilderExt,MetadataExt,OpenOptionsExt,PermissionsExt}},path::{Path,PathBuf},time::Duration};
 type Result<T>=std::result::Result<T,Box<dyn std::error::Error>>;
@@ -122,7 +123,7 @@ async fn order(dir:&Path,state:&Path,hosts:&[String],email:&str,staging:bool,rep
 }
 // Production and staging accounts never share credentials or output paths.
 // Staging returns no deployable material. All CA failures are sanitized.
-pub(crate) fn issue(dir:&Path,deploy_dir:&Path,lineage:&str,hosts:&[String],email:&str,staging:bool,replaces:Option<CertificateIdentifier<'static>>)->Result<Option<(PathBuf,PathBuf)>>{
+pub(crate) fn issue(dir:&Path,deploy_dir:&Path,lineage:&str,hosts:&[String],email:&str,staging:bool,replaces:Option<CertificateIdentifier<'static>>,recovery:Option<&RecoveryScope>)->Result<Option<(PathBuf,PathBuf)>>{
     let state=deploy_dir.join(format!(".{lineage}.acme"));
     private_dir(&state)?;
     let _=rustls::crypto::ring::default_provider().install_default();
@@ -144,16 +145,24 @@ pub(crate) fn issue(dir:&Path,deploy_dir:&Path,lineage:&str,hosts:&[String],emai
     let receipt=state.join(format!("leaf-{}",leaf.digest));
     match fs::symlink_metadata(&receipt){Err(e) if e.kind()==io::ErrorKind::NotFound=>create(&receipt,b"native-production\n",0o600)?,Ok(_)=>{check_receipt(&receipt)?;},Err(e)=>return Err(e.into())}
     File::open(&state)?.sync_all()?;
+    // Publish a recovery receipt before returning material to the supervisor.
+    // This precedes any deployment publication; staging never reaches here.
+    if let Some(scope)=recovery{
+        let record=IssuedRecovery{scope:scope.clone(),directory:output.file_name().and_then(|n|n.to_str()).ok_or("invalid issuance directory")?.to_owned(),
+            cert_sha256:sha256(cert.as_bytes()),key_sha256:sha256(key.as_bytes())};
+        replace_state(&state.join("issued-recovery.json"),&serde_json::to_vec(&record)?)?;
+    }
     Ok(Some((cert_path,key_path)))
 }
-fn private_read(path:&Path)->Result<Option<Vec<u8>>>{
+fn private_read(path:&Path)->Result<Option<Vec<u8>>>{private_read_limit(path,65536)}
+fn private_read_limit(path:&Path,limit:u64)->Result<Option<Vec<u8>>>{
     let f=match OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW|libc::O_NONBLOCK).open(path){
         Ok(f)=>f,Err(e) if e.kind()==io::ErrorKind::NotFound=>return Ok(None),Err(e)=>return Err(e.into())
     };
     let m=f.metadata()?;
-    if !m.is_file()||m.uid()!=0||m.nlink()!=1||m.mode()&0o777!=0o600||m.len()>65536{return Err(bad("invalid private ACME renewal state").into())}
-    let mut data=Vec::new();f.take(65537).read_to_end(&mut data)?;
-    if data.len()>65536{return Err(bad("ACME renewal state too large").into())}
+    if !m.is_file()||m.uid()!=0||m.nlink()!=1||m.mode()&0o777!=0o600||m.len()>limit{return Err(bad("invalid private ACME renewal state").into())}
+    let mut data=Vec::new();f.take(limit+1).read_to_end(&mut data)?;
+    if data.len() as u64>limit{return Err(bad("ACME renewal state too large").into())}
     Ok(Some(data))
 }
 #[derive(Clone,Debug,serde::Serialize,serde::Deserialize)]
@@ -174,6 +183,56 @@ fn check_private_dir(path:&Path)->Result<bool>{
         return Err(bad("invalid private ACME renewal directory").into())
     }
     Ok(true)
+}
+#[derive(Clone,Debug,PartialEq,Eq,serde::Serialize,serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RecoveryScope{
+    pub leaf:String,
+    pub master_sha256:String,
+    pub source_sha256:String,
+}
+#[derive(serde::Serialize,serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct IssuedRecovery{
+    scope:RecoveryScope,
+    directory:String,
+    cert_sha256:String,
+    key_sha256:String,
+}
+fn sha256(data:&[u8])->String{format!("{:x}",Sha256::digest(data))}
+fn valid_digest(s:&str)->bool{s.len()==64&&s.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b))}
+fn valid_issued_dir(s:&str)->bool{
+    let Some((pid,stamp))=s.strip_prefix("issued-").and_then(|n|n.split_once('-'))else{return false};
+    !pid.is_empty()&&pid.len()<=10&&pid.bytes().all(|b|b.is_ascii_digit())&&
+        !stamp.is_empty()&&stamp.len()<=39&&stamp.bytes().all(|b|b.is_ascii_digit())
+}
+// Caller holds the per-webroot lock. A receipt never authorizes deployment:
+// existing rotation must still verify key, trust, aliases, expiry and source.
+pub(crate) fn recover_issued(deploy_dir:&Path,lineage:&str,scope:&RecoveryScope,now:i64)->Result<Option<(PathBuf,PathBuf)>>{
+    let state=deploy_dir.join(format!(".{lineage}.acme"));
+    if !check_private_dir(&state)?{return Ok(None)}
+    let Some(bytes)=private_read(&state.join("issued-recovery.json"))?else{return Ok(None)};
+    let record:IssuedRecovery=serde_json::from_slice(&bytes).map_err(|_|bad("invalid issued ACME recovery receipt"))?;
+    if !(record.scope.leaf=="pending"||valid_digest(&record.scope.leaf))||
+        !valid_digest(&record.scope.master_sha256)||!valid_digest(&record.scope.source_sha256)||
+        !valid_digest(&record.cert_sha256)||!valid_digest(&record.key_sha256)||!valid_issued_dir(&record.directory){
+        return Err(bad("invalid ACME recovery receipt fields").into())
+    }
+    // An accepted replacement starts a different leaf lifecycle. Never reuse
+    // a pending receipt from an earlier leaf against that new active leaf.
+    if record.scope.leaf!=scope.leaf{return Ok(None)}
+    if record.scope!=*scope{return Err(bad("issued certificate source changed; administrator reconciliation required").into())}
+    let output=state.join(record.directory);
+    if !check_private_dir(&output)?{return Err(bad("missing issued ACME recovery directory").into())}
+    let cert=output.join("fullchain.pem");let key=output.join("privkey.pem");
+    let cert_bytes=private_read_limit(&cert,1024*1024)?.ok_or("missing issued certificate")?;
+    let key_bytes=private_read(&key)?.ok_or("missing issued private key")?;
+    if sha256(&cert_bytes)!=record.cert_sha256||sha256(&key_bytes)!=record.key_sha256{return Err(bad("issued ACME recovery digest mismatch").into())}
+    let leaf=crate::acme_policy::leaf_bytes(&cert_bytes)?;
+    if !check_receipt(&state.join(format!("leaf-{}",leaf.digest)))?{return Err(bad("missing native issuance receipt").into())}
+    if leaf.end<=now.saturating_add(300){return Ok(None)}
+    if leaf.start>now{return Err(bad("issued ACME certificate not yet valid").into())}
+    Ok(Some((cert,key)))
 }
 fn renewal_path(deploy_dir:&Path,lineage:&str)->PathBuf{
     deploy_dir.join(format!(".{lineage}.acme")).join("renewal-attempt.json")
@@ -267,6 +326,12 @@ pub(crate) fn ari(deploy_dir:&Path,lineage:&str,leaf:&crate::acme_policy::Leaf,n
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]
+    fn recovery_names_are_local_and_bounded(){
+        assert!(valid_issued_dir("issued-123-1780000000000000000"));
+        for s in ["../issued-1-2","issued-1-2/","issued--2","issued-1-","issued-1-2-3","/issued-1-2","issued-abc-1"]{assert!(!valid_issued_dir(s));}
+        assert!(valid_digest(&"a".repeat(64)));assert!(!valid_digest(&"G".repeat(64)));
+    }
     #[test]
     fn challenge_cleanup_no_overwrite_or_traversal(){
         let nonce=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();

@@ -86,6 +86,38 @@ with tempfile.TemporaryDirectory(prefix='saker-renew-',dir='/var/lib') as td:
     rejected=run(config=pending_cfg)
     assert rejected.returncode!=0 and 'SAKER_ACME_RENEW_SITE_FAILED host=a.test' in rejected.stderr
     assert 'SAKER_ACME_RENEWAL_NOT_DUE host=b.test' in rejected.stdout
+    # A completed native issuance can be recovered after a publication error.
+    # Use a local self-signed certificate, which MUST fail public trust checks.
+    # No CA network call is needed even when retry is due.
+    retry.chmod(0o600)
+    retry.write_text(json.dumps(dict(leaf='pending',attempts=2,started=now-7200,next_retry=now-1,outcome='failed')))
+    pending_cfg.write_text(pending_cfg.read_text().replace('runtime_id="php85"','runtime_id="php85"\ngid=23301',1))
+    issued=state/'issued-1-123';issued.mkdir(mode=0o700)
+    issued_cert=issued/'fullchain.pem';issued_key=issued/'privkey.pem'
+    issued_cert.write_bytes(cert.read_bytes());issued_key.write_bytes(key.read_bytes())
+    issued_cert.chmod(0o600);issued_key.chmod(0o600)
+    der=subprocess.check_output(['openssl','x509','-in',str(issued_cert),'-outform','DER'])
+    leaf_receipt=state/('leaf-'+hashlib.sha256(der).hexdigest())
+    leaf_receipt.write_text('native-production\n');leaf_receipt.chmod(0o600)
+    def digest(path):return hashlib.sha256(path.read_bytes()).hexdigest()
+    record=dict(scope=dict(leaf='pending',master_sha256=digest(pending_cfg),source_sha256=digest(pending)),directory=issued.name,cert_sha256=digest(issued_cert),key_sha256=digest(issued_key))
+    receipt=state/'issued-recovery.json';receipt.write_text(json.dumps(record));receipt.chmod(0o600)
+    recovered=run(config=pending_cfg)
+    assert recovered.returncode!=0 and 'SAKER_ACME_RECOVER_ISSUED host=a.test' in recovered.stdout,(recovered.stdout,recovered.stderr)
+    assert 'SAKER_ACME_ALERT host=a.test level=renewal-failed' in recovered.stderr
+    assert json.loads(retry.read_text())['attempts']==3
+    assert all(p.read_bytes()==v for p,v in before.items())
+    assert len(list(state.glob('issued-*')))==2 # directory plus recovery receipt
+    assert not list(base.rglob('tls-renew-*.toml'))
+    assert 'SAKER_ACME_RENEWAL_NOT_DUE host=b.test' in recovered.stdout
+    # Reset only the root-controlled test fixture's clock to exercise
+    # a tampered receipt without making a live CA request.
+    retry.write_text(json.dumps(dict(leaf='pending',attempts=3,started=now-7200,next_retry=now-1,outcome='failed')))
+    record['key_sha256']='0'*64;receipt.write_text(json.dumps(record))
+    rejected=run(config=pending_cfg)
+    assert rejected.returncode!=0 and 'SAKER_ACME_RECOVER_ISSUED host=a.test' not in rejected.stdout,(rejected.stdout,rejected.stderr)
+    assert 'SAKER_ACME_RENEWAL_NOT_DUE host=b.test' in rejected.stdout
+    assert all(p.read_bytes()==v for p,v in before.items())
     assert run('--unknown').returncode!=0
     cfg.chmod(0o644);assert run('--plan').returncode!=0
 print('SAKER_ACME_RENEWAL_OK opt-in, offline plan, due check, failure isolation, unchanged revisions')

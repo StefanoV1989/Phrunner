@@ -17,3 +17,5 @@ Status sources: [STATUS.md](../STATUS.md) and [ROADMAP.md](../../ROADMAP.md). De
 Conventions: `sakerphp` is the public command; `phrunner` and `phrunner-master` are internal executables. `SakerFile` is case-sensitive, without extension. Examples use illustrative paths, users, domains and placeholders; provision actual files, permissions and DNS before running them. Do not copy placeholders as secrets or assume global installation. Never expose experimental builds as production-ready.
 
 Latest incremental reference: durable retry and offline TLS status candidate (see tls.md and cli.md). The original snapshot above remains the source of the initial manual; subsequent features extend it in their implementation commits.
+
+Incremental reference: issued-material recovery candidate (TLS manual), retry/status regression passed CI 48263976735; recovery CI pending.
