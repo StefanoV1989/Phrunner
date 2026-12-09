@@ -1348,7 +1348,7 @@ pub fn issue_tls(args:&[String])->Result<()>{
                 observer::revision(&state)?!=active||observer::revision(&marker)?!=active||protected_digest(&active,false)?!=source_hash{
                 return Err("ACME configuration changed; certificate retained for manual reconciliation".into())
             }
-            reconcile_tls(&[args[0].clone(),host,cert.to_str().ok_or("invalid ACME certificate path")?.to_owned(),
+            reconcile_tls(&[args[0].clone(),host.clone(),cert.to_str().ok_or("invalid ACME certificate path")?.to_owned(),
                 key.to_str().ok_or("invalid ACME key path")?.to_owned(),"/etc/ssl/certs/ca-certificates.crt".into()])
     
         })();
