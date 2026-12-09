@@ -792,8 +792,8 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
         let shutdown_fd=tokio::io::unix::AsyncFd::new(shutdown_fd)?;
         if let Some(sock)=handoff_sock{
             if pending_tls{
-                let http=dual_http.ok_or("missing initial HTTP endpoint")?;
-                let dir=dual_acme.ok_or("missing initial ACME webroot")?;
+                let http=dual_http.ok_or_else(||std::io::Error::new(std::io::ErrorKind::InvalidInput,"missing initial HTTP endpoint"))?;
+                let dir=dual_acme.ok_or_else(||std::io::Error::new(std::io::ErrorKind::InvalidInput,"missing initial ACME webroot"))?;
                 let inner=handoff::HandoffListener::new_pending_tls(sock,local,http)?;
                 let listener=handoff_tls::DualHandoffListener::pending(inner,http);
                 println!("SAKER_INITIAL_TLS_PENDING {local} {http}");
