@@ -249,7 +249,7 @@ pub fn check_runtime_package(args:&[String])->Result<()>{
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Site{hosts:Vec<String>,transport:Option<String>,#[serde(default)] initial_tls:bool,#[serde(default)] redirect_https:bool,acme_webroot:Option<PathBuf>,#[serde(skip)] active_listener:Option<SocketAddr>,#[serde(skip)] secondary_http:Option<SocketAddr>,#[serde(default)] runtime:PathBuf,runtime_id:Option<String>,#[serde(skip)] expected_php:Option<String>,#[serde(skip)] public_tls:bool,#[serde(skip)] public_http:bool,config:PathBuf,#[serde(default)] env:HashMap<String,String>,uid:Option<u32>,gid:Option<u32>,limits:Option<cgroup::Limits>,deploy:Option<observer::DeployConfig>,#[serde(default)] persist_sakerfile:bool,#[serde(default)] validate_portable_ini:bool}
+struct Site{hosts:Vec<String>,transport:Option<String>,#[serde(default)] initial_tls:bool,#[serde(default)] redirect_https:bool,acme_webroot:Option<PathBuf>,acme_email:Option<String>,#[serde(skip)] active_listener:Option<SocketAddr>,#[serde(skip)] secondary_http:Option<SocketAddr>,#[serde(default)] runtime:PathBuf,runtime_id:Option<String>,#[serde(skip)] expected_php:Option<String>,#[serde(skip)] public_tls:bool,#[serde(skip)] public_http:bool,config:PathBuf,#[serde(default)] env:HashMap<String,String>,uid:Option<u32>,gid:Option<u32>,limits:Option<cgroup::Limits>,deploy:Option<observer::DeployConfig>,#[serde(default)] persist_sakerfile:bool,#[serde(default)] validate_portable_ini:bool}
 fn site_endpoint(site:&Site,listen:SocketAddr,tls:bool,http_listen:Option<SocketAddr>)->Result<(SocketAddr,bool)>{
     if site.initial_tls&&(!tls||http_listen.is_none()||site.transport.as_deref()!=Some("both")||site.acme_webroot.is_none()||site.redirect_https){return Err("initial_tls requires dual application transport with protected ACME webroot".into())}
     match (http_listen,site.transport.as_deref()){
@@ -427,6 +427,12 @@ pub fn serve(path:&Path)->Result<()>{
             if !known.insert(h.clone()){return Err("duplicate site host".into())}
         }
         if known.len()>256{return Err("too many hosts".into())}
+        if let Some(email)=site.acme_email.as_ref(){
+            validate_acme_email(email)?;
+            if !cfg.isolate_users||!cfg.public_tls||cfg.http_listen.map(|a|a.port())!=Some(80)||cfg.listen.port()!=443||!uses_tls||site.acme_webroot.is_none()||site.runtime_id.is_none()||site.deploy.is_none()||site.hosts.iter().any(|h|!dns_name(h)){
+                return Err("scheduled ACME requires isolated public TLS site with ACME webroot and hot deploy".into())
+            }
+        }
         if site.redirect_https||site.acme_webroot.is_some(){
             if site.secondary_http.is_some()&&site.redirect_https{return Err("redirect policy requires HTTPS-only application transport".into())}
             if cfg.http_listen.is_none()||!uses_tls{
@@ -1144,6 +1150,78 @@ pub fn approve_php_revision(args:&[String])->Result<()>{
 
 // Explicit first issuance for an already running TLS site with a short-lived
 // bootstrap certificate. No issuance or network access during normal serving.
+fn dns_name(h:&str)->bool{
+    h.len()<=253&&h.contains('.')&&h.parse::<std::net::IpAddr>().is_err()&&
+    h.split('.').all(|label|!label.is_empty()&&label.len()<=63&&
+        !label.starts_with('-')&&!label.ends_with('-')&&
+        label.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'-'))
+}
+fn validate_acme_email(email:&str)->Result<()>{
+    let (local,domain)=email.split_once('@').ok_or("invalid ACME contact email")?;
+    if email.len()>254||local.is_empty()||local.len()>64||local.starts_with('-')||
+        !local.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'.'|b'_'|b'+'|b'-'))||
+        !dns_name(domain){return Err("invalid ACME contact email".into())}
+    Ok(())
+}
+// Only explicit opt-in sites are enrolled. A site failure does not prevent
+// checking other certificates. No network or filesystem mutation in --plan.
+pub fn renew_all_tls(args:&[String])->Result<()>{
+    if unsafe{libc::geteuid()}!=0||!(args.len()==1||args.len()==2&&args[1]=="--plan"){
+        return Err("usage (root): sakerphp tls renew-all MASTER_TOML [--plan]".into())
+    }
+    let plan=args.len()==2;
+    let master=PathBuf::from(&args[0]);
+    if !master.is_absolute()||std::fs::canonicalize(&master)?!=master{return Err("ACME master must be canonical absolute".into())}
+    protected(&master,true)?;
+    let source=read_toml(&master)?;
+    let hash=stage_digest(&source);
+    let cfg:Config=toml::from_str(&source)?;
+    if !cfg.isolate_users||!cfg.public_tls||!cfg.tls||cfg.http_listen.map(|a|a.port())!=Some(80)||cfg.listen.port()!=443{
+        return Err("scheduled ACME requires isolated public HTTP:80 and HTTPS:443".into())
+    }
+    if cfg.sites.len()>256{return Err("too many sites for ACME renewal pass".into())}
+    // Prevalidate opt-ins and unique aliases/webroots before any CA operation.
+    let mut aliases=std::collections::HashSet::new();
+    let mut roots=std::collections::HashSet::new();
+    let mut enrolled=Vec::new();
+    for site in &cfg.sites{
+        if site.hosts.is_empty()||site.hosts.iter().any(|h|!handoff::valid_host(h)||!aliases.insert(h.to_ascii_lowercase())){
+            return Err("invalid or overlapping master host allowlists".into())
+        }
+        if let Some(webroot)=site.acme_webroot.as_ref(){
+            let dir=crate::acme_http01::challenge_dir(webroot)?;
+            if !roots.insert(dir){return Err("ACME webroot must be unique per site".into())}
+        }
+        if let Some(email)=site.acme_email.as_ref(){
+            validate_acme_email(email)?;
+            if site.acme_webroot.is_none()||site.runtime_id.is_none()||site.deploy.is_none()||
+                !site_endpoint(site,cfg.listen,cfg.tls,cfg.http_listen)?.1||
+                site.hosts.iter().any(|h|!dns_name(h)){
+                return Err("scheduled ACME requires catalog-managed TLS site, hot deploy and ACME webroot".into())
+            }
+            let mut hosts=site.hosts.iter().map(|h|h.to_ascii_lowercase()).collect::<Vec<_>>();
+            hosts.sort();
+            enrolled.push((hosts[0].clone(),email.clone()));
+        }
+    }
+    enrolled.sort_by(|a,b|a.0.cmp(&b.0));
+    let mut failures=0usize;
+    for (host,email) in &enrolled{
+        if protected_digest(&master,true)?!=hash{return Err("ACME master changed during renewal pass".into())}
+        println!("SAKER_ACME_RENEW_SITE host={host}");
+        // Each site validates accepted state and obtains its own issuance lock.
+        // Explicitly use the native renewal path, never Certbot.
+        let a=[args[0].clone(),host.clone(),email.clone(),if plan{"--plan".into()}else{"--renew".into()}];
+        if issue_tls(&a).is_err(){
+            failures+=1;
+            // Sanitized logs; no certificate contents or account credentials.
+            eprintln!("SAKER_ACME_RENEW_SITE_FAILED host={host}");
+        }
+    }
+    println!("SAKER_ACME_RENEW_SUMMARY enrolled={} failed={failures} plan={plan}",enrolled.len());
+    if failures!=0{return Err("one or more ACME sites failed; inspect accepted revision and logs".into())}
+    Ok(())
+}
 pub fn issue_tls(args:&[String])->Result<()>{
     use std::process::Stdio;
     if unsafe{libc::geteuid()}!=0||!(args.len()==3||args.len()==4){
@@ -1151,17 +1229,8 @@ pub fn issue_tls(args:&[String])->Result<()>{
     }
     let mode=args.get(3).map(String::as_str).unwrap_or("");
     if !matches!(mode,""|"--plan"|"--dry-run"|"--renew"|"--certbot"|"--certbot-dry-run"){return Err("invalid ACME issue mode".into())}
-    fn dns_name(h:&str)->bool{
-        h.len()<=253&&h.contains('.')&&h.parse::<std::net::IpAddr>().is_err()&&
-        h.split('.').all(|label|!label.is_empty()&&label.len()<=63&&
-            !label.starts_with('-')&&!label.ends_with('-')&&
-            label.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'-'))
-    }
     let email=&args[2];
-    let (local,domain)=email.split_once('@').ok_or("invalid ACME contact email")?;
-    if email.len()>254||local.is_empty()||local.len()>64||local.starts_with('-')||
-        !local.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'.'|b'_'|b'+'|b'-'))||
-        !dns_name(domain){return Err("invalid ACME contact email".into())}
+    validate_acme_email(email)?;
     let master=PathBuf::from(&args[0]);
     if !master.is_absolute()||std::fs::canonicalize(&master)?!=master{return Err("ACME master must be canonical absolute".into())}
     protected(&master,true)?;

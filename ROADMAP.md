@@ -253,3 +253,7 @@ Dual site ACME regression 48207384539 passed. Candidate first certificate activa
 ## Native ACME client checkpoint
 
 Initial TLS activation verified by CI 48216021910. Candidate management-only Rust ACME integration uses instant-acme 0.8.5, protected account state, HTTP-01 and existing rotation. Certbot optional explicitly. --renew checks remaining validity; native scheduled renewal and real local ACME CA issuance/renewal tests remain next. Staging cannot publish. No runtime request-path changes, no stable release claim.
+
+## Native scheduled renewal checkpoint
+
+Native ACME client regression 48226192931 passed. Candidate `tls renew-all` processes explicit per-site `acme_email` enrollment, checks expiry, continues after per-site operational failure, reports nonzero aggregate status. Example systemd timer uses twice daily checks with random delay and no overlapping service instances. Operator explicitly installs/enables; installer automation and real CA issuance/renewal tests remain open. No stable promotion.

@@ -24,3 +24,17 @@ Copy phrunner-edge.toml to /etc/phrunner/phrunner.toml and phrunner-edge.service
 ## Public CLI first-install preflight (candidate)
 
 Before installing the global `sakerphp` command, run `/bin/bash deployment/check-cli-conflicts.sh` with the actual install user's PATH and check the intended destination separately. This read-only first-install check detects existing files, directories and dangling symlinks across PATH and standard Linux locations, including non-executable files. It does not execute an existing command, change files or grant permission to overwrite. Inspect an interactive user's shell aliases/functions separately (`type -a sakerphp` in Bash). It cannot guarantee absence in all custom paths, package namespaces or future installs. On collision, stop global alias installation and use an explicit private absolute path until a naming decision is made. Future installer must use an ownership manifest, atomic no-clobber publication, verified upgrade/uninstall and check the actual destination again; never use force symlinks to replace unrelated system files. Systemd should use an absolute executable path. This is not the full installer and adds no HTTP-path work.
+
+## Native ACME renewal timer (candidate)
+
+Add `acme_email` to each intended Let's Encrypt site in the protected master configuration; omit it for manual certificates. Set the site's protected ACME webroot, verify public HTTP:80 and HTTPS:443 and use the native issuance instructions in [TLS-ROTATION.md](../docs/TLS-ROTATION.md). Inspect the sample `sakerphp-acme-renew.service` paths (default `/opt/sakerphp/sakerphp` and `/etc/sakerphp/master.toml`) and change them to match the actual installation. Run the offline preflight as root before enabling. Then copy the two unit files into `/etc/systemd/system/` and run:
+
+```sh
+sudo /opt/sakerphp/sakerphp tls renew-all /etc/sakerphp/master.toml --plan
+sudo systemctl daemon-reload
+sudo systemctl enable --now sakerphp-acme-renew.timer
+sudo systemctl list-timers sakerphp-acme-renew.timer
+sudo journalctl -u sakerphp-acme-renew.service
+```
+
+The timer runs twice daily with randomized delay, persistent catch-up, and a single oneshot service. It is not installed or enabled automatically by the current package. Real CA issuance and systemd operation on a deployed host still require validation.

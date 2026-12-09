@@ -22,6 +22,7 @@ SakerPHP — public CLI
   sakerphp config stage ...
   sakerphp config approve MASTER_TOML HOST REVISION.toml
   sakerphp tls issue MASTER_TOML HOST EMAIL [--plan|--dry-run|--renew|--certbot|--certbot-dry-run]
+  sakerphp tls renew-all MASTER_TOML [--plan]
   sakerphp tls rotate MASTER_TOML HOST FULLCHAIN_PEM PRIVATE_KEY_PEM TRUST_CA_PEM NEW_REVISION.toml
   sakerphp tls reconcile MASTER_TOML HOST FULLCHAIN_PEM PRIVATE_KEY_PEM TRUST_CA_PEM
   sakerphp tls challenge-serve CONFIG_TOML
@@ -65,7 +66,7 @@ case "$command" in
     tls)
         [ "$#" -gt 0 ] || exit 2
         sub=$1; shift
-        case "$sub" in issue|rotate|reconcile|challenge-serve) master "tls-$sub" "$@" ;; *) usage >&2; exit 2 ;; esac ;;
+        case "$sub" in issue|renew-all|rotate|reconcile|challenge-serve) master "tls-$sub" "$@" ;; *) usage >&2; exit 2 ;; esac ;;
     extension)
         [ "$#" -gt 0 ] || exit 2
         sub=$1; shift
