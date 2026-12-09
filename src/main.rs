@@ -609,6 +609,12 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
         Some(_)=>return Err("dual ACME requires managed dual transport".into())
     };
     std::env::remove_var("PHRUNNER_DUAL_ACME_WEBROOT");
+    let pending_tls=match std::env::var_os("PHRUNNER_INITIAL_TLS_PENDING"){
+        None=>false,
+        Some(flag) if flag=="1"&&dual_http.is_some()&&dual_acme.is_some()=>true,
+        Some(_)=>return Err("initial TLS pending requires managed dual ACME transport".into())
+    };
+    std::env::remove_var("PHRUNNER_INITIAL_TLS_PENDING");
     if let Some(expected)=std::env::var_os("PHRUNNER_EXPECTED_PHP_VERSION"){
         if handoff_sock.is_none()||expected.to_str()!=Some(php_version){return Err("embedded PHP version does not match registered runtime".into())}
         std::env::remove_var("PHRUNNER_EXPECTED_PHP_VERSION");
@@ -642,7 +648,7 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
     if args.iter().any(|x|x=="--help"||x=="-h"){
         println!("Usage: phrunner serve --config PATH (virtual hosts)\n       phrunner check-sites --config PATH\n       phrunner --config PATH\n       phrunner [application directory] [port] [PHP threads] [max in-flight PHP requests]\nDefault: applications/demo 8080 available CPU threads, max(128, threads*4) in-flight");return Ok(())
     }
-    let config::Config{listen:local,threads,inflight,root,public,entrypoints,ini,locked_ini,required_extensions,extensions,forward_authorization,persistent_bootstrap,persistent: inline_persistent,tls,hosts}=config::load_mode(&args[1..],public_tls,public_http)?;
+    let config::Config{listen:local,threads,inflight,root,public,entrypoints,ini,locked_ini,required_extensions,extensions,forward_authorization,persistent_bootstrap,persistent: inline_persistent,tls,hosts}=config::load_mode(&args[1..],public_tls,public_http,pending_tls)?;
     if handoff_sock.is_some()&&hosts.is_empty(){return Err("experimental handoff requires explicit site hosts".into())}
     let handoff_hosts=hosts.clone();
     let public_fd=Arc::new(std::fs::File::open(&public)?);
@@ -785,6 +791,17 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
     let result=rt.block_on(async move{
         let shutdown_fd=tokio::io::unix::AsyncFd::new(shutdown_fd)?;
         if let Some(sock)=handoff_sock{
+            if pending_tls{
+                let http=dual_http.ok_or("missing initial HTTP endpoint")?;
+                let dir=dual_acme.ok_or("missing initial ACME webroot")?;
+                let inner=handoff::HandoffListener::new_pending_tls(sock,local,http)?;
+                let listener=handoff_tls::DualHandoffListener::pending(inner,http);
+                println!("SAKER_INITIAL_TLS_PENDING {local} {http}");
+                return axum::serve(listener,Router::new().fallback(handle_dual_acme).layer(axum::Extension(dir)).with_state(app).into_make_service_with_connect_info::<handoff_tls::DualPeer>())
+                    .with_graceful_shutdown(async move{
+                        if shutdown::wait(shutdown_fd).await.is_err(){std::process::abort()}
+                    }).await
+            }
             if let Some((certificate,key))=tls{
                 let config=axum_server::tls_rustls::RustlsConfig::from_pem_file(certificate,key).await?;
                 let mut config=(*config.get_inner()).clone();

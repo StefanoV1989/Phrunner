@@ -249,8 +249,9 @@ pub fn check_runtime_package(args:&[String])->Result<()>{
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Site{hosts:Vec<String>,transport:Option<String>,#[serde(default)] redirect_https:bool,acme_webroot:Option<PathBuf>,#[serde(skip)] active_listener:Option<SocketAddr>,#[serde(skip)] secondary_http:Option<SocketAddr>,#[serde(default)] runtime:PathBuf,runtime_id:Option<String>,#[serde(skip)] expected_php:Option<String>,#[serde(skip)] public_tls:bool,#[serde(skip)] public_http:bool,config:PathBuf,#[serde(default)] env:HashMap<String,String>,uid:Option<u32>,gid:Option<u32>,limits:Option<cgroup::Limits>,deploy:Option<observer::DeployConfig>,#[serde(default)] persist_sakerfile:bool,#[serde(default)] validate_portable_ini:bool}
+struct Site{hosts:Vec<String>,transport:Option<String>,#[serde(default)] initial_tls:bool,#[serde(default)] redirect_https:bool,acme_webroot:Option<PathBuf>,#[serde(skip)] active_listener:Option<SocketAddr>,#[serde(skip)] secondary_http:Option<SocketAddr>,#[serde(default)] runtime:PathBuf,runtime_id:Option<String>,#[serde(skip)] expected_php:Option<String>,#[serde(skip)] public_tls:bool,#[serde(skip)] public_http:bool,config:PathBuf,#[serde(default)] env:HashMap<String,String>,uid:Option<u32>,gid:Option<u32>,limits:Option<cgroup::Limits>,deploy:Option<observer::DeployConfig>,#[serde(default)] persist_sakerfile:bool,#[serde(default)] validate_portable_ini:bool}
 fn site_endpoint(site:&Site,listen:SocketAddr,tls:bool,http_listen:Option<SocketAddr>)->Result<(SocketAddr,bool)>{
+    if site.initial_tls&&(!tls||http_listen.is_none()||site.transport.as_deref()!=Some("both")||site.acme_webroot.is_none()||site.redirect_https){return Err("initial_tls requires dual application transport with protected ACME webroot".into())}
     match (http_listen,site.transport.as_deref()){
         (None,None)=>Ok((listen,tls)),
         (Some(_),Some("https"|"both"))=>Ok((listen,true)),
@@ -463,7 +464,7 @@ pub fn serve(path:&Path)->Result<()>{
             return Err("portable INI guard requires isolated catalog-managed site".into())
         }
         if site.persist_sakerfile&&(!cfg.isolate_users||cgroup_parent.is_none()){return Err("protected SakerFile persistence requires isolated cgroups".into())}
-        if site.env.keys().any(|k|!k.starts_with("PHRUNNER_")||matches!(k.as_str(),"PHRUNNER_HANDOFF_READY_ACK"|"PHRUNNER_PUBLIC_TLS_HANDOFF"|"PHRUNNER_PUBLIC_HTTP_HANDOFF"|"PHRUNNER_DUAL_HTTP_HANDOFF"|"PHRUNNER_DUAL_ACME_WEBROOT"|"PHRUNNER_SAKERFILE_STATE_FD"|"PHRUNNER_EXPECTED_PHP_VERSION"|"PHRUNNER_MANAGED_EXTENSIONS"|"PHRUNNER_VERIFY_LOCKED_INI")){return Err("invalid worker env key".into())}
+        if site.env.keys().any(|k|!k.starts_with("PHRUNNER_")||matches!(k.as_str(),"PHRUNNER_HANDOFF_READY_ACK"|"PHRUNNER_PUBLIC_TLS_HANDOFF"|"PHRUNNER_PUBLIC_HTTP_HANDOFF"|"PHRUNNER_DUAL_HTTP_HANDOFF"|"PHRUNNER_DUAL_ACME_WEBROOT"|"PHRUNNER_INITIAL_TLS_PENDING"|"PHRUNNER_SAKERFILE_STATE_FD"|"PHRUNNER_EXPECTED_PHP_VERSION"|"PHRUNNER_MANAGED_EXTENSIONS"|"PHRUNNER_VERIFY_LOCKED_INI")){return Err("invalid worker env key".into())}
         site.hosts.sort();
         let watch=if let Some(d)=site.deploy.as_mut(){
             let lim=site.limits.as_ref().ok_or("hot deploy requires cgroup limits")?;
@@ -654,7 +655,13 @@ fn selected_extensions(entry:Option<&Runtime>,php:Option<&toml::Value>)->Result<
     }
     Ok(selected)
 }
+fn worker_has_tls(config:&Path)->Result<bool>{
+    let worker:toml::Value=toml::from_str(&read_toml(config)?)?;
+    Ok(worker.get("server").ok_or("missing worker server")?.get("tls").is_some())
+}
 fn launch(site:&Site,config:&Path,catalog:&Catalog,stop:&AtomicBool,group:Option<&cgroup::Group>)->Result<(Child,Arc<UnixDatagram>)>{
+    let pending_tls=site.initial_tls&&!worker_has_tls(config)?;
+    if pending_tls&&(!site.public_tls||site.secondary_http.is_none()||site.acme_webroot.is_none()){return Err("invalid initial TLS worker mode".into())}
     let parent=std::process::id() as i32;
     if stop.load(Ordering::Acquire){return Err("shutdown requested".into())}
     // All descendants of the old generation must be gone before a replacement
@@ -679,6 +686,7 @@ fn launch(site:&Site,config:&Path,catalog:&Catalog,stop:&AtomicBool,group:Option
         cmd.arg("--handoff-fd").arg(fd.to_string()).arg("--config").arg(config)
             .env_clear().envs(&site.env).env("PHRUNNER_HANDOFF_READY_ACK","1");
         if site.public_tls{cmd.env("PHRUNNER_PUBLIC_TLS_HANDOFF","1");}
+        if pending_tls{cmd.env("PHRUNNER_INITIAL_TLS_PENDING","1");}
         if site.public_http{cmd.env("PHRUNNER_PUBLIC_HTTP_HANDOFF","1");}
         if let Some(http)=site.secondary_http{
             cmd.env("PHRUNNER_DUAL_HTTP_HANDOFF",http.to_string());
@@ -738,7 +746,7 @@ fn launch(site:&Site,config:&Path,catalog:&Catalog,stop:&AtomicBool,group:Option
             if stop.load(Ordering::Acquire){return Err("shutdown requested".into())}
             if child.try_wait()?.is_some(){return Err("worker exited before ready".into())}
             match master.recv(&mut msg){
-                Ok(n) if &msg[..n]==(if site.secondary_http.is_some()&&site.acme_webroot.is_some(){&b"SAKER-HANDOFF/4 DUAL ACME READY"[..]}else if site.secondary_http.is_some(){&b"SAKER-HANDOFF/3 DUAL READY"[..]}else if site.public_tls{&b"SAKER-HANDOFF/2 PUBLIC TLS READY"[..]}else if site.public_http{&b"SAKER-HANDOFF/2 PUBLIC HTTP READY"[..]}else{&b"PHRUNNER-HANDOFF/1 READY"[..]})=>break,
+                Ok(n) if &msg[..n]==(if pending_tls{&b"SAKER-HANDOFF/5 INITIAL TLS PENDING"[..]}else if site.secondary_http.is_some()&&site.acme_webroot.is_some(){&b"SAKER-HANDOFF/4 DUAL ACME READY"[..]}else if site.secondary_http.is_some(){&b"SAKER-HANDOFF/3 DUAL READY"[..]}else if site.public_tls{&b"SAKER-HANDOFF/2 PUBLIC TLS READY"[..]}else if site.public_http{&b"SAKER-HANDOFF/2 PUBLIC HTTP READY"[..]}else{&b"PHRUNNER-HANDOFF/1 READY"[..]})=>break,
                 Ok(_)=>return Err("invalid worker readiness acknowledgment".into()),
                 Err(e) if matches!(e.kind(),io::ErrorKind::WouldBlock|io::ErrorKind::TimedOut)=>{},
                 Err(e)=>return Err(e.into())
@@ -1332,14 +1340,22 @@ fn rotate_tls_checked(args:&[String],renewal:bool)->Result<()>{
         .map(|v|v.as_str().map(str::to_ascii_lowercase).ok_or("invalid worker host")).collect::<std::result::Result<Vec<_>,_>>()?;
     worker_hosts.sort();
     if hosts!=worker_hosts{return Err("TLS worker host allowlist mismatch".into())}
-    let tls=server.get_mut("tls").and_then(toml::Value::as_table_mut).ok_or("missing worker TLS config")?;
+    let first=!server.contains_key("tls");
+    if first{
+        if !site.initial_tls{return Err("missing worker TLS config".into())}
+        let address:SocketAddr=server.get("listen").and_then(|v|v.as_str()).ok_or("missing worker listen")?.parse()?;
+        if address!=cfg.listen{return Err("initial TLS worker must use primary endpoint in configuration".into())}
+        crate::acme_http01::challenge_dir(site.acme_webroot.as_ref().ok_or("missing ACME webroot")?)?;
+        server.insert("tls".into(),toml::Value::Table(toml::map::Map::new()));
+    }
+    let tls=server.get_mut("tls").and_then(toml::Value::as_table_mut).ok_or("invalid worker TLS config")?;
     let cert=trusted(&args[2],false,1024*1024)?;
     let key=trusted(&args[3],true,65536)?;
     let ca=trusted(&args[4],false,1024*1024)?;
     // A successful ACME client exit does not imply issuance. Compare the
     // leaf certificate, not its PEM formatting, and never downgrade expiry.
     // This comparison is inside the same site publication lock as rotation.
-    if renewal{
+    if renewal&&!first{
         let current_path=dir.join(tls.get("certificate").and_then(|v|v.as_str()).ok_or("missing current TLS certificate")?);
         let current=trusted(strpath(&current_path)?,false,1024*1024)?;
         let old_der=openssl(&["x509","-in",strpath(&current)?,"-outform","DER"])?;
@@ -1421,7 +1437,8 @@ fn validate_worker(site:&Site,config:&Path,master_listen:SocketAddr,tls:bool)->R
         }
         let server=worker.get("server").ok_or("worker server required")?;
         let listen:SocketAddr=server.get("listen").and_then(|v|v.as_str()).ok_or("worker listen required")?.parse()?;
-        if listen!=master_listen||server.get("tls").is_some()!=tls{return Err("worker must share master address and TLS mode".into())}
+        let has_tls=server.get("tls").is_some();
+        if listen!=master_listen||(has_tls!=tls&&!(tls&&!has_tls&&site.initial_tls&&site.transport.as_deref()==Some("both")&&site.acme_webroot.is_some())){return Err("worker must share master address and TLS mode".into())}
         if site.uid.is_some(){
             if let Some(t)=server.get("tls"){
                 for field in ["certificate","private_key"]{
@@ -1442,6 +1459,7 @@ fn validate_worker(site:&Site,config:&Path,master_listen:SocketAddr,tls:bool)->R
 }
 fn deploy(m:&mut Managed,next:PathBuf,catalog:&Catalog,stop:&AtomicBool,listen:SocketAddr,tls:bool)->Result<()>{
     validate_worker(&m.site,&next,listen,tls)?;
+    if m.site.initial_tls&&worker_has_tls(&m.site.config)?&&!worker_has_tls(&next)?{return Err("cannot downgrade activated TLS to initial pending mode".into())}
     let (_,version,_)=resolve_runtime(&m.site,&next,catalog)?;
     let d=m.site.deploy.as_ref().ok_or("missing deploy config")?;
     let parent=m.group.as_ref().ok_or("missing site cgroup")?;

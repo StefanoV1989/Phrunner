@@ -245,3 +245,7 @@ First issuance orchestration CI 48166768213 and CLI 48166768223 green. Add expli
 ## Dual application HTTP-01 checkpoint
 
 Dual transport and cache fix CI 48194958170 green. Add protected ACME webroot for transport="both", per-request challenge before normal routing even on persistent HTTP connections, no TLS challenge fallback, unique webroot per site, explicit worker capability handshake. Redirect remains HTTPS-only transport policy. No real CA issuance or automated initial TLS activation yet. CI pending; immutable original benchmark baseline unchanged.
+
+## Initial TLS activation checkpoint
+
+Dual site ACME regression 48207384539 passed. Candidate first certificate activation uses explicit initial_tls=true with transport="both" and acme_webroot. Pending worker refuses HTTPS at the socket endpoint; first validated certificate reconcile uses hot deploy, subsequent renewals retain expiry comparison. No downgrade to pending on revision replay. CI includes locally trusted certificate, invalid key and isolated site behavior; does not represent public CA issuance. Native client and real staging validation remain open.

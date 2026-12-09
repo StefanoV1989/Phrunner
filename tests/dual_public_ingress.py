@@ -36,7 +36,8 @@ try:
             marker=base/(host+'.marker');marker.write_text(worker.name+'\n');marker.chmod(0o600)
             text+=f'[[sites]]\nhosts=["{host}"]\ntransport="{transport}"\nruntime_id="php85"\nconfig={json.dumps(str(worker))}\nuid={uid}\ngid={uid}\n[sites.limits]\ncpu_millis=2000\nmemory_mib=1024\npids_max=128\n[sites.deploy]\nmarker={json.dumps(str(marker))}\ngeneration_memory_mib=512\ngeneration_pids_max=64\n'
         POLICY=os.environ.get('SAKER_TEST_HTTP_POLICY')=='1'
-        DUAL_ACME=os.environ.get('SAKER_TEST_DUAL_ACME')=='1'
+        INITIAL=os.environ.get('SAKER_TEST_INITIAL_TLS')=='1'
+        DUAL_ACME=os.environ.get('SAKER_TEST_DUAL_ACME')=='1' or INITIAL
         DUAL=os.environ.get('SAKER_TEST_DUAL_SITE')=='1' or DUAL_ACME
         assert not (POLICY and DUAL)
         if DUAL:
@@ -56,6 +57,11 @@ try:
             (challenge/('y'*32)).symlink_to(challenge/token)
             (challenge/('z'*32)).write_text('invalid')
             (challenge/('w'*32)).write_text('w'*32+'.'+'x'*43);os.chown(challenge/('w'*32),23302,23302)
+        if INITIAL:
+            text=text.replace('transport="both"\n','transport="both"\ninitial_tls=true\n')
+            pending=base/'b.pending.toml';pending.write_text((base/'b.test.toml').read_text().split('[server.tls]')[0]+'[application]\n'+(base/'b.test.toml').read_text().split('[application]\n')[1]);os.chown(pending,0,23302);pending.chmod(0o640)
+            (base/'b.test.marker').write_text(pending.name+'\n')
+            source_key=base/'initial-private.pem';shutil.copyfile(key,source_key);source_key.chmod(0o600)
         if POLICY:
             text=text.replace('transport="https"\n','transport="https"\nredirect_https=true\nacme_webroot='+json.dumps(str(challenge.parent.parent))+'\n')
         cfg=base/'master.toml';cfg.write_text(text);cfg.chmod(0o600)
@@ -91,7 +97,32 @@ try:
             p=subprocess.Popen([str(MASTER),'--config',str(cfg)],cwd='/',stdout=log,stderr=subprocess.STDOUT)
             try:
                 wait(lambda:logfile.read_text().count('PHRUNNER_HANDOFF_READY')==2)
-                a=get('a.test',False);b=get('b.test',True)
+                a=get('a.test',False)
+                if INITIAL:
+                    before=get('b.test',False);assert before['https']=='off' and before['scheme']=='http' and int(before['port'])==HTTP
+                    def tls_unavailable():
+                        try:get('b.test',True);raise AssertionError('TLS available without a certificate')
+                        except (OSError,http.client.HTTPException):pass
+                    tls_unavailable()
+                    c=http.client.HTTPConnection(ADDRESS,HTTP,timeout=3)
+                    try:
+                        c.request('GET','/.well-known/acme-challenge/'+token,headers={'Host':'b.test'});r=c.getresponse();assert r.status==200 and r.read()==(token+'.'+'x'*43).encode()
+                    finally:c.close()
+                    marker=base/'b.test.marker';old=marker.read_bytes()
+                    def reconcile(private):
+                        return subprocess.run([str(MASTER),'tls-reconcile',str(cfg),'b.test',str(cert),str(private),str(cert)],capture_output=True,text=True,timeout=15)
+                    bad=reconcile(cert);assert bad.returncode!=0 and marker.read_bytes()==old,(bad.stdout,bad.stderr)
+                    assert get('b.test',False)==before;tls_unavailable()
+                    ok=reconcile(source_key);assert ok.returncode==0,(ok.stdout,ok.stderr)
+                    state=base/'.b.test.marker.last-good'
+                    wait(lambda:state.read_bytes()==marker.read_bytes() and get('b.test',True)['pid']!=before['pid'])
+                    assert get('b.test',False)['pid']==get('b.test',True)['pid'] and get('a.test',False)==a
+                    # Already activated: reject replay of pre-certificate revision.
+                    accepted=marker.read_bytes();tmp=base/'publish.tmp';tmp.write_bytes(old);tmp.chmod(0o600);tmp.replace(marker)
+                    wait(lambda:'cannot downgrade activated TLS' in logfile.read_text())
+                    assert state.read_bytes()==accepted and get('b.test',True)['https']=='on'
+                    tmp=base/'publish.tmp';tmp.write_bytes(accepted);tmp.chmod(0o600);tmp.replace(marker)
+                b=get('b.test',True)
                 assert a['host']=='a.test' and a['https']=='off' and b['host']=='b.test' and b['https']=='on'
                 assert a['ip']==b['ip']==ADDRESS
                 for host,tls in ([('a.test',True)] if POLICY or DUAL else [('a.test',True),('b.test',False)]):
@@ -177,7 +208,7 @@ try:
                 for host,uid,tls in [('a.test',23301,False),('b.test',23302,True)]:
                     other='b.test' if host=='a.test' else 'a.test'
                     other_tls=not tls;other_before=get(other,other_tls);before=get(host,tls)
-                    revision=base/(host+'.next.toml');shutil.copyfile(base/(host+'.toml'),revision);os.chown(revision,0,uid);revision.chmod(0o640)
+                    revision=base/(host+'.next.toml');shutil.copyfile(base/(base/('.'+host+'.marker.last-good')).read_text().strip(),revision);os.chown(revision,0,uid);revision.chmod(0o640)
                     tmp=base/'publish.tmp';tmp.write_text(revision.name+'\n');tmp.chmod(0o600);tmp.replace(base/(host+'.marker'))
                     state=base/('.'+host+'.marker.last-good')
                     wait(lambda:state.read_text().strip()==revision.name and get(host,tls)['pid']!=before['pid'])

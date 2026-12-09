@@ -68,16 +68,21 @@ impl tokio::io::AsyncWrite for DualIo{
 }
 type DualPending=Pin<Box<dyn Future<Output=Option<(DualIo,DualPeer)>>+Send>>;
 pub struct DualHandoffListener{
-    inner:HandoffListener,acceptor:TlsAcceptor,hosts:Arc<Vec<String>>,
+    inner:HandoffListener,acceptor:Option<TlsAcceptor>,hosts:Arc<Vec<String>>,
     http:SocketAddr,pending:FuturesUnordered<DualPending>,
 }
 impl DualHandoffListener{
     pub fn new(inner:HandoffListener,config:Arc<rustls::ServerConfig>,hosts:Vec<String>,http:SocketAddr)->Self{
-        Self{inner,acceptor:TlsAcceptor::from(config),hosts:Arc::new(hosts),http,pending:FuturesUnordered::new()}
+        Self{inner,acceptor:Some(TlsAcceptor::from(config)),hosts:Arc::new(hosts),http,pending:FuturesUnordered::new()}
     }
 }
 impl Connected<IncomingStream<'_,DualHandoffListener>> for DualPeer{
     fn connect_info(stream:IncomingStream<'_,DualHandoffListener>)->Self{*stream.remote_addr()}
+}
+impl DualHandoffListener{
+    pub fn pending(inner:HandoffListener,http:SocketAddr)->Self{
+        Self{inner,acceptor:None,hosts:Arc::new(Vec::new()),http,pending:FuturesUnordered::new()}
+    }
 }
 impl Listener for DualHandoffListener{
     type Io=DualIo;type Addr=DualPeer;
@@ -92,7 +97,7 @@ impl Listener for DualHandoffListener{
                     if local.port()==self.http.port(){
                         return (DualIo::Plain(stream),DualPeer{peer,local,tls:false})
                     }
-                    let acceptor=self.acceptor.clone();let hosts=self.hosts.clone();
+                    let Some(acceptor)=self.acceptor.clone()else{continue};let hosts=self.hosts.clone();
                     self.pending.push(Box::pin(async move{
                         let stream=timeout(Duration::from_secs(5),acceptor.accept(stream)).await.ok()?.ok()?;
                         let sni=stream.get_ref().1.server_name()?;
