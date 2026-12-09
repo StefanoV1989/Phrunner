@@ -57,6 +57,93 @@ fn store_account(path:&Path,credentials:&AccountCredentials)->Result<()>{
     File::open(path.parent().ok_or("missing ACME account parent")?)?.sync_all()?;
     Ok(())
 }
+// CA error Retry-After is separate from the per-leaf local order backoff
+// and ARI refresh. It is shared by native account/order/ARI requests within
+// this lineage and environment, and never shortened by a local retry cap.
+fn retry_after_at(value:&str,now:i64)->Option<i64>{
+    let value=value.trim();
+    if value.is_empty(){return None}
+    if value.bytes().all(|b|b.is_ascii_digit()){
+        let seconds=value.parse::<u64>().unwrap_or(u64::MAX);
+        return Some(now.saturating_add(i64::try_from(seconds).unwrap_or(i64::MAX)))
+    }
+    let date=httpdate::parse_http_date(value).ok()?;
+    Some(date.duration_since(std::time::UNIX_EPOCH).ok()
+        .map(|d|i64::try_from(d.as_secs()).unwrap_or(i64::MAX)).unwrap_or(0).max(now))
+}
+#[derive(serde::Serialize,serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CaDelay{until:i64}
+fn ca_delay_path(state:&Path,staging:bool)->PathBuf{
+    state.join(if staging{"staging-ca-retry.json"}else{"production-ca-retry.json"})
+}
+fn read_ca_delay(path:&Path)->Result<Option<i64>>{
+    let Some(data)=private_read(path)?else{return Ok(None)};
+    let delay:CaDelay=serde_json::from_slice(&data).map_err(|_|bad("invalid CA retry state"))?;
+    if delay.until<0{return Err(bad("invalid CA retry deadline").into())}
+    Ok(Some(delay.until))
+}
+pub(crate) fn ca_retry_until(deploy_dir:&Path,lineage:&str,staging:bool)->Result<Option<i64>>{
+    let state=deploy_dir.join(format!(".{lineage}.acme"));
+    if !check_private_dir(&state)?{return Ok(None)}
+    read_ca_delay(&ca_delay_path(&state,staging))
+}
+fn record_ca_delay(path:&Path,until:i64)->Result<()>{
+    let previous=read_ca_delay(path)?.unwrap_or(0);
+    if until>previous{replace_state(path,&serde_json::to_vec(&CaDelay{until})?)?;}
+    Ok(())
+}
+fn error_deadline(status:http::StatusCode,headers:&http::HeaderMap,now:i64)->Option<i64>{
+    if !(status.is_client_error()||status.is_server_error()){return None}
+    let supplied=headers.get_all(http::header::RETRY_AFTER).iter()
+        .filter_map(|v|v.to_str().ok().and_then(|s|retry_after_at(s,now))).max();
+    // Missing/invalid header on throttling or unavailable service still
+    // receives a conservative minimum hour, not a busy retry loop.
+    supplied.or_else(||matches!(status.as_u16(),429|503).then(||now.saturating_add(3600)))
+        .map(|until|until.max(now.saturating_add(1)))
+}
+struct GuardedHttp{inner:Box<dyn instant_acme::HttpClient>,deadline:PathBuf}
+impl instant_acme::HttpClient for GuardedHttp{
+    fn request(&self,req:http::Request<instant_acme::BodyWrapper<bytes::Bytes>>)
+        ->std::pin::Pin<Box<dyn std::future::Future<Output=std::result::Result<instant_acme::BytesResponse,instant_acme::Error>>+Send>>{
+        let path=self.deadline.clone();
+        let allowed=(||->Result<bool>{
+            let now=crate::acme_policy::now()?;
+            Ok(!read_ca_delay(&path)?.is_some_and(|until|until>now))
+        })();
+        if !matches!(allowed,Ok(true)){
+            return Box::pin(async{Err(instant_acme::Error::Str("ACME CA retry deferred or state unavailable"))})
+        }
+        let response=self.inner.request(req);
+        Box::pin(async move{
+            let rsp=response.await?;
+            if rsp.parts.status.is_client_error()||rsp.parts.status.is_server_error(){
+                // Persist before the response is processed by instant-acme,
+                // including errors from nonce/account/order/challenge requests.
+                let persisted=(||->Result<()>{
+                    let now=crate::acme_policy::now()?;
+                    if let Some(until)=error_deadline(rsp.parts.status,&rsp.parts.headers,now){
+                        record_ca_delay(&path,until)?;
+                        eprintln!("SAKER_ACME_CA_RETRY_AFTER status={} until={until}",rsp.parts.status.as_u16());
+                    }
+                    Ok(())
+                })();
+                if persisted.is_err(){return Err(instant_acme::Error::Str("failed to persist ACME CA retry deadline"))}
+            }
+            Ok(rsp)
+        })
+    }
+}
+fn guarded_builder(state:&Path,staging:bool)->Result<instant_acme::AccountBuilder>{
+    // Preserve the crate's default platform trust verifier and HTTPS-only
+    // transport; no configurable CA URL or insecure verifier.
+    let connector=hyper_rustls::HttpsConnectorBuilder::new().try_with_platform_verifier()
+        .map_err(|_|bad("ACME platform verifier initialization failed"))?
+        .https_only().enable_http1().enable_http2().build();
+    let inner:hyper_util::client::legacy::Client<_,instant_acme::BodyWrapper<bytes::Bytes>>=
+        hyper_util::client::legacy::Client::builder(hyper_util::rt::TokioExecutor::new()).build(connector);
+    Ok(Account::builder_with_http(Box::new(GuardedHttp{inner:Box::new(inner),deadline:ca_delay_path(state,staging)})))
+}
 fn valid_authorization(token:&str,value:&str)->bool{
     crate::acme_http01::token(token)&&value.split_once('.').is_some_and(|(p,thumb)|p==token&&thumb.len()==43&&crate::acme_http01::token(thumb))
 }
@@ -77,7 +164,7 @@ impl Drop for Challenges{
 async fn order(dir:&Path,state:&Path,hosts:&[String],email:&str,staging:bool,replaces:Option<CertificateIdentifier<'static>>)->Result<(String,String)>{
     let account_path=state.join(if staging{"staging-account.json"}else{"production-account.json"});
     let directory=if staging{STAGING}else{PRODUCTION};
-    let builder=Account::builder().map_err(|_|bad("ACME HTTPS client initialization failed"))?;
+    let builder=guarded_builder(state,staging)?;
     let account=if let Some(credentials)=load_account(&account_path)?{
         builder.from_credentials(credentials).await.map_err(|_|bad("ACME account restoration failed"))?
     }else{
@@ -126,6 +213,9 @@ async fn order(dir:&Path,state:&Path,hosts:&[String],email:&str,staging:bool,rep
 pub(crate) fn issue(dir:&Path,deploy_dir:&Path,lineage:&str,hosts:&[String],email:&str,staging:bool,replaces:Option<CertificateIdentifier<'static>>,recovery:Option<&RecoveryScope>)->Result<Option<(PathBuf,PathBuf)>>{
     let state=deploy_dir.join(format!(".{lineage}.acme"));
     private_dir(&state)?;
+    if let Some(until)=read_ca_delay(&ca_delay_path(&state,staging))?{
+        if until>crate::acme_policy::now()?{eprintln!("SAKER_ACME_CA_RETRY_DEFERRED until={until} staging={staging}");return Err(bad("ACME CA retry deadline has not elapsed").into())}
+    }
     let _=rustls::crypto::ring::default_provider().install_default();
     let rt=tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
     let (cert,key)=rt.block_on(async{tokio::time::timeout(Duration::from_secs(300),order(dir,&state,hosts,email,staging,replaces)).await})?
@@ -301,11 +391,12 @@ pub(crate) fn ari(deploy_dir:&Path,lineage:&str,leaf:&crate::acme_policy::Leaf,n
         if s.end<=s.start||s.target>s.end||s.refresh<0{return Err(bad("invalid cached ARI window").into())}
         if now<s.refresh{return Ok(Some(s.target.min(limit)))}
     }
+    if read_ca_delay(&ca_delay_path(&state,false))?.is_some_and(|until|until>now){return Ok(old.map(|s|s.target.min(limit)))}
     let _=rustls::crypto::ring::default_provider().install_default();
     let rt=tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
     let result=rt.block_on(async{
         tokio::time::timeout(Duration::from_secs(20),async{
-            let builder=Account::builder().map_err(|_|bad("ARI client initialization failed"))?;
+            let builder=guarded_builder(&state,false)?;
             let account=builder.from_credentials(credentials).await.map_err(|_|bad("ARI account restoration failed"))?;
             account.renewal_info(id).await.map_err(|_|bad("ARI information unavailable"))
         }).await
@@ -326,6 +417,23 @@ pub(crate) fn ari(deploy_dir:&Path,lineage:&str,leaf:&crate::acme_policy::Leaf,n
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]
+    fn ca_retry_after_formats_and_uncapped_deadline(){
+        assert_eq!(retry_after_at(" 172800 ",100),Some(172900));
+        assert_eq!(retry_after_at("999999999999999999999999",100),Some(i64::MAX));
+        assert_eq!(retry_after_at("Thu, 01 Jan 1970 00:02:00 GMT",100),Some(120));
+        assert_eq!(retry_after_at("Thu, 01 Jan 1970 00:00:00 GMT",100),Some(100));
+        for v in ["","-1","+1","one hour"]{assert_eq!(retry_after_at(v,100),None);}
+        let mut headers=http::HeaderMap::new();
+        headers.insert(http::header::RETRY_AFTER,http::HeaderValue::from_static("172800"));
+        assert_eq!(error_deadline(http::StatusCode::TOO_MANY_REQUESTS,&headers,100),Some(172900));
+        assert_eq!(error_deadline(http::StatusCode::OK,&headers,100),None);
+        headers.append(http::header::RETRY_AFTER,http::HeaderValue::from_static("259200"));
+        assert_eq!(error_deadline(http::StatusCode::SERVICE_UNAVAILABLE,&headers,100),Some(259300));
+        headers.clear();
+        assert_eq!(error_deadline(http::StatusCode::TOO_MANY_REQUESTS,&headers,100),Some(3700));
+        assert_eq!(error_deadline(http::StatusCode::BAD_REQUEST,&headers,100),None);
+    }
     #[test]
     fn recovery_names_are_local_and_bounded(){
         assert!(valid_issued_dir("issued-123-1780000000000000000"));

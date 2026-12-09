@@ -1297,6 +1297,9 @@ pub fn issue_tls(args:&[String])->Result<()>{
         if let Some(r)=crate::acme_client::renewal_status(dir,&lineage,&leaf_key)?{
             println!("SAKER_ACME_RETRY_STATUS host={host} attempts={} outcome={:?} next_retry={}",r.attempts,r.outcome,r.next_retry);
         }
+        if let Some(until)=crate::acme_client::ca_retry_until(dir,&lineage,false)?{
+            println!("SAKER_ACME_CA_RETRY_STATUS host={host} until={until} deferred={}",until>now);
+        }
         return Ok(())
     }
     let _issuance_lock=crate::acme_client::lock(&challenge_dir)?;
@@ -1307,6 +1310,7 @@ pub fn issue_tls(args:&[String])->Result<()>{
     let mut replaces=None;
     let mut attempt=None;
     let mut recovery=None;
+    let mut recovered=None;
     if mode=="--renew"{
         let now=crate::acme_policy::now()?;
         let mut leaf_key="pending".to_owned();
@@ -1337,6 +1341,12 @@ pub fn issue_tls(args:&[String])->Result<()>{
             }
         }
         recovery=Some(crate::acme_client::RecoveryScope{leaf:leaf_key.clone(),master_sha256:stage_digest(&master_text),source_sha256:protected_digest(&active,false)?});
+        recovered=crate::acme_client::recover_issued(dir,&lineage,recovery.as_ref().ok_or("missing renewal recovery scope")?,now)?;
+        if recovered.is_none(){
+            if let Some(until)=crate::acme_client::ca_retry_until(dir,&lineage,false)?{
+                if until>now{eprintln!("SAKER_ACME_CA_RETRY_DEFERRED host={host} until={until}");return Ok(())}
+            }
+        }
         attempt=crate::acme_client::renewal_begin(dir,&lineage,&leaf_key,now)?;
         if attempt.is_none(){return Err("ACME renewal backoff changed unexpectedly".into())}
     }
@@ -1344,10 +1354,7 @@ pub fn issue_tls(args:&[String])->Result<()>{
         let result=(||->Result<()>{
             let staging=mode=="--dry-run";
             let source_hash=protected_digest(&active,false)?;
-            let reusable=if let Some(scope)=recovery.as_ref(){
-                crate::acme_client::recover_issued(dir,&lineage,scope,crate::acme_policy::now()?)?
-            }else{None};
-            let output=if let Some(material)=reusable{
+            let output=if let Some(material)=recovered{
                 println!("SAKER_ACME_RECOVER_ISSUED host={host}");
                 Some(material)
             }else{

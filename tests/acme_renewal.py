@@ -118,6 +118,32 @@ with tempfile.TemporaryDirectory(prefix='saker-renew-',dir='/var/lib') as td:
     assert rejected.returncode!=0 and 'SAKER_ACME_RECOVER_ISSUED host=a.test' not in rejected.stdout,(rejected.stdout,rejected.stderr)
     assert 'SAKER_ACME_RENEWAL_NOT_DUE host=b.test' in rejected.stdout
     assert all(p.read_bytes()==v for p,v in before.items())
+    # A CA deadline outlives the local 24h backoff and process restart.
+    # Remove the deliberately tampered recovery fixture so no local material
+    # is available. Staging and production deadlines must be separate.
+    receipt.unlink()
+    ca_hold=state/'production-ca-retry.json'
+    ca_hold.write_text(json.dumps(dict(until=now+172800)));ca_hold.chmod(0o600)
+    retry.write_text(json.dumps(dict(leaf='pending',attempts=3,started=now-7200,next_retry=now-1,outcome='failed')))
+    previous=retry.read_bytes()
+    for _ in range(2):
+        deferred=run(config=pending_cfg)
+        assert deferred.returncode==0 and 'SAKER_ACME_CA_RETRY_DEFERRED host=a.test' in deferred.stderr,(deferred.stdout,deferred.stderr)
+        assert 'SAKER_ACME_RENEWAL_NOT_DUE host=b.test' in deferred.stdout
+        assert retry.read_bytes()==previous
+    status=run('--status',config=pending_cfg)
+    assert status.returncode==0 and 'SAKER_ACME_CA_RETRY_STATUS host=a.test' in status.stdout and 'deferred=true' in status.stdout
+    manual=subprocess.run([str(MASTER),'tls-issue',str(pending_cfg),'a.test','admin@example.com'],capture_output=True,text=True,timeout=20)
+    assert manual.returncode!=0 and 'SAKER_ACME_CA_RETRY_DEFERRED' in manual.stderr,(manual.stdout,manual.stderr)
+    stage_hold=state/'staging-ca-retry.json'
+    stage_hold.write_text(json.dumps(dict(until=now+86400)));stage_hold.chmod(0o600)
+    stage=subprocess.run([str(MASTER),'tls-issue',str(pending_cfg),'a.test','admin@example.com','--dry-run'],capture_output=True,text=True,timeout=20)
+    assert stage.returncode!=0 and 'staging=true' in stage.stderr,(stage.stdout,stage.stderr)
+    ca_hold.chmod(0o644)
+    rejected=run(config=pending_cfg)
+    assert rejected.returncode!=0 and 'SAKER_ACME_RENEW_SITE_FAILED host=a.test' in rejected.stderr
+    assert 'SAKER_ACME_RENEWAL_NOT_DUE host=b.test' in rejected.stdout
+    assert all(p.read_bytes()==v for p,v in before.items())
     assert run('--unknown').returncode!=0
     cfg.chmod(0o644);assert run('--plan').returncode!=0
 print('SAKER_ACME_RENEWAL_OK opt-in, offline plan, due check, failure isolation, unchanged revisions')

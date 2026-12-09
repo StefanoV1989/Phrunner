@@ -19,3 +19,5 @@ Conventions: `sakerphp` is the public command; `phrunner` and `phrunner-master` 
 Latest incremental reference: durable retry and offline TLS status candidate (see tls.md and cli.md). The original snapshot above remains the source of the initial manual; subsequent features extend it in their implementation commits.
 
 Incremental reference: issued-material recovery candidate (TLS manual), retry/status regression passed CI 48263976735; recovery CI pending.
+
+Incremental reference: issued recovery verified in CI 48273211796; native CA Retry-After candidate documented in tls.md (CI pending).
