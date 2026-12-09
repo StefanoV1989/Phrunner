@@ -396,7 +396,7 @@ pub(crate) fn ari(deploy_dir:&Path,lineage:&str,leaf:&crate::acme_policy::Leaf,n
     let rt=tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
     let result=rt.block_on(async{
         tokio::time::timeout(Duration::from_secs(20),async{
-            let builder=guarded_builder(&state,false)?;
+            let builder=guarded_builder(&state,false).map_err(|_|bad("ARI HTTPS client initialization failed"))?;
             let account=builder.from_credentials(credentials).await.map_err(|_|bad("ARI account restoration failed"))?;
             account.renewal_info(id).await.map_err(|_|bad("ARI information unavailable"))
         }).await
