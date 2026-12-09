@@ -212,16 +212,16 @@ impl HandoffListener{
     }
     pub fn new_public_mode(sock:UnixDatagram,local:SocketAddr,public_tls:bool,public_http:bool)->io::Result<Self>{
         if public_tls&&public_http{return Err(invalid("conflicting public handoff modes"))}
-        Self::new_inner(sock,local,None,public_tls,public_http)
+        Self::new_inner(sock,local,None,public_tls,public_http,false)
     }
-    pub fn new_dual(sock:UnixDatagram,local:SocketAddr,http:SocketAddr)->io::Result<Self>{
+    pub fn new_dual(sock:UnixDatagram,local:SocketAddr,http:SocketAddr,acme:bool)->io::Result<Self>{
         if local.port()==http.port()||http.port()==0||(http.port()<1024&&http.port()!=80){return Err(invalid("invalid secondary HTTP endpoint"))}
-        Self::new_inner(sock,local,Some(http),true,false)
+        Self::new_inner(sock,local,Some(http),true,false,acme)
     }
-    fn new_inner(sock:UnixDatagram,local:SocketAddr,secondary:Option<SocketAddr>,public_tls:bool,public_http:bool)->io::Result<Self>{
+    fn new_inner(sock:UnixDatagram,local:SocketAddr,secondary:Option<SocketAddr>,public_tls:bool,public_http:bool,acme:bool)->io::Result<Self>{
         let listener=Self{sock:AsyncFd::new(sock)?,local,secondary,public_tls:public_tls||public_http};
         if std::env::var("PHRUNNER_HANDOFF_READY_ACK").as_deref()==Ok("1"){
-            let ack:&[u8]=if secondary.is_some(){b"SAKER-HANDOFF/3 DUAL READY"}else if public_tls{b"SAKER-HANDOFF/2 PUBLIC TLS READY"}else if public_http{b"SAKER-HANDOFF/2 PUBLIC HTTP READY"}else{b"PHRUNNER-HANDOFF/1 READY"};
+            let ack:&[u8]=if acme{b"SAKER-HANDOFF/4 DUAL ACME READY"}else if secondary.is_some(){b"SAKER-HANDOFF/3 DUAL READY"}else if public_tls{b"SAKER-HANDOFF/2 PUBLIC TLS READY"}else if public_http{b"SAKER-HANDOFF/2 PUBLIC HTTP READY"}else{b"PHRUNNER-HANDOFF/1 READY"};
             let n=listener.sock.get_ref().send(ack)?;
             if n!=ack.len(){return Err(invalid("short worker readiness message"))}
         }

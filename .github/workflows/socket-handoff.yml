@@ -1,7 +1,7 @@
 name: Native INI inventory and direct PHP performance gate
 on:
   push:
-    branches: [feat/dual-site-transport]
+    branches: [feat/dual-site-acme]
   workflow_dispatch:
 permissions:
   contents: read
@@ -107,6 +107,8 @@ jobs:
         run: sudo env SAKER_TEST_HTTP_POLICY=1 python3 -u tests/dual_public_ingress.py
       - name: Verify same-site dual transport, real scheme, cache isolation and atomic generation
         run: sudo env SAKER_TEST_DUAL_SITE=1 python3 -u tests/dual_public_ingress.py
+      - name: Verify protected dual-site ACME on persistent connections and hot deploy
+        run: sudo env SAKER_TEST_DUAL_ACME=1 python3 -u tests/dual_public_ingress.py
       - name: Restore independent PHP 8.4 SDK
         id: php84-cache
         uses: actions/cache/restore@v4

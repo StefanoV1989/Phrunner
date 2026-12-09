@@ -1,37 +1,18 @@
 //! Dedicated bounded HTTP-01 responder. Never routes to PHP or the web root.
 use serde::Deserialize;
-use std::{collections::HashMap,fs::{self,OpenOptions},io::{self,Read},net::SocketAddr,os::unix::fs::{MetadataExt,OpenOptionsExt},path::{Path,PathBuf},sync::Arc,time::Duration};
+use std::{collections::HashMap,fs::OpenOptions,io::{self,Read},net::SocketAddr,os::unix::fs::OpenOptionsExt,path::{Path,PathBuf},sync::Arc,time::Duration};
 use tokio::{io::{AsyncReadExt,AsyncWriteExt},net::{TcpListener,TcpStream},sync::Semaphore,time::timeout};
 type Result<T>=std::result::Result<T,Box<dyn std::error::Error>>;
-const PREFIX:&str="/.well-known/acme-challenge/";
+#[path="../../src/acme_files.rs"]
+mod files;
+use files::{PREFIX,protected,token};
+pub(crate) use files::{challenge_dir,read_token};
 const MAX_HEADER:usize=8192;
-const MAX_TOKEN:usize=256;
-const MAX_BODY:usize=512;
 const DEADLINE:Duration=Duration::from_secs(3);
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Config{listen:SocketAddr,hosts:HashMap<String,PathBuf>,#[serde(default)] public_http:bool,#[serde(default)] redirect_https:bool}
 fn bad(msg:&'static str)->io::Error{io::Error::new(io::ErrorKind::InvalidData,msg)}
-fn protected(path:&Path,dir:bool)->io::Result<()>{
-    if !path.is_absolute()||fs::canonicalize(path)?!=path{return Err(bad("ACME path must be canonical absolute"))}
-    for (i,p) in path.ancestors().enumerate(){
-        let m=fs::symlink_metadata(p)?;
-        if m.uid()!=0||m.mode()&0o022!=0||m.file_type().is_symlink()||
-            (if i==0&&!dir{!m.is_file()}else{!m.is_dir()}){
-            return Err(bad("ACME paths must be protected by administrator ownership"))
-        }
-    }
-    Ok(())
-}
-pub(crate) fn challenge_dir(webroot:&Path)->io::Result<PathBuf>{
-    protected(webroot,true)?;
-    let dir=webroot.join(".well-known/acme-challenge");
-    protected(&dir,true)?;
-    Ok(dir)
-}
-fn token(s:&str)->bool{
-    (22..=MAX_TOKEN).contains(&s.len())&&s.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'-'|b'_'))
-}
 // Parse exactly one bodyless origin-form GET. No decoding, redirects,
 // proxy headers, generic file service or application fallback.
 #[derive(Debug,PartialEq,Eq)]
@@ -79,20 +60,6 @@ pub(crate) fn parse_request(data:&[u8],redirect:bool)->io::Result<(String,Target
         }
     }
     Ok((host.ok_or_else(||bad("missing Host"))?,t))
-}
-pub(crate) fn read_token(dir:&Path,t:&str)->io::Result<Vec<u8>>{
-    if !token(t){return Err(bad("invalid token"))}
-    // Every ancestor was verified during startup. Only trusted root can
-    // change the directories; recheck before opening to reject symlinks.
-    protected(dir,true)?;
-    let file=OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW|libc::O_NONBLOCK).open(dir.join(t))?;
-    let m=file.metadata()?;
-    if !m.is_file()||m.uid()!=0||m.mode()&0o022!=0||m.nlink()!=1||m.len()>MAX_BODY as u64{return Err(bad("invalid challenge file"))}
-    let mut data=Vec::new();file.take((MAX_BODY+1) as u64).read_to_end(&mut data)?;
-    let text=std::str::from_utf8(&data).map_err(|_|bad("invalid key authorization"))?;
-    let (prefix,thumbprint)=text.split_once('.').ok_or_else(||bad("invalid key authorization"))?;
-    if data.len()>MAX_BODY||prefix!=t||thumbprint.len()!=43||!token(thumbprint){return Err(bad("invalid key authorization"))}
-    Ok(data)
 }
 #[cfg(test)]
 fn request(data:&[u8])->io::Result<(String,&str)>{

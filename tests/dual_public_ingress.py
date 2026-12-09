@@ -36,7 +36,8 @@ try:
             marker=base/(host+'.marker');marker.write_text(worker.name+'\n');marker.chmod(0o600)
             text+=f'[[sites]]\nhosts=["{host}"]\ntransport="{transport}"\nruntime_id="php85"\nconfig={json.dumps(str(worker))}\nuid={uid}\ngid={uid}\n[sites.limits]\ncpu_millis=2000\nmemory_mib=1024\npids_max=128\n[sites.deploy]\nmarker={json.dumps(str(marker))}\ngeneration_memory_mib=512\ngeneration_pids_max=64\n'
         POLICY=os.environ.get('SAKER_TEST_HTTP_POLICY')=='1'
-        DUAL=os.environ.get('SAKER_TEST_DUAL_SITE')=='1'
+        DUAL_ACME=os.environ.get('SAKER_TEST_DUAL_ACME')=='1'
+        DUAL=os.environ.get('SAKER_TEST_DUAL_SITE')=='1' or DUAL_ACME
         assert not (POLICY and DUAL)
         if DUAL:
             text=text.replace('transport="https"','transport="both"')
@@ -47,6 +48,14 @@ try:
         token='abcDEF0123456789_abcdefghijklmnop'
         challenge=base/'acme-b'/'.well-known/acme-challenge';challenge.mkdir(parents=True)
         (challenge/token).write_text(token+'.'+'x'*43)
+        if DUAL_ACME:
+            text=text.replace('transport="both"\n','transport="both"\nacme_webroot='+json.dumps(str(challenge.parent.parent))+'\n')
+            for directory in (challenge.parent.parent,challenge.parent,challenge):directory.chmod(0o755)
+            (challenge/token).chmod(0o644)
+            # A malicious/unrelated file, symlink and bad authorization must never be served.
+            (challenge/('y'*32)).symlink_to(challenge/token)
+            (challenge/('z'*32)).write_text('invalid')
+            (challenge/('w'*32)).write_text('w'*32+'.'+'x'*43);os.chown(challenge/('w'*32),23302,23302)
         if POLICY:
             text=text.replace('transport="https"\n','transport="https"\nredirect_https=true\nacme_webroot='+json.dumps(str(challenge.parent.parent))+'\n')
         cfg=base/'master.toml';cfg.write_text(text);cfg.chmod(0o600)
@@ -107,6 +116,34 @@ try:
                         assert bypass['nonce']!=expected['nonce']
                         hit,age=get('b.test',tls,'/cached',cache_probe=True)
                         assert hit==expected and age is not None,(tls,expected,hit,age)
+                if DUAL_ACME:
+                    prefix='/.well-known/acme-challenge/'
+                    c=http.client.HTTPConnection(ADDRESS,HTTP,timeout=3)
+                    def request(path,host='b.test',method='GET',headers=None):
+                        c.request(method,path,headers={'Host':host,**(headers or {})})
+                        r=c.getresponse();return r.status,r.getheader('Cache-Control'),r.read()
+                    try:
+                        assert json.loads(request('/')[2])['pid']==b['pid']
+                        sock=c.sock;assert sock is not None
+                        assert request(prefix+token)==(200,'no-store',(token+'.'+'x'*43).encode())
+                        assert c.sock is sock
+                        for invalid in ('y'*32,'z'*32,'w'*32,'q'*32):
+                            assert request(prefix+invalid)==(404,'no-store',b'')
+                        assert request(prefix+token+'?q=1')[0]==400
+                        assert request(prefix+token,method='POST')[0]==400
+                        assert request(prefix+token,host='a.test')[0]==421
+                        assert c.sock is sock
+                        (challenge/token).unlink()
+                        assert request(prefix+token)==(404,'no-store',b'')
+                        assert json.loads(request('/')[2])['pid']==b['pid']
+                        assert c.sock is sock
+                    finally:c.close()
+                    with socket.create_connection((ADDRESS,HTTPS),timeout=3) as raw:
+                        with ctx.wrap_socket(raw,server_hostname='b.test') as secure:
+                            secure.sendall(f'GET {prefix}{token} HTTP/1.1\r\nHost: b.test\r\nConnection: close\r\n\r\n'.encode())
+                            r=http.client.HTTPResponse(secure);r.begin();assert r.status==404 and r.read()==b''
+                    # Challenge handling remains enabled after a new generation.
+                    (challenge/token).write_text(token+'.'+'x'*43);(challenge/token).chmod(0o644)
                 if POLICY:
                     def response(host,path,method='GET',headers=None):
                         c=http.client.HTTPConnection(ADDRESS,HTTP,timeout=3)
@@ -147,6 +184,12 @@ try:
                     assert get(other,other_tls)==other_before
                     if DUAL and host=='b.test':
                         assert get(host,False)['pid']==get(host,True)['pid']!=before['pid']
+                        if DUAL_ACME:
+                            c=http.client.HTTPConnection(ADDRESS,HTTP,timeout=3)
+                            try:
+                                c.request('GET',prefix+token,headers={'Host':host});r=c.getresponse()
+                                assert r.status==200 and r.read()==(token+'.'+'x'*43).encode()
+                            finally:c.close()
                 assert p.poll() is None
             finally:
                 if p.poll() is None:p.send_signal(signal.SIGTERM)

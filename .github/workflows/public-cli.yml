@@ -1,7 +1,7 @@
 name: Saker public PHP CLI
 on:
   push:
-    branches: [feat/dual-site-transport]
+    branches: [feat/dual-site-acme]
   workflow_dispatch:
 permissions:
   contents: read

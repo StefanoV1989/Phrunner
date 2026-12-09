@@ -388,6 +388,7 @@ pub fn serve(path:&Path)->Result<()>{
         }
     }
     let mut http_policies=HashMap::new();
+    let mut challenge_dirs=std::collections::HashSet::new();
     let mut known=std::collections::HashSet::new();
     let mut sites=Vec::new();
     let mut markers=std::collections::HashSet::new();
@@ -426,14 +427,15 @@ pub fn serve(path:&Path)->Result<()>{
         }
         if known.len()>256{return Err("too many hosts".into())}
         if site.redirect_https||site.acme_webroot.is_some(){
-            if site.secondary_http.is_some(){return Err("dual application transport does not yet support ACME or redirect policies".into())}
+            if site.secondary_http.is_some()&&site.redirect_https{return Err("redirect policy requires HTTPS-only application transport".into())}
             if cfg.http_listen.is_none()||!uses_tls{
                 return Err("HTTP redirect/ACME policy requires a TLS site in dual ingress mode".into())
             }
             let challenge_dir=site.acme_webroot.as_ref().map(|p|crate::acme_http01::challenge_dir(p)).transpose()?;
-            for host in &site.hosts{
+            if let Some(dir)=challenge_dir.as_ref(){if !challenge_dirs.insert(dir.clone()){return Err("ACME webroot must be unique per site".into())}}
+            if site.secondary_http.is_none(){for host in &site.hosts{
                 http_policies.insert(host.clone(),crate::http_ingress::Policy{redirect:site.redirect_https,challenge_dir:challenge_dir.clone()});
-            }
+            }}
         }
         if let Some(id)=site.runtime_id.as_ref(){
             if !site.runtime.as_os_str().is_empty(){return Err("choose runtime or runtime_id, not both".into())}
@@ -461,7 +463,7 @@ pub fn serve(path:&Path)->Result<()>{
             return Err("portable INI guard requires isolated catalog-managed site".into())
         }
         if site.persist_sakerfile&&(!cfg.isolate_users||cgroup_parent.is_none()){return Err("protected SakerFile persistence requires isolated cgroups".into())}
-        if site.env.keys().any(|k|!k.starts_with("PHRUNNER_")||matches!(k.as_str(),"PHRUNNER_HANDOFF_READY_ACK"|"PHRUNNER_PUBLIC_TLS_HANDOFF"|"PHRUNNER_PUBLIC_HTTP_HANDOFF"|"PHRUNNER_DUAL_HTTP_HANDOFF"|"PHRUNNER_SAKERFILE_STATE_FD"|"PHRUNNER_EXPECTED_PHP_VERSION"|"PHRUNNER_MANAGED_EXTENSIONS"|"PHRUNNER_VERIFY_LOCKED_INI")){return Err("invalid worker env key".into())}
+        if site.env.keys().any(|k|!k.starts_with("PHRUNNER_")||matches!(k.as_str(),"PHRUNNER_HANDOFF_READY_ACK"|"PHRUNNER_PUBLIC_TLS_HANDOFF"|"PHRUNNER_PUBLIC_HTTP_HANDOFF"|"PHRUNNER_DUAL_HTTP_HANDOFF"|"PHRUNNER_DUAL_ACME_WEBROOT"|"PHRUNNER_SAKERFILE_STATE_FD"|"PHRUNNER_EXPECTED_PHP_VERSION"|"PHRUNNER_MANAGED_EXTENSIONS"|"PHRUNNER_VERIFY_LOCKED_INI")){return Err("invalid worker env key".into())}
         site.hosts.sort();
         let watch=if let Some(d)=site.deploy.as_mut(){
             let lim=site.limits.as_ref().ok_or("hot deploy requires cgroup limits")?;
@@ -678,7 +680,10 @@ fn launch(site:&Site,config:&Path,catalog:&Catalog,stop:&AtomicBool,group:Option
             .env_clear().envs(&site.env).env("PHRUNNER_HANDOFF_READY_ACK","1");
         if site.public_tls{cmd.env("PHRUNNER_PUBLIC_TLS_HANDOFF","1");}
         if site.public_http{cmd.env("PHRUNNER_PUBLIC_HTTP_HANDOFF","1");}
-        if let Some(http)=site.secondary_http{cmd.env("PHRUNNER_DUAL_HTTP_HANDOFF",http.to_string());}
+        if let Some(http)=site.secondary_http{
+            cmd.env("PHRUNNER_DUAL_HTTP_HANDOFF",http.to_string());
+            if let Some(webroot)=site.acme_webroot.as_ref(){crate::acme_http01::challenge_dir(webroot)?;cmd.env("PHRUNNER_DUAL_ACME_WEBROOT",webroot);}
+        }
         if let Some(state_fd)=state_fd{cmd.env("PHRUNNER_SAKERFILE_STATE_FD",state_fd.to_string());}
         if let Some(version)=&expected_php{cmd.env("PHRUNNER_EXPECTED_PHP_VERSION",version);}
         if !managed_extensions.is_empty(){cmd.env("PHRUNNER_MANAGED_EXTENSIONS",managed_extensions);}
@@ -733,7 +738,7 @@ fn launch(site:&Site,config:&Path,catalog:&Catalog,stop:&AtomicBool,group:Option
             if stop.load(Ordering::Acquire){return Err("shutdown requested".into())}
             if child.try_wait()?.is_some(){return Err("worker exited before ready".into())}
             match master.recv(&mut msg){
-                Ok(n) if &msg[..n]==(if site.secondary_http.is_some(){&b"SAKER-HANDOFF/3 DUAL READY"[..]}else if site.public_tls{&b"SAKER-HANDOFF/2 PUBLIC TLS READY"[..]}else if site.public_http{&b"SAKER-HANDOFF/2 PUBLIC HTTP READY"[..]}else{&b"PHRUNNER-HANDOFF/1 READY"[..]})=>break,
+                Ok(n) if &msg[..n]==(if site.secondary_http.is_some()&&site.acme_webroot.is_some(){&b"SAKER-HANDOFF/4 DUAL ACME READY"[..]}else if site.secondary_http.is_some(){&b"SAKER-HANDOFF/3 DUAL READY"[..]}else if site.public_tls{&b"SAKER-HANDOFF/2 PUBLIC TLS READY"[..]}else if site.public_http{&b"SAKER-HANDOFF/2 PUBLIC HTTP READY"[..]}else{&b"PHRUNNER-HANDOFF/1 READY"[..]})=>break,
                 Ok(_)=>return Err("invalid worker readiness acknowledgment".into()),
                 Err(e) if matches!(e.kind(),io::ErrorKind::WouldBlock|io::ErrorKind::TimedOut)=>{},
                 Err(e)=>return Err(e.into())

@@ -241,3 +241,7 @@ Unified HTTP policy CI 48081471034 and CLI 48081471026 green. Add explicit root-
 ## Same-site dual application transport checkpoint
 
 First issuance orchestration CI 48166768213 and CLI 48166768223 green. Add explicit transport="both" in dual public master, one site process/cgroup/route slot and both original TCP sockets. Distinct readiness protocol prevents legacy worker acceptance; scheme and local port derived from socket, never forwarded headers; cache entries segregated by scheme/port. Initial checkpoint deliberately rejects redirect and ACME policy on dual application sites until per-request challenge arbitration is implemented. No stable promotion. Full fixed baseline gate and dual-site integration pending.
+
+## Dual application HTTP-01 checkpoint
+
+Dual transport and cache fix CI 48194958170 green. Add protected ACME webroot for transport="both", per-request challenge before normal routing even on persistent HTTP connections, no TLS challenge fallback, unique webroot per site, explicit worker capability handshake. Redirect remains HTTPS-only transport policy. No real CA issuance or automated initial TLS activation yet. CI pending; immutable original benchmark baseline unchanged.

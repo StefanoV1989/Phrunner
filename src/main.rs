@@ -1,6 +1,7 @@
 mod shutdown;
 mod handoff;
 mod handoff_tls;
+mod acme_files;
 mod edge;
 mod libpq_pool;
 mod config;
@@ -214,6 +215,31 @@ async fn handle(State(app):State<Arc<App>>,ConnectInfo(peer):ConnectInfo<SocketA
 }
 async fn handle_dual(State(app):State<Arc<App>>,ConnectInfo(peer):ConnectInfo<handoff_tls::DualPeer>,req:Request)->Reply{
     handle_transport(app,peer.peer,peer.local,peer.tls,req).await
+}
+async fn handle_dual_acme(State(app):State<Arc<App>>,ConnectInfo(peer):ConnectInfo<handoff_tls::DualPeer>,axum::Extension(dir):axum::Extension<Arc<PathBuf>>,req:Request)->Reply{
+    // Dot-segment namespace is already denied by normal routing. Reserve this
+    // exact prefix before any rewrite, cache lookup or PHP execution, on every
+    // request of an established connection. No HTTP header determines TLS.
+    let Some(token)=req.uri().path().strip_prefix(acme_files::PREFIX)else{
+        return handle_transport(app,peer.peer,peer.local,peer.tls,req).await
+    };
+    let response=|status:StatusCode,body:Vec<u8>|Response::builder().status(status)
+        .header(header::CONTENT_TYPE,"application/octet-stream").header(header::CACHE_CONTROL,"no-store")
+        .body(Body::from(body)).expect("fixed ACME response");
+    let mut values=req.headers().get_all(header::HOST).iter();
+    let authority=values.next().and_then(|v|v.to_str().ok()).filter(|v|!v.contains('@')).and_then(|v|v.parse::<axum::http::uri::Authority>().ok());
+    if values.next().is_some()||!authority.is_some_and(|a|app.hosts.iter().any(|h|h.eq_ignore_ascii_case(a.host()))){return response(StatusCode::MISDIRECTED_REQUEST,Vec::new())}
+    if peer.tls{return response(StatusCode::NOT_FOUND,Vec::new())}
+    use axum::body::HttpBody as _;
+    if req.method()!=Method::GET||req.uri().authority().is_some()||req.uri().scheme().is_some()||req.uri().query().is_some()||
+        !acme_files::token(token)||req.headers().contains_key(header::TRANSFER_ENCODING)||req.headers().contains_key(header::EXPECT)||
+        req.headers().get_all(header::CONTENT_LENGTH).iter().count()>1||req.headers().get(header::CONTENT_LENGTH).is_some_and(|v|v.as_bytes()!=b"0")||
+        req.body().size_hint().exact()!=Some(0){return response(StatusCode::BAD_REQUEST,Vec::new())}
+    let permit=match app.admission.clone().try_acquire_owned(){Ok(p)=>p,Err(_)=>return response(StatusCode::SERVICE_UNAVAILABLE,Vec::new())};
+    let token=token.to_owned();
+    match tokio::task::spawn_blocking(move||{let _permit=permit;acme_files::read_token(&dir,&token)}).await{
+        Ok(Ok(body))=>response(StatusCode::OK,body),_=>response(StatusCode::NOT_FOUND,Vec::new())
+    }
 }
 async fn handle_transport(app:Arc<App>,peer:SocketAddr,local:SocketAddr,tls:bool,req:Request)->Reply{
     // Validate Host before even static dispatch. Explicit allowlists provide
@@ -571,6 +597,18 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
         Some(_)=>return Err("dual HTTP requires managed public TLS handoff".into())
     };
     std::env::remove_var("PHRUNNER_DUAL_HTTP_HANDOFF");
+    let dual_acme=match std::env::var_os("PHRUNNER_DUAL_ACME_WEBROOT"){
+        None=>None,
+        Some(value) if dual_http.is_some()=>{
+            let dir=acme_files::challenge_dir(&PathBuf::from(value))?;
+            // Fail readiness if the isolated identity cannot traverse/read the
+            // dedicated root-owned directory. Certbot writes public tokens.
+            std::fs::read_dir(&dir)?;
+            Some(Arc::new(dir))
+        },
+        Some(_)=>return Err("dual ACME requires managed dual transport".into())
+    };
+    std::env::remove_var("PHRUNNER_DUAL_ACME_WEBROOT");
     if let Some(expected)=std::env::var_os("PHRUNNER_EXPECTED_PHP_VERSION"){
         if handoff_sock.is_none()||expected.to_str()!=Some(php_version){return Err("embedded PHP version does not match registered runtime".into())}
         std::env::remove_var("PHRUNNER_EXPECTED_PHP_VERSION");
@@ -754,10 +792,11 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
                 config.max_early_data_size=0;
                 // Readiness acknowledgement follows successful TLS config load.
                 if let Some(http)=dual_http{
-                    let inner=handoff::HandoffListener::new_dual(sock,local,http)?;
+                    let inner=handoff::HandoffListener::new_dual(sock,local,http,dual_acme.is_some())?;
                     let listener=handoff_tls::DualHandoffListener::new(inner,Arc::new(config),handoff_hosts,http);
                     println!("SAKER_DUAL_HANDOFF_WORKER_READY {local} {http}");
-                    return axum::serve(listener,Router::new().fallback(handle_dual).with_state(app).into_make_service_with_connect_info::<handoff_tls::DualPeer>())
+                    let router=if let Some(dir)=dual_acme{Router::new().fallback(handle_dual_acme).layer(axum::Extension(dir))}else{Router::new().fallback(handle_dual)};
+                    return axum::serve(listener,router.with_state(app).into_make_service_with_connect_info::<handoff_tls::DualPeer>())
                         .with_graceful_shutdown(async move{
                             if shutdown::wait(shutdown_fd).await.is_err(){std::process::abort()}
                         }).await
