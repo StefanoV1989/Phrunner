@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Offline manual-primary failover selection and publication; no CA network."""
-import os,pathlib,subprocess,tempfile,json,tomllib
+import os,pathlib,subprocess,tempfile,json,tomllib,hashlib,time
 ROOT=pathlib.Path(__file__).resolve().parents[1]
 MASTER=ROOT/'target/master/release/phrunner-master'
 assert os.geteuid()==0
@@ -46,6 +46,39 @@ with tempfile.TemporaryDirectory(prefix='saker-failover-',dir='/var/lib') as td:
         bad=run('--apply')
         assert bad.returncode!=0,(bad.stdout,bad.stderr)
         assert marker.read_text().strip()==rev.name
+    # First native preparation respects the lead time and CA hold.
+    write(pc=replacement,pk=replacement_key,sc=None,sk=None,margin=75)
+    # With an unknown accepted leaf, reject rather than reclassify it.
+    assert run('--prepare').returncode!=0
+    write(sc=None,sk=None,margin=75)
+    lineage='sakerphp-standby-'+hashlib.sha256(b'a.test').hexdigest()
+    native=d/('.'+lineage+'.acme');native.mkdir(mode=0o700)
+    hold=native/'production-ca-retry.json'
+    hold.write_text(json.dumps(dict(until=int(time.time())+172800)));hold.chmod(0o600)
+    deferred=run('--prepare')
+    assert deferred.returncode==0 and 'SAKER_TLS_STANDBY_CA_DEFERRED' in deferred.stderr,(deferred.stdout,deferred.stderr)
+    assert not (native/'renewal-attempt.json').exists()
+    assert marker.read_text().strip()==rev.name
+    # Fixture simulates a native-issued pair with valid private-state hashes,
+    # but self-signed material is not trusted by the native system CA policy.
+    issued=native/'issued-1-123';issued.mkdir(mode=0o700)
+    c=issued/'fullchain.pem';k=issued/'privkey.pem'
+    c.write_bytes(standby.read_bytes());k.write_bytes(standby_key.read_bytes())
+    c.chmod(0o600);k.chmod(0o600)
+    der=subprocess.check_output(['openssl','x509','-in',str(c),'-outform','DER'])
+    lr=native/('leaf-'+hashlib.sha256(der).hexdigest());lr.write_text('native-production\n');lr.chmod(0o600)
+    digest=lambda p:hashlib.sha256(p.read_bytes()).hexdigest()
+    ptr=native/'standby.json';record=dict(directory=issued.name,cert_sha256=digest(c),key_sha256=digest(k))
+    ptr.write_text(json.dumps(record));ptr.chmod(0o600)
+    bad=run('--prepare')
+    assert bad.returncode!=0 and 'SAKER_TLS_STANDBY_READY' not in bad.stdout,(bad.stdout,bad.stderr)
+    bad=run('--apply')
+    assert bad.returncode!=0 and marker.read_text().strip()==rev.name,(bad.stdout,bad.stderr)
+    record['key_sha256']='0'*64;ptr.write_text(json.dumps(record))
+    bad=run('--plan')
+    assert bad.returncode!=0 and 'digest mismatch' in bad.stderr,(bad.stdout,bad.stderr)
+    import shutil
+    shutil.rmtree(native)
     write(extra='acme_email="admin@example.com"\n')
     assert run('--plan').returncode!=0
     write()

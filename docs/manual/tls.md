@@ -103,3 +103,14 @@ sudo sakerphp tls failover /etc/sakerphp/master.toml shop.example.com --apply
 ```
 
 Default is read-only plan, no CA call. Apply publishes a validated revision only when a switch is needed; existing host/key/trust/expiry checks and source hash under publication lock apply. Expiry need not extend active certificate when switching lineages. Inspect actual accepted marker and served certificate; publication-requested is not activation. If marker is pending/rejected, resolve before retry. No automatic timer in phase 1. Offline fixture uses a private trust bundle and simulated acceptance; live switching and native standby CA lifecycle remain pending. CI pending.
+
+## Native Let's Encrypt standby preparation (phase 2 candidate)
+
+Omit both `standby_certificate` and `standby_private_key` in the opt-in `[sites.acme_fallback]` table. With the manual primary accepted, invoke:
+
+```sh
+sudo sakerphp tls failover /etc/sakerphp/master.toml shop.example.com --prepare
+sudo sakerphp tls failover /etc/sakerphp/master.toml shop.example.com --plan
+```
+
+`--prepare` checks the preparation lead time and global/site `acme_renewal.enabled`; before due it is a no-op. On first due issuance the native production client uses a distinct standby lineage/account, its own CA hold and persistent local retry/recovery. All aliases, public system trust, key match, validity and unchanged source are verified before committing private `standby.json`; no worker marker change. A previously valid standby is reused, not reissued. Plan/apply can use that native standby with the same existing selection/rotation checks. `trust_ca` applies to manual/pre-provisioned pairs only; native standby always uses system CA trust. If explicit standby paths are set, `--prepare` rejects (no implicit replacement). Corrupt state or source mismatch requires admin review. Logs SAKER_TLS_STANDBY_READY, NOT_DUE, DISABLED, CA_DEFERRED and RETRY_DEFERRED identify outcome; READY means stored, not activated. No new TOML keys. Independent standby renewal (including if expired), automatic scheduler and live fail-closed switching remain subsequent work. Offline tests exercise protected CA hold and untrusted/tampered material; positive real CA issuance remains unverified. CI pending.

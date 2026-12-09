@@ -36,6 +36,7 @@ assert $'phrunner-master\ntls-renew-all\nmaster.toml\n--plan' tls renew-all mast
 assert $'phrunner-master\ntls-renew-all\nmaster.toml\n--status' tls renew-all master.toml --status
 assert $'phrunner-master\ntls-issue\nmaster.toml\nexample.com\nadmin@example.com\n--status' tls issue master.toml example.com admin@example.com --status
 assert $'phrunner-master\ntls-failover\nmaster.toml\nexample.com\n--plan' tls failover master.toml example.com --plan
+assert $'phrunner-master\ntls-failover\nmaster.toml\nexample.com\n--prepare' tls failover master.toml example.com --prepare
 assert $'phrunner-master\ntls-rotate\narg with spaces' tls rotate 'arg with spaces'
 assert $'phrunner-master\ntls-reconcile\narg with spaces' tls reconcile 'arg with spaces'
 assert $'phrunner-master\ntls-challenge-serve\nacme.toml' tls challenge-serve acme.toml

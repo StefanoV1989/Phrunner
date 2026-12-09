@@ -324,6 +324,50 @@ pub(crate) fn recover_issued(deploy_dir:&Path,lineage:&str,scope:&RecoveryScope,
     if leaf.start>now{return Err(bad("issued ACME certificate not yet valid").into())}
     Ok(Some((cert,key)))
 }
+// A separate standby lineage has its own native account, receipts, retry
+// state and CA hold. Only a validated production pair becomes its pointer.
+#[derive(serde::Serialize,serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StandbyRecord{
+    directory:String,
+    cert_sha256:String,
+    key_sha256:String,
+}
+pub(crate) fn standby_material(deploy_dir:&Path,lineage:&str)->Result<Option<(PathBuf,PathBuf)>>{
+    let state=deploy_dir.join(format!(".{lineage}.acme"));
+    if !check_private_dir(&state)?{return Ok(None)}
+    let Some(bytes)=private_read(&state.join("standby.json"))?else{return Ok(None)};
+    let record:StandbyRecord=serde_json::from_slice(&bytes).map_err(|_|bad("invalid ACME standby record"))?;
+    if !valid_issued_dir(&record.directory)||!valid_digest(&record.cert_sha256)||!valid_digest(&record.key_sha256){
+        return Err(bad("invalid ACME standby record fields").into())
+    }
+    let output=state.join(record.directory);
+    if !check_private_dir(&output)?{return Err(bad("missing ACME standby directory").into())}
+    let cert=output.join("fullchain.pem");let key=output.join("privkey.pem");
+    let cert_bytes=private_read_limit(&cert,1024*1024)?.ok_or("missing standby certificate")?;
+    let key_bytes=private_read(&key)?.ok_or("missing standby key")?;
+    if sha256(&cert_bytes)!=record.cert_sha256||sha256(&key_bytes)!=record.key_sha256{return Err(bad("ACME standby digest mismatch").into())}
+    let leaf=crate::acme_policy::leaf_bytes(&cert_bytes)?;
+    if !check_receipt(&state.join(format!("leaf-{}",leaf.digest)))?{return Err(bad("missing native standby issuance receipt").into())}
+    Ok(Some((cert,key)))
+}
+// Caller holds the issuance lock and has verified the pair against public
+// trust and all configured aliases. Do not modify the active worker marker.
+pub(crate) fn commit_standby(deploy_dir:&Path,lineage:&str,cert:&Path,key:&Path)->Result<()>{
+    let state=deploy_dir.join(format!(".{lineage}.acme"));
+    if !check_private_dir(&state)?{return Err(bad("missing ACME standby lineage").into())}
+    let output=cert.parent().ok_or("missing issued standby directory")?;
+    if output.parent()!=Some(state.as_path())||cert!=output.join("fullchain.pem")||key!=output.join("privkey.pem")||
+        !check_private_dir(output)?{return Err(bad("invalid standby material location").into())}
+    let directory=output.file_name().and_then(|n|n.to_str()).ok_or("invalid standby directory")?;
+    if !valid_issued_dir(directory){return Err(bad("invalid standby directory name").into())}
+    let cert_bytes=private_read_limit(cert,1024*1024)?.ok_or("missing issued standby certificate")?;
+    let key_bytes=private_read(key)?.ok_or("missing issued standby key")?;
+    let leaf=crate::acme_policy::leaf_bytes(&cert_bytes)?;
+    if !check_receipt(&state.join(format!("leaf-{}",leaf.digest)))?{return Err(bad("missing native standby issuance receipt").into())}
+    let record=StandbyRecord{directory:directory.to_owned(),cert_sha256:sha256(&cert_bytes),key_sha256:sha256(&key_bytes)};
+    replace_state(&state.join("standby.json"),&serde_json::to_vec(&record)?)
+}
 fn renewal_path(deploy_dir:&Path,lineage:&str)->PathBuf{
     deploy_dir.join(format!(".{lineage}.acme")).join("renewal-attempt.json")
 }

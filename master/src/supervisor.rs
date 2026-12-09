@@ -1441,10 +1441,11 @@ fn validate_fallback_site(site:&Site,isolated:bool,public_tls:bool,listen:Socket
 }
 pub fn failover_tls(args:&[String])->Result<()>{
     use crate::tls_failover::{choose,Choice};
-    if unsafe{libc::geteuid()}!=0||!(args.len()==2||args.len()==3&&matches!(args[2].as_str(),"--plan"|"--apply")){
-        return Err("usage (root): sakerphp tls failover MASTER_TOML HOST [--plan|--apply]".into())
+    if unsafe{libc::geteuid()}!=0||!(args.len()==2||args.len()==3&&matches!(args[2].as_str(),"--plan"|"--apply"|"--prepare")){
+        return Err("usage (root): sakerphp tls failover MASTER_TOML HOST [--plan|--apply|--prepare]".into())
     }
     let apply=args.get(2).map(String::as_str)==Some("--apply");
+    let prepare_native=args.get(2).map(String::as_str)==Some("--prepare");
     let master=tls_trusted(&args[0],true,1024*1024)?;
     let source=read_toml(&master)?;
     let master_hash=stage_digest(&source);
@@ -1462,7 +1463,7 @@ pub fn failover_tls(args:&[String])->Result<()>{
         return Err("overlapping failover host allowlist".into())
     }
     let challenge=crate::acme_http01::challenge_dir(site.acme_webroot.as_ref().ok_or("missing ACME webroot")?)?;
-    let _lock=if apply{Some(crate::acme_client::lock(&challenge)?)}else{None};
+    let _lock=if apply||prepare_native{Some(crate::acme_client::lock(&challenge)?)}else{None};
     let marker=master.parent().ok_or("missing master directory")?.join(&site.deploy.as_ref().ok_or("missing deployment")?.marker);
     let dir=marker.parent().ok_or("missing deployment directory")?;
     observer::check_dir(dir)?;
@@ -1480,13 +1481,22 @@ pub fn failover_tls(args:&[String])->Result<()>{
     let active_cert=tls_trusted(tls_strpath(&active_cert)?,false,1024*1024)?;
     let active_leaf=crate::acme_policy::leaf(&active_cert)?;
     let primary=crate::acme_policy::leaf(&policy.primary_certificate)?;
-    let standby=policy.standby_certificate.as_ref().map(|p|crate::acme_policy::leaf(p)).transpose()?;
+    let lineage=format!("sakerphp-standby-{}",stage_digest(&hosts.join(",")));
+    let explicit=policy.standby_certificate.is_some();
+    let material=if explicit{
+        Some((policy.standby_certificate.clone().ok_or("missing standby certificate")?,policy.standby_private_key.clone().ok_or("missing standby key")?))
+    }else{crate::acme_client::standby_material(dir,&lineage)?};
+    let standby=material.as_ref().map(|(cert,_)|crate::acme_policy::leaf(cert)).transpose()?;
     let now=crate::acme_policy::now()?;
     let ca=match policy.trust_ca.as_ref(){
         Some(path)=>path.clone(),
         None=>std::fs::canonicalize("/etc/ssl/certs/ca-certificates.crt")?,
     };
     tls_trusted(tls_strpath(&ca)?,false,1024*1024)?;
+    // A configured private CA may authorize manual material, never native
+    // Let's Encrypt material. Native standby always uses system trust.
+    let standby_ca=if explicit{ca.clone()}else{std::fs::canonicalize("/etc/ssl/certs/ca-certificates.crt")?};
+    tls_trusted(tls_strpath(&standby_ca)?,false,1024*1024)?;
     if standby.as_ref().is_some_and(|s|s.digest==primary.digest){return Err("primary and standby must be distinct certificates".into())}
     let active_primary=active_leaf.digest==primary.digest;
     let active_standby=standby.as_ref().is_some_and(|s|s.digest==active_leaf.digest);
@@ -1495,23 +1505,66 @@ pub fn failover_tls(args:&[String])->Result<()>{
     let standby_usable=standby.as_ref().is_some_and(|s|s.start<=now&&s.end>now.saturating_add(300));
     let choice=choose(active_primary,primary_usable,standby_usable,policy.auto_restore);
     let prepare=primary.end<=now.saturating_add(policy.prepare_seconds());
+    if prepare_native{
+        if explicit{return Err("native preparation requires omitted administrator standby paths".into())}
+        let effective=cfg.acme_renewal.effective(site.acme_renewal)?;
+        if !effective.enabled{println!("SAKER_TLS_STANDBY_DISABLED host={host}");return Ok(())}
+        if let Some((cert,key))=material.as_ref(){
+            if !standby_usable{return Err("existing native standby needs renewal; independent renewal not yet implemented".into())}
+            tls_check(cert,key,&standby_ca,&hosts)?;
+            println!("SAKER_TLS_STANDBY_READY host={host} expires={}",standby.as_ref().ok_or("missing standby leaf")?.end);
+            return Ok(())
+        }
+        if !prepare{println!("SAKER_TLS_STANDBY_NOT_DUE host={host}");return Ok(())}
+        if !active_primary{return Err("first standby preparation requires accepted manual primary".into())}
+        let scope=crate::acme_client::RecoveryScope{leaf:primary.digest.clone(),master_sha256:master_hash.clone(),source_sha256:source_hash.clone()};
+        let recovered=crate::acme_client::recover_issued(dir,&lineage,&scope,now)?;
+        if recovered.is_none(){
+            if let Some(until)=crate::acme_client::ca_retry_until(dir,&lineage,false)?{
+                if until>now{eprintln!("SAKER_TLS_STANDBY_CA_DEFERRED host={host} until={until}");return Ok(())}
+            }
+        }
+        let Some(attempt)=crate::acme_client::renewal_begin(dir,&lineage,&primary.digest,now)?else{
+            println!("SAKER_TLS_STANDBY_RETRY_DEFERRED host={host}");return Ok(())
+        };
+        let result=(||->Result<()>{
+            let (cert,key)=if let Some(pair)=recovered{pair}else{
+                crate::acme_client::issue(&challenge,dir,&lineage,&hosts,&policy.email,false,None,Some(&scope))?
+                    .ok_or("native standby issuance returned no production material")?
+            };
+            tls_check(&cert,&key,&standby_ca,&hosts)?;
+            if crate::acme_policy::leaf(&cert)?.digest==primary.digest{return Err("standby matches manual primary".into())}
+            if protected_digest(&master,true)?!=master_hash||protected_digest(&active,false)?!=source_hash||
+                observer::revision(&marker)?!=active||observer::revision(&dir.join(format!(".{}.last-good",local_name(&marker)?)))?!=active{
+                return Err("failover source changed before standby commit".into())
+            }
+            crate::acme_client::commit_standby(dir,&lineage,&cert,&key)?;
+            println!("SAKER_TLS_STANDBY_READY host={host} expires={}",crate::acme_policy::leaf(&cert)?.end);
+            Ok(())
+        })();
+        crate::acme_client::renewal_finish(dir,&lineage,attempt,result.is_ok())?;
+        return result
+    }
     println!("SAKER_TLS_FAILOVER_STATUS host={host} active={} primary_expires={} standby_expires={} prepare_due={prepare} action={} apply={apply}",
         if active_primary{"primary"}else{"standby"},primary.end,standby.as_ref().map_or(0,|s|s.end),choice.name());
     // Preflight any currently usable candidate with the same strict
     // validator as rotation. Invalid standby never displaces a primary.
     if standby_usable{
-        tls_check(policy.standby_certificate.as_ref().ok_or("missing standby certificate")?,
-            policy.standby_private_key.as_ref().ok_or("missing standby key")?,&ca,&hosts)?;
+        let (cert,key)=material.as_ref().ok_or("missing standby pair")?;
+        tls_check(cert,key,&standby_ca,&hosts)?;
     }
     if primary_usable{tls_check(&policy.primary_certificate,&policy.primary_private_key,&ca,&hosts)?;}
-    let (cert,key)=match choice{
+    let (cert,key,selected_ca)=match choice{
         Choice::KeepPrimary|Choice::KeepStandby=>return Ok(()),
         Choice::Unavailable=>{
             eprintln!("SAKER_TLS_FAILOVER_ALERT host={host} level=unavailable");
             return Err("no eligible failover certificate; existing accepted revision unchanged".into())
         },
-        Choice::ActivateStandby=>(policy.standby_certificate.as_ref().ok_or("missing standby certificate")?,policy.standby_private_key.as_ref().ok_or("missing standby key")?),
-        Choice::RestorePrimary=>(&policy.primary_certificate,&policy.primary_private_key),
+        Choice::ActivateStandby=>{
+            let (cert,key)=material.as_ref().ok_or("missing standby pair")?;
+            (cert,key,&standby_ca)
+        },
+        Choice::RestorePrimary=>(&policy.primary_certificate,&policy.primary_private_key,&ca),
     };
     if !apply{return Ok(())}
     if protected_digest(&master,true)?!=master_hash||protected_digest(&active,false)?!=source_hash{return Err("failover configuration changed before publication".into())}
@@ -1519,7 +1572,7 @@ pub fn failover_tls(args:&[String])->Result<()>{
     let revision=format!("tls-failover-{}-{stamp}.toml",std::process::id());
     // Switching lineages intentionally does not require a longer expiration
     // than the active leaf. All normal trust and publication checks apply.
-    rotate_tls_checked(&[args[0].clone(),host.clone(),tls_strpath(cert)?.to_owned(),tls_strpath(key)?.to_owned(),tls_strpath(&ca)?.to_owned(),revision],
+    rotate_tls_checked(&[args[0].clone(),host.clone(),tls_strpath(cert)?.to_owned(),tls_strpath(key)?.to_owned(),tls_strpath(selected_ca)?.to_owned(),revision],
         false,Some((&active,&source_hash,&master_hash)))?;
     println!("SAKER_TLS_FAILOVER_PUBLICATION_REQUESTED host={host} action={}",choice.name());
     Ok(())
