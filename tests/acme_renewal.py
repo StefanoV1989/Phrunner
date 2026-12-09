@@ -45,7 +45,13 @@ with tempfile.TemporaryDirectory(prefix='saker-renew-',dir='/var/lib') as td:
     assert not (base/'c.test/acme/.well-known/acme-challenge/.saker-acme.lock').exists()
     assert not list(base.rglob('*.acme'))
     assert all(p.read_bytes()==v for p,v in before.items())
-    for i,invalid in enumerate([text.replace('admin@example.com','--bad',1),text.replace('hosts=["b.test"]','hosts=["a.test"]'),text.replace('transport="https"','transport="http"',1)]):
+    # Global opt-out vetoes site opt-in, without touching active revisions.
+    disabled=base/'disabled.toml';disabled.write_text('acme_renewal={enabled=false}\n'+text.replace('acme_email="admin@example.com"','acme_email="admin@example.com"\nacme_renewal={enabled=true}'));disabled.chmod(0o600)
+    off=run(config=disabled);assert off.returncode==0 and 'enrolled=0 failed=0 plan=false' in off.stdout,(off.stdout,off.stderr)
+    per=base/'per-site.toml';per.write_text('acme_renewal={strategy="percent",percent=75}\n'+text.replace('acme_email="admin@example.com"','acme_email="admin@example.com"\nacme_renewal={enabled=false,percent=70}',1));per.chmod(0o600)
+    selected=run(config=per);assert selected.returncode==0 and 'enrolled=1 failed=0 plan=false' in selected.stdout and 'SAKER_ACME_RENEWAL_NOT_DUE host=b.test' in selected.stdout,(selected.stdout,selected.stderr)
+    assert 'source=percent' in selected.stdout
+    for i,invalid in enumerate(['acme_renewal={percent=99}\n'+text,text.replace('admin@example.com','--bad',1),text.replace('hosts=["b.test"]','hosts=["a.test"]'),text.replace('transport="https"','transport="http"',1)]):
         other=base/f'invalid{i}.toml';other.write_text(invalid);other.chmod(0o600)
         rejected=run('--plan',config=other);assert rejected.returncode!=0,(rejected.stdout,rejected.stderr)
         assert 'SAKER_ACME_RENEW_SITE host=' not in rejected.stdout

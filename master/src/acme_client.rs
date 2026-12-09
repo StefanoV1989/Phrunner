@@ -1,5 +1,5 @@
 //! Management-only ACME client. No PHP, request-path hooks or arbitrary CA URLs.
-use instant_acme::{Account,AccountCredentials,AuthorizationStatus,ChallengeType,Identifier,NewAccount,NewOrder,OrderStatus,RetryPolicy};
+use instant_acme::{Account,AccountCredentials,CertificateIdentifier,AuthorizationStatus,ChallengeType,Identifier,NewAccount,NewOrder,OrderStatus,RetryPolicy};
 use std::{collections::HashSet,fs::{self,File,OpenOptions},io::{self,Read,Write},os::{fd::AsRawFd,unix::fs::{DirBuilderExt,MetadataExt,OpenOptionsExt,PermissionsExt}},path::{Path,PathBuf},time::Duration};
 type Result<T>=std::result::Result<T,Box<dyn std::error::Error>>;
 const PRODUCTION:&str="https://acme-v02.api.letsencrypt.org/directory";
@@ -73,7 +73,7 @@ impl Challenges{
 impl Drop for Challenges{
     fn drop(&mut self){for path in &self.paths{let _=fs::remove_file(path);}}
 }
-async fn order(dir:&Path,state:&Path,hosts:&[String],email:&str,staging:bool)->Result<(String,String)>{
+async fn order(dir:&Path,state:&Path,hosts:&[String],email:&str,staging:bool,replaces:Option<CertificateIdentifier<'static>>)->Result<(String,String)>{
     let account_path=state.join(if staging{"staging-account.json"}else{"production-account.json"});
     let directory=if staging{STAGING}else{PRODUCTION};
     let builder=Account::builder().map_err(|_|bad("ACME HTTPS client initialization failed"))?;
@@ -87,7 +87,9 @@ async fn order(dir:&Path,state:&Path,hosts:&[String],email:&str,staging:bool)->R
         account
     };
     let identifiers=hosts.iter().cloned().map(Identifier::Dns).collect::<Vec<_>>();
-    let mut order=account.new_order(&NewOrder::new(&identifiers)).await.map_err(|_|bad("ACME order creation failed"))?;
+    let mut request=NewOrder::new(&identifiers);
+    if let Some(previous)=replaces{request=request.replaces(previous);}
+    let mut order=account.new_order(&request).await.map_err(|_|bad("ACME order creation failed"))?;
     let mut challenges=Challenges::default();
     let mut seen=HashSet::new();
     {
@@ -120,12 +122,12 @@ async fn order(dir:&Path,state:&Path,hosts:&[String],email:&str,staging:bool)->R
 }
 // Production and staging accounts never share credentials or output paths.
 // Staging returns no deployable material. All CA failures are sanitized.
-pub(crate) fn issue(dir:&Path,deploy_dir:&Path,lineage:&str,hosts:&[String],email:&str,staging:bool)->Result<Option<(PathBuf,PathBuf)>>{
+pub(crate) fn issue(dir:&Path,deploy_dir:&Path,lineage:&str,hosts:&[String],email:&str,staging:bool,replaces:Option<CertificateIdentifier<'static>>)->Result<Option<(PathBuf,PathBuf)>>{
     let state=deploy_dir.join(format!(".{lineage}.acme"));
     private_dir(&state)?;
     let _=rustls::crypto::ring::default_provider().install_default();
     let rt=tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
-    let (cert,key)=rt.block_on(async{tokio::time::timeout(Duration::from_secs(300),order(dir,&state,hosts,email,staging)).await})?
+    let (cert,key)=rt.block_on(async{tokio::time::timeout(Duration::from_secs(300),order(dir,&state,hosts,email,staging,replaces)).await})?
         ?;
     if staging{return Ok(None)}
     let stamp=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos();
@@ -135,8 +137,73 @@ pub(crate) fn issue(dir:&Path,deploy_dir:&Path,lineage:&str,hosts:&[String],emai
     let cert_path=output.join("fullchain.pem");let key_path=output.join("privkey.pem");
     create(&cert_path,cert.as_bytes(),0o600)?;
     create(&key_path,key.as_bytes(),0o600)?;
-    File::open(&output)?.sync_all()?;File::open(&state)?.sync_all()?;
+    File::open(&output)?.sync_all()?;
+    // A receipt identifies a leaf issued by this exact native account lineage.
+    // Never send ARI replacement identifiers for unrelated manual certificates.
+    let leaf=crate::acme_policy::leaf_bytes(cert.as_bytes())?;
+    let receipt=state.join(format!("leaf-{}",leaf.digest));
+    match fs::symlink_metadata(&receipt){Err(e) if e.kind()==io::ErrorKind::NotFound=>create(&receipt,b"native-production\\n",0o600)?,Ok(_)=>{check_receipt(&receipt)?;},Err(e)=>return Err(e.into())}
+    File::open(&state)?.sync_all()?;
     Ok(Some((cert_path,key_path)))
+}
+fn private_read(path:&Path)->Result<Option<Vec<u8>>>{
+    let f=match OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW|libc::O_NONBLOCK).open(path){
+        Ok(f)=>f,Err(e) if e.kind()==io::ErrorKind::NotFound=>return Ok(None),Err(e)=>return Err(e.into())
+    };
+    let m=f.metadata()?;
+    if !m.is_file()||m.uid()!=0||m.nlink()!=1||m.mode()&0o777!=0o600||m.len()>65536{return Err(bad("invalid private ACME renewal state").into())}
+    let mut data=Vec::new();f.take(65537).read_to_end(&mut data)?;
+    if data.len()>65536{return Err(bad("ACME renewal state too large").into())}
+    Ok(Some(data))
+}
+fn check_receipt(path:&Path)->Result<bool>{
+    match private_read(path)?{None=>Ok(false),Some(v) if v==b"native-production\n"=>Ok(true),Some(_)=>Err(bad("invalid ACME leaf receipt").into())}
+}
+fn replace_state(path:&Path,data:&[u8])->Result<()>{
+    let stamp=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos();
+    let tmp=path.with_extension(format!("tmp-{}-{stamp}",std::process::id()));
+    create(&tmp,data,0o600)?;
+    let r=fs::rename(&tmp,path);if r.is_err(){let _=fs::remove_file(&tmp);}r?;
+    File::open(path.parent().ok_or("missing ARI state parent")?)?.sync_all()?;
+    Ok(())
+}
+// The caller holds the per-webroot issuance lock. Only recognized production
+// leaves get ARI; imported/old certificates use percentage until native issuance.
+pub(crate) fn ari(deploy_dir:&Path,lineage:&str,leaf:&crate::acme_policy::Leaf,now:i64)->Result<Option<i64>>{
+    use crate::acme_policy::{AriSchedule,ari_target,entropy,latest};
+    let Some(id)=leaf.id.as_ref()else{return Ok(None)};
+    let state=deploy_dir.join(format!(".{lineage}.acme"));
+    match fs::symlink_metadata(&state){Err(e) if e.kind()==io::ErrorKind::NotFound=>return Ok(None),Err(e)=>return Err(e.into()),Ok(_)=>private_dir(&state)?}
+    if !check_receipt(&state.join(format!("leaf-{}",leaf.digest)))?{return Ok(None)}
+    let Some(credentials)=load_account(&state.join("production-account.json"))?else{return Ok(None)};
+    let path=state.join(format!("ari-{}.json",leaf.digest));
+    let old=private_read(&path)?.map(|bytes|serde_json::from_slice::<AriSchedule>(&bytes)).transpose().map_err(|_|bad("invalid ARI schedule"))?;
+    let limit=latest(leaf.start,leaf.end)?;
+    if let Some(s)=old.as_ref(){
+        if s.end<=s.start||s.target>s.end||s.refresh<0{return Err(bad("invalid cached ARI window").into())}
+        if now<s.refresh{return Ok(Some(s.target.min(limit)))}
+    }
+    let _=rustls::crypto::ring::default_provider().install_default();
+    let rt=tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
+    let result=rt.block_on(async{
+        tokio::time::timeout(Duration::from_secs(20),async{
+            let builder=Account::builder().map_err(|_|bad("ARI client initialization failed"))?;
+            let account=builder.from_credentials(credentials).await.map_err(|_|bad("ARI account restoration failed"))?;
+            account.renewal_info(id).await.map_err(|_|bad("ARI information unavailable"))
+        }).await
+    });
+    let (info,retry)=match result{
+        Ok(Ok(pair))=>pair,
+        _=>{eprintln!("SAKER_ACME_ARI_UNAVAILABLE fallback=percent_or_cached");return Ok(old.map(|s|s.target.min(limit)))}
+    };
+    let start=info.suggested_window.start.unix_timestamp();let end=info.suggested_window.end.unix_timestamp();
+    let target=ari_target(start,end,now,limit,entropy()?,old.as_ref())?;
+    // Never schedule beyond expiry safety margin; honor Retry-After between
+    // fetches, but the periodic service may observe a due time sooner.
+    let refresh=now.saturating_add(i64::try_from(retry.as_secs()).unwrap_or(i64::MAX).max(60));
+    let schedule=AriSchedule{start,end,target,refresh};
+    replace_state(&path,&serde_json::to_vec(&schedule)?)?;
+    Ok(Some(target))
 }
 #[cfg(test)]
 mod tests{

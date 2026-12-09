@@ -38,3 +38,5 @@ sudo journalctl -u sakerphp-acme-renew.service
 ```
 
 The timer runs twice daily with randomized delay, persistent catch-up, and a single oneshot service. It is not installed or enabled automatically by the current package. Real CA issuance and systemd operation on a deployed host still require validation.
+
+The configurable policy candidate changes the example native ACME timer to hourly with five minutes randomized delay to observe ARI windows. Existing installations must update the unit and reload systemd. See TLS-ROTATION.md for global/site opt-out and fractional policy. The timer is still not automatically installed.

@@ -42,7 +42,7 @@ fn verify_extension(e:&Extension)->Result<()>{
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Config{listen:SocketAddr,http_listen:Option<SocketAddr>,sites:Vec<Site>,#[serde(default)] tls:bool,#[serde(default)] public_tls:bool,#[serde(default)] public_http:bool,#[serde(default)] isolate_users:bool,#[serde(default)] restart_workers:bool,cgroup_parent:Option<PathBuf>,#[serde(default)] runtimes:HashMap<String,Runtime>,catalog_marker:Option<PathBuf>}
+struct Config{#[serde(default)] acme_renewal:crate::acme_policy::Policy,listen:SocketAddr,http_listen:Option<SocketAddr>,sites:Vec<Site>,#[serde(default)] tls:bool,#[serde(default)] public_tls:bool,#[serde(default)] public_http:bool,#[serde(default)] isolate_users:bool,#[serde(default)] restart_workers:bool,cgroup_parent:Option<PathBuf>,#[serde(default)] runtimes:HashMap<String,Runtime>,catalog_marker:Option<PathBuf>}
 #[derive(Deserialize,Serialize,Clone,PartialEq,Eq)]
 #[serde(deny_unknown_fields)]
 struct Runtime{binary:PathBuf,php_version:String,#[serde(default,skip_serializing_if="Option::is_none")] package:Option<RuntimePackagePin>,#[serde(default)] extensions:HashMap<String,Extension>}
@@ -249,7 +249,7 @@ pub fn check_runtime_package(args:&[String])->Result<()>{
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Site{hosts:Vec<String>,transport:Option<String>,#[serde(default)] initial_tls:bool,#[serde(default)] redirect_https:bool,acme_webroot:Option<PathBuf>,acme_email:Option<String>,#[serde(skip)] active_listener:Option<SocketAddr>,#[serde(skip)] secondary_http:Option<SocketAddr>,#[serde(default)] runtime:PathBuf,runtime_id:Option<String>,#[serde(skip)] expected_php:Option<String>,#[serde(skip)] public_tls:bool,#[serde(skip)] public_http:bool,config:PathBuf,#[serde(default)] env:HashMap<String,String>,uid:Option<u32>,gid:Option<u32>,limits:Option<cgroup::Limits>,deploy:Option<observer::DeployConfig>,#[serde(default)] persist_sakerfile:bool,#[serde(default)] validate_portable_ini:bool}
+struct Site{hosts:Vec<String>,transport:Option<String>,#[serde(default)] initial_tls:bool,#[serde(default)] redirect_https:bool,acme_webroot:Option<PathBuf>,acme_email:Option<String>,#[serde(default)] acme_renewal:crate::acme_policy::Policy,#[serde(skip)] active_listener:Option<SocketAddr>,#[serde(skip)] secondary_http:Option<SocketAddr>,#[serde(default)] runtime:PathBuf,runtime_id:Option<String>,#[serde(skip)] expected_php:Option<String>,#[serde(skip)] public_tls:bool,#[serde(skip)] public_http:bool,config:PathBuf,#[serde(default)] env:HashMap<String,String>,uid:Option<u32>,gid:Option<u32>,limits:Option<cgroup::Limits>,deploy:Option<observer::DeployConfig>,#[serde(default)] persist_sakerfile:bool,#[serde(default)] validate_portable_ini:bool}
 fn site_endpoint(site:&Site,listen:SocketAddr,tls:bool,http_listen:Option<SocketAddr>)->Result<(SocketAddr,bool)>{
     if site.initial_tls&&(!tls||http_listen.is_none()||site.transport.as_deref()!=Some("both")||site.acme_webroot.is_none()||site.redirect_https){return Err("initial_tls requires dual application transport with protected ACME webroot".into())}
     match (http_listen,site.transport.as_deref()){
@@ -427,6 +427,7 @@ pub fn serve(path:&Path)->Result<()>{
             if !known.insert(h.clone()){return Err("duplicate site host".into())}
         }
         if known.len()>256{return Err("too many hosts".into())}
+        cfg.acme_renewal.effective(site.acme_renewal)?;
         if let Some(email)=site.acme_email.as_ref(){
             validate_acme_email(email)?;
             if !cfg.isolate_users||!cfg.public_tls||cfg.http_listen.map(|a|a.port())!=Some(80)||cfg.listen.port()!=443||!uses_tls||site.acme_webroot.is_none()||site.runtime_id.is_none()||site.deploy.is_none()||site.hosts.iter().any(|h|!dns_name(h)){
@@ -1192,6 +1193,7 @@ pub fn renew_all_tls(args:&[String])->Result<()>{
             let dir=crate::acme_http01::challenge_dir(webroot)?;
             if !roots.insert(dir){return Err("ACME webroot must be unique per site".into())}
         }
+        let policy=cfg.acme_renewal.effective(site.acme_renewal)?;
         if let Some(email)=site.acme_email.as_ref(){
             validate_acme_email(email)?;
             if site.acme_webroot.is_none()||site.runtime_id.is_none()||site.deploy.is_none()||
@@ -1201,7 +1203,8 @@ pub fn renew_all_tls(args:&[String])->Result<()>{
             }
             let mut hosts=site.hosts.iter().map(|h|h.to_ascii_lowercase()).collect::<Vec<_>>();
             hosts.sort();
-            enrolled.push((hosts[0].clone(),email.clone()));
+            if policy.enabled{enrolled.push((hosts[0].clone(),email.clone()));}
+            else{println!("SAKER_ACME_RENEW_DISABLED host={}",hosts[0]);}
         }
     }
     enrolled.sort_by(|a,b|a.0.cmp(&b.0));
@@ -1247,6 +1250,8 @@ pub fn issue_tls(args:&[String])->Result<()>{
     if matches.next().is_some()||site.runtime_id.is_none()||!site_endpoint(site,cfg.listen,cfg.tls,cfg.http_listen)?.1{
         return Err("ACME requires an unambiguous catalog-managed TLS site".into())
     }
+    let policy=cfg.acme_renewal.effective(site.acme_renewal)?;
+    if mode=="--renew"&&!policy.enabled{println!("SAKER_ACME_RENEW_DISABLED host={host}");return Ok(())}
     let webroot=site.acme_webroot.as_ref().ok_or("missing ACME webroot")?;
     let challenge_dir=crate::acme_http01::challenge_dir(webroot)?;
     let mut hosts=site.hosts.iter().map(|h|h.to_ascii_lowercase()).collect::<Vec<_>>();
@@ -1267,28 +1272,35 @@ pub fn issue_tls(args:&[String])->Result<()>{
     // Stable across aliases; hash avoids filesystem name length problems.
     let lineage=format!("sakerphp-{}",stage_digest(&hosts.join(",")));
     println!("SAKER_ACME_ISSUE_PLAN lineage={lineage} domains={}",hosts.join(","));
-    if mode=="--plan"{println!("SAKER_ACME_CLIENT native");return Ok(())}
+    if mode=="--plan"{println!("SAKER_ACME_CLIENT native renewal_enabled={} strategy={:?} percent={}",policy.enabled,policy.strategy,policy.percent);return Ok(())}
     let _issuance_lock=crate::acme_client::lock(&challenge_dir)?;
     // Recheck after acquiring the lock; no concurrent native or explicitly
     // selected Certbot issuance for this protected webroot.
     if observer::revision(&marker)?!=active||observer::revision(&state)?!=active||
         protected_digest(&master,true)?!=stage_digest(&master_text){return Err("ACME configuration changed before issuance".into())}
+    let mut replaces=None;
     if mode=="--renew"{
         let worker:toml::Value=toml::from_str(&read_toml(&active)?)?;
         if let Some(tls)=worker.get("server").and_then(|s|s.get("tls")){
             let path=dir.join(tls.get("certificate").and_then(|v|v.as_str()).ok_or("missing active certificate")?);
             protected(&path,false)?;
-            let status=Command::new("/usr/bin/timeout").args(["--kill-after=1s","10s","/usr/bin/openssl","x509","-noout","-checkend","2592000","-in"])
-                .arg(&path).env_clear().env("LC_ALL","C").env("OPENSSL_CONF","/dev/null")
-                .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status()?;
-            if status.success(){println!("SAKER_ACME_RENEWAL_NOT_DUE host={host}");return Ok(())}
-            if status.code()!=Some(1){return Err("ACME expiry inspection failed".into())}
+            let leaf=crate::acme_policy::leaf(&path)?;
+            let now=crate::acme_policy::now()?;
+            let mut due=crate::acme_policy::fractional(leaf.start,leaf.end,policy.percent)?;
+            let mut source="percent";
+            if policy.strategy==crate::acme_policy::Strategy::Ari{
+                if let Some(target)=crate::acme_client::ari(dir,&lineage,&leaf,now)?{
+                    due=target;source="ari";replaces=leaf.id.clone();
+                }
+            }
+            println!("SAKER_ACME_RENEW_POLICY host={host} source={source} target={due} expires={}",leaf.end);
+            if now<due{println!("SAKER_ACME_RENEWAL_NOT_DUE host={host}");return Ok(())}
         }
     }
     if !matches!(mode,"--certbot"|"--certbot-dry-run"){
         let staging=mode=="--dry-run";
         let source_hash=protected_digest(&active,false)?;
-        let output=crate::acme_client::issue(&challenge_dir,dir,&lineage,&hosts,email,staging)?;
+        let output=crate::acme_client::issue(&challenge_dir,dir,&lineage,&hosts,email,staging,replaces)?;
         let Some((cert,key))=output else{println!("SAKER_ACME_DRY_RUN_OK no deployment");return Ok(())};
         if protected_digest(&master,true)?!=stage_digest(&master_text)||
             observer::revision(&state)?!=active||observer::revision(&marker)?!=active||protected_digest(&active,false)?!=source_hash{
