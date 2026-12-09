@@ -58,13 +58,15 @@ try:
             invalid=base/'dual-policy.toml';invalid.write_text(text.replace('transport="both"','transport="both"\nredirect_https=true'));invalid.chmod(0o600)
             r=subprocess.run([str(MASTER),'--config',str(invalid)],capture_output=True,timeout=10);assert r.returncode!=0
         ctx=ssl.create_default_context(cafile=str(cert))
-        def get(host,tls,path='/',extra=''):
+        def get(host,tls,path='/',extra='',cache_probe=False):
             with socket.create_connection((ADDRESS,HTTPS if tls else HTTP),timeout=3) as raw:
                 s=ctx.wrap_socket(raw,server_hostname=host) if tls else raw
                 try:
-                    s.sendall(f'GET {path} HTTP/1.1\r\nHost: {host}\r\n{extra}Connection: close\r\n\r\n'.encode())
+                    connection='' if cache_probe else 'Connection: close\r\n'
+                    s.sendall(f'GET {path} HTTP/1.1\r\nHost: {host}\r\n{extra}{connection}\r\n'.encode())
                     r=http.client.HTTPResponse(s);r.begin();assert r.status==200
-                    return json.loads(r.read())
+                    body=json.loads(r.read())
+                    return (body,r.getheader('Age')) if cache_probe else body
                 finally:
                     if tls:s.close()
         logfile=base/'master.log'
@@ -91,9 +93,20 @@ try:
                     secure=get('b.test',True,extra='X-Forwarded-Proto: http\r\n')
                     assert plain['pid']==secure['pid']==b['pid'] and plain['https']=='off' and secure['https']=='on'
                     assert plain['scheme']=='http' and secure['scheme']=='https' and int(plain['port'])==HTTP and int(secure['port'])==HTTPS
-                    clear=get('b.test',False,'/cached');encrypted=get('b.test',True,'/cached')
+                    # Connection-nominated headers intentionally bypass the cache.
+                    # Use ordinary HTTP/1.1 persistent requests for cache probes,
+                    # and require Age to prove hits rather than infer from bodies.
+                    clear,age=get('b.test',False,'/cached',cache_probe=True)
+                    encrypted,age_tls=get('b.test',True,'/cached',cache_probe=True)
+                    assert age is None and age_tls is None,(clear,encrypted,age,age_tls)
                     assert clear['https']=='off' and encrypted['https']=='on' and clear['nonce']!=encrypted['nonce']
-                    assert get('b.test',False,'/cached')==clear and get('b.test',True,'/cached')==encrypted
+                    for tls,expected in [(False,clear),(True,encrypted)]:
+                        hit,age=get('b.test',tls,'/cached',cache_probe=True)
+                        assert hit==expected and age is not None,(tls,expected,hit,age,logfile.read_text())
+                        bypass=get('b.test',tls,'/cached')
+                        assert bypass['nonce']!=expected['nonce']
+                        hit,age=get('b.test',tls,'/cached',cache_probe=True)
+                        assert hit==expected and age is not None,(tls,expected,hit,age)
                 if POLICY:
                     def response(host,path,method='GET',headers=None):
                         c=http.client.HTTPConnection(ADDRESS,HTTP,timeout=3)
