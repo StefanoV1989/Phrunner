@@ -21,3 +21,5 @@ Latest incremental reference: durable retry and offline TLS status candidate (se
 Incremental reference: issued-material recovery candidate (TLS manual), retry/status regression passed CI 48263976735; recovery CI pending.
 
 Incremental reference: issued recovery verified in CI 48273211796; native CA Retry-After candidate documented in tls.md (CI pending).
+
+Incremental reference: native CA Retry-After CI 48306908934 green (real CA verification remains open); manual-primary failover selector candidate documented in tls.md/configuration.md/cli.md, CI pending.

@@ -69,7 +69,7 @@ sudo sakerphp tls issue /etc/sakerphp/master.toml shop.example.com admin@example
 sudo journalctl -u sakerphp-acme-renew.service
 ```
 
-Status is read-only/offline and reports accepted leaf validity, strategy estimate, pending and retry outcome (Unix seconds); it does not contact the CA or assert live socket state. Journal events: SAKER_ACME_ALERT with level pending, expired, critical (<=24h), warning (<=7 days), or renewal-failed; SAKER_ACME_RETRY_DEFERRED includes attempts and next retry; SAKER_ACME_PUBLICATION_REQUESTED marks successful request. Events may repeat on periodic checks; use system monitoring to deliver notifications. No email/webhook or panel notification delivery yet. Automatic failover still planned. Tests cover bounded backoff math, expiry levels and persisted interrupted order deferral without network; CI pending.
+Status is read-only/offline and reports accepted leaf validity, strategy estimate, pending and retry outcome (Unix seconds); it does not contact the CA or assert live socket state. Journal events: SAKER_ACME_ALERT with level pending, expired, critical (<=24h), warning (<=7 days), or renewal-failed; SAKER_ACME_RETRY_DEFERRED includes attempts and next retry; SAKER_ACME_PUBLICATION_REQUESTED marks successful request. Events may repeat on periodic checks; use system monitoring to deliver notifications. No email/webhook or panel notification delivery yet. Automatic failover is under development in the checkpoint below. Tests cover bounded backoff math, expiry levels and persisted interrupted order deferral without network; CI pending.
 
 ## Reuse after a failed certificate publication (candidate)
 
@@ -78,3 +78,28 @@ Automatic native orders persist a private `issued-recovery.json` receipt after s
 ## CA-imposed retry deadlines (candidate)
 
 Native ACME observes error response `Retry-After` before the library converts it into an error. Accept decimal delay seconds or HTTP-date; keep the latest valid deadline if several are present. HTTP 429 or 503 with no valid header imposes one hour. Store the deadline (Unix seconds) in protected 0600 `production-ca-retry.json` or `staging-ca-retry.json` within the site's lineage directory. CA deadlines can exceed 24h; do not cap them to local exponential retry. Both the local retry and applicable CA hold must allow a new order. Native manual issue/dry-run and ARI also respect their environment's hold. Local already-issued material can still be reconciled; a CA hold alone does not increase local retry count. No new user-facing settings. `sakerphp tls renew-all MASTER_TOML --status` prints `SAKER_ACME_CA_RETRY_STATUS ... until=... deferred=true|false` for production. Journal `SAKER_ACME_CA_RETRY_AFTER` / `SAKER_ACME_CA_RETRY_DEFERRED` indicate the hold. Do not delete state to bypass rate limits. Root-only state corruption fails closed. If persistence fails, the operation fails; investigate disk errors before retrying. Holds are per lineage and environment, not a global guarantee against shared CA limits; external Certbot retains its own behavior. Parser and offline protected-state tests added; actual CA HTTP error/transport tests and end-to-end issuance remain pending. No arbitrary CA URLs or changes to trust policy.
+
+## Manual-primary failover: protected selector (phase 1 candidate)
+
+Opt in per site, without ordinary `acme_email`. This initial phase uses administrator-provisioned standby material; native Let's Encrypt standby issuance, automatic scheduling/renewal and fail-closed enforcement when both expire are **not yet implemented**. Use a test environment. Example within an existing compatible site:
+
+```toml
+[sites.acme_fallback]
+email = "admin@example.com"
+primary_certificate = "/etc/sakerphp/certs/shop-manual.pem"
+primary_private_key = "/etc/sakerphp/certs/shop-manual.key"
+standby_certificate = "/etc/sakerphp/certs/shop-standby.pem"
+standby_private_key = "/etc/sakerphp/certs/shop-standby.key"
+prepare_days = 14
+activation_margin_minutes = 75
+auto_restore = true
+```
+
+Paths canonical protected and immutable; private keys 0600. Optional trust_ca is a protected administrator-approved CA bundle for the two pre-provisioned pairs (default system trust); native ACME trust is unchanged. The standby may be omitted as a pair, but preparation-due is only an indication in phase 1. A valid primary is preferred outside the activation margin. During margin, a valid standby may replace it; use the lead time to avoid waiting for expiry. Restoration occurs when a new valid configured primary replaces the expired one while standby active and auto_restore=true; false keeps a usable standby, but restores a valid primary if standby becomes unusable. Never silently classify an unknown active leaf; reconcile configuration explicitly. Do not change standby paths while an older standby is still active without explicit reconciliation. No valid eligible certificate produces a critical error without publishing (existing revision remains; explicit server fail-closed expiry guard is a future requirement).
+
+```sh
+sudo sakerphp tls failover /etc/sakerphp/master.toml shop.example.com --plan
+sudo sakerphp tls failover /etc/sakerphp/master.toml shop.example.com --apply
+```
+
+Default is read-only plan, no CA call. Apply publishes a validated revision only when a switch is needed; existing host/key/trust/expiry checks and source hash under publication lock apply. Expiry need not extend active certificate when switching lineages. Inspect actual accepted marker and served certificate; publication-requested is not activation. If marker is pending/rejected, resolve before retry. No automatic timer in phase 1. Offline fixture uses a private trust bundle and simulated acceptance; live switching and native standby CA lifecycle remain pending. CI pending.

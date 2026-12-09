@@ -68,3 +68,7 @@ Internal diagnostic commands (not public stable CLI): phrunner check-sites --con
 Automatic `--renew` / `renew-all` candidate reuses protected already-issued material after a publication failure at the next due retry. No new CLI flag; `SAKER_ACME_RECOVER_ISSUED` means local material selected, not activated. See [recovery](tls.md).
 
 Native CA Retry-After candidate: offline production `--status` also prints CA-imposed deadline in Unix seconds when present. Native `tls issue` and `--dry-run` respect their respective production/staging holds. No new flags. See [TLS](tls.md).
+
+### Manual-primary failover selector (phase 1 candidate)
+
+`sakerphp tls failover MASTER_TOML HOST [--plan|--apply]` (root-only; default plan). Requires explicit site acme_fallback config and administrator-provisioned standby for switching. Plan validates without writing or CA access; apply requests protected publication only if needed. Reports SAKER_TLS_FAILOVER_STATUS with primary/standby expiration, prepare_due and chosen action; publication request is not activation. No timer/native standby issuance in this checkpoint. See [TLS](tls.md) and [configuration](configuration.md).

@@ -249,7 +249,7 @@ pub fn check_runtime_package(args:&[String])->Result<()>{
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Site{hosts:Vec<String>,transport:Option<String>,#[serde(default)] initial_tls:bool,#[serde(default)] redirect_https:bool,acme_webroot:Option<PathBuf>,acme_email:Option<String>,#[serde(default)] acme_renewal:crate::acme_policy::Policy,#[serde(skip)] active_listener:Option<SocketAddr>,#[serde(skip)] secondary_http:Option<SocketAddr>,#[serde(default)] runtime:PathBuf,runtime_id:Option<String>,#[serde(skip)] expected_php:Option<String>,#[serde(skip)] public_tls:bool,#[serde(skip)] public_http:bool,config:PathBuf,#[serde(default)] env:HashMap<String,String>,uid:Option<u32>,gid:Option<u32>,limits:Option<cgroup::Limits>,deploy:Option<observer::DeployConfig>,#[serde(default)] persist_sakerfile:bool,#[serde(default)] validate_portable_ini:bool}
+struct Site{hosts:Vec<String>,transport:Option<String>,#[serde(default)] initial_tls:bool,#[serde(default)] redirect_https:bool,acme_webroot:Option<PathBuf>,acme_email:Option<String>,acme_fallback:Option<crate::tls_failover::Policy>,#[serde(default)] acme_renewal:crate::acme_policy::Policy,#[serde(skip)] active_listener:Option<SocketAddr>,#[serde(skip)] secondary_http:Option<SocketAddr>,#[serde(default)] runtime:PathBuf,runtime_id:Option<String>,#[serde(skip)] expected_php:Option<String>,#[serde(skip)] public_tls:bool,#[serde(skip)] public_http:bool,config:PathBuf,#[serde(default)] env:HashMap<String,String>,uid:Option<u32>,gid:Option<u32>,limits:Option<cgroup::Limits>,deploy:Option<observer::DeployConfig>,#[serde(default)] persist_sakerfile:bool,#[serde(default)] validate_portable_ini:bool}
 fn site_endpoint(site:&Site,listen:SocketAddr,tls:bool,http_listen:Option<SocketAddr>)->Result<(SocketAddr,bool)>{
     if site.initial_tls&&(!tls||http_listen.is_none()||site.transport.as_deref()!=Some("both")||site.acme_webroot.is_none()||site.redirect_https){return Err("initial_tls requires dual application transport with protected ACME webroot".into())}
     match (http_listen,site.transport.as_deref()){
@@ -428,6 +428,7 @@ pub fn serve(path:&Path)->Result<()>{
         }
         if known.len()>256{return Err("too many hosts".into())}
         cfg.acme_renewal.effective(site.acme_renewal)?;
+        validate_fallback_site(&site,cfg.isolate_users,cfg.public_tls,cfg.listen,cfg.http_listen,uses_tls)?;
         if let Some(email)=site.acme_email.as_ref(){
             validate_acme_email(email)?;
             if !cfg.isolate_users||!cfg.public_tls||cfg.http_listen.map(|a|a.port())!=Some(80)||cfg.listen.port()!=443||!uses_tls||site.acme_webroot.is_none()||site.runtime_id.is_none()||site.deploy.is_none()||site.hosts.iter().any(|h|!dns_name(h)){
@@ -1195,6 +1196,7 @@ pub fn renew_all_tls(args:&[String])->Result<()>{
             if !roots.insert(dir){return Err("ACME webroot must be unique per site".into())}
         }
         let policy=cfg.acme_renewal.effective(site.acme_renewal)?;
+        validate_fallback_site(site,cfg.isolate_users,cfg.public_tls,cfg.listen,cfg.http_listen,site_endpoint(site,cfg.listen,cfg.tls,cfg.http_listen)?.1)?;
         if let Some(email)=site.acme_email.as_ref(){
             validate_acme_email(email)?;
             if site.acme_webroot.is_none()||site.runtime_id.is_none()||site.deploy.is_none()||
@@ -1251,6 +1253,7 @@ pub fn issue_tls(args:&[String])->Result<()>{
     if matches.next().is_some()||site.runtime_id.is_none()||!site_endpoint(site,cfg.listen,cfg.tls,cfg.http_listen)?.1{
         return Err("ACME requires an unambiguous catalog-managed TLS site".into())
     }
+    if site.acme_fallback.is_some(){return Err("manual-primary site requires dedicated failover management; ordinary ACME issue would replace primary".into())}
     let policy=cfg.acme_renewal.effective(site.acme_renewal)?;
     if mode=="--renew"&&!policy.enabled{println!("SAKER_ACME_RENEW_DISABLED host={host}");return Ok(())}
     let webroot=site.acme_webroot.as_ref().ok_or("missing ACME webroot")?;
@@ -1417,6 +1420,111 @@ pub fn rotate_tls(args:&[String])->Result<()>{
 }
 // Reconcile the current committed certificate with an external ACME client's
 // completed issuance. Exit successfully without a deployment when unchanged.
+fn validate_fallback_site(site:&Site,isolated:bool,public_tls:bool,listen:SocketAddr,http:Option<SocketAddr>,uses_tls:bool)->Result<()>{
+    let Some(policy)=site.acme_fallback.as_ref()else{return Ok(())};
+    policy.validate()?;
+    validate_acme_email(&policy.email)?;
+    if site.acme_email.is_some()||site.initial_tls||!isolated||!public_tls||!uses_tls||
+        listen.port()!=443||http.map(|a|a.port())!=Some(80)||site.runtime_id.is_none()||site.deploy.is_none()||
+        site.acme_webroot.is_none()||site.hosts.is_empty()||site.hosts.len()>100||site.hosts.iter().any(|h|!dns_name(h)){
+        return Err("ACME fallback requires manual primary, isolated dual public TLS, catalog/deploy and ACME webroot; no acme_email or initial_tls".into())
+    }
+    // No CA calls and no mutable state at supervisor startup.
+    tls_trusted(tls_strpath(&policy.primary_certificate)?,false,1024*1024)?;
+    tls_trusted(tls_strpath(&policy.primary_private_key)?,true,65536)?;
+    if let (Some(cert),Some(key))=(&policy.standby_certificate,&policy.standby_private_key){
+        tls_trusted(tls_strpath(cert)?,false,1024*1024)?;
+        tls_trusted(tls_strpath(key)?,true,65536)?;
+    }
+    if let Some(ca)=policy.trust_ca.as_ref(){tls_trusted(tls_strpath(ca)?,false,1024*1024)?;}
+    Ok(())
+}
+pub fn failover_tls(args:&[String])->Result<()>{
+    use crate::tls_failover::{choose,Choice};
+    if unsafe{libc::geteuid()}!=0||!(args.len()==2||args.len()==3&&matches!(args[2].as_str(),"--plan"|"--apply")){
+        return Err("usage (root): sakerphp tls failover MASTER_TOML HOST [--plan|--apply]".into())
+    }
+    let apply=args.get(2).map(String::as_str)==Some("--apply");
+    let master=tls_trusted(&args[0],true,1024*1024)?;
+    let source=read_toml(&master)?;
+    let master_hash=stage_digest(&source);
+    let cfg:Config=toml::from_str(&source)?;
+    let host=args[1].to_ascii_lowercase();
+    let mut matches=cfg.sites.iter().filter(|s|s.hosts.iter().any(|h|h.eq_ignore_ascii_case(&host)));
+    let site=matches.next().ok_or("unknown failover site")?;
+    if matches.next().is_some(){return Err("ambiguous failover site".into())}
+    let policy=site.acme_fallback.as_ref().ok_or("manual certificate failover not enabled")?;
+    validate_fallback_site(site,cfg.isolate_users,cfg.public_tls,cfg.listen,cfg.http_listen,site_endpoint(site,cfg.listen,cfg.tls,cfg.http_listen)?.1)?;
+    let mut hosts=site.hosts.iter().map(|h|h.to_ascii_lowercase()).collect::<Vec<_>>();
+    hosts.sort();
+    if hosts.windows(2).any(|w|w[0]==w[1])||
+        cfg.sites.iter().filter(|s|s.hosts.iter().any(|h|hosts.iter().any(|a|a.eq_ignore_ascii_case(h)))).count()!=1{
+        return Err("overlapping failover host allowlist".into())
+    }
+    let challenge=crate::acme_http01::challenge_dir(site.acme_webroot.as_ref().ok_or("missing ACME webroot")?)?;
+    let _lock=if apply{Some(crate::acme_client::lock(&challenge)?)}else{None};
+    let marker=master.parent().ok_or("missing master directory")?.join(&site.deploy.as_ref().ok_or("missing deployment")?.marker);
+    let dir=marker.parent().ok_or("missing deployment directory")?;
+    observer::check_dir(dir)?;
+    let active=observer::revision(&dir.join(format!(".{}.last-good",local_name(&marker)?)))?;
+    if observer::revision(&marker)?!=active{return Err("failover deployment pending; restore accepted marker first".into())}
+    let source_hash=protected_digest(&active,false)?;
+    let worker:toml::Value=toml::from_str(&read_toml(&active)?)?;
+    let server=worker.get("server").ok_or("missing worker server")?;
+    let mut worker_hosts=server.get("hosts").and_then(|v|v.as_array()).ok_or("missing worker hosts")?.iter()
+        .map(|v|v.as_str().map(str::to_ascii_lowercase).ok_or("invalid worker host")).collect::<std::result::Result<Vec<_>,_>>()?;
+    worker_hosts.sort();
+    if worker_hosts!=hosts{return Err("failover worker allowlist mismatch".into())}
+    let tls=server.get("tls").ok_or("manual primary requires active TLS configuration")?;
+    let active_cert=dir.join(tls.get("certificate").and_then(|v|v.as_str()).ok_or("missing active certificate")?);
+    let active_cert=tls_trusted(tls_strpath(&active_cert)?,false,1024*1024)?;
+    let active_leaf=crate::acme_policy::leaf(&active_cert)?;
+    let primary=crate::acme_policy::leaf(&policy.primary_certificate)?;
+    let standby=policy.standby_certificate.as_ref().map(|p|crate::acme_policy::leaf(p)).transpose()?;
+    let now=crate::acme_policy::now()?;
+    let ca=match policy.trust_ca.as_ref(){
+        Some(path)=>path.clone(),
+        None=>std::fs::canonicalize("/etc/ssl/certs/ca-certificates.crt")?,
+    };
+    tls_trusted(tls_strpath(&ca)?,false,1024*1024)?;
+    if standby.as_ref().is_some_and(|s|s.digest==primary.digest){return Err("primary and standby must be distinct certificates".into())}
+    let active_primary=active_leaf.digest==primary.digest;
+    let active_standby=standby.as_ref().is_some_and(|s|s.digest==active_leaf.digest);
+    if !active_primary&&!active_standby{return Err("active leaf is neither configured primary nor standby; administrator reconciliation required".into())}
+    let primary_usable=primary.start<=now&&primary.end>now.saturating_add(policy.margin_seconds());
+    let standby_usable=standby.as_ref().is_some_and(|s|s.start<=now&&s.end>now.saturating_add(300));
+    let choice=choose(active_primary,primary_usable,standby_usable,policy.auto_restore);
+    let prepare=primary.end<=now.saturating_add(policy.prepare_seconds());
+    println!("SAKER_TLS_FAILOVER_STATUS host={host} active={} primary_expires={} standby_expires={} prepare_due={prepare} action={} apply={apply}",
+        if active_primary{"primary"}else{"standby"},primary.end,standby.as_ref().map_or(0,|s|s.end),choice.name());
+    // Preflight any currently usable candidate with the same strict
+    // validator as rotation. Invalid standby never displaces a primary.
+    if standby_usable{
+        tls_check(policy.standby_certificate.as_ref().ok_or("missing standby certificate")?,
+            policy.standby_private_key.as_ref().ok_or("missing standby key")?,&ca,&hosts)?;
+    }
+    if primary_usable{tls_check(&policy.primary_certificate,&policy.primary_private_key,&ca,&hosts)?;}
+    let (cert,key)=match choice{
+        Choice::KeepPrimary|Choice::KeepStandby=>return Ok(()),
+        Choice::Unavailable=>{
+            eprintln!("SAKER_TLS_FAILOVER_ALERT host={host} level=unavailable");
+            return Err("no eligible failover certificate; existing accepted revision unchanged".into())
+        },
+        Choice::ActivateStandby=>(policy.standby_certificate.as_ref().ok_or("missing standby certificate")?,policy.standby_private_key.as_ref().ok_or("missing standby key")?),
+        Choice::RestorePrimary=>(&policy.primary_certificate,&policy.primary_private_key),
+    };
+    if !apply{return Ok(())}
+    if protected_digest(&master,true)?!=master_hash||protected_digest(&active,false)?!=source_hash{return Err("failover configuration changed before publication".into())}
+    let stamp=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos();
+    let revision=format!("tls-failover-{}-{stamp}.toml",std::process::id());
+    // Switching lineages intentionally does not require a longer expiration
+    // than the active leaf. All normal trust and publication checks apply.
+    rotate_tls_checked(&[args[0].clone(),host.clone(),tls_strpath(cert)?.to_owned(),tls_strpath(key)?.to_owned(),tls_strpath(&ca)?.to_owned(),revision],
+        false,Some((&active,&source_hash,&master_hash)))?;
+    println!("SAKER_TLS_FAILOVER_PUBLICATION_REQUESTED host={host} action={}",choice.name());
+    Ok(())
+}
+
 pub fn reconcile_tls(args:&[String])->Result<()>{reconcile_tls_expected(args,None)}
 fn reconcile_tls_expected(args:&[String],expected:Option<(&Path,&str,&str)>)->Result<()>{
     if unsafe{libc::geteuid()}!=0||args.len()!=5{
@@ -1433,44 +1541,47 @@ fn reconcile_tls_expected(args:&[String],expected:Option<(&Path,&str,&str)>)->Re
     resolved.push(format!("tls-renew-{}-{stamp}.toml",std::process::id()));
     rotate_tls_checked(&resolved,true,expected)
 }
+fn tls_trusted(s:&str,private:bool,limit:u64)->Result<PathBuf>{
+    use std::fs;
+    let p=PathBuf::from(s);
+    if !p.is_absolute()||fs::canonicalize(&p)?!=p{return Err("TLS inputs must be canonical absolute paths".into())}
+    protected(&p,private)?;
+    let m=fs::metadata(&p)?;
+    if m.len()==0||m.len()>limit{return Err("TLS input size invalid".into())}
+    Ok(p)
+}
+// Only administrator-provided bounded PEM inputs; do not use PATH or
+// inherit provider configuration. A failed validation never publishes.
+fn tls_openssl(args:&[&str])->Result<Vec<u8>>{
+    use std::process::Stdio;
+    let out=Command::new("/usr/bin/timeout").args(["--kill-after=1s","10s","/usr/bin/openssl"])
+        .args(args).env_clear().env("LC_ALL","C").env("OPENSSL_CONF","/dev/null")
+        .current_dir("/").stdin(Stdio::null()).output()?;
+    if !out.status.success()||out.stdout.len()>131072||out.stderr.len()>131072{
+        return Err("TLS certificate validation failed".into())
+    }
+    Ok(out.stdout)
+}
+fn tls_strpath(p:&Path)->Result<&str>{p.to_str().ok_or_else(||"invalid TLS path".into())}
+fn tls_check(cert:&Path,key:&Path,ca:&Path,hosts:&[String])->Result<()>{
+    let (cert,key,ca)=(tls_strpath(cert)?,tls_strpath(key)?,tls_strpath(ca)?);
+    // Reject expired or nearly expired certificates, encrypted keys,
+    // mismatched key pairs, invalid chain and uncovered host aliases.
+    tls_openssl(&["x509","-in",cert,"-noout","-checkend","300"])?;
+    let public=tls_openssl(&["x509","-in",cert,"-pubkey","-noout"])?;
+    let key_public=tls_openssl(&["pkey","-in",key,"-passin","pass:","-pubout"])?;
+    if public!=key_public{return Err("TLS certificate and key mismatch".into())}
+    for host in hosts{
+        tls_openssl(&["verify","-purpose","sslserver","-verify_hostname",host,
+            "-CAfile",ca,"-no-CApath","-no-CAstore","-untrusted",cert,cert])?;
+    }
+    Ok(())
+}
+
 fn rotate_tls_checked(args:&[String],renewal:bool,expected:Option<(&Path,&str,&str)>)->Result<()>{
-    use std::{fs::{self,File,OpenOptions},io::Write,os::unix::fs::OpenOptionsExt,process::Stdio};
+    use std::{fs::{self,File,OpenOptions},io::Write,os::unix::fs::OpenOptionsExt};
     if unsafe{libc::geteuid()}!=0||args.len()!=6{
         return Err("usage (root): sakerphp tls rotate MASTER_TOML HOST FULLCHAIN_PEM PRIVATE_KEY_PEM TRUST_CA_PEM NEW_REVISION.toml".into())
-    }
-    fn trusted(s:&str,private:bool,limit:u64)->Result<PathBuf>{
-        let p=PathBuf::from(s);
-        if !p.is_absolute()||fs::canonicalize(&p)?!=p{return Err("TLS inputs must be canonical absolute paths".into())}
-        protected(&p,private)?;
-        let m=fs::metadata(&p)?;
-        if m.len()==0||m.len()>limit{return Err("TLS input size invalid".into())}
-        Ok(p)
-    }
-    // Only administrator-provided bounded PEM inputs; do not use PATH or
-    // inherit provider configuration. A failed validation never publishes.
-    fn openssl(args:&[&str])->Result<Vec<u8>>{
-        let out=Command::new("/usr/bin/timeout").args(["--kill-after=1s","10s","/usr/bin/openssl"])
-            .args(args).env_clear().env("LC_ALL","C").env("OPENSSL_CONF","/dev/null")
-            .current_dir("/").stdin(Stdio::null()).output()?;
-        if !out.status.success()||out.stdout.len()>131072||out.stderr.len()>131072{
-            return Err("TLS certificate validation failed".into())
-        }
-        Ok(out.stdout)
-    }
-    fn strpath(p:&Path)->Result<&str>{p.to_str().ok_or_else(||"invalid TLS path".into())}
-    fn check(cert:&Path,key:&Path,ca:&Path,hosts:&[String])->Result<()>{
-        let (cert,key,ca)=(strpath(cert)?,strpath(key)?,strpath(ca)?);
-        // Reject expired or nearly expired certificates, encrypted keys,
-        // mismatched key pairs, invalid chain and uncovered host aliases.
-        openssl(&["x509","-in",cert,"-noout","-checkend","300"])?;
-        let public=openssl(&["x509","-in",cert,"-pubkey","-noout"])?;
-        let key_public=openssl(&["pkey","-in",key,"-passin","pass:","-pubout"])?;
-        if public!=key_public{return Err("TLS certificate and key mismatch".into())}
-        for host in hosts{
-            openssl(&["verify","-purpose","sslserver","-verify_hostname",host,
-                "-CAfile",ca,"-no-CApath","-no-CAstore","-untrusted",cert,cert])?;
-        }
-        Ok(())
     }
     fn create(path:&Path,data:&[u8],gid:u32)->Result<()>{
         let mut file=OpenOptions::new().write(true).create_new(true).mode(0o600)
@@ -1479,7 +1590,7 @@ fn rotate_tls_checked(args:&[String],renewal:bool,expected:Option<(&Path,&str,&s
         if unsafe{libc::fchown(file.as_raw_fd(),0,gid)}!=0||unsafe{libc::fchmod(file.as_raw_fd(),0o640)}!=0{return Err(io::Error::last_os_error().into())}
         file.sync_all()?;Ok(())
     }
-    let master=trusted(&args[0],true,1024*1024)?;
+    let master=tls_trusted(&args[0],true,1024*1024)?;
     let master_text=read_toml(&master)?;
     let cfg:Config=toml::from_str(&master_text)?;
     if !cfg.isolate_users||!cfg.tls{return Err("TLS rotation requires isolated TLS-enabled master".into())}
@@ -1533,25 +1644,25 @@ fn rotate_tls_checked(args:&[String],renewal:bool,expected:Option<(&Path,&str,&s
         server.insert("tls".into(),toml::Value::Table(toml::map::Map::new()));
     }
     let tls=server.get_mut("tls").and_then(toml::Value::as_table_mut).ok_or("invalid worker TLS config")?;
-    let cert=trusted(&args[2],false,1024*1024)?;
-    let key=trusted(&args[3],true,65536)?;
-    let ca=trusted(&args[4],false,1024*1024)?;
+    let cert=tls_trusted(&args[2],false,1024*1024)?;
+    let key=tls_trusted(&args[3],true,65536)?;
+    let ca=tls_trusted(&args[4],false,1024*1024)?;
     // A successful ACME client exit does not imply issuance. Compare the
     // leaf certificate, not its PEM formatting, and never downgrade expiry.
     // This comparison is inside the same site publication lock as rotation.
     if renewal&&!first{
         let current_path=dir.join(tls.get("certificate").and_then(|v|v.as_str()).ok_or("missing current TLS certificate")?);
-        let current=trusted(strpath(&current_path)?,false,1024*1024)?;
-        let old_der=openssl(&["x509","-in",strpath(&current)?,"-outform","DER"])?;
-        let new_der=openssl(&["x509","-in",strpath(&cert)?,"-outform","DER"])?;
+        let current=tls_trusted(tls_strpath(&current_path)?,false,1024*1024)?;
+        let old_der=tls_openssl(&["x509","-in",tls_strpath(&current)?,"-outform","DER"])?;
+        let new_der=tls_openssl(&["x509","-in",tls_strpath(&cert)?,"-outform","DER"])?;
         // Validate the supplied key and trust even for an unchanged leaf.
-        check(&cert,&key,&ca,&hosts)?;
+        tls_check(&cert,&key,&ca,&hosts)?;
         if old_der==new_der{
             println!("SAKER_TLS_RENEWAL_UNCHANGED host={host}");
             return Ok(())
         }
         fn expiry(p:&Path)->Result<String>{
-            let out=openssl(&["x509","-in",strpath(p)?,"-noout","-enddate","-dateopt","iso_8601"])?;
+            let out=tls_openssl(&["x509","-in",tls_strpath(p)?,"-noout","-enddate","-dateopt","iso_8601"])?;
             let s=std::str::from_utf8(&out)?.trim().strip_prefix("notAfter=").ok_or("invalid certificate expiration")?;
             // OpenSSL ISO output is UTC and lexicographically chronological.
             let b=s.as_bytes();
@@ -1572,14 +1683,14 @@ fn rotate_tls_checked(args:&[String],renewal:bool,expected:Option<(&Path,&str,&s
     for p in [&dest,&cert_dest,&key_dest]{
         match fs::symlink_metadata(p){Err(e) if e.kind()==io::ErrorKind::NotFound=>{},Ok(_)=>return Err("TLS revision destination already exists".into()),Err(e)=>return Err(e.into())}
     }
-    check(&cert,&key,&ca,&hosts)?;
+    tls_check(&cert,&key,&ca,&hosts)?;
     // Copy rather than symlink: old generations and rollback retain their
     // original certificate and key. Never replace a prior revision.
     create(&cert_dest,&fs::read(&cert)?,gid)?;
     create(&key_dest,&fs::read(&key)?,gid)?;
-    check(&cert_dest,&key_dest,&ca,&hosts)?;
-    tls.insert("certificate".into(),toml::Value::String(strpath(&cert_dest)?.to_owned()));
-    tls.insert("private_key".into(),toml::Value::String(strpath(&key_dest)?.to_owned()));
+    tls_check(&cert_dest,&key_dest,&ca,&hosts)?;
+    tls.insert("certificate".into(),toml::Value::String(tls_strpath(&cert_dest)?.to_owned()));
+    tls.insert("private_key".into(),toml::Value::String(tls_strpath(&key_dest)?.to_owned()));
     create(&dest,toml::to_string(&worker)?.as_bytes(),gid)?;
     File::open(dir)?.sync_all()?;
     let unchanged=||->Result<()>{

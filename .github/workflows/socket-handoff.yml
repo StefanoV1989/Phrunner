@@ -1,7 +1,7 @@
 name: Native INI inventory and direct PHP performance gate
 on:
   push:
-    branches: [feat/acme-ca-retry-after]
+    branches: [feat/manual-certificate-failover]
   workflow_dispatch:
 permissions:
   contents: read
@@ -113,6 +113,8 @@ jobs:
         run: sudo env SAKER_TEST_INITIAL_TLS=1 python3 -u tests/dual_public_ingress.py
       - name: Verify native ACME renewal opt-in, expiry check and failure isolation
         run: sudo python3 -u tests/acme_renewal.py
+      - name: Verify manual-primary failover selection and protected standby publication
+        run: sudo python3 -u tests/acme_failover.py
       - name: Restore independent PHP 8.4 SDK
         id: php84-cache
         uses: actions/cache/restore@v4

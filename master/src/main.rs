@@ -6,6 +6,7 @@ mod supervisor;
 mod acme_http01;
 mod acme_client;
 mod acme_policy;
+mod tls_failover;
 mod http_ingress;
 mod php_ini_migration;
 #[path="../../src/ini_portable.rs"]
@@ -27,6 +28,9 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
     let args:Vec<String>=std::env::args().collect();
     if args.get(1).map(String::as_str)==Some("tls-challenge-serve"){
         return acme_http01::run(&args[2..])
+    }
+    if args.get(1).map(String::as_str)==Some("tls-failover"){
+        return supervisor::failover_tls(&args[2..])
     }
     if args.get(1).map(String::as_str)==Some("tls-renew-all"){
         return supervisor::renew_all_tls(&args[2..])

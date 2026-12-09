@@ -169,3 +169,21 @@ No new TOML keys in this checkpoint. Retry delays and expiry journal thresholds 
 Issued-material recovery candidate adds no user-facing TOML keys; protected internal receipt state is managed by the ACME client. See [TLS guide](tls.md) for validation and recovery constraints.
 
 Native CA Retry-After candidate adds no TOML keys; per-lineage production and staging CA-imposed deadlines are protected internal state, separate from the local retry interval and ARI polling. See [TLS](tls.md).
+
+### Manual-primary failover (phase 1 candidate)
+
+Optional `[sites.acme_fallback]` table; absent means disabled. Requires isolated dual public TLS:443/HTTP:80 site with catalog and deploy marker, protected unique ACME webroot, DNS aliases, no `initial_tls` or ordinary `acme_email`. Place table after site-level keys and before/alongside `[sites.deploy]` and `[sites.limits]`. Current fields:
+
+| Key | Type/default | Meaning |
+|---|---|---|
+| email | required string | ACME contact reserved for native standby issuance |
+| primary_certificate | required absolute path | Immutable protected manual fullchain |
+| primary_private_key | required absolute path | Root-private matching key |
+| standby_certificate | optional absolute path | Administrator-provisioned standby PEM in this phase |
+| standby_private_key | optional absolute path | Required together with standby_certificate; separate private key |
+| trust_ca | optional absolute path | Admin-approved trust bundle for both pre-provisioned pairs; default system CA bundle |
+| prepare_days | integer 14 | 1–30 days before primary expires; reports preparation due, does not issue yet |
+| activation_margin_minutes | integer 75 | 5–1440, cannot exceed preparation lead time; advance switching window |
+| auto_restore | bool true | Restore valid configured primary while standby is active; if standby unusable and primary valid, restore even if false |
+
+All paths root-owned, canonical, non-symlink and protected; private keys root-only. Keep paths immutable, upload new cert/key under new names and change root config explicitly. See [TLS](tls.md) for phase limitations, selection and CLI. No native standby emission or automatic timer yet.
