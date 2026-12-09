@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Offline native renewal scheduling: explicit opt-in, skip, isolation and failure."""
-import os,pathlib,subprocess,tempfile,json
+import os,pathlib,subprocess,tempfile,json,time,hashlib
 ROOT=pathlib.Path(__file__).resolve().parents[1]
 MASTER=ROOT/'target/master/release/phrunner-master'
 assert os.geteuid()==0
@@ -55,6 +55,37 @@ with tempfile.TemporaryDirectory(prefix='saker-renew-',dir='/var/lib') as td:
         other=base/f'invalid{i}.toml';other.write_text(invalid);other.chmod(0o600)
         rejected=run('--plan',config=other);assert rejected.returncode!=0,(rejected.stdout,rejected.stderr)
         assert 'SAKER_ACME_RENEW_SITE host=' not in rejected.stdout
+    # Offline status reports the accepted leaf without creating private ACME state.
+    status=run('--status')
+    assert status.returncode==0 and 'SAKER_ACME_STATUS host=a.test' in status.stdout and 'remaining_seconds=' in status.stdout,(status.stdout,status.stderr)
+    assert not list(base.rglob('*.acme'))
+    # A persisted interrupted order on an initially pending site must not
+    # contact the CA on a new process invocation. Seed exactly the private
+    # state format; the deterministic Rust unit tests cover delay math.
+    pending=base/'a.test/site.toml';pending.write_text(pending.read_text().split('[server.tls]')[0])
+    pending_cfg=base/'pending.toml'
+    pending_cfg.write_text(text.replace('transport="https"','transport="both"\ninitial_tls=true',1))
+    pending_cfg.chmod(0o600)
+    lineage='sakerphp-'+hashlib.sha256(b'a.test').hexdigest()
+    state=base/'a.test'/('.'+lineage+'.acme');state.mkdir(mode=0o700)
+    retry=state/'renewal-attempt.json'
+    now=int(time.time())
+    retry.write_text(json.dumps(dict(leaf='pending',attempts=2,started=now,next_retry=now+7200,outcome='attempting')));retry.chmod(0o600)
+    previous=retry.read_bytes()
+    for _ in range(2):
+        deferred=run(config=pending_cfg)
+        assert deferred.returncode==0 and 'SAKER_ACME_RETRY_DEFERRED host=a.test' in deferred.stderr,(deferred.stdout,deferred.stderr)
+        assert 'SAKER_ACME_ALERT host=a.test level=pending' in deferred.stderr
+        assert retry.read_bytes()==previous
+        assert 'SAKER_ACME_RENEWAL_NOT_DUE host=b.test' in deferred.stdout
+    status=run('--status',config=pending_cfg)
+    assert status.returncode==0 and 'SAKER_ACME_RETRY_STATUS host=a.test attempts=2 outcome=Attempting' in status.stdout,(status.stdout,status.stderr)
+    assert retry.read_bytes()==previous
+    assert all(p.read_bytes()==v for p,v in before.items())
+    retry.chmod(0o644)
+    rejected=run(config=pending_cfg)
+    assert rejected.returncode!=0 and 'SAKER_ACME_RENEW_SITE_FAILED host=a.test' in rejected.stderr
+    assert 'SAKER_ACME_RENEWAL_NOT_DUE host=b.test' in rejected.stdout
     assert run('--unknown').returncode!=0
     cfg.chmod(0o644);assert run('--plan').returncode!=0
 print('SAKER_ACME_RENEWAL_OK opt-in, offline plan, due check, failure isolation, unchanged revisions')

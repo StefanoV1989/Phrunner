@@ -1167,10 +1167,11 @@ fn validate_acme_email(email:&str)->Result<()>{
 // Only explicit opt-in sites are enrolled. A site failure does not prevent
 // checking other certificates. No network or filesystem mutation in --plan.
 pub fn renew_all_tls(args:&[String])->Result<()>{
-    if unsafe{libc::geteuid()}!=0||!(args.len()==1||args.len()==2&&args[1]=="--plan"){
-        return Err("usage (root): sakerphp tls renew-all MASTER_TOML [--plan]".into())
+    if unsafe{libc::geteuid()}!=0||!(args.len()==1||args.len()==2&&matches!(args[1].as_str(),"--plan"|"--status")){
+        return Err("usage (root): sakerphp tls renew-all MASTER_TOML [--plan|--status]".into())
     }
-    let plan=args.len()==2;
+    let plan=args.get(1).map(String::as_str)==Some("--plan");
+    let status=args.get(1).map(String::as_str)==Some("--status");
     let master=PathBuf::from(&args[0]);
     if !master.is_absolute()||std::fs::canonicalize(&master)?!=master{return Err("ACME master must be canonical absolute".into())}
     protected(&master,true)?;
@@ -1203,7 +1204,7 @@ pub fn renew_all_tls(args:&[String])->Result<()>{
             }
             let mut hosts=site.hosts.iter().map(|h|h.to_ascii_lowercase()).collect::<Vec<_>>();
             hosts.sort();
-            if policy.enabled{enrolled.push((hosts[0].clone(),email.clone()));}
+            if policy.enabled||status{enrolled.push((hosts[0].clone(),email.clone()));}
             else{println!("SAKER_ACME_RENEW_DISABLED host={}",hosts[0]);}
         }
     }
@@ -1214,24 +1215,24 @@ pub fn renew_all_tls(args:&[String])->Result<()>{
         println!("SAKER_ACME_RENEW_SITE host={host}");
         // Each site validates accepted state and obtains its own issuance lock.
         // Explicitly use the native renewal path, never Certbot.
-        let a=[args[0].clone(),host.clone(),email.clone(),if plan{"--plan".into()}else{"--renew".into()}];
+        let a=[args[0].clone(),host.clone(),email.clone(),if plan{"--plan".into()}else if status{"--status".into()}else{"--renew".into()}];
         if issue_tls(&a).is_err(){
             failures+=1;
             // Sanitized logs; no certificate contents or account credentials.
             eprintln!("SAKER_ACME_RENEW_SITE_FAILED host={host}");
         }
     }
-    println!("SAKER_ACME_RENEW_SUMMARY enrolled={} failed={failures} plan={plan}",enrolled.len());
+    println!("SAKER_ACME_RENEW_SUMMARY enrolled={} failed={failures} plan={plan} status={status}",enrolled.len());
     if failures!=0{return Err("one or more ACME sites failed; inspect accepted revision and logs".into())}
     Ok(())
 }
 pub fn issue_tls(args:&[String])->Result<()>{
     use std::process::Stdio;
     if unsafe{libc::geteuid()}!=0||!(args.len()==3||args.len()==4){
-        return Err("usage (root): sakerphp tls issue MASTER_TOML HOST EMAIL [--plan|--dry-run|--renew|--certbot|--certbot-dry-run]".into())
+        return Err("usage (root): sakerphp tls issue MASTER_TOML HOST EMAIL [--plan|--status|--dry-run|--renew|--certbot|--certbot-dry-run]".into())
     }
     let mode=args.get(3).map(String::as_str).unwrap_or("");
-    if !matches!(mode,""|"--plan"|"--dry-run"|"--renew"|"--certbot"|"--certbot-dry-run"){return Err("invalid ACME issue mode".into())}
+    if !matches!(mode,""|"--plan"|"--status"|"--dry-run"|"--renew"|"--certbot"|"--certbot-dry-run"){return Err("invalid ACME issue mode".into())}
     let email=&args[2];
     validate_acme_email(email)?;
     let master=PathBuf::from(&args[0]);
@@ -1273,19 +1274,48 @@ pub fn issue_tls(args:&[String])->Result<()>{
     let lineage=format!("sakerphp-{}",stage_digest(&hosts.join(",")));
     println!("SAKER_ACME_ISSUE_PLAN lineage={lineage} domains={}",hosts.join(","));
     if mode=="--plan"{println!("SAKER_ACME_CLIENT native renewal_enabled={} strategy={:?} percent={}",policy.enabled,policy.strategy,policy.percent);return Ok(())}
+    // Offline status never locks, writes, contacts the CA or changes revisions.
+    // It describes the accepted marker, not a guarantee of live socket state.
+    if mode=="--status"{
+        let worker:toml::Value=toml::from_str(&read_toml(&active)?)?;
+        let now=crate::acme_policy::now()?;
+        let mut leaf_key="pending".to_owned();
+        if let Some(tls)=worker.get("server").and_then(|s|s.get("tls")){
+            let path=dir.join(tls.get("certificate").and_then(|v|v.as_str()).ok_or("missing active certificate")?);
+            protected(&path,false)?;
+            let leaf=crate::acme_policy::leaf(&path)?;
+            let mut target=crate::acme_policy::fractional(leaf.start,leaf.end,policy.percent)?;
+            let mut source="percent";
+            if policy.strategy==crate::acme_policy::Strategy::Ari{
+                if let Some(cached)=crate::acme_client::cached_ari(dir,&lineage,&leaf)?{target=cached;source="ari-cached";}
+            }
+            println!("SAKER_ACME_STATUS host={host} enabled={} source={source} not_before={} expires={} remaining_seconds={} target={target}",policy.enabled,leaf.start,leaf.end,leaf.end.saturating_sub(now));
+            leaf_key=leaf.digest;
+        }else{
+            println!("SAKER_ACME_STATUS host={host} enabled={} certificate=pending",policy.enabled);
+        }
+        if let Some(r)=crate::acme_client::renewal_status(dir,&lineage,&leaf_key)?{
+            println!("SAKER_ACME_RETRY_STATUS host={host} attempts={} outcome={:?} next_retry={}",r.attempts,r.outcome,r.next_retry);
+        }
+        return Ok(())
+    }
     let _issuance_lock=crate::acme_client::lock(&challenge_dir)?;
     // Recheck after acquiring the lock; no concurrent native or explicitly
     // selected Certbot issuance for this protected webroot.
     if observer::revision(&marker)?!=active||observer::revision(&state)?!=active||
         protected_digest(&master,true)?!=stage_digest(&master_text){return Err("ACME configuration changed before issuance".into())}
     let mut replaces=None;
+    let mut attempt=None;
     if mode=="--renew"{
+        let now=crate::acme_policy::now()?;
+        let mut leaf_key="pending".to_owned();
         let worker:toml::Value=toml::from_str(&read_toml(&active)?)?;
         if let Some(tls)=worker.get("server").and_then(|s|s.get("tls")){
             let path=dir.join(tls.get("certificate").and_then(|v|v.as_str()).ok_or("missing active certificate")?);
             protected(&path,false)?;
             let leaf=crate::acme_policy::leaf(&path)?;
-            let now=crate::acme_policy::now()?;
+            leaf_key=leaf.digest.clone();
+            if let Some(level)=crate::acme_policy::expiry_alert(now,leaf.end){eprintln!("SAKER_ACME_ALERT host={host} level={level} expires={} remaining_seconds={}",leaf.end,leaf.end.saturating_sub(now));}
             let mut due=crate::acme_policy::fractional(leaf.start,leaf.end,policy.percent)?;
             let mut source="percent";
             if policy.strategy==crate::acme_policy::Strategy::Ari{
@@ -1295,19 +1325,41 @@ pub fn issue_tls(args:&[String])->Result<()>{
             }
             println!("SAKER_ACME_RENEW_POLICY host={host} source={source} target={due} expires={}",leaf.end);
             if now<due{println!("SAKER_ACME_RENEWAL_NOT_DUE host={host}");return Ok(())}
+        }else{
+            if !site.initial_tls{return Err("certificate-free revision is not an initial TLS site".into())}
+            eprintln!("SAKER_ACME_ALERT host={host} level=pending certificate=missing");
         }
+        if let Some(r)=crate::acme_client::renewal_status(dir,&lineage,&leaf_key)?{
+            if now<r.next_retry{
+                eprintln!("SAKER_ACME_RETRY_DEFERRED host={host} attempts={} outcome={:?} next_retry={}",r.attempts,r.outcome,r.next_retry);
+                return Ok(())
+            }
+        }
+        attempt=crate::acme_client::renewal_begin(dir,&lineage,&leaf_key,now)?;
+        if attempt.is_none(){return Err("ACME renewal backoff changed unexpectedly".into())}
     }
     if !matches!(mode,"--certbot"|"--certbot-dry-run"){
-        let staging=mode=="--dry-run";
-        let source_hash=protected_digest(&active,false)?;
-        let output=crate::acme_client::issue(&challenge_dir,dir,&lineage,&hosts,email,staging,replaces)?;
-        let Some((cert,key))=output else{println!("SAKER_ACME_DRY_RUN_OK no deployment");return Ok(())};
-        if protected_digest(&master,true)?!=stage_digest(&master_text)||
-            observer::revision(&state)?!=active||observer::revision(&marker)?!=active||protected_digest(&active,false)?!=source_hash{
-            return Err("ACME configuration changed; certificate retained for manual reconciliation".into())
+        let result=(||->Result<()>{
+            let staging=mode=="--dry-run";
+            let source_hash=protected_digest(&active,false)?;
+            let output=crate::acme_client::issue(&challenge_dir,dir,&lineage,&hosts,email,staging,replaces)?;
+            let Some((cert,key))=output else{println!("SAKER_ACME_DRY_RUN_OK no deployment");return Ok(())};
+            if protected_digest(&master,true)?!=stage_digest(&master_text)||
+                observer::revision(&state)?!=active||observer::revision(&marker)?!=active||protected_digest(&active,false)?!=source_hash{
+                return Err("ACME configuration changed; certificate retained for manual reconciliation".into())
+            }
+            reconcile_tls(&[args[0].clone(),host,cert.to_str().ok_or("invalid ACME certificate path")?.to_owned(),
+                key.to_str().ok_or("invalid ACME key path")?.to_owned(),"/etc/ssl/certs/ca-certificates.crt".into()])
+    
+        })();
+        if let Some(r)=attempt{
+            let successful=result.is_ok();
+            let count=r.attempts;let next=r.next_retry;
+            crate::acme_client::renewal_finish(dir,&lineage,r,successful)?;
+            if successful{println!("SAKER_ACME_PUBLICATION_REQUESTED host={host} attempts={count} next_retry={next}")}
+            else{eprintln!("SAKER_ACME_ALERT host={host} level=renewal-failed attempts={count} next_retry={next}")}
         }
-        return reconcile_tls(&[args[0].clone(),host,cert.to_str().ok_or("invalid ACME certificate path")?.to_owned(),
-            key.to_str().ok_or("invalid ACME key path")?.to_owned(),"/etc/ssl/certs/ca-certificates.crt".into()])
+        return result
     }
     // The external client and administrator-owned Certbot state remain trusted.
     // Fixed executable, explicit webroot plugin, no shell, no directory hooks.

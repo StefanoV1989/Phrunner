@@ -156,6 +156,65 @@ fn private_read(path:&Path)->Result<Option<Vec<u8>>>{
     if data.len()>65536{return Err(bad("ACME renewal state too large").into())}
     Ok(Some(data))
 }
+#[derive(Clone,Debug,serde::Serialize,serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RenewalAttempt{
+    pub leaf:String,
+    pub attempts:u32,
+    pub started:i64,
+    pub next_retry:i64,
+    pub outcome:Outcome,
+}
+#[derive(Clone,Copy,Debug,serde::Serialize,serde::Deserialize,PartialEq,Eq)]
+#[serde(rename_all="kebab-case")]
+pub(crate) enum Outcome{Attempting,Failed,PublicationRequested}
+fn check_private_dir(path:&Path)->Result<bool>{
+    let m=match fs::symlink_metadata(path){Ok(m)=>m,Err(e) if e.kind()==io::ErrorKind::NotFound=>return Ok(false),Err(e)=>return Err(e.into())};
+    if !m.is_dir()||m.uid()!=0||m.mode()&0o777!=0o700||fs::canonicalize(path)?!=path{
+        return Err(bad("invalid private ACME renewal directory").into())
+    }
+    Ok(true)
+}
+fn renewal_path(deploy_dir:&Path,lineage:&str)->PathBuf{
+    deploy_dir.join(format!(".{lineage}.acme")).join("renewal-attempt.json")
+}
+pub(crate) fn renewal_status(deploy_dir:&Path,lineage:&str,leaf:&str)->Result<Option<RenewalAttempt>>{
+    let path=renewal_path(deploy_dir,lineage);
+    if !check_private_dir(path.parent().ok_or("missing ACME renewal parent")?)?{return Ok(None)}
+    let Some(bytes)=private_read(&path)?else{return Ok(None)};
+    let state:RenewalAttempt=serde_json::from_slice(&bytes).map_err(|_|bad("invalid ACME renewal attempt state"))?;
+    if state.attempts==0||state.started<0||state.next_retry<state.started||state.next_retry-state.started>86400||
+        !(state.leaf=="pending"||state.leaf.len()==64&&state.leaf.bytes().all(|b|b.is_ascii_hexdigit())){
+        return Err(bad("invalid ACME renewal attempt bounds").into())
+    }
+    if state.leaf!=leaf{return Ok(None)}
+    Ok(Some(state))
+}
+pub(crate) fn renewal_begin(deploy_dir:&Path,lineage:&str,leaf:&str,now:i64)->Result<Option<RenewalAttempt>>{
+    let previous=renewal_status(deploy_dir,lineage,leaf)?;
+    if previous.as_ref().is_some_and(|r|now<r.next_retry){return Ok(None)}
+    let attempts=previous.map_or(1,|r|r.attempts.saturating_add(1));
+    let next_retry=now.checked_add(crate::acme_policy::retry_delay(attempts,crate::acme_policy::entropy()?)).ok_or("renewal retry time overflow")?;
+    let state=RenewalAttempt{leaf:leaf.to_owned(),attempts,started:now,next_retry,outcome:Outcome::Attempting};
+    let path=renewal_path(deploy_dir,lineage);
+    private_dir(path.parent().ok_or("missing ACME renewal directory")?)?;
+    // Persist before network I/O so interruption cannot bypass backoff.
+    replace_state(&path,&serde_json::to_vec(&state)?)?;
+    Ok(Some(state))
+}
+pub(crate) fn renewal_finish(deploy_dir:&Path,lineage:&str,mut attempt:RenewalAttempt,success:bool)->Result<()>{
+    attempt.outcome=if success{Outcome::PublicationRequested}else{Outcome::Failed};
+    replace_state(&renewal_path(deploy_dir,lineage),&serde_json::to_vec(&attempt)?)
+}
+pub(crate) fn cached_ari(deploy_dir:&Path,lineage:&str,leaf:&crate::acme_policy::Leaf)->Result<Option<i64>>{
+    let state=deploy_dir.join(format!(".{lineage}.acme"));
+    if !check_private_dir(&state)?{return Ok(None)}
+    if !check_receipt(&state.join(format!("leaf-{}",leaf.digest)))?{return Ok(None)}
+    let Some(bytes)=private_read(&state.join(format!("ari-{}.json",leaf.digest)))?else{return Ok(None)};
+    let schedule:crate::acme_policy::AriSchedule=serde_json::from_slice(&bytes).map_err(|_|bad("invalid ARI schedule"))?;
+    if schedule.end<=schedule.start||schedule.target>schedule.end||schedule.refresh<0{return Err(bad("invalid cached ARI window").into())}
+    Ok(Some(schedule.target.min(crate::acme_policy::latest(leaf.start,leaf.end)?)))
+}
 fn check_receipt(path:&Path)->Result<bool>{
     match private_read(path)?{None=>Ok(false),Some(v) if v==b"native-production\n"=>Ok(true),Some(_)=>Err(bad("invalid ACME leaf receipt").into())}
 }

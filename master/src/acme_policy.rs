@@ -80,9 +80,30 @@ pub(crate) fn entropy()->Result<u64>{
     let mut b=[0u8;8];getrandom::getrandom(&mut b).map_err(|_|io::Error::other("ACME scheduling randomness unavailable"))?;
     Ok(u64::from_le_bytes(b))
 }
+// Exponential retry interval: 1, 2, 4, 8, 16, 24 hours with up to
+// 15 minutes jitter, capped at 24 hours. No aggressive near-expiry retries.
+pub(crate) fn retry_delay(attempt:u32,entropy:u64)->i64{
+    let base=3600i64*(1i64<<attempt.saturating_sub(1).min(5));
+    (base+((u128::from(entropy)*900)>>64) as i64).min(86400)
+}
+pub(crate) fn expiry_alert(now:i64,end:i64)->Option<&'static str>{
+    let remaining=end.saturating_sub(now);
+    if remaining<=0{Some("expired")}else if remaining<=86400{Some("critical")}else if remaining<=7*86400{Some("warning")}else{None}
+}
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]fn retry_bounds_and_expiry_alerts(){
+        for (attempt,hours) in [(1,1),(2,2),(3,4),(4,8),(5,16),(6,24),(100,24)]{
+            assert_eq!(retry_delay(attempt,0),hours*3600);
+            assert!(retry_delay(attempt,u64::MAX)<=86400);
+        }
+        assert_eq!(retry_delay(1,u64::MAX),4499);
+        assert_eq!(expiry_alert(100,100),Some("expired"));
+        assert_eq!(expiry_alert(0,86400),Some("critical"));
+        assert_eq!(expiry_alert(0,7*86400),Some("warning"));
+        assert_eq!(expiry_alert(0,7*86400+1),None);
+    }
     #[test]fn validity_fraction_and_bounds(){
         for days in [45,64,90]{let life=days*86400;assert_eq!(fractional(0,life,67).unwrap(),life*67/100);assert_eq!(fractional(0,life,70).unwrap(),life*70/100);}
         assert!(fractional(0,0,67).is_err());assert!(fractional(0,100,99).is_err());

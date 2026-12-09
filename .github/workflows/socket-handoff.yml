@@ -1,7 +1,7 @@
 name: Native INI inventory and direct PHP performance gate
 on:
   push:
-    branches: [feat/acme-renewal-policy]
+    branches: [feat/acme-retry-status]
   workflow_dispatch:
 permissions:
   contents: read

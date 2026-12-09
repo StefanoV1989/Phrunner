@@ -1,6 +1,6 @@
 # SakerPHP — current implementation manual
 
-Source snapshot: [4b7c450](https://github.com/StefanoV1989/Phrunner/commit/4b7c450839fe2459660b49bdac9f48bb438ce21a). Development candidate, not a production release. Public ingress, isolated hosting and native ACME are implemented candidates; the final security and compatibility gates remain open. The configurable ARI policy is under CI, not yet verified end-to-end. This manual describes the source as of the snapshot, not promises for later releases. Historical design notes may use older names or describe features before implementation.
+Source snapshot: [4b7c450](https://github.com/StefanoV1989/Phrunner/commit/4b7c450839fe2459660b49bdac9f48bb438ce21a). Development candidate, not a production release. Public ingress, isolated hosting and native ACME are implemented candidates; the final security and compatibility gates remain open. Configurable ARI policy passed offline regression CI 48242059889; the durable retry/status addition is under CI. Neither is yet verified end-to-end with a real CA. This manual describes the source as of the snapshot, not promises for later releases. Historical design notes may use older names or describe features before implementation.
 
 | Reference | Contents |
 |---|---|
@@ -15,3 +15,5 @@ Source snapshot: [4b7c450](https://github.com/StefanoV1989/Phrunner/commit/4b7c4
 Status sources: [STATUS.md](../STATUS.md) and [ROADMAP.md](../../ROADMAP.md). Detailed historical design and individual CI checkpoints remain in the surrounding docs directory. The complete build script already includes docs in the main archive. The new examples are source-reviewed, not independently executed in this documentation-only commit.
 
 Conventions: `sakerphp` is the public command; `phrunner` and `phrunner-master` are internal executables. `SakerFile` is case-sensitive, without extension. Examples use illustrative paths, users, domains and placeholders; provision actual files, permissions and DNS before running them. Do not copy placeholders as secrets or assume global installation. Never expose experimental builds as production-ready.
+
+Latest incremental reference: durable retry and offline TLS status candidate (see tls.md and cli.md). The original snapshot above remains the source of the initial manual; subsequent features extend it in their implementation commits.

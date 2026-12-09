@@ -50,8 +50,8 @@ Administrative import/install use approved root-owned inputs and live catalog, e
 ## TLS
 
 ```text
-sakerphp tls issue MASTER_TOML HOST EMAIL [--plan|--dry-run|--renew|--certbot|--certbot-dry-run]
-sakerphp tls renew-all MASTER_TOML [--plan]
+sakerphp tls issue MASTER_TOML HOST EMAIL [--plan|--status|--dry-run|--renew|--certbot|--certbot-dry-run]
+sakerphp tls renew-all MASTER_TOML [--plan|--status]
 sakerphp tls rotate MASTER_TOML HOST FULLCHAIN_PEM PRIVATE_KEY_PEM TRUST_CA_PEM NEW_REVISION.toml
 sakerphp tls reconcile MASTER_TOML HOST FULLCHAIN_PEM PRIVATE_KEY_PEM TRUST_CA_PEM
 sakerphp tls challenge-serve CONFIG_TOML
@@ -60,3 +60,7 @@ sakerphp tls challenge-serve CONFIG_TOML
 Root-only issue/renew-all/rotate/reconcile. issue defaults native production, plan offline, dry-run staging never deploys, renew only due (candidate policy), certbot explicitly external. renew-all processes enrolled sites, reports aggregate failures and continues on individual failure. rotate validates and requests an explicit new revision, reconcile idempotently deploys newer validated leaf, initial pending supported. challenge-serve separate HTTP-01 responder. See [TLS guide](tls.md).
 
 Internal diagnostic commands (not public stable CLI): phrunner check-sites --config PATH, phrunner mysql-proxy (experimental environment-controlled TCP mode), internal native handoff/worker flags. Do not use internal readiness flags as deployment controls. PHP functions saker_cache_clear() and saker_cache_purge(path) exist; CLI cache management, generic server stop/restart, process manager, panel API, signed remote install and automated failover are still planned. Use systemd and documented protected revision flow for current candidates.
+
+### Offline renewal status (candidate)
+
+`sakerphp tls renew-all MASTER_TOML --status` lists accepted certificate lifetime, effective enabled policy, estimated target (cached ARI or percent), pending state and persisted retry if present for enrolled sites, including disabled ones. Single site: `sakerphp tls issue MASTER_TOML HOST EMAIL --status`. Root-only, no CA or filesystem writes; pending/rejected deployment markers may produce an error rather than reporting a stale candidate. Does not prove live socket activation. Output uses Unix seconds. See [TLS guide](tls.md) for backoff and alerts. CI pending.

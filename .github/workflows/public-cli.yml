@@ -1,7 +1,7 @@
 name: Saker public PHP CLI
 on:
   push:
-    branches: [feat/acme-renewal-policy]
+    branches: [feat/acme-retry-status]
   workflow_dispatch:
 permissions:
   contents: read

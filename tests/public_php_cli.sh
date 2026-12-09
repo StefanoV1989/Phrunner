@@ -33,6 +33,8 @@ assert $'phrunner\n--check-config\nfile.toml' config check file.toml
 assert $'phrunner-master\ntls-issue\nmaster.toml\nexample.com\nadmin@example.com\n--plan' tls issue master.toml example.com admin@example.com --plan
 assert $'phrunner-master\ntls-issue\nmaster.toml\nexample.com\nadmin@example.com\n--renew' tls issue master.toml example.com admin@example.com --renew
 assert $'phrunner-master\ntls-renew-all\nmaster.toml\n--plan' tls renew-all master.toml --plan
+assert $'phrunner-master\ntls-renew-all\nmaster.toml\n--status' tls renew-all master.toml --status
+assert $'phrunner-master\ntls-issue\nmaster.toml\nexample.com\nadmin@example.com\n--status' tls issue master.toml example.com admin@example.com --status
 assert $'phrunner-master\ntls-rotate\narg with spaces' tls rotate 'arg with spaces'
 assert $'phrunner-master\ntls-reconcile\narg with spaces' tls reconcile 'arg with spaces'
 assert $'phrunner-master\ntls-challenge-serve\nacme.toml' tls challenge-serve acme.toml
