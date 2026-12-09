@@ -1147,10 +1147,10 @@ pub fn approve_php_revision(args:&[String])->Result<()>{
 pub fn issue_tls(args:&[String])->Result<()>{
     use std::process::Stdio;
     if unsafe{libc::geteuid()}!=0||!(args.len()==3||args.len()==4){
-        return Err("usage (root): sakerphp tls issue MASTER_TOML HOST EMAIL [--plan|--dry-run]".into())
+        return Err("usage (root): sakerphp tls issue MASTER_TOML HOST EMAIL [--plan|--dry-run|--renew|--certbot|--certbot-dry-run]".into())
     }
     let mode=args.get(3).map(String::as_str).unwrap_or("");
-    if !matches!(mode,""|"--plan"|"--dry-run"){return Err("invalid ACME issue mode".into())}
+    if !matches!(mode,""|"--plan"|"--dry-run"|"--renew"|"--certbot"|"--certbot-dry-run"){return Err("invalid ACME issue mode".into())}
     fn dns_name(h:&str)->bool{
         h.len()<=253&&h.contains('.')&&h.parse::<std::net::IpAddr>().is_err()&&
         h.split('.').all(|label|!label.is_empty()&&label.len()<=63&&
@@ -1179,7 +1179,7 @@ pub fn issue_tls(args:&[String])->Result<()>{
         return Err("ACME requires an unambiguous catalog-managed TLS site".into())
     }
     let webroot=site.acme_webroot.as_ref().ok_or("missing ACME webroot")?;
-    crate::acme_http01::challenge_dir(webroot)?;
+    let challenge_dir=crate::acme_http01::challenge_dir(webroot)?;
     let mut hosts=site.hosts.iter().map(|h|h.to_ascii_lowercase()).collect::<Vec<_>>();
     hosts.sort();
     if hosts.is_empty()||hosts.len()>100||hosts.iter().any(|h|!dns_name(h))||
@@ -1198,7 +1198,36 @@ pub fn issue_tls(args:&[String])->Result<()>{
     // Stable across aliases; hash avoids filesystem name length problems.
     let lineage=format!("sakerphp-{}",stage_digest(&hosts.join(",")));
     println!("SAKER_ACME_ISSUE_PLAN lineage={lineage} domains={}",hosts.join(","));
-    if mode=="--plan"{return Ok(())}
+    if mode=="--plan"{println!("SAKER_ACME_CLIENT native");return Ok(())}
+    let _issuance_lock=crate::acme_client::lock(&challenge_dir)?;
+    // Recheck after acquiring the lock; no concurrent native or explicitly
+    // selected Certbot issuance for this protected webroot.
+    if observer::revision(&marker)?!=active||observer::revision(&state)?!=active||
+        protected_digest(&master,true)?!=stage_digest(&master_text){return Err("ACME configuration changed before issuance".into())}
+    if mode=="--renew"{
+        let worker:toml::Value=toml::from_str(&read_toml(&active)?)?;
+        if let Some(tls)=worker.get("server").and_then(|s|s.get("tls")){
+            let path=dir.join(tls.get("certificate").and_then(|v|v.as_str()).ok_or("missing active certificate")?);
+            protected(&path,false)?;
+            let status=Command::new("/usr/bin/timeout").args(["--kill-after=1s","10s","/usr/bin/openssl","x509","-noout","-checkend","2592000","-in"])
+                .arg(&path).env_clear().env("LC_ALL","C").env("OPENSSL_CONF","/dev/null")
+                .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status()?;
+            if status.success(){println!("SAKER_ACME_RENEWAL_NOT_DUE host={host}");return Ok(())}
+            if status.code()!=Some(1){return Err("ACME expiry inspection failed".into())}
+        }
+    }
+    if !matches!(mode,"--certbot"|"--certbot-dry-run"){
+        let staging=mode=="--dry-run";
+        let source_hash=protected_digest(&active,false)?;
+        let output=crate::acme_client::issue(&challenge_dir,dir,&lineage,&hosts,email,staging)?;
+        let Some((cert,key))=output else{println!("SAKER_ACME_DRY_RUN_OK no deployment");return Ok(())};
+        if protected_digest(&master,true)?!=stage_digest(&master_text)||
+            observer::revision(&state)?!=active||observer::revision(&marker)?!=active||protected_digest(&active,false)?!=source_hash{
+            return Err("ACME configuration changed; certificate retained for manual reconciliation".into())
+        }
+        return reconcile_tls(&[args[0].clone(),host,cert.to_str().ok_or("invalid ACME certificate path")?.to_owned(),
+            key.to_str().ok_or("invalid ACME key path")?.to_owned(),"/etc/ssl/certs/ca-certificates.crt".into()])
+    }
     // The external client and administrator-owned Certbot state remain trusted.
     // Fixed executable, explicit webroot plugin, no shell, no directory hooks.
     let client=std::fs::canonicalize("/usr/bin/certbot")?;
@@ -1210,7 +1239,7 @@ pub fn issue_tls(args:&[String])->Result<()>{
             "--webroot","--non-interactive","--agree-tos","--no-directory-hooks",
             "--keep-until-expiring","--email"]).arg(email)
         .arg("--cert-name").arg(&lineage).arg("--webroot-path").arg(webroot);
-    if mode=="--dry-run"{
+    if mode=="--certbot-dry-run"{
         cmd.args(["--dry-run","--server","https://acme-staging-v02.api.letsencrypt.org/directory"]);
     }else{
         cmd.args(["--server","https://acme-v02.api.letsencrypt.org/directory"]);
@@ -1219,7 +1248,7 @@ pub fn issue_tls(args:&[String])->Result<()>{
     let status=cmd.env_clear().env("PATH","/usr/bin:/bin").env("HOME","/root")
         .env("LC_ALL","C").current_dir("/").stdin(Stdio::null()).status()?;
     if !status.success(){return Err("ACME Certbot issuance failed; no TLS revision requested".into())}
-    if mode=="--dry-run"{println!("SAKER_ACME_DRY_RUN_OK no deployment");return Ok(())}
+    if mode=="--certbot-dry-run"{println!("SAKER_ACME_DRY_RUN_OK no deployment");return Ok(())}
     // Never deploy a staging certificate or publish after the master changed.
     if protected_digest(&master,true)?!=stage_digest(&master_text){
         return Err("ACME master changed; certificate retained for manual reconciliation".into())

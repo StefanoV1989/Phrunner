@@ -200,7 +200,7 @@ try:
                         return subprocess.run([str(MASTER),'tls-issue',str(config),host,email,mode],capture_output=True,text=True,timeout=5)
                     marker_before=(base/'b.test.marker').read_bytes()
                     good=issue();assert good.returncode==0,(good.stdout,good.stderr)
-                    assert 'domains=b.test' in good.stdout and 'lineage=sakerphp-' in good.stdout
+                    assert 'domains=b.test' in good.stdout and 'lineage=sakerphp-' in good.stdout and 'SAKER_ACME_CLIENT native' in good.stdout
                     for denied in [issue('a.test'),issue('unknown.test'),issue(email='--force-renewal'),issue(mode='--unexpected'),issue(config=cfg)]:
                         assert denied.returncode!=0,(denied.stdout,denied.stderr)
                     assert (base/'b.test.marker').read_bytes()==marker_before

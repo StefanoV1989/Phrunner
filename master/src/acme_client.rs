@@ -1,0 +1,163 @@
+//! Management-only ACME client. No PHP, request-path hooks or arbitrary CA URLs.
+use instant_acme::{Account,AccountCredentials,AuthorizationStatus,ChallengeType,Identifier,NewAccount,NewOrder,OrderStatus,RetryPolicy};
+use std::{collections::HashSet,fs::{self,File,OpenOptions},io::{self,Read,Write},os::{fd::AsRawFd,unix::fs::{DirBuilderExt,MetadataExt,OpenOptionsExt,PermissionsExt}},path::{Path,PathBuf},time::Duration};
+type Result<T>=std::result::Result<T,Box<dyn std::error::Error>>;
+const PRODUCTION:&str="https://acme-v02.api.letsencrypt.org/directory";
+const STAGING:&str="https://acme-staging-v02.api.letsencrypt.org/directory";
+
+fn bad(s:&'static str)->io::Error{io::Error::new(io::ErrorKind::InvalidData,s)}
+// All callers pass administrator-protected, canonical directories. The lock
+// spans both native modes and the explicit external client, per webroot.
+pub(crate) fn lock(dir:&Path)->Result<File>{
+    let f=OpenOptions::new().read(true).write(true).create(true).mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW|libc::O_NONBLOCK).open(dir.join(".saker-acme.lock"))?;
+    let m=f.metadata()?;
+    if !m.is_file()||m.uid()!=0||m.nlink()!=1||m.mode()&0o777!=0o600{return Err(bad("invalid ACME lock").into())}
+    if unsafe{libc::flock(f.as_raw_fd(),libc::LOCK_EX|libc::LOCK_NB)}!=0{return Err(bad("ACME issuance already running for webroot").into())}
+    Ok(f)
+}
+fn private_dir(path:&Path)->Result<()>{
+    match fs::DirBuilder::new().mode(0o700).create(path){
+        Ok(())=>{},Err(e) if e.kind()==io::ErrorKind::AlreadyExists=>{},Err(e)=>return Err(e.into())
+    }
+    let m=fs::symlink_metadata(path)?;
+    if !m.is_dir()||m.uid()!=0||m.mode()&0o777!=0o700||fs::canonicalize(path)?!=path{
+        return Err(bad("invalid private ACME state directory").into())
+    }
+    File::open(path.parent().ok_or("missing ACME state parent")?)?.sync_all()?;
+    Ok(())
+}
+fn create(path:&Path,bytes:&[u8],mode:u32)->Result<()>{
+    let mut f=OpenOptions::new().write(true).create_new(true).mode(mode)
+        .custom_flags(libc::O_NOFOLLOW|libc::O_NONBLOCK).open(path)?;
+    let result=(||->io::Result<()>{f.write_all(bytes)?;f.set_permissions(fs::Permissions::from_mode(mode))?;f.sync_all()})();
+    if result.is_err(){let _=fs::remove_file(path);}
+    result.map_err(Into::into)
+}
+fn load_account(path:&Path)->Result<Option<AccountCredentials>>{
+    let f=match OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW|libc::O_NONBLOCK).open(path){
+        Ok(f)=>f,Err(e) if e.kind()==io::ErrorKind::NotFound=>return Ok(None),Err(e)=>return Err(e.into())
+    };
+    let m=f.metadata()?;
+    if !m.is_file()||m.uid()!=0||m.nlink()!=1||m.mode()&0o777!=0o600||m.len()>65536{return Err(bad("invalid ACME account file").into())}
+    let mut bytes=Vec::new();f.take(65537).read_to_end(&mut bytes)?;
+    if bytes.len()>65536{return Err(bad("ACME account file too large").into())}
+    serde_json::from_slice(&bytes).map(Some).map_err(|_|bad("invalid ACME account credentials").into())
+}
+fn store_account(path:&Path,credentials:&AccountCredentials)->Result<()>{
+    let data=serde_json::to_vec(credentials).map_err(|_|bad("ACME account serialization failed"))?;
+    if data.len()>65536{return Err(bad("ACME account file too large").into())}
+    let temp=path.with_extension(format!("tmp-{}",std::process::id()));
+    create(&temp,&data,0o600)?;
+    // Atomic no-clobber publication; never overwrite an existing account.
+    let result=fs::hard_link(&temp,path);
+    let _=fs::remove_file(&temp);
+    result?;
+    File::open(path.parent().ok_or("missing ACME account parent")?)?.sync_all()?;
+    Ok(())
+}
+fn valid_authorization(token:&str,value:&str)->bool{
+    crate::acme_http01::token(token)&&value.split_once('.').is_some_and(|(p,thumb)|p==token&&thumb.len()==43&&crate::acme_http01::token(thumb))
+}
+#[derive(Default)]
+struct Challenges{paths:Vec<PathBuf>}
+impl Challenges{
+    fn add(&mut self,dir:&Path,token:&str,value:&str)->Result<()>{
+        if !valid_authorization(token,value){return Err(bad("invalid ACME challenge material").into())}
+        let path=dir.join(token);
+        create(&path,value.as_bytes(),0o644)?;
+        self.paths.push(path);
+        Ok(())
+    }
+}
+impl Drop for Challenges{
+    fn drop(&mut self){for path in &self.paths{let _=fs::remove_file(path);}}
+}
+async fn order(dir:&Path,state:&Path,hosts:&[String],email:&str,staging:bool)->Result<(String,String)>{
+    let account_path=state.join(if staging{"staging-account.json"}else{"production-account.json"});
+    let directory=if staging{STAGING}else{PRODUCTION};
+    let builder=Account::builder().map_err(|_|bad("ACME HTTPS client initialization failed"))?;
+    let account=if let Some(credentials)=load_account(&account_path)?{
+        builder.from_credentials(credentials).await.map_err(|_|bad("ACME account restoration failed"))?
+    }else{
+        let contact=format!("mailto:{email}");
+        let (account,credentials)=builder.create(&NewAccount{contact:&[&contact],terms_of_service_agreed:true,only_return_existing:false},directory.to_owned(),None).await
+            .map_err(|_|bad("ACME account creation failed"))?;
+        store_account(&account_path,&credentials)?;
+        account
+    };
+    let identifiers=hosts.iter().cloned().map(Identifier::Dns).collect::<Vec<_>>();
+    let mut order=account.new_order(&NewOrder::new(&identifiers)).await.map_err(|_|bad("ACME order creation failed"))?;
+    let mut challenges=Challenges::default();
+    let mut seen=HashSet::new();
+    {
+        let mut auths=order.authorizations();
+        while let Some(result)=auths.next().await{
+            let mut auth=result.map_err(|_|bad("ACME authorization retrieval failed"))?;
+            let id=auth.identifier();
+            let name=match id.identifier{Identifier::Dns(h) if !id.wildcard=>h.to_ascii_lowercase(),_=>return Err(bad("unexpected ACME identifier").into())};
+            if !hosts.contains(&name)||!seen.insert(name){return Err(bad("ACME authorization outside configured allowlist").into())}
+            match auth.status{
+                AuthorizationStatus::Valid=>continue,
+                AuthorizationStatus::Pending=>{},
+                _=>return Err(bad("ACME authorization is not pending or valid").into())
+            }
+            let mut challenge=auth.challenge(ChallengeType::Http01).ok_or_else(||bad("ACME HTTP-01 challenge unavailable"))?;
+            let authorization=challenge.key_authorization();
+            challenges.add(dir,&challenge.token,authorization.as_str())?;
+            challenge.set_ready().await.map_err(|_|bad("ACME challenge notification failed"))?;
+        }
+    }
+    if seen.len()!=hosts.len(){return Err(bad("ACME order did not authorize every configured host").into())}
+    let retry=RetryPolicy::default();
+    if order.poll_ready(&retry).await.map_err(|_|bad("ACME authorization failed or timed out"))?!=OrderStatus::Ready{
+        return Err(bad("ACME order not ready").into())
+    }
+    let key=order.finalize().await.map_err(|_|bad("ACME order finalization failed"))?;
+    let cert=order.poll_certificate(&retry).await.map_err(|_|bad("ACME certificate retrieval failed"))?;
+    if key.is_empty()||key.len()>65536||cert.is_empty()||cert.len()>1024*1024{return Err(bad("ACME certificate material size invalid").into())}
+    Ok((cert,key))
+}
+// Production and staging accounts never share credentials or output paths.
+// Staging returns no deployable material. All CA failures are sanitized.
+pub(crate) fn issue(dir:&Path,deploy_dir:&Path,lineage:&str,hosts:&[String],email:&str,staging:bool)->Result<Option<(PathBuf,PathBuf)>>{
+    let state=deploy_dir.join(format!(".{lineage}.acme"));
+    private_dir(&state)?;
+    let _=rustls::crypto::ring::default_provider().install_default();
+    let rt=tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
+    let (cert,key)=rt.block_on(async{tokio::time::timeout(Duration::from_secs(300),order(dir,&state,hosts,email,staging)).await})?
+        ?;
+    if staging{return Ok(None)}
+    let stamp=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos();
+    let output=state.join(format!("issued-{}-{stamp}",std::process::id()));
+    // Unique directory; never reuse a previous issuance's private key.
+    fs::DirBuilder::new().mode(0o700).create(&output)?;
+    let cert_path=output.join("fullchain.pem");let key_path=output.join("privkey.pem");
+    create(&cert_path,cert.as_bytes(),0o600)?;
+    create(&key_path,key.as_bytes(),0o600)?;
+    File::open(&output)?.sync_all()?;File::open(&state)?.sync_all()?;
+    Ok(Some((cert_path,key_path)))
+}
+#[cfg(test)]
+mod tests{
+    use super::*;
+    #[test]
+    fn challenge_cleanup_no_overwrite_or_traversal(){
+        let nonce=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir=std::env::temp_dir().join(format!("saker-acme-test-{}-{nonce}",std::process::id()));
+        fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        let t="abcdefghijklmnopqrstuvwxyz0123456789";
+        let value=format!("{t}.{}","x".repeat(43));
+        {
+            let mut c=Challenges::default();
+            assert!(c.add(&dir,"../not-allowed",&value).is_err());
+            assert!(c.add(&dir,t,"invalid").is_err());
+            c.add(&dir,t,&value).unwrap();
+            assert_eq!(fs::read_to_string(dir.join(t)).unwrap(),value);
+            assert_eq!(fs::metadata(dir.join(t)).unwrap().mode()&0o777,0o644);
+            assert!(c.add(&dir,t,&value).is_err());
+        }
+        assert!(!dir.join(t).exists());
+        fs::remove_dir(dir).unwrap();
+    }
+}

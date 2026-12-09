@@ -21,7 +21,7 @@ SakerPHP — public CLI
   sakerphp config plan ...
   sakerphp config stage ...
   sakerphp config approve MASTER_TOML HOST REVISION.toml
-  sakerphp tls issue MASTER_TOML HOST EMAIL [--plan|--dry-run]
+  sakerphp tls issue MASTER_TOML HOST EMAIL [--plan|--dry-run|--renew|--certbot|--certbot-dry-run]
   sakerphp tls rotate MASTER_TOML HOST FULLCHAIN_PEM PRIVATE_KEY_PEM TRUST_CA_PEM NEW_REVISION.toml
   sakerphp tls reconcile MASTER_TOML HOST FULLCHAIN_PEM PRIVATE_KEY_PEM TRUST_CA_PEM
   sakerphp tls challenge-serve CONFIG_TOML

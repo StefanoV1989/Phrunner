@@ -1,7 +1,7 @@
 name: Native INI inventory and direct PHP performance gate
 on:
   push:
-    branches: [feat/initial-tls-activation]
+    branches: [feat/native-acme-client]
   workflow_dispatch:
 permissions:
   contents: read

@@ -5,7 +5,8 @@ use tokio::{io::{AsyncReadExt,AsyncWriteExt},net::{TcpListener,TcpStream},sync::
 type Result<T>=std::result::Result<T,Box<dyn std::error::Error>>;
 #[path="../../src/acme_files.rs"]
 mod files;
-use files::{PREFIX,protected,token};
+use files::{PREFIX,protected};
+pub(crate) use files::token;
 pub(crate) use files::{challenge_dir,read_token};
 const MAX_HEADER:usize=8192;
 const DEADLINE:Duration=Duration::from_secs(3);

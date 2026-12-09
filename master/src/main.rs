@@ -4,6 +4,7 @@
 mod handoff;
 mod supervisor;
 mod acme_http01;
+mod acme_client;
 mod http_ingress;
 mod php_ini_migration;
 #[path="../../src/ini_portable.rs"]

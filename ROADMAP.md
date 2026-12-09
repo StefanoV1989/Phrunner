@@ -249,3 +249,7 @@ Dual transport and cache fix CI 48194958170 green. Add protected ACME webroot fo
 ## Initial TLS activation checkpoint
 
 Dual site ACME regression 48207384539 passed. Candidate first certificate activation uses explicit initial_tls=true with transport="both" and acme_webroot. Pending worker refuses HTTPS at the socket endpoint; first validated certificate reconcile uses hot deploy, subsequent renewals retain expiry comparison. No downgrade to pending on revision replay. CI includes locally trusted certificate, invalid key and isolated site behavior; does not represent public CA issuance. Native client and real staging validation remain open.
+
+## Native ACME client checkpoint
+
+Initial TLS activation verified by CI 48216021910. Candidate management-only Rust ACME integration uses instant-acme 0.8.5, protected account state, HTTP-01 and existing rotation. Certbot optional explicitly. --renew checks remaining validity; native scheduled renewal and real local ACME CA issuance/renewal tests remain next. Staging cannot publish. No runtime request-path changes, no stable release claim.
