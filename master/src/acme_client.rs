@@ -142,7 +142,7 @@ pub(crate) fn issue(dir:&Path,deploy_dir:&Path,lineage:&str,hosts:&[String],emai
     // Never send ARI replacement identifiers for unrelated manual certificates.
     let leaf=crate::acme_policy::leaf_bytes(cert.as_bytes())?;
     let receipt=state.join(format!("leaf-{}",leaf.digest));
-    match fs::symlink_metadata(&receipt){Err(e) if e.kind()==io::ErrorKind::NotFound=>create(&receipt,b"native-production\\n",0o600)?,Ok(_)=>{check_receipt(&receipt)?;},Err(e)=>return Err(e.into())}
+    match fs::symlink_metadata(&receipt){Err(e) if e.kind()==io::ErrorKind::NotFound=>create(&receipt,b"native-production\n",0o600)?,Ok(_)=>{check_receipt(&receipt)?;},Err(e)=>return Err(e.into())}
     File::open(&state)?.sync_all()?;
     Ok(Some((cert_path,key_path)))
 }
