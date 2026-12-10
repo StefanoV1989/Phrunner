@@ -1500,40 +1500,69 @@ pub fn failover_tls(args:&[String])->Result<()>{
     if standby.as_ref().is_some_and(|s|s.digest==primary.digest){return Err("primary and standby must be distinct certificates".into())}
     let active_primary=active_leaf.digest==primary.digest;
     let active_standby=standby.as_ref().is_some_and(|s|s.digest==active_leaf.digest);
-    if !active_primary&&!active_standby{return Err("active leaf is neither configured primary nor standby; administrator reconciliation required".into())}
+    let active_previous=!active_primary&&!active_standby&&!explicit&&standby.is_some()&&
+        crate::acme_client::previous_standby(dir,&lineage,&active_leaf.digest)?;
+    if !active_primary&&!active_standby&&!active_previous{return Err("active leaf is neither configured primary nor standby; administrator reconciliation required".into())}
     let primary_usable=primary.start<=now&&primary.end>now.saturating_add(policy.margin_seconds());
     let standby_usable=standby.as_ref().is_some_and(|s|s.start<=now&&s.end>now.saturating_add(300));
-    let choice=choose(active_primary,primary_usable,standby_usable,policy.auto_restore);
+    let choice=crate::tls_failover::refresh_choice(choose(active_primary,primary_usable,standby_usable,policy.auto_restore),active_previous);
     let prepare=primary.end<=now.saturating_add(policy.prepare_seconds());
     if prepare_native{
         if explicit{return Err("native preparation requires omitted administrator standby paths".into())}
         let effective=cfg.acme_renewal.effective(site.acme_renewal)?;
         if !effective.enabled{println!("SAKER_TLS_STANDBY_DISABLED host={host}");return Ok(())}
-        if let Some((cert,key))=material.as_ref(){
-            if !standby_usable{return Err("existing native standby needs renewal; independent renewal not yet implemented".into())}
-            tls_check(cert,key,&standby_ca,&hosts)?;
-            println!("SAKER_TLS_STANDBY_READY host={host} expires={}",standby.as_ref().ok_or("missing standby leaf")?.end);
-            return Ok(())
-        }
-        if !prepare{println!("SAKER_TLS_STANDBY_NOT_DUE host={host}");return Ok(())}
-        if !active_primary{return Err("first standby preparation requires accepted manual primary".into())}
-        let scope=crate::acme_client::RecoveryScope{leaf:primary.digest.clone(),master_sha256:master_hash.clone(),source_sha256:source_hash.clone()};
+        let mut replaces=None;
+        let retry_leaf=if let Some(leaf)=standby.as_ref(){
+            if leaf.start>now{return Err("native standby not yet valid".into())}
+            // Validate a still-usable existing standby before proceeding.
+            // Expired material can be renewed without requiring it to pass
+            // current-time trust checks; it can never be activated.
+            if standby_usable{
+                let (cert,key)=material.as_ref().ok_or("missing native standby pair")?;
+                tls_check(cert,key,&standby_ca,&hosts)?;
+            }
+            if let Some(level)=crate::acme_policy::expiry_alert(now,leaf.end){
+                eprintln!("SAKER_TLS_STANDBY_ALERT host={host} level={level} expires={}",leaf.end);
+            }
+            let mut due=crate::acme_policy::fractional(leaf.start,leaf.end,effective.percent)?;
+            let mut schedule="percent";
+            if effective.strategy==crate::acme_policy::Strategy::Ari{
+                if let Some(target)=crate::acme_client::ari(dir,&lineage,leaf,now)?{
+                    due=target;schedule="ari";replaces=leaf.id.clone();
+                }
+            }
+            println!("SAKER_TLS_STANDBY_RENEW_POLICY host={host} source={schedule} target={due} expires={}",leaf.end);
+            if standby_usable&&now<due{
+                println!("SAKER_TLS_STANDBY_READY host={host} expires={}",leaf.end);
+                return Ok(())
+            }
+            leaf.digest.clone()
+        }else{
+            if !prepare{println!("SAKER_TLS_STANDBY_NOT_DUE host={host}");return Ok(())}
+            if !active_primary{return Err("first standby preparation requires accepted manual primary".into())}
+            primary.digest.clone()
+        };
+        let scope=crate::acme_client::RecoveryScope{leaf:retry_leaf.clone(),master_sha256:master_hash.clone(),source_sha256:source_hash.clone()};
         let recovered=crate::acme_client::recover_issued(dir,&lineage,&scope,now)?;
         if recovered.is_none(){
             if let Some(until)=crate::acme_client::ca_retry_until(dir,&lineage,false)?{
                 if until>now{eprintln!("SAKER_TLS_STANDBY_CA_DEFERRED host={host} until={until}");return Ok(())}
             }
         }
-        let Some(attempt)=crate::acme_client::renewal_begin(dir,&lineage,&primary.digest,now)?else{
+        let Some(attempt)=crate::acme_client::renewal_begin(dir,&lineage,&retry_leaf,now)?else{
             println!("SAKER_TLS_STANDBY_RETRY_DEFERRED host={host}");return Ok(())
         };
         let result=(||->Result<()>{
             let (cert,key)=if let Some(pair)=recovered{pair}else{
-                crate::acme_client::issue(&challenge,dir,&lineage,&hosts,&policy.email,false,None,Some(&scope))?
+                crate::acme_client::issue(&challenge,dir,&lineage,&hosts,&policy.email,false,replaces,Some(&scope))?
                     .ok_or("native standby issuance returned no production material")?
             };
             tls_check(&cert,&key,&standby_ca,&hosts)?;
-            if crate::acme_policy::leaf(&cert)?.digest==primary.digest{return Err("standby matches manual primary".into())}
+            let issued_leaf=crate::acme_policy::leaf(&cert)?;
+            if issued_leaf.digest==primary.digest{return Err("standby matches manual primary".into())}
+            if standby.as_ref().is_some_and(|old|issued_leaf.digest==old.digest||issued_leaf.end<=old.end){
+                return Err("standby renewal must extend previous expiration".into())
+            }
             if protected_digest(&master,true)?!=master_hash||protected_digest(&active,false)?!=source_hash||
                 observer::revision(&marker)?!=active||observer::revision(&dir.join(format!(".{}.last-good",local_name(&marker)?)))?!=active{
                 return Err("failover source changed before standby commit".into())
@@ -1546,7 +1575,7 @@ pub fn failover_tls(args:&[String])->Result<()>{
         return result
     }
     println!("SAKER_TLS_FAILOVER_STATUS host={host} active={} primary_expires={} standby_expires={} prepare_due={prepare} action={} apply={apply}",
-        if active_primary{"primary"}else{"standby"},primary.end,standby.as_ref().map_or(0,|s|s.end),choice.name());
+        if active_primary{"primary"}else if active_previous{"previous-standby"}else{"standby"},primary.end,standby.as_ref().map_or(0,|s|s.end),choice.name());
     // Preflight any currently usable candidate with the same strict
     // validator as rotation. Invalid standby never displaces a primary.
     if standby_usable{
@@ -1560,7 +1589,7 @@ pub fn failover_tls(args:&[String])->Result<()>{
             eprintln!("SAKER_TLS_FAILOVER_ALERT host={host} level=unavailable");
             return Err("no eligible failover certificate; existing accepted revision unchanged".into())
         },
-        Choice::ActivateStandby=>{
+        Choice::ActivateStandby|Choice::RefreshStandby=>{
             let (cert,key)=material.as_ref().ok_or("missing standby pair")?;
             (cert,key,&standby_ca)
         },

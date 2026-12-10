@@ -337,7 +337,10 @@ pub(crate) fn standby_material(deploy_dir:&Path,lineage:&str)->Result<Option<(Pa
     let state=deploy_dir.join(format!(".{lineage}.acme"));
     if !check_private_dir(&state)?{return Ok(None)}
     let Some(bytes)=private_read(&state.join("standby.json"))?else{return Ok(None)};
-    let record:StandbyRecord=serde_json::from_slice(&bytes).map_err(|_|bad("invalid ACME standby record"))?;
+    read_standby_record(&state,&bytes).map(Some)
+}
+fn read_standby_record(state:&Path,bytes:&[u8])->Result<(PathBuf,PathBuf)>{
+    let record:StandbyRecord=serde_json::from_slice(bytes).map_err(|_|bad("invalid ACME standby record"))?;
     if !valid_issued_dir(&record.directory)||!valid_digest(&record.cert_sha256)||!valid_digest(&record.key_sha256){
         return Err(bad("invalid ACME standby record fields").into())
     }
@@ -349,7 +352,18 @@ pub(crate) fn standby_material(deploy_dir:&Path,lineage:&str)->Result<Option<(Pa
     if sha256(&cert_bytes)!=record.cert_sha256||sha256(&key_bytes)!=record.key_sha256{return Err(bad("ACME standby digest mismatch").into())}
     let leaf=crate::acme_policy::leaf_bytes(&cert_bytes)?;
     if !check_receipt(&state.join(format!("leaf-{}",leaf.digest)))?{return Err(bad("missing native standby issuance receipt").into())}
-    Ok(Some((cert,key)))
+    Ok((cert,key))
+}
+// Recognize only previously committed standby pointers, not all issued
+// material. The record is archived before replacing the current pointer.
+pub(crate) fn previous_standby(deploy_dir:&Path,lineage:&str,digest:&str)->Result<bool>{
+    if !valid_digest(digest){return Err(bad("invalid standby leaf digest").into())}
+    let state=deploy_dir.join(format!(".{lineage}.acme"));
+    if !check_private_dir(&state)?{return Ok(false)}
+    let Some(bytes)=private_read(&state.join(format!("standby-leaf-{digest}.json")))?else{return Ok(false)};
+    let (cert,_)=read_standby_record(&state,&bytes)?;
+    if crate::acme_policy::leaf(&cert)?.digest!=digest{return Err(bad("archived standby leaf mismatch").into())}
+    Ok(true)
 }
 // Caller holds the issuance lock and has verified the pair against public
 // trust and all configured aliases. Do not modify the active worker marker.
@@ -366,7 +380,20 @@ pub(crate) fn commit_standby(deploy_dir:&Path,lineage:&str,cert:&Path,key:&Path)
     let leaf=crate::acme_policy::leaf_bytes(&cert_bytes)?;
     if !check_receipt(&state.join(format!("leaf-{}",leaf.digest)))?{return Err(bad("missing native standby issuance receipt").into())}
     let record=StandbyRecord{directory:directory.to_owned(),cert_sha256:sha256(&cert_bytes),key_sha256:sha256(&key_bytes)};
-    replace_state(&state.join("standby.json"),&serde_json::to_vec(&record)?)
+    let pointer=state.join("standby.json");
+    if let Some(old)=private_read(&pointer)?{
+        let (old_cert,_)=read_standby_record(&state,&old)?;
+        let old_leaf=crate::acme_policy::leaf(&old_cert)?;
+        if old_leaf.digest==leaf.digest{return Err(bad("renewed standby must have a distinct leaf").into())}
+        if leaf.end<=old_leaf.end{return Err(bad("renewed standby must extend prior expiration").into())}
+        let archive=state.join(format!("standby-leaf-{}.json",old_leaf.digest));
+        match private_read(&archive)?{
+            Some(existing) if existing!=old=>return Err(bad("conflicting archived standby record").into()),
+            Some(_)=>{},
+            None=>replace_state(&archive,&old)?,
+        }
+    }
+    replace_state(&pointer,&serde_json::to_vec(&record)?)
 }
 fn renewal_path(deploy_dir:&Path,lineage:&str)->PathBuf{
     deploy_dir.join(format!(".{lineage}.acme")).join("renewal-attempt.json")

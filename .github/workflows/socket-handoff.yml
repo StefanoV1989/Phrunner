@@ -1,7 +1,7 @@
 name: Native INI inventory and direct PHP performance gate
 on:
   push:
-    branches: [feat/native-acme-standby]
+    branches: [feat/native-standby-renewal]
   workflow_dispatch:
 permissions:
   contents: read

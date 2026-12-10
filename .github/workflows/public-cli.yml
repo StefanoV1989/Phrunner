@@ -1,7 +1,7 @@
 name: Saker public PHP CLI
 on:
   push:
-    branches: [feat/native-acme-standby]
+    branches: [feat/native-standby-renewal]
   workflow_dispatch:
 permissions:
   contents: read

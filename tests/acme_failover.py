@@ -74,6 +74,51 @@ with tempfile.TemporaryDirectory(prefix='saker-failover-',dir='/var/lib') as td:
     assert bad.returncode!=0 and 'SAKER_TLS_STANDBY_READY' not in bad.stdout,(bad.stdout,bad.stderr)
     bad=run('--apply')
     assert bad.returncode!=0 and marker.read_text().strip()==rev.name,(bad.stdout,bad.stderr)
+    # Simulate a previously committed standby still serving after a newer
+    # pointer was committed. The candidate is deliberately not publicly
+    # trusted: selection must identify refresh but publication must fail.
+    old_digest=hashlib.sha256(der).hexdigest()
+    archive=native/('standby-leaf-'+old_digest+'.json')
+    archive.write_text(json.dumps(record));archive.chmod(0o600)
+    newer=native/'issued-2-456';newer.mkdir(mode=0o700)
+    nc=newer/'fullchain.pem';nk=newer/'privkey.pem'
+    nc.write_bytes(replacement.read_bytes());nk.write_bytes(replacement_key.read_bytes());nc.chmod(0o600);nk.chmod(0o600)
+    nder=subprocess.check_output(['openssl','x509','-in',str(nc),'-outform','DER'])
+    nr=native/('leaf-'+hashlib.sha256(nder).hexdigest());nr.write_text('native-production\n');nr.chmod(0o600)
+    new_record=dict(directory=newer.name,cert_sha256=digest(nc),key_sha256=digest(nk))
+    ptr.write_text(json.dumps(new_record))
+    original_rev=rev.read_text()
+    rev.write_text(original_rev.replace(q(primary),q(standby)).replace(q(primary_key),q(standby_key)))
+    write(sc=None,sk=None,restore=False)
+    refresh=run('--apply')
+    assert refresh.returncode!=0 and 'active=previous-standby' in refresh.stdout and 'action=refresh-standby' in refresh.stdout,(refresh.stdout,refresh.stderr)
+    assert marker.read_text().strip()==rev.name
+    archive.unlink()
+    unknown=run('--plan')
+    assert unknown.returncode!=0 and 'neither configured primary nor standby' in unknown.stderr,(unknown.stdout,unknown.stderr)
+    rev.write_text(original_rev)
+    # An expired standby is due even if the primary is still usable;
+    # persisted CA hold must prevent actual network I/O.
+    expired=native/'issued-3-789';expired.mkdir(mode=0o700)
+    ec=expired/'fullchain.pem';ek=expired/'privkey.pem'
+    ek.write_bytes(standby_key.read_bytes());ek.chmod(0o600)
+    csr=expired/'request.pem'
+    subprocess.run(['openssl','req','-new','-key',str(ek),'-subj','/CN=a.test','-out',str(csr)],check=True,capture_output=True)
+    db=expired/'index.txt';db.write_text('')
+    serial=expired/'serial';serial.write_text('01\n')
+    ca_config=expired/'ca.cnf'
+    ca_config.write_text('[ca]\ndefault_ca=local\n[local]\ndatabase='+str(db)+'\nserial='+str(serial)+'\nnew_certs_dir='+str(expired)+'\nprivate_key='+str(ek)+'\ncertificate='+str(standby)+'\ndefault_md=sha256\npolicy=policy_any\n[policy_any]\ncommonName=supplied\n')
+    subprocess.run(['openssl','ca','-batch','-selfsign','-config',str(ca_config),'-keyfile',str(ek),'-in',str(csr),'-startdate','20200101000000Z','-enddate','20200401000000Z','-notext','-out',str(ec)],check=True,capture_output=True)
+    ec.chmod(0o600)
+    eder=subprocess.check_output(['openssl','x509','-in',str(ec),'-outform','DER'])
+    er=native/('leaf-'+hashlib.sha256(eder).hexdigest());er.write_text('native-production\n');er.chmod(0o600)
+    ptr.write_text(json.dumps(dict(directory=expired.name,cert_sha256=digest(ec),key_sha256=digest(ek))))
+    write(sc=None,sk=None,margin=75)
+    renew=run('--prepare')
+    assert renew.returncode==0 and 'SAKER_TLS_STANDBY_RENEW_POLICY' in renew.stdout and 'SAKER_TLS_STANDBY_CA_DEFERRED' in renew.stderr,(renew.stdout,renew.stderr)
+    assert 'level=expired' in renew.stderr and not (native/'renewal-attempt.json').exists()
+    assert marker.read_text().strip()==rev.name
+    ptr.write_text(json.dumps(record))
     record['key_sha256']='0'*64;ptr.write_text(json.dumps(record))
     bad=run('--plan')
     assert bad.returncode!=0 and 'digest mismatch' in bad.stderr,(bad.stdout,bad.stderr)

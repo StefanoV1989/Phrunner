@@ -33,9 +33,9 @@ impl Policy{
     pub fn prepare_seconds(&self)->i64{i64::from(self.prepare_days)*86400}
 }
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-pub(crate) enum Choice{KeepPrimary,KeepStandby,ActivateStandby,RestorePrimary,Unavailable}
+pub(crate) enum Choice{KeepPrimary,KeepStandby,ActivateStandby,RefreshStandby,RestorePrimary,Unavailable}
 impl Choice{
-    pub fn name(self)->&'static str{match self{Self::KeepPrimary=>"keep-primary",Self::KeepStandby=>"keep-standby",Self::ActivateStandby=>"activate-standby",Self::RestorePrimary=>"restore-primary",Self::Unavailable=>"unavailable"}}
+    pub fn name(self)->&'static str{match self{Self::KeepPrimary=>"keep-primary",Self::KeepStandby=>"keep-standby",Self::ActivateStandby=>"activate-standby",Self::RefreshStandby=>"refresh-standby",Self::RestorePrimary=>"restore-primary",Self::Unavailable=>"unavailable"}}
 }
 pub(crate) fn choose(active_primary:bool,primary_usable:bool,standby_usable:bool,auto_restore:bool)->Choice{
     if active_primary{
@@ -44,9 +44,20 @@ pub(crate) fn choose(active_primary:bool,primary_usable:bool,standby_usable:bool
         Choice::RestorePrimary
     }else if standby_usable{Choice::KeepStandby}else{Choice::Unavailable}
 }
+// Selection of a newer committed native standby is distinct from the first
+// fallback. A healthy primary always keeps priority if restore is enabled.
+pub(crate) fn refresh_choice(choice:Choice,active_previous:bool)->Choice{
+    if active_previous&&choice==Choice::KeepStandby{Choice::RefreshStandby}else{choice}
+}
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]fn refresh_only_when_previous_standby_active(){
+        assert_eq!(refresh_choice(Choice::KeepStandby,true),Choice::RefreshStandby);
+        assert_eq!(refresh_choice(Choice::KeepStandby,false),Choice::KeepStandby);
+        assert_eq!(refresh_choice(Choice::RestorePrimary,true),Choice::RestorePrimary);
+        assert_eq!(refresh_choice(Choice::Unavailable,true),Choice::Unavailable);
+    }
     #[test]fn selection_preserves_priority(){
         assert_eq!(choose(true,true,true,true),Choice::KeepPrimary);
         assert_eq!(choose(true,false,true,true),Choice::ActivateStandby);

@@ -25,3 +25,5 @@ Incremental reference: issued recovery verified in CI 48273211796; native CA Ret
 Incremental reference: native CA Retry-After CI 48306908934 green (real CA verification remains open); manual-primary failover selector candidate documented in tls.md/configuration.md/cli.md, CI pending.
 
 Incremental reference: failover selector CI 48414968309 green; native standby preparation phase 2 candidate in tls.md (CI pending).
+
+Incremental reference: native standby preparation CI 48427251107 green; independent standby renewal phase 3 candidate documented in tls.md, CI pending.
