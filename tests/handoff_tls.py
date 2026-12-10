@@ -72,4 +72,7 @@ with tempfile.TemporaryDirectory(prefix='phrunner-handoff-tls-') as td:
             try:p.wait(timeout=20)
             except subprocess.TimeoutExpired:p.kill();p.wait()
         assert p.returncode==0,logpath.read_text()
+        audit=[json.loads(line.split('SAKER_AUDIT ',1)[1]) for line in logpath.read_text().splitlines() if line.startswith('SAKER_AUDIT ')]
+        assert {'master_starting','worker_started','master_ready','master_stopped'}<=set(e['event'] for e in audit),audit
+        assert {e['site'] for e in audit if e['event']=='worker_started'}=={'a.test','b.test'}
     print('PHRUNNER_HANDOFF_TLS_OK distinct verified certificates SNI routing H1 keepalive H2 ALPN cross-host veto unknown/no SNI rejected',flush=True)

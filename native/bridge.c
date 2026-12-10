@@ -114,8 +114,14 @@ static int pr_headers(sapi_headers_struct *headers) {
     }
     return SAPI_HEADER_SENT_SUCCESSFULLY;
 }
+static __thread pr_response *pr_diagnostic_response;
+static __thread int pr_diagnostic_mode;
 static void pr_log(const char *message, int type) {
     (void)type;
+    if (pr_diagnostic_response) {
+        if (pr_diagnostic_response->diagnostic_count != UINT64_MAX) ++pr_diagnostic_response->diagnostic_count;
+        if (pr_diagnostic_mode==2) return;
+    }
     fprintf(stderr,"PHP: %s\n",message);
 }
 /* Only installed in explicit inline-persistent mode. Classic mode, FPM
@@ -355,6 +361,8 @@ int pr_execute(const pr_request *req, pr_response *res) {
     pr_context context={req,res,0,0,0};
     volatile int started=0, failed=0;
     memset(res,0,sizeof(*res)); res->status=200;
+    pr_diagnostic_mode=req->diagnostic_mode;
+    pr_diagnostic_response=pr_diagnostic_mode?res:NULL;
     SG(server_context)=&context;
     SG(options)|=SAPI_OPTION_NO_CHDIR;
     SG(request_info).request_method=req->method;
@@ -406,6 +414,8 @@ int pr_execute(const pr_request *req, pr_response *res) {
     SG(request_info).path_translated=NULL;
     SG(request_info).content_type=NULL;
     SG(request_info).cookie_data=NULL;
+    pr_diagnostic_response=NULL;pr_diagnostic_mode=0;
+    res->execution_failed=failed?1:0;
     if (failed && context.streaming) res->failed=1;
     if (failed && res->status<400) res->status=500;
     return res->failed ? -1 : 0;
@@ -520,6 +530,8 @@ int pr_persistent_execute(const pr_request *req,pr_response *res,const char *boo
     /* The adapter owns superglobals and scoped application state. It must
        return an explicit status/header/body tuple, not send SAPI output. */
     pr_context context={req,res,0,0,0};
+    pr_diagnostic_mode=req->diagnostic_mode;
+    pr_diagnostic_response=pr_diagnostic_mode?res:NULL;
     SG(server_context)=&context;
     volatile int good=0;
     zend_first_try {
@@ -572,6 +584,7 @@ int pr_persistent_execute(const pr_request *req,pr_response *res,const char *boo
         if (!SG(headers_sent)) sapi_header_op(SAPI_HEADER_DELETE_ALL,NULL);
     } zend_catch { fprintf(stderr,"PHrunner: persistent callback bailout; refusing reuse\n"); abort(); } zend_end_try();
     SG(server_context)=NULL;
+    pr_diagnostic_response=NULL;pr_diagnostic_mode=0;
     if(req->profile)res->execute_ns=pr_elapsed(execute_begin,pr_now_ns());
     if(!good) {
         pr_persistent_shutdown();

@@ -88,7 +88,11 @@ fn nominated(headers:&HeaderMap,name:&str)->bool{
 }
 impl Policy{
     pub fn evaluate(&self,peer:IpAddr,headers:&HeaderMap)->Result<Identity,Rejection>{
+        self.evaluate_observed(peer,headers,|_|{})
+    }
+    pub fn evaluate_observed(&self,peer:IpAddr,headers:&HeaderMap,observed:impl FnOnce(Identity))->Result<Identity,Rejection>{
         let identity=self.identity(peer,headers)?;
+        observed(identity);
         if contains(&self.deny,identity.ip)||(!self.allow.is_empty()&&!contains(&self.allow,identity.ip)){return Err(Rejection::Forbidden)}
         if let Some(rate)=&self.rate{rate.check(identity.ip,Instant::now())?}
         Ok(identity)

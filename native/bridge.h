@@ -12,12 +12,13 @@ typedef struct {
     size_t vars_len;
     int profile, proto_num;
     void *stream;
+    int diagnostic_mode;
 } pr_request;
 typedef struct {
     uint8_t *body, *headers;
     size_t body_len, body_cap, headers_len, headers_cap;
     int status, failed;
-    uint64_t startup_ns, execute_ns, shutdown_ns;
+    uint64_t startup_ns, execute_ns, shutdown_ns, diagnostic_count, execution_failed;
 } pr_response;
 int pr_init(const char *ini, const char *binary, int inline_persistent, const char *extra_ini);
 void pr_shutdown(void);

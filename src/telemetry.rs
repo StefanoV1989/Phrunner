@@ -19,8 +19,9 @@ pub struct Config{
     #[serde(default)] metrics:bool,
     #[serde(default="yes")] access_log:bool,
     #[serde(default="default_history")] history_files:usize,
+    #[serde(default="yes")] redact_php_diagnostics:bool,
 }
-pub struct Settings{directory:PathBuf,queue:usize,max_bytes:u64,keep:usize,slow_ms:u64,metrics:bool,access_log:bool,history:usize}
+pub struct Settings{directory:PathBuf,queue:usize,max_bytes:u64,keep:usize,slow_ms:u64,metrics:bool,access_log:bool,history:usize,redact_php_diagnostics:bool}
 impl Config{
     pub fn compile(self,base:&Path,app:&Path)->Result<Settings,Box<dyn std::error::Error>>{
         if !(64..=65536).contains(&self.queue_capacity)||!(1..=1024).contains(&self.max_file_mib)||
@@ -30,22 +31,22 @@ impl Config{
         if directory.starts_with(app)||!meta.is_dir()||meta.uid()!=unsafe{libc::geteuid()}||meta.mode()&0o077!=0{
             return Err("logging directory must be private (0700), worker-owned and outside application root".into())
         }
-        Ok(Settings{directory,queue:self.queue_capacity,max_bytes:self.max_file_mib*1024*1024,keep:self.keep_files,slow_ms:self.slow_ms,metrics:self.metrics,access_log:self.access_log,history:self.history_files})
+        Ok(Settings{directory,queue:self.queue_capacity,max_bytes:self.max_file_mib*1024*1024,keep:self.keep_files,slow_ms:self.slow_ms,metrics:self.metrics,access_log:self.access_log,history:self.history_files,redact_php_diagnostics:self.redact_php_diagnostics})
     }
 }
 #[derive(Default)]
 pub struct Counters{
     pub started:AtomicU64,pub finished:AtomicU64,pub cancelled:AtomicU64,pub body_errors:AtomicU64,
     pub bytes:AtomicU64,pub dropped:AtomicU64,pub write_errors:AtomicU64,pub active:AtomicU64,
-    pub runtime_failures:AtomicU64,pub slow:AtomicU64,pub duration_us:AtomicU64,pub duration_buckets:[AtomicU64;11],
+    pub runtime_failures:AtomicU64,pub php_diagnostics:AtomicU64,pub slow:AtomicU64,pub duration_us:AtomicU64,pub duration_buckets:[AtomicU64;11],
     pub status_2xx:AtomicU64,pub status_3xx:AtomicU64,pub status_4xx:AtomicU64,pub status_5xx:AtomicU64,
 }
-pub struct Log{tx:Option<crossbeam_channel::Sender<Event>>,pub counters:Arc<Counters>,prefix:String,seq:AtomicU64,slow_ms:u64}
+pub struct Log{tx:Option<crossbeam_channel::Sender<Event>>,pub counters:Arc<Counters>,prefix:String,seq:AtomicU64,slow_ms:u64,redact_php_diagnostics:bool}
 #[derive(Serialize)]
 #[serde(untagged)]
 enum Event{Access(Record),Runtime(RuntimeEvent)}
 #[derive(Serialize)]
-struct RuntimeEvent{ts_unix_ms:u64,kind:&'static str,event:&'static str,request_id:Option<String>}
+struct RuntimeEvent{ts_unix_ms:u64,kind:&'static str,event:&'static str,request_id:Option<String>,count:u64}
 #[derive(Serialize)]
 struct Record{
     ts_unix_ms:u64,request_id:String,method:&'static str,peer_ip:IpAddr,effective_ip:Option<IpAddr>,
@@ -116,12 +117,12 @@ pub fn start(settings:Settings)->io::Result<(Arc<Log>,Option<thread::JoinHandle<
     let endpoint=if settings.metrics{Some(crate::metrics::Endpoint::bind(settings.directory.join(format!("m-{}-{}.sock",std::process::id(),&prefix[..12])))?)}else{None};
     let counters=Arc::new(Counters::default());let counts=counters.clone();
     if !settings.access_log{
-        return Ok((Arc::new(Log{tx:None,counters,prefix,seq:AtomicU64::new(0),slow_ms:settings.slow_ms}),None,endpoint))
+        return Ok((Arc::new(Log{tx:None,counters,prefix,seq:AtomicU64::new(0),slow_ms:settings.slow_ms,redact_php_diagnostics:settings.redact_php_diagnostics}),None,endpoint))
     }
     let first=format!("{stem}-0.jsonl");let file=open_new(&dir,&first)?;
     prune(&dir,settings.history)?;
     let (tx,rx)=crossbeam_channel::bounded::<Event>(settings.queue);
-    let log=Arc::new(Log{tx:Some(tx),counters,prefix,seq:AtomicU64::new(0),slow_ms:settings.slow_ms});
+    let log=Arc::new(Log{tx:Some(tx),counters,prefix,seq:AtomicU64::new(0),slow_ms:settings.slow_ms,redact_php_diagnostics:settings.redact_php_diagnostics});
     let writer=thread::Builder::new().name("saker-access-log".into()).spawn(move||{
         let mut file=file;let mut size=0u64;let mut index=0u64;let mut names=VecDeque::from([first]);
         let mut failed=false;
@@ -190,7 +191,12 @@ impl Log{
     fn enqueue(&self,event:Event){if let Some(tx)=&self.tx{if tx.try_send(event).is_err(){self.counters.dropped.fetch_add(1,Relaxed);}}}
     pub fn runtime(&self,event:&'static str,id:Option<&str>){
         if event=="php_execution_failed"||event=="persistent_generation_unavailable"{self.counters.runtime_failures.fetch_add(1,Relaxed);}
-        if self.tx.is_some(){self.enqueue(Event::Runtime(RuntimeEvent{ts_unix_ms:now_ms(),kind:"runtime",event,request_id:id.map(str::to_owned)}));}
+        if self.tx.is_some(){self.enqueue(Event::Runtime(RuntimeEvent{ts_unix_ms:now_ms(),kind:"runtime",event,request_id:id.map(str::to_owned),count:1}));}
+    }
+    pub fn diagnostic_mode(&self)->i32{if self.redact_php_diagnostics{2}else{1}}
+    pub fn php_diagnostics(&self,id:&str,count:u64){
+        self.counters.php_diagnostics.fetch_add(count,Relaxed);
+        if self.tx.is_some(){self.enqueue(Event::Runtime(RuntimeEvent{ts_unix_ms:now_ms(),kind:"runtime",event:"php_diagnostic",request_id:Some(id.to_owned()),count}));}
     }
     pub fn begin(self:&Arc<Self>,req:&mut Request,peer:IpAddr,tls:bool)->Pending{
         let id:Arc<str>=format!("{}-{:016x}",self.prefix,self.seq.fetch_add(1,Relaxed)).into();
@@ -228,4 +234,28 @@ impl HttpBody for ObservedBody{
     }
     fn is_end_stream(&self)->bool{self.inner.is_end_stream()}
     fn size_hint(&self)->SizeHint{self.inner.size_hint()}
+}
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    #[test]fn bounded_queue(){
+        let (tx,rx)=crossbeam_channel::bounded(1);
+        let log=Log{tx:Some(tx),counters:Arc::new(Counters::default()),prefix:"test".into(),seq:AtomicU64::new(0),slow_ms:0,redact_php_diagnostics:true};
+        log.runtime("worker_started",None);log.runtime("worker_stopped",None);
+        assert_eq!(rx.len(),1);assert_eq!(log.counters.dropped.load(Relaxed),1);
+    }
+    #[test]fn rotate_bounded(){
+        use std::os::unix::fs::PermissionsExt;
+        let path=std::env::temp_dir().join(format!("saker-log-unit-{}-{}",std::process::id(),now_ms()));
+        std::fs::create_dir(&path).unwrap();
+        std::fs::set_permissions(&path,std::fs::Permissions::from_mode(0o700)).unwrap();
+        let (log,writer,_)=start(Settings{directory:path.clone(),queue:64,max_bytes:256,keep:2,slow_ms:0,metrics:false,access_log:true,history:16,redact_php_diagnostics:true}).unwrap();
+        for _ in 0..12{log.runtime("php_execution_failed",Some("test-request"));}
+        drop(log);writer.unwrap().join().unwrap();
+        let entries=std::fs::read_dir(&path).unwrap().map(|e|e.unwrap()).collect::<Vec<_>>();
+        assert_eq!(entries.len(),2);
+        for e in entries{assert!(e.metadata().unwrap().len()<=256);}
+        std::fs::remove_dir_all(path).unwrap();
+    }
 }

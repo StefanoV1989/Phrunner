@@ -5,7 +5,7 @@ ROOT=pathlib.Path(__file__).resolve().parents[1];BIN=ROOT/'target/release/phrunn
 with tempfile.TemporaryDirectory(prefix='saker-log-') as td:
     base=pathlib.Path(td);app=base/'app';pub=app/'public';pub.mkdir(parents=True);logs=base/'logs';logs.mkdir(mode=0o700)
     (pub/'index.html').write_text('public')
-    cfg=base/'site.toml';cfg.write_text(f'[server]\nlisten="127.0.0.1:{PORT}"\n[application]\nroot={json.dumps(str(app))}\n[access]\ntrusted_proxies=["127.0.0.1"]\nforwarded="x_forwarded_for"\n[logging]\ndirectory={json.dumps(str(logs))}\nqueue_capacity=64\nmax_file_mib=1\nkeep_files=2\nslow_ms=1\nmetrics=true\n')
+    cfg=base/'site.toml';cfg.write_text(f'[server]\nlisten="127.0.0.1:{PORT}"\n[application]\nroot={json.dumps(str(app))}\n[access]\ntrusted_proxies=["127.0.0.1"]\nforwarded="x_forwarded_for"\ndeny=["192.0.2.99"]\n[logging]\ndirectory={json.dumps(str(logs))}\nqueue_capacity=64\nmax_file_mib=1\nkeep_files=2\nslow_ms=1\nmetrics=true\n')
     def get(path,headers=None,method='GET'):
         c=http.client.HTTPConnection('127.0.0.1',PORT,timeout=3)
         try:
@@ -35,6 +35,7 @@ with tempfile.TemporaryDirectory(prefix='saker-log-') as td:
                     data+=chunk
             assert b'200 OK' in data and b'saker_requests_started_total ' in data and b'saker_request_duration_seconds_bucket' in data and b'192.0.2.7' not in data
             assert get('/metrics',headers)[0]==404
+            s,denied_id,d=get('/',{**headers,'X-Forwarded-For':'192.0.2.99'});assert s==403
         finally:
             if p.poll() is None:p.send_signal(signal.SIGTERM)
             p.wait(timeout=15)
@@ -46,6 +47,7 @@ with tempfile.TemporaryDirectory(prefix='saker-log-') as td:
     rows={r['request_id']:r for r in events if 'status' in r}
     assert {'worker_started','worker_stopped'}<=set(r['event'] for r in events if r.get('kind')=='runtime')
     assert rows[id1]['status']==200 and rows[id1]['body_bytes']==6 and rows[id1]['effective_ip']=='192.0.2.7'
+    assert rows[denied_id]['status']==403 and rows[denied_id]['effective_ip']=='192.0.2.99'
     assert rows[id2]['status']==404 and rows[id3]['body_bytes']==0 and rows[id1]['outcome']=='complete'
     assert all(x.stat().st_mode&0o077==0 for x in logs.glob('*.jsonl'))
     # Metric-only generation must not create new JSONL files.
@@ -91,6 +93,32 @@ with tempfile.TemporaryDirectory(prefix='saker-log-') as td:
             if p.poll() is None:p.send_signal(signal.SIGTERM)
             p.wait(timeout=15);locked.close()
         assert p.returncode==0,diagnostic.read_text()
+    # PHP SAPI diagnostics are correlated without storing raw message text.
+    php_logs=base/'php-logs';php_logs.mkdir(mode=0o700)
+    (pub/'index.html').unlink()
+    (pub/'index.php').write_text('<?php error_log("SECRET-PHP-DIAGNOSTIC"); echo $_SERVER["SAKER_REQUEST_ID"];')
+    cfg.write_text(cfg.read_text().replace(str(logs),str(php_logs))+f'[php]\nini={json.dumps(str(ROOT/"php.ini"))}\n')
+    with diagnostic.open('wb') as out:
+        p=subprocess.Popen([str(BIN),'--config',str(cfg)],cwd=ROOT,stdout=out,stderr=subprocess.STDOUT)
+        try:
+            for _ in range(200):
+                if p.poll() is not None:raise RuntimeError(diagnostic.read_text())
+                try:
+                    s,rid,body=get('/',headers)
+                    if s==200:break
+                except OSError:pass
+                time.sleep(.05)
+            else:raise AssertionError('PHP logging readiness')
+            assert body.decode()==rid
+        finally:
+            if p.poll() is None:p.send_signal(signal.SIGTERM)
+            p.wait(timeout=15)
+        assert p.returncode==0,diagnostic.read_text()
+    data=''.join(x.read_text() for x in php_logs.glob('*.jsonl'))
+    assert 'SECRET-PHP-DIAGNOSTIC' not in data
+    assert any(e.get('event')=='php_diagnostic' and e.get('request_id')==rid for e in map(json.loads,data.splitlines())),data
+    assert 'SECRET-PHP-DIAGNOSTIC' not in diagnostic.read_text()
+    cfg.write_text(cfg.read_text().replace(str(php_logs),str(logs)))
     logs.chmod(0o755)
     assert subprocess.run([str(BIN),'--check-config',str(cfg)],capture_output=True,timeout=10).returncode!=0
 print('SAKER_TELEMETRY_OK',flush=True)

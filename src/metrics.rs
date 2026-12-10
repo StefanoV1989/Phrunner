@@ -54,6 +54,7 @@ fn render(c:&Counters,admitted:usize)->String{
         ("log_write_errors_total",c.write_errors.load(Relaxed),"counter"),
         ("slow_requests_total",c.slow.load(Relaxed),"counter"),
         ("runtime_failures_total",c.runtime_failures.load(Relaxed),"counter"),
+        ("php_diagnostics_total",c.php_diagnostics.load(Relaxed),"counter"),
         ("requests_active",c.active.load(Relaxed),"gauge"),
         ("native_admission_used",admitted as u64,"gauge"),
     ]{let _=writeln!(out,"# TYPE saker_{name} {kind}\nsaker_{name} {value}");}

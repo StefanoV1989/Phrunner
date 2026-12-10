@@ -45,14 +45,14 @@ struct Var { name: *const c_char, value: *const c_char }
 struct NativeRequest {
     method: *const c_char, uri: *const c_char, query: *const c_char, script: *const c_char,
     content_type: *const c_char, cookie: *const c_char, authorization: *const c_char,
-    body: *const u8, body_len: usize, vars: *const Var, vars_len: usize, profile:c_int, proto_num:c_int, stream:*mut std::ffi::c_void,
+    body: *const u8, body_len: usize, vars: *const Var, vars_len: usize, profile:c_int, proto_num:c_int, stream:*mut std::ffi::c_void, diagnostic_mode:c_int,
 }
 #[repr(C)]
 #[derive(Default)]
 struct NativeResponse {
     body: *mut u8, headers: *mut u8, body_len: usize, body_cap: usize,
     headers_len: usize, headers_cap: usize, status: c_int, failed: c_int,
-    startup_ns:u64, execute_ns:u64, shutdown_ns:u64,
+    startup_ns:u64, execute_ns:u64, shutdown_ns:u64, diagnostic_count:u64, execution_failed:u64,
 }
 extern "C" {
     fn pr_require_extensions(names:*const *const c_char,count:usize)->c_int;
@@ -125,7 +125,7 @@ fn execute(job:&Job, stream:&mut streaming::State, profile:Option<&mut sapi_prof
     }
     let req=NativeRequest{method,uri,query,script:job.script.native.as_ptr(),
         content_type:content,cookie,authorization:auth,
-        body:job.body.as_ptr(),body_len:job.body.len(),vars:scratch.vars.as_ptr(),vars_len:scratch.vars.len(),profile:i32::from(profile.is_some()),proto_num:job.proto_num,stream:(stream as *mut streaming::State).cast()};
+        body:job.body.as_ptr(),body_len:job.body.len(),vars:scratch.vars.as_ptr(),vars_len:scratch.vars.len(),profile:i32::from(profile.is_some()),proto_num:job.proto_num,stream:(stream as *mut streaming::State).cast(),diagnostic_mode:job.telemetry.as_ref().map_or(0,|(log,_)|log.diagnostic_mode())};
     let mut out=NativeResponse::default();
     let entered=profile.as_ref().map(|_|Instant::now());
     let rc=if let Some(p)=persistent {
@@ -137,6 +137,10 @@ fn execute(job:&Job, stream:&mut streaming::State, profile:Option<&mut sapi_prof
     scratch.bytes.fill(0);
     scratch.vars.clear();
     let timings=[out.startup_ns,out.execute_ns,out.shutdown_ns];
+    if let Some((log,id))=&job.telemetry{
+        if out.diagnostic_count!=0{log.php_diagnostics(id,out.diagnostic_count);}
+        if out.execution_failed!=0&&rc==0{log.runtime("php_execution_failed",Some(id));}
+    }
     let status=StatusCode::from_u16(out.status as u16).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     let body=copy_bytes(out.body,out.body_len);
     let headers=copy_bytes(out.headers,out.headers_len);
@@ -237,13 +241,21 @@ async fn handle_limited(State(app):State<Arc<App>>,ConnectInfo(peer):ConnectInfo
 async fn handle_dual(State(app):State<Arc<App>>,ConnectInfo(peer):ConnectInfo<handoff_tls::DualPeer>,req:Request)->Reply{
     handle_transport(app,peer.peer,peer.local,peer.tls,req).await
 }
-async fn handle_dual_acme(State(app):State<Arc<App>>,ConnectInfo(peer):ConnectInfo<handoff_tls::DualPeer>,axum::Extension(dir):axum::Extension<Arc<PathBuf>>,req:Request)->Reply{
+async fn handle_dual_acme(State(app):State<Arc<App>>,ConnectInfo(peer):ConnectInfo<handoff_tls::DualPeer>,axum::Extension(dir):axum::Extension<Arc<PathBuf>>,mut req:Request)->Reply{
     // Dot-segment namespace is already denied by normal routing. Reserve this
     // exact prefix before any rewrite, cache lookup or PHP execution, on every
     // request of an established connection. No HTTP header determines TLS.
-    let Some(token)=req.uri().path().strip_prefix(acme_files::PREFIX)else{
-        return handle_transport(app,peer.peer,peer.local,peer.tls,req).await
-    };
+    if !req.uri().path().starts_with(acme_files::PREFIX){return handle_transport(app,peer.peer,peer.local,peer.tls,req).await}
+    if let Some(log)=&app.logging{
+        let pending=log.begin(&mut req,peer.peer.ip(),peer.tls);
+        // ACME bypasses site ACL/proxy policy; use the actual peer only.
+        if let Some(context)=req.extensions().get::<telemetry::Context>(){context.effective(peer.peer.ip());}
+        return pending.response(handle_acme_inner(app,peer,dir,req).await)
+    }
+    handle_acme_inner(app,peer,dir,req).await
+}
+async fn handle_acme_inner(app:Arc<App>,peer:handoff_tls::DualPeer,dir:Arc<PathBuf>,req:Request)->Reply{
+    let token=req.uri().path().strip_prefix(acme_files::PREFIX).expect("reserved path");
     let response=|status:StatusCode,body:Vec<u8>|Response::builder().status(status)
         .header(header::CONTENT_TYPE,"application/octet-stream").header(header::CACHE_CONTROL,"no-store")
         .body(Body::from(body)).expect("fixed ACME response");
@@ -317,7 +329,10 @@ async fn handle_access(app:Arc<App>,peer:SocketAddr,local:SocketAddr,tls:bool,ma
     // Site access applies before rewrite, static resolution, cache and PHP.
     // No IP map, clock, lock or header parse when access is disabled.
     let identity=if let Some(policy)=&app.access{
-        match policy.evaluate(peer.ip(),req.headers()){
+        let evaluated=if app.logging.is_some(){
+            policy.evaluate_observed(peer.ip(),req.headers(),|identity|{if let Some(context)=req.extensions().get::<telemetry::Context>(){context.effective(identity.ip)}})
+        }else{policy.evaluate(peer.ip(),req.headers())};
+        match evaluated{
             Ok(identity)=>identity,
             Err(reason)=>{
                 let mut response=plain(reason.status(),reason.message());
