@@ -19,8 +19,11 @@ with tempfile.TemporaryDirectory(prefix='saker-tls-expiry-') as td:
             db=base/(host+'.index');db.write_text('')
             serial=base/(host+'.serial');serial.write_text('01\n')
             conf=base/(host+'.cnf')
-            conf.write_text('[ca]\ndefault_ca=local\n[local]\ndatabase='+str(db)+'\nserial='+str(serial)+'\nnew_certs_dir='+str(base)+'\nprivate_key='+str(key)+'\ncertificate='+str(ca)+'\ndefault_md=sha256\npolicy=policy_any\n[policy_any]\ncommonName=supplied\n')
+            conf.write_text('[ca]\ndefault_ca=local\n[local]\ndatabase='+str(db)+'\nserial='+str(serial)+'\nnew_certs_dir='+str(base)+'\nprivate_key='+str(key)+'\ncertificate='+str(ca)+'\ndefault_md=sha256\npolicy=policy_any\nx509_extensions=server_leaf\n[policy_any]\ncommonName=supplied\n[server_leaf]\nbasicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\nsubjectAltName=DNS:'+host+'\n')
             subprocess.run(['openssl','ca','-batch','-selfsign','-config',str(conf),'-keyfile',str(key),'-in',str(csr),'-startdate','20200101000000Z','-enddate','20200401000000Z','-notext','-out',str(cert)],check=True,capture_output=True)
+            detail=subprocess.check_output(['openssl','x509','-in',str(cert),'-noout','-text'],text=True)
+            assert 'Version: 3 (0x2)' in detail and 'DNS:'+host in detail,detail
+            assert subprocess.run(['openssl','x509','-in',str(cert),'-noout','-checkend','0'],capture_output=True).returncode==1
         return cert,key
     cfgs={}
     master=f'listen="127.0.0.1:{PORT}"\ntls=true\n'
