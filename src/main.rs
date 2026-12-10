@@ -19,6 +19,7 @@ mod bandwidth;
 mod http2_limit;
 mod error_pages;
 mod telemetry;
+mod metrics;
 mod sakerfile;
 mod http_cache;
 mod sakerfile_live;
@@ -896,9 +897,12 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
         })?);
     }
     drop(rx);
-    let (logging,log_writer)=match logging{Some(settings)=>{let (log,writer)=telemetry::start(settings)?;(Some(log),Some(writer))},None=>(None,None)};
+    let (logging,log_writer,metrics_endpoint)=match logging{Some(settings)=>{let (log,writer,endpoint)=telemetry::start(settings)?;(Some(log),Some(writer),endpoint)},None=>(None,None,None)};
     let app=Arc::new(App{cache,rules:rules.snapshot.clone(),tx:tx.clone(),admission,public_fd,public,static_policy:Arc::new(static_policy),access,requests,basic_auth,response,hotlink,bandwidth,logging,scripts,default_script,forward_authorization,local,profile,tls:tls.is_some(),hosts});
     let result=rt.block_on(async move{
+        if let (Some(endpoint),Some(log))=(metrics_endpoint,app.logging.as_ref()){
+            tokio::spawn(endpoint.serve(log.counters.clone(),app.admission.clone(),inflight));
+        }
         let shutdown_fd=tokio::io::unix::AsyncFd::new(shutdown_fd)?;
         // Preserve the ordinary Axum serving path when no per-connection cap is configured.
         macro_rules! serve_worker {

@@ -14,8 +14,9 @@ pub struct Config{
     #[serde(default="default_mib")] max_file_mib:u64,
     #[serde(default="default_files")] keep_files:usize,
     #[serde(default)] slow_ms:u64,
+    #[serde(default)] metrics:bool,
 }
-pub struct Settings{directory:PathBuf,queue:usize,max_bytes:u64,keep:usize,slow_ms:u64}
+pub struct Settings{directory:PathBuf,queue:usize,max_bytes:u64,keep:usize,slow_ms:u64,metrics:bool}
 impl Config{
     pub fn compile(self,base:&Path,app:&Path)->Result<Settings,Box<dyn std::error::Error>>{
         if !(64..=65536).contains(&self.queue_capacity)||!(1..=1024).contains(&self.max_file_mib)||
@@ -25,13 +26,14 @@ impl Config{
         if directory.starts_with(app)||!meta.is_dir()||meta.uid()!=unsafe{libc::geteuid()}||meta.mode()&0o077!=0{
             return Err("logging directory must be private (0700), worker-owned and outside application root".into())
         }
-        Ok(Settings{directory,queue:self.queue_capacity,max_bytes:self.max_file_mib*1024*1024,keep:self.keep_files,slow_ms:self.slow_ms})
+        Ok(Settings{directory,queue:self.queue_capacity,max_bytes:self.max_file_mib*1024*1024,keep:self.keep_files,slow_ms:self.slow_ms,metrics:self.metrics})
     }
 }
 #[derive(Default)]
 pub struct Counters{
     pub started:AtomicU64,pub finished:AtomicU64,pub cancelled:AtomicU64,pub body_errors:AtomicU64,
     pub bytes:AtomicU64,pub dropped:AtomicU64,pub write_errors:AtomicU64,pub active:AtomicU64,
+    pub slow:AtomicU64,pub duration_us:AtomicU64,pub duration_buckets:[AtomicU64;11],
     pub status_2xx:AtomicU64,pub status_3xx:AtomicU64,pub status_4xx:AtomicU64,pub status_5xx:AtomicU64,
 }
 pub struct Log{tx:crossbeam_channel::Sender<Record>,pub counters:Arc<Counters>,prefix:String,seq:AtomicU64,slow_ms:u64}
@@ -52,7 +54,7 @@ fn remove(dir:&File,name:&str)->io::Result<()>{
     if unsafe{libc::unlinkat(dir.as_raw_fd(),name.as_ptr(),0)}!=0{return Err(io::Error::last_os_error())}
     Ok(())
 }
-pub fn start(settings:Settings)->io::Result<(Arc<Log>,thread::JoinHandle<()>)>{
+pub fn start(settings:Settings)->io::Result<(Arc<Log>,thread::JoinHandle<()>,Option<crate::metrics::Endpoint>)>{
     use std::os::unix::fs::OpenOptionsExt;
     let dir=std::fs::OpenOptions::new().read(true).custom_flags(libc::O_DIRECTORY|libc::O_NOFOLLOW|libc::O_CLOEXEC).open(&settings.directory)?;
     let meta=dir.metadata()?;
@@ -60,6 +62,7 @@ pub fn start(settings:Settings)->io::Result<(Arc<Log>,thread::JoinHandle<()>)>{
     let mut random=[0u8;16];getrandom::getrandom(&mut random).map_err(|_|io::Error::other("request ID entropy unavailable"))?;
     let prefix=random.iter().map(|b|format!("{b:02x}")).collect::<String>();
     let stem=format!("access-{}-{prefix}",std::process::id());
+    let endpoint=if settings.metrics{Some(crate::metrics::Endpoint::bind(settings.directory.join(format!("m-{}-{}.sock",std::process::id(),&prefix[..12])))?)}else{None};
     let first=format!("{stem}-0.jsonl");let file=open_new(&dir,&first)?;
     let (tx,rx)=crossbeam_channel::bounded::<Record>(settings.queue);
     let counters=Arc::new(Counters::default());let counts=counters.clone();
@@ -90,7 +93,7 @@ pub fn start(settings:Settings)->io::Result<(Arc<Log>,thread::JoinHandle<()>)>{
             }
         }
     })?;
-    Ok((log,writer))
+    Ok((log,writer,endpoint))
 }
 #[derive(Clone)]
 pub struct Context{pub id:Arc<str>,effective:Arc<Mutex<Option<IpAddr>>>}
@@ -112,6 +115,11 @@ impl Drop for Observation{
             if let Some(count)=count{count.fetch_add(1,Relaxed);}
         }
         let elapsed=self.started.elapsed();
+        let us=elapsed.as_micros().min(u64::MAX as u128) as u64;
+        c.duration_us.fetch_add(us,Relaxed);
+        let bucket=crate::metrics::BUCKETS.iter().position(|b|us<=*b).unwrap_or(crate::metrics::BUCKETS.len());
+        c.duration_buckets[bucket].fetch_add(1,Relaxed);
+        if self.log.slow_ms!=0&&elapsed.as_millis()>=self.log.slow_ms as u128{c.slow.fetch_add(1,Relaxed);}
         let record=Record{ts_unix_ms:now_ms(),request_id:self.context.id.to_string(),method:self.method,peer_ip:self.peer,
             effective_ip:self.context.effective.lock().ok().and_then(|v|*v),transport:if self.tls{"https"}else{"http"},
             status:self.status,body_bytes:self.bytes,duration_us:elapsed.as_micros().min(u64::MAX as u128) as u64,

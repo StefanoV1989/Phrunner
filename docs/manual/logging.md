@@ -17,3 +17,14 @@ slow_ms = 1000
 ```
 
 Create the directory outside the app tree with owner matching worker and mode 0700. Do not put the log directory inside public. Retain and remove old generation files with an administrator-approved external retention process. Example source-reviewed; integration tests pending.
+
+
+## Logging batch B — protected Prometheus metrics (candidate)
+
+Optional `[logging] metrics=true` (bool default false) starts a generation-specific private Unix socket `m-PID-random.sock` inside the logging directory, mode 0600. No public HTTP route, no TCP listener, same worker UID/root access only. `curl --unix-socket /absolute/path/m-...sock http://localhost/metrics`; select the exact live generation; socket path must fit OS Unix path limit, socket removed on graceful runtime drop (crash can leave stale files). Bounded 16 concurrent scrapes, 4096-byte request cap, 2s deadline, only GET /metrics HTTP/1.0/1.1, no app invocation. Fixed-cardinality metrics for started/finished/cancelled/active requests, response status class, body bytes/errors, dropped records, write errors, slow count, native admission usage and cumulative request-duration histogram (seconds). Counters reset on worker generation, scrape is a non-transactional atomic snapshot. No IP/URL/request IDs as labels; no external services required. Metrics currently require configured logging; independent metric-only mode, master/management/runtime error events, retention across generations, rotation/saturation tests and final manual remain. First grouped checkpoint verifies batches A/B; no benchmark yet.
+
+```toml
+[logging]
+directory = "/var/log/saker/example-site"
+metrics = true
+```
