@@ -73,6 +73,7 @@ extern "C" {
 }
 struct Job {
     cache:Option<http_cache::Ticket>,
+    telemetry:Option<(Arc<telemetry::Log>,Arc<str>)>,
     method: String, uri: String, query: String, content_type: String, cookie: String,
     authorization: String, body: Bytes, vars: Vec<(String, String)>, proto_num:c_int, script:Arc<Script>,
     queued_at:Option<Instant>,
@@ -128,7 +129,7 @@ fn execute(job:&Job, stream:&mut streaming::State, profile:Option<&mut sapi_prof
     let mut out=NativeResponse::default();
     let entered=profile.as_ref().map(|_|Instant::now());
     let rc=if let Some(p)=persistent {
-        let generation=match p.generation(){Ok(g)=>g,Err(_)=>{scratch.bytes.fill(0);return plain(StatusCode::SERVICE_UNAVAILABLE,"Persistent generation unavailable")}};
+        let generation=match p.generation(){Ok(g)=>g,Err(_)=>{scratch.bytes.fill(0);if let Some((log,id))=&job.telemetry{log.runtime("persistent_generation_unavailable",Some(id));}return plain(StatusCode::SERVICE_UNAVAILABLE,"Persistent generation unavailable")}};
         unsafe {pr_persistent_execute(&req,&mut out,p.bootstrap.as_ptr(),generation)}
     }else{unsafe{pr_execute(&req,&mut out)}};
     let returned=profile.as_ref().map(|_|Instant::now());
@@ -141,7 +142,7 @@ fn execute(job:&Job, stream:&mut streaming::State, profile:Option<&mut sapi_prof
     let headers=copy_bytes(out.headers,out.headers_len);
     unsafe {pr_free(&mut out)};
     if stream.committed(){stream.finish(rc!=0);}
-    if rc!=0 {if let Some(p)=profile{p.failed+=1;}return plain(StatusCode::INTERNAL_SERVER_ERROR,"PHP response exceeded limit");}
+    if rc!=0 {if let Some((log,id))=&job.telemetry{log.runtime("php_execution_failed",Some(id));}if let Some(p)=profile{p.failed+=1;}return plain(StatusCode::INTERNAL_SERVER_ERROR,"PHP response exceeded limit");}
     let body_len=body.len();
     let mut res=response_headers(status,&headers,Body::empty());
     if let Some(t)=&job.cache{
@@ -557,13 +558,14 @@ async fn handle_routed(app:Arc<App>,peer:SocketAddr,local:SocketAddr,tls:bool,ef
     if req.headers().get(header::CONTENT_LENGTH).and_then(|v|v.to_str().ok()).and_then(|v|v.parse::<u64>().ok()).is_some_and(|n|n>MAX_REQUEST as u64){
         return plain(StatusCode::PAYLOAD_TOO_LARGE,"Request too large");
     }
+    let telemetry=app.logging.as_ref().and_then(|log|req.extensions().get::<telemetry::Context>().map(|context|(log.clone(),context.id.clone())));
     let body=match tokio::time::timeout(Duration::from_secs(15),to_bytes(req.into_body(),MAX_REQUEST)).await{
         Ok(Ok(b))=>b,Ok(Err(_))=>return plain(StatusCode::PAYLOAD_TOO_LARGE,"Request too large"),
         Err(_)=>return plain(StatusCode::REQUEST_TIMEOUT,"Request body timeout")
     };
     vars.push(("CONTENT_LENGTH".into(),body.len().to_string()));
     let (tx,rx)=oneshot::channel();
-    if app.tx.try_send(Job{cache:if body.is_empty(){ticket}else{None},method:method.clone(),uri,query,content_type,cookie,authorization,body,vars,proto_num,script,queued_at:app.profile.then(Instant::now),reply:Some(tx),_admission:Arc::new(permit)}).is_err(){
+    if app.tx.try_send(Job{cache:if body.is_empty(){ticket}else{None},telemetry,method:method.clone(),uri,query,content_type,cookie,authorization,body,vars,proto_num,script,queued_at:app.profile.then(Instant::now),reply:Some(tx),_admission:Arc::new(permit)}).is_err(){
         return plain(StatusCode::SERVICE_UNAVAILABLE,"PHP queue full");
     }
     match tokio::time::timeout(Duration::from_secs(60),rx).await{
@@ -897,7 +899,8 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
         })?);
     }
     drop(rx);
-    let (logging,log_writer,metrics_endpoint)=match logging{Some(settings)=>{let (log,writer,endpoint)=telemetry::start(settings)?;(Some(log),Some(writer),endpoint)},None=>(None,None,None)};
+    let (logging,log_writer,metrics_endpoint)=match logging{Some(settings)=>{let (log,writer,endpoint)=telemetry::start(settings)?;(Some(log),writer,endpoint)},None=>(None,None,None)};
+    let shutdown_log=logging.clone();
     let app=Arc::new(App{cache,rules:rules.snapshot.clone(),tx:tx.clone(),admission,public_fd,public,static_policy:Arc::new(static_policy),access,requests,basic_auth,response,hotlink,bandwidth,logging,scripts,default_script,forward_authorization,local,profile,tls:tls.is_some(),hosts});
     let result=rt.block_on(async move{
         if let (Some(endpoint),Some(log))=(metrics_endpoint,app.logging.as_ref()){
@@ -987,8 +990,9 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
         serve_worker!(listener,Router::new().fallback(handle).with_state(app),SocketAddr,|p|p)
     });
     drop(rules);drop(rt);drop(tx);
-    if let Some(writer)=log_writer{let _=writer.join();}
     for w in workers { let _=w.join(); }
+    if let Some(log)=shutdown_log{log.runtime("worker_stopped",None);drop(log);}
+    if let Some(writer)=log_writer{let _=writer.join();}
     if php_enabled{unsafe{pr_shutdown()};phrunner::mysql_wire::stop_native();libpq_pool::shutdown();}
     result?;
     Ok(())

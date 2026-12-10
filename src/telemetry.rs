@@ -6,6 +6,8 @@ use std::{collections::VecDeque,ffi::CString,fs::File,io::{self,Write},net::IpAd
 fn default_queue()->usize{4096}
 fn default_mib()->u64{32}
 fn default_files()->usize{4}
+fn default_history()->usize{16}
+fn yes()->bool{true}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config{
@@ -15,28 +17,35 @@ pub struct Config{
     #[serde(default="default_files")] keep_files:usize,
     #[serde(default)] slow_ms:u64,
     #[serde(default)] metrics:bool,
+    #[serde(default="yes")] access_log:bool,
+    #[serde(default="default_history")] history_files:usize,
 }
-pub struct Settings{directory:PathBuf,queue:usize,max_bytes:u64,keep:usize,slow_ms:u64,metrics:bool}
+pub struct Settings{directory:PathBuf,queue:usize,max_bytes:u64,keep:usize,slow_ms:u64,metrics:bool,access_log:bool,history:usize}
 impl Config{
     pub fn compile(self,base:&Path,app:&Path)->Result<Settings,Box<dyn std::error::Error>>{
         if !(64..=65536).contains(&self.queue_capacity)||!(1..=1024).contains(&self.max_file_mib)||
-            !(1..=32).contains(&self.keep_files)||self.slow_ms>3_600_000{return Err("invalid logging limits".into())}
+            !(1..=32).contains(&self.keep_files)||self.history_files>1024||self.slow_ms>3_600_000||(!self.access_log&&!self.metrics){return Err("invalid logging limits".into())}
         let directory=std::fs::canonicalize(base.join(self.directory))?;
         let meta=std::fs::metadata(&directory)?;
         if directory.starts_with(app)||!meta.is_dir()||meta.uid()!=unsafe{libc::geteuid()}||meta.mode()&0o077!=0{
             return Err("logging directory must be private (0700), worker-owned and outside application root".into())
         }
-        Ok(Settings{directory,queue:self.queue_capacity,max_bytes:self.max_file_mib*1024*1024,keep:self.keep_files,slow_ms:self.slow_ms,metrics:self.metrics})
+        Ok(Settings{directory,queue:self.queue_capacity,max_bytes:self.max_file_mib*1024*1024,keep:self.keep_files,slow_ms:self.slow_ms,metrics:self.metrics,access_log:self.access_log,history:self.history_files})
     }
 }
 #[derive(Default)]
 pub struct Counters{
     pub started:AtomicU64,pub finished:AtomicU64,pub cancelled:AtomicU64,pub body_errors:AtomicU64,
     pub bytes:AtomicU64,pub dropped:AtomicU64,pub write_errors:AtomicU64,pub active:AtomicU64,
-    pub slow:AtomicU64,pub duration_us:AtomicU64,pub duration_buckets:[AtomicU64;11],
+    pub runtime_failures:AtomicU64,pub slow:AtomicU64,pub duration_us:AtomicU64,pub duration_buckets:[AtomicU64;11],
     pub status_2xx:AtomicU64,pub status_3xx:AtomicU64,pub status_4xx:AtomicU64,pub status_5xx:AtomicU64,
 }
-pub struct Log{tx:crossbeam_channel::Sender<Record>,pub counters:Arc<Counters>,prefix:String,seq:AtomicU64,slow_ms:u64}
+pub struct Log{tx:Option<crossbeam_channel::Sender<Event>>,pub counters:Arc<Counters>,prefix:String,seq:AtomicU64,slow_ms:u64}
+#[derive(Serialize)]
+#[serde(untagged)]
+enum Event{Access(Record),Runtime(RuntimeEvent)}
+#[derive(Serialize)]
+struct RuntimeEvent{ts_unix_ms:u64,kind:&'static str,event:&'static str,request_id:Option<String>}
 #[derive(Serialize)]
 struct Record{
     ts_unix_ms:u64,request_id:String,method:&'static str,peer_ip:IpAddr,effective_ip:Option<IpAddr>,
@@ -47,14 +56,57 @@ fn open_new(dir:&File,name:&str)->io::Result<File>{
     let name=CString::new(name).map_err(io::Error::other)?;
     let fd=unsafe{libc::openat(dir.as_raw_fd(),name.as_ptr(),libc::O_WRONLY|libc::O_CREAT|libc::O_EXCL|libc::O_CLOEXEC|libc::O_NOFOLLOW,0o600)};
     if fd<0{return Err(io::Error::last_os_error())}
-    Ok(unsafe{File::from_raw_fd(fd)})
+    let file=unsafe{File::from_raw_fd(fd)};
+    if unsafe{libc::flock(file.as_raw_fd(),libc::LOCK_EX|libc::LOCK_NB)}!=0{return Err(io::Error::last_os_error())}
+    Ok(file)
 }
 fn remove(dir:&File,name:&str)->io::Result<()>{
     let name=CString::new(name).map_err(io::Error::other)?;
     if unsafe{libc::unlinkat(dir.as_raw_fd(),name.as_ptr(),0)}!=0{return Err(io::Error::last_os_error())}
     Ok(())
 }
-pub fn start(settings:Settings)->io::Result<(Arc<Log>,thread::JoinHandle<()>,Option<crate::metrics::Endpoint>)>{
+// Retention is serialized by a private lock file. Active writers hold flock
+// on their current file. Only exact server-generated closed files are eligible.
+fn prune(dir:&File,keep:usize)->io::Result<()>{
+    let name=CString::new(".retention.lock").unwrap();
+    let fd=unsafe{libc::openat(dir.as_raw_fd(),name.as_ptr(),libc::O_RDWR|libc::O_CREAT|libc::O_NOFOLLOW|libc::O_CLOEXEC|libc::O_NONBLOCK,0o600)};
+    if fd<0{return Err(io::Error::last_os_error())}
+    let lock=unsafe{File::from_raw_fd(fd)};
+    let m=lock.metadata()?;
+    if !m.is_file()||m.uid()!=unsafe{libc::geteuid()}||m.nlink()!=1||m.mode()&0o077!=0{return Err(io::Error::other("unsafe retention lock"))}
+    if unsafe{libc::flock(lock.as_raw_fd(),libc::LOCK_EX|libc::LOCK_NB)}!=0{
+        let e=io::Error::last_os_error();if e.kind()==io::ErrorKind::WouldBlock{return Ok(())}return Err(e)
+    }
+    let mut files=Vec::new();
+    for (i,entry) in std::fs::read_dir(format!("/proc/self/fd/{}",dir.as_raw_fd()))?.enumerate(){
+        if i>=4096{return Err(io::Error::other("logging retention scan limit"))}
+        let entry=entry?;let name=entry.file_name();let Some(name)=name.to_str()else{continue};
+        let Some(stem)=name.strip_prefix("access-").and_then(|v|v.strip_suffix(".jsonl"))else{continue};
+        let parts:Vec<_>=stem.split('-').collect();
+        if parts.len()!=3||parts[0].is_empty()||!parts[0].bytes().all(|b|b.is_ascii_digit())||parts[1].len()!=32||
+            !parts[1].bytes().all(|b|b.is_ascii_digit()||matches!(b,b'a'..=b'f'))||parts[2].is_empty()||!parts[2].bytes().all(|b|b.is_ascii_digit()){continue}
+        let m=std::fs::symlink_metadata(entry.path())?;
+        if m.is_file()&&m.uid()==unsafe{libc::geteuid()}&&m.nlink()==1&&m.mode()&0o077==0{
+            files.push((m.mtime(),m.mtime_nsec(),name.to_owned()));
+        }
+    }
+    files.sort_unstable_by(|a,b|b.cmp(a));
+    let mut closed=0usize;
+    for (_,_,name) in files{
+        let c=CString::new(name.as_str()).unwrap();
+        let fd=unsafe{libc::openat(dir.as_raw_fd(),c.as_ptr(),libc::O_RDONLY|libc::O_NONBLOCK|libc::O_CLOEXEC|libc::O_NOFOLLOW)};
+        if fd<0{continue}
+        let file=unsafe{File::from_raw_fd(fd)};let m=file.metadata()?;
+        if !m.is_file()||m.uid()!=unsafe{libc::geteuid()}||m.nlink()!=1||m.mode()&0o077!=0{continue}
+        if unsafe{libc::flock(file.as_raw_fd(),libc::LOCK_EX|libc::LOCK_NB)}!=0{continue}
+        closed+=1;
+        if closed>keep{
+            match remove(dir,&name){Ok(())=>{},Err(e) if e.kind()==io::ErrorKind::NotFound=>{},Err(e)=>return Err(e)}
+        }
+    }
+    Ok(())
+}
+pub fn start(settings:Settings)->io::Result<(Arc<Log>,Option<thread::JoinHandle<()>>,Option<crate::metrics::Endpoint>)>{
     use std::os::unix::fs::OpenOptionsExt;
     let dir=std::fs::OpenOptions::new().read(true).custom_flags(libc::O_DIRECTORY|libc::O_NOFOLLOW|libc::O_CLOEXEC).open(&settings.directory)?;
     let meta=dir.metadata()?;
@@ -63,10 +115,14 @@ pub fn start(settings:Settings)->io::Result<(Arc<Log>,thread::JoinHandle<()>,Opt
     let prefix=random.iter().map(|b|format!("{b:02x}")).collect::<String>();
     let stem=format!("access-{}-{prefix}",std::process::id());
     let endpoint=if settings.metrics{Some(crate::metrics::Endpoint::bind(settings.directory.join(format!("m-{}-{}.sock",std::process::id(),&prefix[..12])))?)}else{None};
-    let first=format!("{stem}-0.jsonl");let file=open_new(&dir,&first)?;
-    let (tx,rx)=crossbeam_channel::bounded::<Record>(settings.queue);
     let counters=Arc::new(Counters::default());let counts=counters.clone();
-    let log=Arc::new(Log{tx,counters,prefix,seq:AtomicU64::new(0),slow_ms:settings.slow_ms});
+    if !settings.access_log{
+        return Ok((Arc::new(Log{tx:None,counters,prefix,seq:AtomicU64::new(0),slow_ms:settings.slow_ms}),None,endpoint))
+    }
+    let first=format!("{stem}-0.jsonl");let file=open_new(&dir,&first)?;
+    prune(&dir,settings.history)?;
+    let (tx,rx)=crossbeam_channel::bounded::<Event>(settings.queue);
+    let log=Arc::new(Log{tx:Some(tx),counters,prefix,seq:AtomicU64::new(0),slow_ms:settings.slow_ms});
     let writer=thread::Builder::new().name("saker-access-log".into()).spawn(move||{
         let mut file=file;let mut size=0u64;let mut index=0u64;let mut names=VecDeque::from([first]);
         let mut failed=false;
@@ -78,11 +134,12 @@ pub fn start(settings:Settings)->io::Result<(Arc<Log>,thread::JoinHandle<()>,Opt
                     // Delete oldest before allocating a new file so retention
                     // stays bounded within this process generation.
                     if names.len()>=settings.keep{
-                        if let Some(old)=names.pop_front(){remove(&dir,&old)?;}
+                        if let Some(old)=names.pop_front(){match remove(&dir,&old){Ok(())=>{},Err(e) if e.kind()==io::ErrorKind::NotFound=>{},Err(e)=>return Err(e)}}
                     }
                     index=index.checked_add(1).ok_or_else(||io::Error::other("log rotation exhausted"))?;
                     let name=format!("{stem}-{index}.jsonl");
                     let next=open_new(&dir,&name)?;file=next;size=0;names.push_back(name);
+                    prune(&dir,settings.history)?;
                 }
                 file.write_all(&line)?;size+=line.len() as u64;Ok(())
             })();
@@ -93,7 +150,8 @@ pub fn start(settings:Settings)->io::Result<(Arc<Log>,thread::JoinHandle<()>,Opt
             }
         }
     })?;
-    Ok((log,writer,endpoint))
+    log.runtime("worker_started",None);
+    Ok((log,Some(writer),endpoint))
 }
 #[derive(Clone)]
 pub struct Context{pub id:Arc<str>,effective:Arc<Mutex<Option<IpAddr>>>}
@@ -120,15 +178,21 @@ impl Drop for Observation{
         let bucket=crate::metrics::BUCKETS.iter().position(|b|us<=*b).unwrap_or(crate::metrics::BUCKETS.len());
         c.duration_buckets[bucket].fetch_add(1,Relaxed);
         if self.log.slow_ms!=0&&elapsed.as_millis()>=self.log.slow_ms as u128{c.slow.fetch_add(1,Relaxed);}
+        if self.log.tx.is_none(){return}
         let record=Record{ts_unix_ms:now_ms(),request_id:self.context.id.to_string(),method:self.method,peer_ip:self.peer,
             effective_ip:self.context.effective.lock().ok().and_then(|v|*v),transport:if self.tls{"https"}else{"http"},
             status:self.status,body_bytes:self.bytes,duration_us:elapsed.as_micros().min(u64::MAX as u128) as u64,
             outcome:self.outcome,slow:self.log.slow_ms!=0&&elapsed.as_millis()>=self.log.slow_ms as u128};
-        if self.log.tx.try_send(record).is_err(){c.dropped.fetch_add(1,Relaxed);}
+        self.log.enqueue(Event::Access(record));
     }
 }
 pub struct Pending(Observation);
 impl Log{
+    fn enqueue(&self,event:Event){if let Some(tx)=&self.tx{if tx.try_send(event).is_err(){self.counters.dropped.fetch_add(1,Relaxed);}}}
+    pub fn runtime(&self,event:&'static str,id:Option<&str>){
+        if event=="php_execution_failed"||event=="persistent_generation_unavailable"{self.counters.runtime_failures.fetch_add(1,Relaxed);}
+        if self.tx.is_some(){self.enqueue(Event::Runtime(RuntimeEvent{ts_unix_ms:now_ms(),kind:"runtime",event,request_id:id.map(str::to_owned)}));}
+    }
     pub fn begin(self:&Arc<Self>,req:&mut Request,peer:IpAddr,tls:bool)->Pending{
         let id:Arc<str>=format!("{}-{:016x}",self.prefix,self.seq.fetch_add(1,Relaxed)).into();
         let context=Context{id,effective:Arc::new(Mutex::new(None))};

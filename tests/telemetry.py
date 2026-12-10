@@ -42,10 +42,31 @@ with tempfile.TemporaryDirectory(prefix='saker-log-') as td:
     assert not list(logs.glob('m-*.sock'))
     data=''.join(x.read_text() for x in logs.glob('*.jsonl'))
     for secret in ('SECRET-AUTH','SECRET-COOKIE','SECRET-ID','SECRET-QUERY','SECRET-PATH'):assert secret not in data
-    rows={r['request_id']:r for r in map(json.loads,data.splitlines())}
+    events=list(map(json.loads,data.splitlines()))
+    rows={r['request_id']:r for r in events if 'status' in r}
+    assert {'worker_started','worker_stopped'}<=set(r['event'] for r in events if r.get('kind')=='runtime')
     assert rows[id1]['status']==200 and rows[id1]['body_bytes']==6 and rows[id1]['effective_ip']=='192.0.2.7'
     assert rows[id2]['status']==404 and rows[id3]['body_bytes']==0 and rows[id1]['outcome']=='complete'
     assert all(x.stat().st_mode&0o077==0 for x in logs.glob('*.jsonl'))
+    # Metric-only generation must not create new JSONL files.
+    before=set(logs.glob('*.jsonl'))
+    cfg.write_text(cfg.read_text()+'access_log=false\n')
+    with diagnostic.open('wb') as out:
+        p=subprocess.Popen([str(BIN),'--config',str(cfg)],cwd=ROOT,stdout=out,stderr=subprocess.STDOUT)
+        try:
+            for _ in range(200):
+                if p.poll() is not None:raise RuntimeError(diagnostic.read_text())
+                try:
+                    if get('/',headers)[0]==200:break
+                except OSError:pass
+                time.sleep(.05)
+            else:raise AssertionError('metrics-only readiness')
+            assert len(list(logs.glob('m-*.sock')))==1
+            assert set(logs.glob('*.jsonl'))==before
+        finally:
+            if p.poll() is None:p.send_signal(signal.SIGTERM)
+            p.wait(timeout=15)
+        assert p.returncode==0,diagnostic.read_text()
     logs.chmod(0o755)
     assert subprocess.run([str(BIN),'--check-config',str(cfg)],capture_output=True,timeout=10).returncode!=0
 print('SAKER_TELEMETRY_OK',flush=True)
