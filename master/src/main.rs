@@ -3,6 +3,7 @@
 #[path = "../../src/handoff.rs"]
 mod handoff;
 mod supervisor;
+mod audit;
 mod acme_http01;
 mod acme_client;
 mod acme_policy;
@@ -25,46 +26,52 @@ mod sakerfile;
 mod http_cache;
 mod sakerfile_state;
 use std::net::SocketAddr;
+fn audited(command:&'static str,args:&[String],run:fn(&[String])->Result<(),Box<dyn std::error::Error>>)->Result<(),Box<dyn std::error::Error>>{
+    let enabled=args.first().is_some_and(|path|supervisor::audit_enabled(std::path::Path::new(path)));
+    let result=run(args);
+    if enabled{audit::management(command,result.is_ok());}
+    result
+}
 fn main()->Result<(),Box<dyn std::error::Error>>{
     let args:Vec<String>=std::env::args().collect();
     if args.get(1).map(String::as_str)==Some("tls-challenge-serve"){
         return acme_http01::run(&args[2..])
     }
     if args.get(1).map(String::as_str)==Some("tls-notify"){
-        return supervisor::notify_tls(&args[2..])
+        return audited("tls-notify",&args[2..],supervisor::notify_tls)
     }
     if args.get(1).map(String::as_str)==Some("tls-failover-all"){
-        return supervisor::failover_all_tls(&args[2..])
+        return audited("tls-failover-all",&args[2..],supervisor::failover_all_tls)
     }
     if args.get(1).map(String::as_str)==Some("tls-failover"){
-        return supervisor::failover_tls(&args[2..])
+        return audited("tls-failover",&args[2..],supervisor::failover_tls)
     }
     if args.get(1).map(String::as_str)==Some("tls-renew-all"){
-        return supervisor::renew_all_tls(&args[2..])
+        return audited("tls-renew-all",&args[2..],supervisor::renew_all_tls)
     }
     if args.get(1).map(String::as_str)==Some("tls-issue"){
-        return supervisor::issue_tls(&args[2..])
+        return audited("tls-issue",&args[2..],supervisor::issue_tls)
     }
     if args.get(1).map(String::as_str)==Some("tls-reconcile"){
-        return supervisor::reconcile_tls(&args[2..])
+        return audited("tls-reconcile",&args[2..],supervisor::reconcile_tls)
     }
     if args.get(1).map(String::as_str)==Some("tls-rotate"){
-        return supervisor::rotate_tls(&args[2..])
+        return audited("tls-rotate",&args[2..],supervisor::rotate_tls)
     }
     if args.get(1).map(String::as_str)==Some("runtime-list"){
-        return supervisor::list_runtimes(&args[2..])
+        return audited("runtime-list",&args[2..],supervisor::list_runtimes)
     }
     if args.get(1).map(String::as_str)==Some("runtime-install"){
-        return supervisor::install_runtime_package(&args[2..])
+        return audited("runtime-install",&args[2..],supervisor::install_runtime_package)
     }
     if args.get(1).map(String::as_str)==Some("runtime-package-check"){
         return supervisor::check_runtime_package(&args[2..])
     }
     if args.get(1).map(String::as_str)==Some("php-config-approve"){
-        return supervisor::approve_php_revision(&args[2..])
+        return audited("php-config-approve",&args[2..],supervisor::approve_php_revision)
     }
     if args.get(1).map(String::as_str)==Some("php-config-stage"){
-        return supervisor::stage_php_revision(&args[2..])
+        return audited("php-config-stage",&args[2..],supervisor::stage_php_revision)
     }
     if args.get(1).map(String::as_str)==Some("php-config-capture"){
         return php_ini_migration::capture_run(&args[2..])
@@ -73,10 +80,10 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
         return php_ini_migration::run(&args[2..])
     }
     if args.get(1).map(String::as_str)==Some("extension-install"){
-        return supervisor::install_extension_package(&args[2..])
+        return audited("extension-install",&args[2..],supervisor::install_extension_package)
     }
     if args.get(1).map(String::as_str)==Some("extension-import"){
-        return supervisor::import_extension(&args[2..])
+        return audited("extension-import",&args[2..],supervisor::import_extension)
     }
     if args.len()==3&&args[1]=="--config"{
         return supervisor::serve(std::path::Path::new(&args[2]))

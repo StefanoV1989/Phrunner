@@ -42,7 +42,7 @@ fn verify_extension(e:&Extension)->Result<()>{
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Config{tls_notifications:Option<crate::tls_notifications::Policy>,#[serde(default)] acme_renewal:crate::acme_policy::Policy,listen:SocketAddr,http_listen:Option<SocketAddr>,sites:Vec<Site>,#[serde(default)] tls:bool,#[serde(default)] public_tls:bool,#[serde(default)] public_http:bool,#[serde(default)] isolate_users:bool,#[serde(default)] restart_workers:bool,cgroup_parent:Option<PathBuf>,#[serde(default)] runtimes:HashMap<String,Runtime>,catalog_marker:Option<PathBuf>}
+struct Config{#[serde(default)] audit_log:bool,tls_notifications:Option<crate::tls_notifications::Policy>,#[serde(default)] acme_renewal:crate::acme_policy::Policy,listen:SocketAddr,http_listen:Option<SocketAddr>,sites:Vec<Site>,#[serde(default)] tls:bool,#[serde(default)] public_tls:bool,#[serde(default)] public_http:bool,#[serde(default)] isolate_users:bool,#[serde(default)] restart_workers:bool,cgroup_parent:Option<PathBuf>,#[serde(default)] runtimes:HashMap<String,Runtime>,catalog_marker:Option<PathBuf>}
 #[derive(Deserialize,Serialize,Clone,PartialEq,Eq)]
 #[serde(deny_unknown_fields)]
 struct Runtime{binary:PathBuf,php_version:String,#[serde(default,skip_serializing_if="Option::is_none")] package:Option<RuntimePackagePin>,#[serde(default)] extensions:HashMap<String,Extension>}
@@ -357,6 +357,15 @@ fn load_catalog_revision(path:&Path,base:&Catalog)->Result<Catalog>{
 fn retains_catalog(old:&Catalog,new:&Catalog)->bool{
     old.iter().all(|(id,e)|new.get(id).is_some_and(|n|n.binary==e.binary&&n.php_version==e.php_version&&n.package==e.package&&e.extensions.iter().all(|(name,x)|n.extensions.get(name)==Some(x))))
 }
+pub fn audit_enabled(path:&Path)->bool{
+    let result=(||->Result<bool>{
+        let path=std::fs::canonicalize(path)?;
+        if unsafe{libc::geteuid()}==0{protected(&path,true)?;}
+        let cfg:Config=toml::from_str(&read_toml(&path)?)?;
+        Ok(cfg.audit_log)
+    })();
+    result.unwrap_or(false)
+}
 pub fn serve(path:&Path)->Result<()>{
     let path=std::fs::canonicalize(path)?;
     let base=path.parent().ok_or("missing config directory")?;
@@ -493,6 +502,9 @@ pub fn serve(path:&Path)->Result<()>{
         sites.push((site,watch));
 
     }
+    let audit=crate::audit::Audit::start(cfg.audit_log)?;
+    let audit_sink=audit.sink();
+    if let Some(a)=&audit_sink{a.emit("master_starting",None,Some(std::process::id()),None,None);}
     // Commit catalog before any site revision referencing it can be committed.
     if let (Some(w),Some(initial))=(&catalog_watch,&catalog_initial){w.commit(initial)?;}
     let stop=Arc::new(AtomicBool::new(false));
@@ -518,10 +530,13 @@ pub fn serve(path:&Path)->Result<()>{
         let table=if cfg.http_listen.is_some()&&site.public_http{&mut http_routes}else{&mut routes};
         for h in &site.hosts{table.insert(h.clone(),slot.clone());}
         if site.secondary_http.is_some(){for h in &site.hosts{http_routes.insert(h.clone(),slot.clone());}}
+        if let Some(a)=&audit_sink{a.emit("worker_started",Some(&site.hosts[0]),Some(child.id()),Some(0),Some(true));}
         managed.push(Managed{site,slot,child:Some(child),generation,retired:None,group,watch,sequence:0,started:Instant::now(),retry_at:Instant::now(),attempts:0});
     }
     println!("PHRUNNER_MASTER_WORKERS_READY count={}",managed.len());
     let rt=tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
+    if let Some(a)=&audit_sink{a.emit("master_ready",None,Some(std::process::id()),None,Some(true));}
+    let monitor_audit=audit_sink.clone();
     let stop_worker=stop.clone();
     let restart=cfg.restart_workers;let listen=cfg.listen;let tls=cfg.tls;
     // Dedicated monitoring thread: readiness waits never block listener I/O.
@@ -536,8 +551,8 @@ pub fn serve(path:&Path)->Result<()>{
                         Ok(candidate)
                     })();
                     match result{
-                        Ok(candidate)=>{runtimes=candidate;println!("PHRUNNER_CATALOG_ACTIVATED runtimes={}",runtimes.len());},
-                        Err(e)=>eprintln!("PHRUNNER_CATALOG_REJECTED: {e}"),
+                        Ok(candidate)=>{runtimes=candidate;if let Some(a)=&monitor_audit{a.emit("catalog_activated",None,None,None,Some(true));}println!("PHRUNNER_CATALOG_ACTIVATED runtimes={}",runtimes.len());},
+                        Err(e)=>{if let Some(a)=&monitor_audit{a.emit("catalog_rejected",None,None,None,Some(false));}eprintln!("PHRUNNER_CATALOG_REJECTED: {e}");},
                     }
                 }
             }
@@ -557,14 +572,16 @@ pub fn serve(path:&Path)->Result<()>{
                                         let address=m.site.active_listener.unwrap_or(listen);
                                         let uses_tls=if m.site.public_http{false}else{tls};
                                         if let Err(e)=deploy(m,next,&runtimes,&stop_worker,address,uses_tls){
+                                            if let Some(a)=&monitor_audit{a.emit("deploy_rejected",Some(&m.site.hosts[0]),None,Some(m.sequence),Some(false));}
                                             eprintln!("PHRUNNER_DEPLOY_REJECTED host={} error={e}",m.site.hosts[0]);
-                                        }
+                                        }else if let Some(a)=&monitor_audit{a.emit("deploy_activated",Some(&m.site.hosts[0]),m.child.as_ref().map(|c|c.id()),Some(m.sequence),Some(true));}
                                     }
                                 }
                             }
                             continue
                         },
                         Ok(Some(_))=>{
+                            if let Some(a)=&monitor_audit{a.emit("worker_exit",Some(&m.site.hosts[0]),Some(child.id()),Some(m.sequence),None);}
                             eprintln!("PHRUNNER_WORKER_EXIT pid={} (other sites remain active)",child.id());
                             if let Ok(mut slot)=m.slot.write(){*slot=None;}
                             m.child.take();
@@ -583,10 +600,12 @@ pub fn serve(path:&Path)->Result<()>{
                     Ok((child,channel))=>{
                         let pid=child.id();m.child=Some(child);m.started=Instant::now();
                         if let Ok(mut slot)=m.slot.write(){*slot=Some(channel);}
+                        if let Some(a)=&monitor_audit{a.emit("worker_restarted",Some(&m.site.hosts[0]),Some(pid),Some(m.sequence),Some(true));}
                         println!("PHRUNNER_WORKER_RESTART pid={pid} attempt={}",m.attempts);
                     }
                     Err(_)=>{
                         m.retry_at=Instant::now()+Duration::from_millis(250u64<<m.attempts.min(5));
+                        if let Some(a)=&monitor_audit{a.emit("worker_restart_failed",Some(&m.site.hosts[0]),None,Some(m.sequence),Some(false));}
                         eprintln!("PHRUNNER_WORKER_RESTART_FAILED attempt={} circuit_open={}",m.attempts,m.attempts>=5);
                     }
                 }
@@ -622,6 +641,8 @@ pub fn serve(path:&Path)->Result<()>{
     });
     stop.store(true,Ordering::Release);
     monitor.join().map_err(|_|"supervisor panicked")?;
+    if let Some(a)=&audit_sink{a.emit("master_stopped",None,Some(std::process::id()),None,Some(result.is_ok()));}
+    drop(audit_sink);drop(audit);
     result?;
     Ok(())
 }

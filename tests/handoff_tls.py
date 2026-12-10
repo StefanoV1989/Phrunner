@@ -6,7 +6,7 @@ MASTER=ROOT/'target/master/release/phrunner-master'
 RUNTIME=ROOT/'target/release/phrunner'
 PORT=18147
 with tempfile.TemporaryDirectory(prefix='phrunner-handoff-tls-') as td:
-    base=pathlib.Path(td);text=f'listen="127.0.0.1:{PORT}"\ntls=true\n'
+    base=pathlib.Path(td);text=f'listen="127.0.0.1:{PORT}"\ntls=true\naudit_log=true\n'
     certs={}
     for host in ('a.test','b.test'):
         app=base/host;(app/'public').mkdir(parents=True)

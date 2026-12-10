@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Request IDs, redaction, effective client, body bytes and status logging."""
-import http.client,json,pathlib,signal,socket,subprocess,tempfile,time
+import fcntl,http.client,json,os,pathlib,signal,socket,subprocess,tempfile,time
 ROOT=pathlib.Path(__file__).resolve().parents[1];BIN=ROOT/'target/release/phrunner';PORT=18201
 with tempfile.TemporaryDirectory(prefix='saker-log-') as td:
     base=pathlib.Path(td);app=base/'app';pub=app/'public';pub.mkdir(parents=True);logs=base/'logs';logs.mkdir(mode=0o700)
@@ -66,6 +66,30 @@ with tempfile.TemporaryDirectory(prefix='saker-log-') as td:
         finally:
             if p.poll() is None:p.send_signal(signal.SIGTERM)
             p.wait(timeout=15)
+        assert p.returncode==0,diagnostic.read_text()
+    # Retention must not delete active files, foreign names or symlinks.
+    cfg.write_text(cfg.read_text().replace('access_log=false\n','')+'history_files=1\n')
+    old=[]
+    for i in range(4):
+        name=logs/f'access-999-{"a"*32}-{i}.jsonl'
+        name.write_text('{}\n');name.chmod(0o600);os.utime(name,(100+i,100+i));old.append(name)
+    foreign=logs/'unrelated.jsonl';foreign.write_text('keep')
+    link=logs/f'access-999-{"b"*32}-0.jsonl';link.symlink_to(foreign)
+    locked=old[0].open('rb');fcntl.flock(locked,fcntl.LOCK_EX|fcntl.LOCK_NB)
+    with diagnostic.open('wb') as out:
+        p=subprocess.Popen([str(BIN),'--config',str(cfg)],cwd=ROOT,stdout=out,stderr=subprocess.STDOUT)
+        try:
+            for _ in range(200):
+                if p.poll() is not None:raise RuntimeError(diagnostic.read_text())
+                try:
+                    if get('/',headers)[0]==200:break
+                except OSError:pass
+                time.sleep(.05)
+            else:raise AssertionError('retention readiness')
+            assert old[0].exists() and not any(x.exists() for x in old[1:]) and foreign.exists() and link.is_symlink()
+        finally:
+            if p.poll() is None:p.send_signal(signal.SIGTERM)
+            p.wait(timeout=15);locked.close()
         assert p.returncode==0,diagnostic.read_text()
     logs.chmod(0o755)
     assert subprocess.run([str(BIN),'--check-config',str(cfg)],capture_output=True,timeout=10).returncode!=0

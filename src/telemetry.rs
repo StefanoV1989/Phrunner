@@ -52,7 +52,11 @@ struct Record{
     transport:&'static str,status:Option<u16>,body_bytes:u64,duration_us:u64,outcome:&'static str,slow:bool,
 }
 fn now_ms()->u64{SystemTime::now().duration_since(UNIX_EPOCH).map_or(0,|d|d.as_millis().min(u64::MAX as u128) as u64)}
+struct DirectoryLock<'a>(&'a File);
+impl Drop for DirectoryLock<'_>{fn drop(&mut self){unsafe{libc::flock(self.0.as_raw_fd(),libc::LOCK_UN);}}}
 fn open_new(dir:&File,name:&str)->io::Result<File>{
+    if unsafe{libc::flock(dir.as_raw_fd(),libc::LOCK_SH)}!=0{return Err(io::Error::last_os_error())}
+    let _guard=DirectoryLock(dir);
     let name=CString::new(name).map_err(io::Error::other)?;
     let fd=unsafe{libc::openat(dir.as_raw_fd(),name.as_ptr(),libc::O_WRONLY|libc::O_CREAT|libc::O_EXCL|libc::O_CLOEXEC|libc::O_NOFOLLOW,0o600)};
     if fd<0{return Err(io::Error::last_os_error())}
@@ -68,15 +72,10 @@ fn remove(dir:&File,name:&str)->io::Result<()>{
 // Retention is serialized by a private lock file. Active writers hold flock
 // on their current file. Only exact server-generated closed files are eligible.
 fn prune(dir:&File,keep:usize)->io::Result<()>{
-    let name=CString::new(".retention.lock").unwrap();
-    let fd=unsafe{libc::openat(dir.as_raw_fd(),name.as_ptr(),libc::O_RDWR|libc::O_CREAT|libc::O_NOFOLLOW|libc::O_CLOEXEC|libc::O_NONBLOCK,0o600)};
-    if fd<0{return Err(io::Error::last_os_error())}
-    let lock=unsafe{File::from_raw_fd(fd)};
-    let m=lock.metadata()?;
-    if !m.is_file()||m.uid()!=unsafe{libc::geteuid()}||m.nlink()!=1||m.mode()&0o077!=0{return Err(io::Error::other("unsafe retention lock"))}
-    if unsafe{libc::flock(lock.as_raw_fd(),libc::LOCK_EX|libc::LOCK_NB)}!=0{
+    if unsafe{libc::flock(dir.as_raw_fd(),libc::LOCK_EX|libc::LOCK_NB)}!=0{
         let e=io::Error::last_os_error();if e.kind()==io::ErrorKind::WouldBlock{return Ok(())}return Err(e)
     }
+    let _guard=DirectoryLock(dir);
     let mut files=Vec::new();
     for (i,entry) in std::fs::read_dir(format!("/proc/self/fd/{}",dir.as_raw_fd()))?.enumerate(){
         if i>=4096{return Err(io::Error::other("logging retention scan limit"))}
@@ -85,7 +84,7 @@ fn prune(dir:&File,keep:usize)->io::Result<()>{
         let parts:Vec<_>=stem.split('-').collect();
         if parts.len()!=3||parts[0].is_empty()||!parts[0].bytes().all(|b|b.is_ascii_digit())||parts[1].len()!=32||
             !parts[1].bytes().all(|b|b.is_ascii_digit()||matches!(b,b'a'..=b'f'))||parts[2].is_empty()||!parts[2].bytes().all(|b|b.is_ascii_digit()){continue}
-        let m=std::fs::symlink_metadata(entry.path())?;
+        let m=match std::fs::symlink_metadata(entry.path()){Ok(m)=>m,Err(e) if e.kind()==io::ErrorKind::NotFound=>continue,Err(e)=>return Err(e)};
         if m.is_file()&&m.uid()==unsafe{libc::geteuid()}&&m.nlink()==1&&m.mode()&0o077==0{
             files.push((m.mtime(),m.mtime_nsec(),name.to_owned()));
         }
