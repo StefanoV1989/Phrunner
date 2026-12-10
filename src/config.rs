@@ -38,6 +38,7 @@ struct FileConfig {
     application:Application,
     #[serde(default,rename="static")] static_policy:crate::static_http::Policy,
     #[serde(default)] php:Php,
+    #[serde(default)] access:crate::access::Config,
 }
 pub struct Config {
     pub listen:SocketAddr,
@@ -57,6 +58,7 @@ pub struct Config {
     pub reject_expired:bool,
     pub static_policy:crate::static_http::Policy,
     pub hosts:Vec<String>,
+    pub access:Option<crate::access::Policy>,
 }
 fn finish(base:&Path, raw:FileConfig, public_tls:bool,public_http:bool,pending_tls:bool)->Result<Config> {
     let hosts=raw.server.hosts.iter().map(|name|name.to_ascii_lowercase()).collect::<Vec<_>>();
@@ -128,7 +130,8 @@ fn finish(base:&Path, raw:FileConfig, public_tls:bool,public_http:bool,pending_t
         Some((certificate,key))
     }else{None};
     raw.static_policy.validate()?;
-    Ok(Config{listen,threads,inflight,root,public,entrypoints:scripts,ini,locked_ini:raw.php.locked_ini,required_extensions:raw.php.required_extensions,extensions:raw.php.extensions,forward_authorization:raw.php.forward_authorization,persistent_bootstrap:raw.php.persistent_bootstrap,persistent:raw.php.persistent,tls,reject_expired,static_policy:raw.static_policy,hosts})
+    let access=raw.access.compile()?;
+    Ok(Config{listen,threads,inflight,root,public,entrypoints:scripts,ini,locked_ini:raw.php.locked_ini,required_extensions:raw.php.required_extensions,extensions:raw.php.extensions,forward_authorization:raw.php.forward_authorization,persistent_bootstrap:raw.php.persistent_bootstrap,persistent:raw.php.persistent,tls,reject_expired,static_policy:raw.static_policy,hosts,access})
 }
 pub fn load(args:&[String])->Result<Config> {load_mode(args,false,false,false)}
 pub fn load_mode(args:&[String],public_tls:bool,public_http:bool,pending_tls:bool)->Result<Config> {
@@ -154,5 +157,6 @@ pub fn load_mode(args:&[String],public_tls:bool,public_http:bool,pending_tls:boo
         application:Application {root:args.first().map(PathBuf::from).unwrap_or_else(||"applications/demo".into()),public:default_public()},
         static_policy:crate::static_http::Policy::default(),
         php:Php::default(),
+        access:crate::access::Config::default(),
     },false,false,false)
 }

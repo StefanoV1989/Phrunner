@@ -9,6 +9,7 @@ mod config;
 mod sapi_profile;
 mod routing;
 mod static_http;
+mod access;
 mod sakerfile;
 mod http_cache;
 mod sakerfile_live;
@@ -70,7 +71,7 @@ struct Job {
     _admission: Arc<OwnedSemaphorePermit>,
 }
 struct Script { name:String, filename:String, native:CString }
-struct App { cache:Arc<http_cache::Cache>,rules:sakerfile_live::Snapshot, tx: crossbeam_channel::Sender<Job>, admission: Arc<Semaphore>, public: PathBuf, public_fd: Arc<std::fs::File>, static_policy:Arc<static_http::Policy>, scripts:HashMap<String,Arc<Script>>, default_script:Option<Arc<Script>>, forward_authorization:bool, local: SocketAddr, profile:bool, tls:bool, hosts:Vec<String> }
+struct App { cache:Arc<http_cache::Cache>,rules:sakerfile_live::Snapshot, tx: crossbeam_channel::Sender<Job>, admission: Arc<Semaphore>, public: PathBuf, public_fd: Arc<std::fs::File>, static_policy:Arc<static_http::Policy>, access:Option<access::Policy>, scripts:HashMap<String,Arc<Script>>, default_script:Option<Arc<Script>>, forward_authorization:bool, local: SocketAddr, profile:bool, tls:bool, hosts:Vec<String> }
 fn plain(status: StatusCode, msg: &'static str) -> Reply {
     Response::builder().status(status).header(header::CONTENT_TYPE,"text/plain; charset=utf-8")
         .body(Body::from(msg)).unwrap()
@@ -264,6 +265,19 @@ async fn handle_transport(app:Arc<App>,peer:SocketAddr,local:SocketAddr,tls:bool
             return plain(StatusCode::MISDIRECTED_REQUEST,"Unknown host")
         }
     }
+    // Site access applies before rewrite, static resolution, cache and PHP.
+    // No IP map, clock, lock or header parse when access is disabled.
+    let identity=if let Some(policy)=&app.access{
+        match policy.evaluate(peer.ip(),req.headers()){
+            Ok(identity)=>identity,
+            Err(reason)=>{
+                let mut response=plain(reason.status(),reason.message());
+                response.headers_mut().insert(header::CACHE_CONTROL,HeaderValue::from_static("no-store"));
+                if reason==access::Rejection::RateLimited{response.headers_mut().insert(header::RETRY_AFTER,HeaderValue::from_static("1"));}
+                return response
+            }
+        }
+    }else{access::Identity{ip:peer.ip(),forwarded:false}};
     let Some(mut path)=routing::normalize(req.uri().path()) else {return plain(StatusCode::NOT_FOUND,"Not found");};
     // Pin only the compiled snapshot. No lock is held during evaluation, I/O,
     // PHP execution, or a response's lifetime.
@@ -424,7 +438,7 @@ async fn handle_transport(app:Arc<App>,peer:SocketAddr,local:SocketAddr,tls:bool
         ("PHP_SELF".into(),script.name.clone()),("DOCUMENT_ROOT".into(),app.public.to_string_lossy().into_owned()),
         ("SERVER_PROTOCOL".into(),protocol.into()),("SERVER_SOFTWARE".into(),"PHrunner/0.1".into()),
         ("SERVER_NAME".into(),server_name),("SERVER_PORT".into(),local.port().to_string()),
-        ("REMOTE_ADDR".into(),peer.ip().to_string()),("REMOTE_PORT".into(),peer.port().to_string()),
+        ("REMOTE_ADDR".into(),identity.ip.to_string()),("REMOTE_PORT".into(),if identity.forwarded{"0".into()}else{peer.port().to_string()}),
         ("REQUEST_SCHEME".into(),if tls{"https"}else{"http"}.into()),("HTTP_HOST".into(),authority.as_ref().map(|a|a.as_str().to_owned()).unwrap_or_default()),("CONTENT_TYPE".into(),content_type.clone()),
         ("HTTP_COOKIE".into(),cookie.clone()),
     ];
@@ -435,7 +449,7 @@ async fn handle_transport(app:Arc<App>,peer:SocketAddr,local:SocketAddr,tls:bool
     // Proxy/connection fields must not become HTTP_PROXY or hop-by-hop CGI vars.
     for name in req.headers().keys(){
         let n=name.as_str();
-        if n.contains('_') || hop_by_hop(n) || nominated.contains(name) ||
+        if n.contains('_') || hop_by_hop(n) || nominated.contains(name) || (app.access.is_some()&&access::forwarding_header(n)) ||
             matches!(n,"host"|"cookie"|"authorization"|"content-type"|"proxy"){continue}
         let mut values=req.headers().get_all(name).iter().filter_map(|v|v.to_str().ok());
         if let Some(first)=values.next(){
@@ -650,7 +664,7 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
     if args.iter().any(|x|x=="--help"||x=="-h"){
         println!("Usage: phrunner serve --config PATH (virtual hosts)\n       phrunner check-sites --config PATH\n       phrunner --config PATH\n       phrunner [application directory] [port] [PHP threads] [max in-flight PHP requests]\nDefault: applications/demo 8080 available CPU threads, max(128, threads*4) in-flight");return Ok(())
     }
-    let config::Config{listen:local,threads,inflight,root,public,entrypoints,ini,locked_ini,required_extensions,extensions,forward_authorization,persistent_bootstrap,persistent: inline_persistent,tls,reject_expired,static_policy,hosts}=config::load_mode(&args[1..],public_tls,public_http,pending_tls)?;
+    let config::Config{listen:local,threads,inflight,root,public,entrypoints,ini,locked_ini,required_extensions,extensions,forward_authorization,persistent_bootstrap,persistent: inline_persistent,tls,reject_expired,static_policy,hosts,access}=config::load_mode(&args[1..],public_tls,public_http,pending_tls)?;
     if handoff_sock.is_some()&&hosts.is_empty(){return Err("experimental handoff requires explicit site hosts".into())}
     let handoff_hosts=hosts.clone();
     let public_fd=Arc::new(std::fs::File::open(&public)?);
@@ -789,7 +803,7 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
         })?);
     }
     drop(rx);
-    let app=Arc::new(App{cache,rules:rules.snapshot.clone(),tx:tx.clone(),admission,public_fd,public,static_policy:Arc::new(static_policy),scripts,default_script,forward_authorization,local,profile,tls:tls.is_some(),hosts});
+    let app=Arc::new(App{cache,rules:rules.snapshot.clone(),tx:tx.clone(),admission,public_fd,public,static_policy:Arc::new(static_policy),access,scripts,default_script,forward_authorization,local,profile,tls:tls.is_some(),hosts});
     let result=rt.block_on(async move{
         let shutdown_fd=tokio::io::unix::AsyncFd::new(shutdown_fd)?;
         if let Some(sock)=handoff_sock{
