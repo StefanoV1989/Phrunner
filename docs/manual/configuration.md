@@ -201,57 +201,24 @@ Optional worker `[server.tls] reject_expired = true` (candidate) applies only to
 
 Optional top-level `[tls_notifications]` table (absent disables). `directory` required absolute canonical path to dedicated pre-created root-owned 0700 directory with root-owned non-group/world-writable ancestors. `hook` optional absolute canonical root-owned executable, no setuid/setgid or group/world write; all ancestors protected. Use one dedicated directory per master. Omit hook to queue without delivery. Read by root administrative commands each invocation, no worker restart required, no tenant delegation. Queue errors logged without blocking certificate operations. See TLS and deployment README for limits and hook contract.
 
-### Static HTTP options (candidate)
+## Static HTTP options — verified
 
-Optional top-level worker `[static]` table. `cache_max_age` integer 0..31536000 seconds, default 0 (Cache-Control: no-cache). HTML always revalidates, approved other static assets may use configured max-age, with Expires. No effect on PHP, SakerFile cache or TLS. Use restart/approved worker revision to change. No custom MIME overrides in this batch. See [static guide](static-http.md).
-
-### Static large file and encoding options (candidate; supersedes 16 MiB cap)
-
-| Key | Type / default | Limits and behavior |
+| Worker key | Type / default | Valid range and effect |
 |---|---|---|
-| static.max_file_mib | integer, 1024 | 1..16384 MiB; source and selected sidecar cap, over-limit source 404 |
-| static.stream_timeout_seconds | integer, 900 | 30..3600, checked on stream demand/read; not a socket idle deadline |
-| static.gzip | bool, false | Static gzip negotiation/encoding only |
-| static.brotli | bool, false | Static Brotli negotiation/encoding only |
-| static.precompressed | bool, true | Prefer fresh sibling .gz/.br for each enabled coding; no effect when both off |
+| static.cache_max_age | integer, 0 | 0–31536000 seconds; non-HTML approved assets, HTML always revalidates |
+| static.max_file_mib | integer, 1024 | 1–16384 MiB; source and chosen sidecar cap |
+| static.stream_timeout_seconds | integer, 900 | 30–3600 seconds; checked on stream demand and read |
+| static.gzip | boolean, false | Enable gzip negotiation for eligible static files |
+| static.brotli | boolean, false | Enable Brotli negotiation for eligible static files |
+| static.precompressed | boolean, true | Prefer eligible fresh sibling .gz/.br for enabled encodings |
+| static.index_files | string array, ["index.html"] | 0–16 unique safe HTML basenames (.html/.htm), ordered; empty disables static index |
+| static.directory_redirect | boolean, false | GET/HEAD slash redirect for real directories, not rewritten requests |
+| static.directory_listing_prefixes | string array, [] | Up to 32 unique canonical ASCII slash-terminated URL prefixes; PHP-free sites only |
+| static.spa_prefixes | string array, [] | Up to 32 unique canonical ASCII slash-terminated URL prefixes; PHP-free sites only |
+| static.spa_index | string, "/index.html" | Canonical public HTML path |
+| static.mime_types | table, {} | Up to 64 new extensions (lowercase alphanumeric, 1–24 characters), lowercase type/subtype <=127 characters; no parameters or built-in overrides |
 
-No PHP or upstream compression. On-demand compression is bounded to 256 B..1 MiB and four concurrent encoders per process. See static guide for negotiation, limits, cache and file-safety rules. Restart or approved revision required. CI pending.
-
-
-## Static HTTP A/B verified — 2026-12-10
-
-[x] Candidate `11c0b261932eef2f2b9a260bc3df0f4c11419ec4`: full functional checkpoint [48507060469](https://github.com/StefanoV1989/Phrunner/actions/runs/48507060469) and public CLI [48507060475](https://github.com/StefanoV1989/Phrunner/actions/runs/48507060475) green, including static validators, ranges, streaming and Gzip/Brotli decoding/sidecars. Paired benchmark intentionally skipped; static macroarea remains open.
-
-## Static HTTP batch C — configured resolution (candidate)
-
-Optional worker `[static]` settings: `index_files` array 0..16 unique safe HTML basenames (.html/.htm), default `["index.html"]`, tried in order; empty disables static indexes, PHP fallback remains. `directory_redirect` bool false by default; GET/HEAD to actual confined directory without slash gets 308 preserving encoded query, except rewritten requests. `mime_types` table up to 64 new lowercase alphanumeric extensions (1..24 characters, no dot) to lowercase type/subtype (letters/digits/underscore/dot/plus/hyphen, no parameters, max 127 characters); no built-in overrides, protected/source/sidecar extensions rejected. Map trusted public assets only: this explicitly exposes otherwise unserved types, not a content detector; nosniff retained. `spa_prefixes` array up to 32 unique canonical slash-terminated ASCII URL prefixes, empty default; `spa_index` canonical public HTML path default `/index.html`. SPA only on PHP-free sites, GET/HEAD, non-rewritten, extensionless missing paths in explicit prefix with positive text/html Accept; no wildcard, existing object, unsafe path, denied route, dotted asset or non-HTML API fallback. Use narrow `/app/` instead of `/` if API namespaces exist. HTML revalidates and adds Vary: Accept. Index, redirect destination and SPA target independently checked against pinned SakerFile; any non-Pass refused, no recursive rewrite. openat2 confinement retained. Worker restart or approved revision required. No new CLI. Tests added in tests/static_routes.py; no native validation yet. Directory listing (scoped, bounded, disabled by default) and final macroarea benchmark remain. No benchmark requested for this intermediate push.
-
-```toml
-[static]
-index_files = ["home.htm", "index.html"]
-directory_redirect = true
-spa_prefixes = ["/app/"]
-spa_index = "/shell.html"
-[static.mime_types]
-xyz = "application/x-example"
-```
-
-
-## Static HTTP batch D — scoped directory listing and closing gate (candidate)
-
-`[static] directory_listing_prefixes` is an array of up to 32 unique canonical ASCII slash-terminated directory URL prefixes (default empty, listing disabled). It applies only to PHP-free sites and real public directory URLs within those prefixes, after configured HTML index lookup; no override of PHP routing. Optional `directory_redirect` separately controls slash redirects. GET/HEAD only (405 otherwise); generated HTML identity only (406 if identity excluded), no-store, nosniff, restrictive CSP and no-referrer. Listing uses pinned no-symlink directory fd, Linux `/proc/self/fd` must be available, up to 1024 scanned entries and 256 KiB generated HTML; over-limit/error fails closed with 404. Only known static files and safe subdirectory names, independent SakerFile checks; omit hidden/protected, unknown extensions, symlinks, special objects and non-UTF8 names. Escape HTML labels and percent-encode relative links. No parent link, no file size or absolute filesystem path. This is not authorization; choose narrow administrator-controlled public prefixes. Restart or approved worker revision required. Test covers scope, ordered index priority, unsafe names/links, denied and oversize listings, HEAD/POST and encoding exclusion. Batch C/D now submitted together with full functional/security/compatibility and original fixed-baseline performance gate using `[benchmark]`. Do not mark static macroarea closed before both workflows and paired screen pass. No claim of performance or production readiness yet.
-
-```toml
-[static]
-directory_redirect = true
-directory_listing_prefixes = ["/downloads/"]
-```
-
-
-## Static HTTP and compression — automated macroarea CLOSED (2026-12-10)
-
-[x] Batches A–D verified at `72ac727f1009447b08ce58e02f03d8a21c56ffcd`: public CLI [48510100197](https://github.com/StefanoV1989/Phrunner/actions/runs/48510100197), full functional/security/compatibility and benchmark [48510100156](https://github.com/StefanoV1989/Phrunner/actions/runs/48510100156), both green. Logs confirm SAKER_STATIC_HTTP_OK, SAKER_STATIC_STREAM_COMPRESSION_OK and SAKER_STATIC_ROUTES_OK. Original fixed baseline `4f446dc7006d7b8d6c10e1817e3bbeecc186c3db`: /ping C25 RPS -0.092%, p95 -0.767%, p99 -4.263%; /ping C100 RPS +0.370%, p95 -2.262%, p99 -2.717%; /route/172/999999 C25 RPS -0.294%, p95 -0.323%, p99 -0.896%. All gates passed. [Raw results](https://github.com/StefanoV1989/Phrunner/actions/runs/48510100156/artifacts/16386062655). This is the uncached direct PHP regression screen, not a static/compression throughput benchmark; dedicated enabled-feature workloads, large dynamic/PHP compression policy review and final release benchmarks remain separate release work. Scope restrictions and documented operational limitations remain. Next macroarea: access policies, rate/connection limits, trusted identity dependencies, basic auth, custom response headers and error pages, in batches under existing CI cadence. No production readiness claim; no code change in this closure.
-
+See [Static HTTP](static-http.md) for exact precedence, examples, limitations, verification and rollback. Verified development candidate [72ac727](https://github.com/StefanoV1989/Phrunner/commit/72ac727f1009447b08ce58e02f03d8a21c56ffcd), [full CI and performance gate](https://github.com/StefanoV1989/Phrunner/actions/runs/48510100156), [public CLI](https://github.com/StefanoV1989/Phrunner/actions/runs/48510100197). All three static integration suites passed. [Raw benchmark data](https://github.com/StefanoV1989/Phrunner/actions/runs/48510100156/artifacts/16386062655). This verifies the automated macroarea, not production readiness or dedicated compression throughput.
 
 ## HTTP access batch A — IP policy, trusted identity and request rate (candidate)
 

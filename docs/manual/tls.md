@@ -2,7 +2,7 @@
 
 [Manual index](README.md) · [Historical implementation checkpoints](../TLS-ROTATION.md)
 
-Public TLS/HTTP descriptor handoff and certificate rotation have green regression checkpoints, but final public security review and actual ACME CA lifecycle validation remain open. Configurable renewal policy/ARI passed offline CI 48242059889; retry/status candidate is under CI. Real CA/ARI interoperability remains open. Do not expose experimental deployments as production-ready.
+The automated HTTPS/TLS/ACME macroarea passed full CI and the closing benchmark on 2026-12-10, including controlled Pebble real HTTP-01/ARI issuance and live supervisor activation. Public Let's Encrypt staging on an operator-controlled domain, deployed systemd timers, actual external provider delivery and final security audit remain open. Later sections retain implementation-phase descriptions for historical context; the closing verification supersedes their candidate/CI-pending status. This is not a production-ready release.
 
 ## Manual certificates
 
