@@ -251,7 +251,7 @@ async fn handle_dual_acme(State(app):State<Arc<App>>,ConnectInfo(peer):ConnectIn
         Ok(Ok(body))=>response(StatusCode::OK,body),_=>response(StatusCode::NOT_FOUND,Vec::new())
     }
 }
-async fn handle_transport(app:Arc<App>,peer:SocketAddr,local:SocketAddr,tls:bool,mut req:Request)->Reply{
+async fn handle_transport(app:Arc<App>,peer:SocketAddr,local:SocketAddr,tls:bool,req:Request)->Reply{
     // Validate Host before even static dispatch. Explicit allowlists provide
     // defense in depth when several isolated backend instances share an edge.
     let mut host_values=req.headers().get_all(header::HOST).iter();

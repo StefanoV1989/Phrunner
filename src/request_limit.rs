@@ -19,3 +19,18 @@ pub fn hold(body:Body,lease:Lease)->Body{
     if body.is_end_stream(){return body}
     Body::new(HeldBody{inner:body,lease:Some(lease)})
 }
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    #[test]fn lease_follows_body(){
+        let cfg:crate::connection_limit::Config=toml::from_str("max_total=1\nmax_per_ip=1").unwrap();
+        let limit=cfg.compile().unwrap();
+        let peer="127.0.0.1:0".parse().unwrap();
+        let lease=limit.acquire(peer).unwrap();
+        let body=hold(Body::from("data"),lease);
+        assert!(limit.acquire(peer).is_none());
+        drop(body);
+        assert!(limit.acquire(peer).is_some());
+    }
+}

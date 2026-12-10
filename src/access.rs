@@ -185,6 +185,18 @@ mod tests{
         let _guard=l.shards[index].lock().unwrap();
         assert_eq!(l.check(ip,now),Err(Rejection::Overloaded));
     }
+    #[test]fn trusted_scheme(){
+        let p=Config{trusted_proxies:vec!["10.0.0.0/8".into()],forwarded:Forwarded::XForwardedFor,forwarded_scheme:true,..Default::default()}.compile().unwrap().unwrap();
+        let mut h=HeaderMap::new();
+        h.insert("x-forwarded-for","192.0.2.1".parse().unwrap());
+        h.insert("x-forwarded-proto","https".parse().unwrap());
+        let direct=p.evaluate("192.0.2.2".parse().unwrap(),&h).unwrap();
+        let trusted=p.evaluate("10.1.2.3".parse().unwrap(),&h).unwrap();
+        assert_eq!(p.scheme(direct,false,&h),Ok(false));
+        assert_eq!(p.scheme(trusted,false,&h),Ok(true));
+        h.append("x-forwarded-proto","http".parse().unwrap());
+        assert_eq!(p.scheme(trusted,false,&h),Err(Rejection::InvalidForwarding));
+    }
     #[test]fn trust_chain(){
         let p=Config{trusted_proxies:vec!["10.0.0.0/8".into()],forwarded:Forwarded::XForwardedFor,..Default::default()}.compile().unwrap().unwrap();
         let mut h=HeaderMap::new();

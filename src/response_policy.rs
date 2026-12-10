@@ -29,7 +29,7 @@ fn compile_headers(map:BTreeMap<String,String>)->Result<Headers,&'static str>{
             "content-security-policy"|"content-security-policy-report-only"|"referrer-policy"|"permissions-policy"|"x-frame-options"|"x-content-type-options"|
             "strict-transport-security"|"cross-origin-opener-policy"|"cross-origin-resource-policy"|"cross-origin-embedder-policy"|
             "access-control-allow-origin"|"access-control-allow-methods"|"access-control-allow-headers"|"access-control-expose-headers"|"access-control-max-age"=>true,
-            "cache-control"=>matches!(value.as_str(),"no-store"|"private, no-store"|"no-cache, private"|"private, no-cache"|"no-cache"),
+            "cache-control"=>matches!(value.as_str(),"no-store"|"private, no-store"),
             _=>false
         };
         if !allowed{return Err("reserved or unsupported custom response header")}
@@ -92,7 +92,7 @@ impl Policy{
     pub fn apply(&self,path:&str,tls:bool,head:bool,response:&mut Response<Body>){
         // Application body/status, conditional and range metadata are not
         // replaced. Error templates are preloaded and never execute PHP.
-        if !response.extensions().contains::<ApplicationResponse>(){
+        if response.extensions().get::<ApplicationResponse>().is_none(){
             if let Some(data)=self.errors.get(&response.status().as_u16()){
                 *response.body_mut()=if head{Body::empty()}else{Body::from(data.clone())};
                 let h=response.headers_mut();
