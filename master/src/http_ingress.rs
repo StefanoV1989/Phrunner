@@ -7,6 +7,10 @@ pub(crate) struct Policy{pub redirect:bool,pub challenge_dir:Option<PathBuf>}
 type Policies=HashMap<String,Policy>;
 const HEADER_LIMIT:usize=16384;
 fn bad(s:&'static str)->io::Error{io::Error::new(io::ErrorKind::InvalidData,s)}
+fn redirect_location(host:&str,https_port:u16,path:&str)->String{
+    if https_port==443{format!("Location: https://{host}{path}\r\n")}
+    else{format!("Location: https://{host}:{https_port}{path}\r\n")}
+}
 async fn response(stream:&mut TcpStream,status:&str,location:&str,body:&[u8])->io::Result<()>{
     let head=format!("HTTP/1.1 {status}\r\n{location}Content-Type: application/octet-stream\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",body.len());
     stream.write_all(head.as_bytes()).await?;
@@ -52,8 +56,8 @@ async fn route(mut stream:TcpStream,routes:Arc<LiveRoutes>,policies:Arc<Policies
             }
         }
         Target::Redirect(path)=>{
-            let authority=if https_port==443{host}else{format!("{host}:{https_port}")};
-            ("https_redirect",308,response(&mut stream,"308 Permanent Redirect",&format!("Location: https://{authority}{path}\r\n"),b"").await)
+            let location=redirect_location(&host,https_port,path);
+            ("https_redirect",308,response(&mut stream,"308 Permanent Redirect",&location,b"").await)
         }
     };
     if let (Some(a),Some(t))=(&audit,started){a.ingress(code,&host,status,peer,t.elapsed(),result.is_ok());}
@@ -95,4 +99,16 @@ pub(crate) async fn dispatch(listener:TcpListener,listen:SocketAddr,routes:LiveR
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    #[test]
+    fn redirect_keeps_host_for_audit(){
+        let host=String::from("example.test");
+        assert_eq!(redirect_location(&host,443,"/shop?q=1"),"Location: https://example.test/shop?q=1\r\n");
+        assert_eq!(redirect_location(&host,8443,"/shop?q=1"),"Location: https://example.test:8443/shop?q=1\r\n");
+        assert_eq!(host,"example.test");
+    }
 }
