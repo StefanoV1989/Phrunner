@@ -1,7 +1,7 @@
 name: Saker public PHP CLI
 on:
   push:
-    branches: [feat/acme-pebble-e2e]
+    branches: [feat/static-http-semantics]
   workflow_dispatch:
 permissions:
   contents: read

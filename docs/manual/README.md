@@ -37,3 +37,7 @@ Incremental reference: expiry integration passed (full prior regression still ru
 Incremental reference: expiry and notification regressions green; controlled Pebble integration candidate in TLS page, CI pending; no new public config/commands.
 
 Incremental reference: real Pebble lifecycle CI green; live supervisor acceptance plus closing performance gate candidate, see TLS. No new public keys or commands.
+
+Verified HTTPS macroarea: f8319e8, full CI 48482360097 and CLI 48482360056 green; see TLS for exact performance gate and operational checks still open.
+
+[Static HTTP guide](static-http.md) — candidate validators, cache headers, MIME and ranges; batch CI pending.

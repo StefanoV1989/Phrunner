@@ -8,6 +8,7 @@ mod libpq_pool;
 mod config;
 mod sapi_profile;
 mod routing;
+mod static_http;
 mod sakerfile;
 mod http_cache;
 mod sakerfile_live;
@@ -69,7 +70,7 @@ struct Job {
     _admission: Arc<OwnedSemaphorePermit>,
 }
 struct Script { name:String, filename:String, native:CString }
-struct App { cache:Arc<http_cache::Cache>,rules:sakerfile_live::Snapshot, tx: crossbeam_channel::Sender<Job>, admission: Arc<Semaphore>, public: PathBuf, public_fd: Arc<std::fs::File>, scripts:HashMap<String,Arc<Script>>, default_script:Option<Arc<Script>>, forward_authorization:bool, local: SocketAddr, profile:bool, tls:bool, hosts:Vec<String> }
+struct App { cache:Arc<http_cache::Cache>,rules:sakerfile_live::Snapshot, tx: crossbeam_channel::Sender<Job>, admission: Arc<Semaphore>, public: PathBuf, public_fd: Arc<std::fs::File>, static_policy:static_http::Policy, scripts:HashMap<String,Arc<Script>>, default_script:Option<Arc<Script>>, forward_authorization:bool, local: SocketAddr, profile:bool, tls:bool, hosts:Vec<String> }
 fn plain(status: StatusCode, msg: &'static str) -> Reply {
     Response::builder().status(status).header(header::CONTENT_TYPE,"text/plain; charset=utf-8")
         .body(Body::from(msg)).unwrap()
@@ -319,20 +320,14 @@ async fn handle_transport(app:Arc<App>,peer:SocketAddr,local:SocketAddr,tls:bool
         let root=app.public_fd.clone();
         let head=req.method()==Method::HEAD;
         let static_method=req.method()==Method::GET || head;
+        let request=static_http::Request::from_headers(req.headers(),head,static_method);
+        let static_policy=app.static_policy;
         let result=tokio::task::spawn_blocking(move||{
-            // Transfer the permit with the payload instead of dropping it at
-            // the end of the blocking read. Error paths drop it normally.
-            routing::read_static(&root,&candidate,head||!static_method).map(|(len,data)|(len,data,permit))
+            // Keep the existing request admission alive with the response bytes.
+            static_http::serve(&root,&candidate,kind,request,static_policy,permit)
         }).await;
         match result{
-            Ok(Ok((len,data,permit)))=>{
-                if !static_method{
-                    return Response::builder().status(StatusCode::METHOD_NOT_ALLOWED).header(header::ALLOW,"GET, HEAD").body(Body::empty()).unwrap()
-                }
-                return Response::builder().header(header::CONTENT_TYPE,kind)
-                    .header(header::X_CONTENT_TYPE_OPTIONS,"nosniff")
-                    .header(header::CONTENT_LENGTH,len.to_string()).body(admitted_body(data,Arc::new(permit))).unwrap()
-            }
+            Ok(Ok(reply))=>return reply,
             Ok(Err(e)) if e.kind()==std::io::ErrorKind::NotFound && (index_candidate||!static_method)=>{},
             _=>return plain(StatusCode::NOT_FOUND,"Not found"),
         }
@@ -649,7 +644,7 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
     if args.iter().any(|x|x=="--help"||x=="-h"){
         println!("Usage: phrunner serve --config PATH (virtual hosts)\n       phrunner check-sites --config PATH\n       phrunner --config PATH\n       phrunner [application directory] [port] [PHP threads] [max in-flight PHP requests]\nDefault: applications/demo 8080 available CPU threads, max(128, threads*4) in-flight");return Ok(())
     }
-    let config::Config{listen:local,threads,inflight,root,public,entrypoints,ini,locked_ini,required_extensions,extensions,forward_authorization,persistent_bootstrap,persistent: inline_persistent,tls,reject_expired,hosts}=config::load_mode(&args[1..],public_tls,public_http,pending_tls)?;
+    let config::Config{listen:local,threads,inflight,root,public,entrypoints,ini,locked_ini,required_extensions,extensions,forward_authorization,persistent_bootstrap,persistent: inline_persistent,tls,reject_expired,static_policy,hosts}=config::load_mode(&args[1..],public_tls,public_http,pending_tls)?;
     if handoff_sock.is_some()&&hosts.is_empty(){return Err("experimental handoff requires explicit site hosts".into())}
     let handoff_hosts=hosts.clone();
     let public_fd=Arc::new(std::fs::File::open(&public)?);
@@ -788,7 +783,7 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
         })?);
     }
     drop(rx);
-    let app=Arc::new(App{cache,rules:rules.snapshot.clone(),tx:tx.clone(),admission,public_fd,public,scripts,default_script,forward_authorization,local,profile,tls:tls.is_some(),hosts});
+    let app=Arc::new(App{cache,rules:rules.snapshot.clone(),tx:tx.clone(),admission,public_fd,public,static_policy,scripts,default_script,forward_authorization,local,profile,tls:tls.is_some(),hosts});
     let result=rt.block_on(async move{
         let shutdown_fd=tokio::io::unix::AsyncFd::new(shutdown_fd)?;
         if let Some(sock)=handoff_sock{

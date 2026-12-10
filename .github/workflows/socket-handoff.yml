@@ -1,7 +1,7 @@
 name: SakerPHP batch regression and macroarea benchmark
 on:
   push:
-    branches: [feat/acme-pebble-e2e]
+    branches: [feat/static-http-semantics]
   workflow_dispatch:
     inputs:
       master_only:
@@ -119,6 +119,11 @@ jobs:
           test ! -e dist/phrunner-linux-x86_64/saker-master
           dist/phrunner-linux-x86_64/sakerphp config inventory | grep -qx memory_limit
           dist/phrunner-master-linux-x86_64/sakerphp --help
+      - name: Verify static HTTP validators and byte ranges
+        if: ${{ (github.event_name == 'push' && (contains(github.event.head_commit.message, '[checkpoint]') || contains(github.event.head_commit.message, '[benchmark]'))) || (github.event_name == 'workflow_dispatch' && (!inputs.master_only || inputs.benchmark)) }}
+        run: |
+          PHP_CONFIG="$PWD/.build/php/bin/php-config" cargo test --release --bin phrunner static_http::tests::
+          python3 -u tests/static_http.py
       - name: Verify gateway and direct response safety
         if: ${{ (github.event_name == 'push' && (contains(github.event.head_commit.message, '[checkpoint]') || contains(github.event.head_commit.message, '[benchmark]'))) || (github.event_name == 'workflow_dispatch' && (!inputs.master_only || inputs.benchmark)) }}
         run: |

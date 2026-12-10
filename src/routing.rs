@@ -53,6 +53,9 @@ pub fn mime(p:&Path)->Option<&'static str>{
         "png"=>Some("image/png"),
         "jpg"|"jpeg"=>Some("image/jpeg"),"gif"=>Some("image/gif"),"webp"=>Some("image/webp"),
         "ico"=>Some("image/x-icon"),"woff"=>Some("font/woff"),"woff2"=>Some("font/woff2"),
+        "ttf"=>Some("font/ttf"),"otf"=>Some("font/otf"),"bmp"=>Some("image/bmp"),"tif"|"tiff"=>Some("image/tiff"),
+        "wav"=>Some("audio/wav"),"flac"=>Some("audio/flac"),"m4a"=>Some("audio/mp4"),"oga"=>Some("audio/ogg"),
+        "ogv"=>Some("video/ogg"),"webmanifest"=>Some("application/manifest+json"),
         _=>None
     }
 }

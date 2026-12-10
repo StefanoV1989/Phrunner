@@ -200,3 +200,7 @@ Optional worker `[server.tls] reject_expired = true` (candidate) applies only to
 ### TLS notifications (candidate)
 
 Optional top-level `[tls_notifications]` table (absent disables). `directory` required absolute canonical path to dedicated pre-created root-owned 0700 directory with root-owned non-group/world-writable ancestors. `hook` optional absolute canonical root-owned executable, no setuid/setgid or group/world write; all ancestors protected. Use one dedicated directory per master. Omit hook to queue without delivery. Read by root administrative commands each invocation, no worker restart required, no tenant delegation. Queue errors logged without blocking certificate operations. See TLS and deployment README for limits and hook contract.
+
+### Static HTTP options (candidate)
+
+Optional top-level worker `[static]` table. `cache_max_age` integer 0..31536000 seconds, default 0 (Cache-Control: no-cache). HTML always revalidates, approved other static assets may use configured max-age, with Expires. No effect on PHP, SakerFile cache or TLS. Use restart/approved worker revision to change. No custom MIME overrides in this batch. See [static guide](static-http.md).
