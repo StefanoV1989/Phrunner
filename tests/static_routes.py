@@ -6,21 +6,30 @@ RUNTIME=ROOT/'target/release/phrunner'
 PORT=18194
 with tempfile.TemporaryDirectory(prefix='saker-static-routes-') as td:
     base=pathlib.Path(td);app=base/'app';pub=app/'public';pub.mkdir(parents=True)
-    for name in ('docs','blocked','app','empty'):
+    for name in ('docs','blocked','app','empty','downloads','unlisted'):
         (pub/name).mkdir()
     (pub/'docs'/'home.htm').write_text('custom home')
     (pub/'docs'/'index.html').write_text('default')
     (pub/'blocked'/'home.htm').write_text('forbidden')
     (pub/'shell.html').write_text('SPA shell')
+    downloads=pub/'downloads'
+    for name in ('allowed.txt','space & name.txt','<script>.txt','denied.txt','.env','secret.php','archive.gz','unknown.bin'):
+        (downloads/name).write_text(name)
+    (downloads/'symlink.txt').symlink_to(pub/'shell.html')
+    (downloads/'child').mkdir()
+    (pub/'unlisted'/'file.txt').write_text('not listed')
+    (downloads/'large').mkdir()
+    for i in range(1025):
+        (downloads/'large'/f'{i}.txt').touch()
     (pub/'asset.xyz').write_text('custom')
     (pub/'app'/'unknown').write_text('not a route')
     (app/'secret.txt').write_text('SECRET')
     (pub/'app'/'escape').symlink_to(app/'secret.txt')
     (pub/'link').symlink_to(pub/'docs',target_is_directory=True)
-    (app/'SakerFile').write_text('Deny ^/blocked/home\\.htm$\nDeny ^/app/denied$\n')
+    (app/'SakerFile').write_text('Deny ^/blocked/home\\.htm$\nDeny ^/app/denied$\nDeny ^/downloads/denied\\.txt$\n')
     cfg=base/'worker.toml'
     original=f'[server]\nlisten="127.0.0.1:{PORT}"\n[application]\nroot={json.dumps(str(app))}\n[static]\n'
-    cfg.write_text(original+'index_files=["home.htm","index.html"]\ndirectory_redirect=true\nspa_prefixes=["/app/"]\nspa_index="/shell.html"\n[static.mime_types]\nxyz="application/x-example"\n')
+    cfg.write_text(original+'index_files=["home.htm","index.html"]\ndirectory_redirect=true\ndirectory_listing_prefixes=["/downloads/"]\nspa_prefixes=["/app/"]\nspa_index="/shell.html"\n[static.mime_types]\nxyz="application/x-example"\n')
     def get(path,method='GET',headers=None):
         c=http.client.HTTPConnection('127.0.0.1',PORT,timeout=5)
         try:
@@ -47,6 +56,17 @@ with tempfile.TemporaryDirectory(prefix='saker-static-routes-') as td:
             assert get('/blocked/')[0]==404
             assert get('/link')[0]==404
             assert get('/empty/')[0]==404
+            assert get('/unlisted/')[0]==404
+            s,h,d=get('/downloads/');assert s==200 and h['cache-control']=='no-store'
+            for allowed in (b'allowed.txt',b'space%20%26%20name.txt',b'&lt;script&gt;.txt',b'child/'):
+                assert allowed in d,(allowed,d)
+            for denied in (b'denied.txt',b'.env',b'secret.php',b'archive.gz',b'unknown.bin',b'symlink.txt',b'<script>'):
+                assert denied not in d,(denied,d)
+            s,h2,d2=get('/downloads/',method='HEAD');assert s==200 and not d2 and h2['content-length']==h['content-length']
+            assert get('/downloads/',method='POST')[0]==405
+            assert get('/downloads/',headers={'Accept-Encoding':'identity;q=0'})[0]==406
+            assert get('/downloads/large/')[0]==404
+            assert get('/downloads/space%20%26%20name.txt')[0]==200
             s,h,d=get('/app/account',headers=html);assert (s,d)==(200,b'SPA shell')
             assert 'accept' in h['vary'].lower() and h['cache-control']=='no-cache'
             assert get('/app/account',method='HEAD',headers=html)[0]==200
@@ -61,7 +81,7 @@ with tempfile.TemporaryDirectory(prefix='saker-static-routes-') as td:
             try:proc.wait(timeout=15)
             except subprocess.TimeoutExpired:proc.kill();proc.wait()
         assert proc.returncode==0,log.read_text()
-    for invalid in ['index_files=["../index.html"]','index_files=["index.php"]','spa_prefixes=["/api"]','spa_index="/.env"','[static.mime_types]\nphp="text/plain"','[static.mime_types]\ngz="application/gzip"','[static.mime_types]\nxyz="text/plain; charset=utf-8"','[static.mime_types]\nhtml="text/plain"']:
+    for invalid in ['index_files=["../index.html"]','index_files=["index.php"]','spa_prefixes=["/api"]','directory_listing_prefixes=["/downloads"]','spa_index="/.env"','[static.mime_types]\nphp="text/plain"','[static.mime_types]\ngz="application/gzip"','[static.mime_types]\nxyz="text/plain; charset=utf-8"','[static.mime_types]\nhtml="text/plain"']:
         cfg.write_text(original+invalid+'\n')
         result=subprocess.run([str(RUNTIME),'--check-config',str(cfg)],capture_output=True,timeout=10)
         assert result.returncode!=0,invalid

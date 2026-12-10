@@ -22,11 +22,12 @@ pub struct Policy{
     pub index_files:Vec<String>,
     pub mime_types:std::collections::BTreeMap<String,String>,
     pub directory_redirect:bool,
+    pub directory_listing_prefixes:Vec<String>,
     pub spa_prefixes:Vec<String>,
     pub spa_index:String,
 }
 impl Default for Policy{
-    fn default()->Self{Self{cache_max_age:0,max_file_mib:1024,stream_timeout_seconds:900,gzip:false,brotli:false,precompressed:true,index_files:vec!["index.html".into()],mime_types:Default::default(),directory_redirect:false,spa_prefixes:Vec::new(),spa_index:"/index.html".into()}}
+    fn default()->Self{Self{cache_max_age:0,max_file_mib:1024,stream_timeout_seconds:900,gzip:false,brotli:false,precompressed:true,index_files:vec!["index.html".into()],mime_types:Default::default(),directory_redirect:false,directory_listing_prefixes:Vec::new(),spa_prefixes:Vec::new(),spa_index:"/index.html".into()}}
 }
 impl Policy{
     pub fn validate(&self)->Result<(),&'static str>{
@@ -52,6 +53,10 @@ impl Policy{
             ["php","phtml","phar","phps","gz","br","rs","toml","ini","sql","bak","env","pem","key","crt","cer","p12","pfx","log","conf","config","lock","sh","py","rb","pl","cgi","exe","dll","so","htaccess","yaml","yml"].contains(&ext.as_str())||
             routing::mime(std::path::Path::new(&format!("asset.{ext}"))).is_some()||mime.len()>127||!token(major)||!token(minor)
         }){return Err("invalid static.mime_types")}
+        if self.directory_listing_prefixes.len()>32||self.directory_listing_prefixes.iter().enumerate().any(|(i,n)|{
+            !n.ends_with('/')||n.len()>512||!n.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'/'|b'_'|b'-'))||
+            routing::normalize(n).as_deref()!=Some(n.as_str())||self.directory_listing_prefixes[..i].contains(n)
+        }){return Err("invalid static.directory_listing_prefixes")}
         if self.spa_prefixes.len()>32||self.spa_prefixes.iter().enumerate().any(|(i,n)|{
             !n.ends_with('/')||n.len()>512||!n.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'/'|b'_'|b'-'))||
             routing::normalize(n).as_deref()!=Some(n.as_str())||self.spa_prefixes[..i].contains(n)
@@ -335,8 +340,69 @@ pub fn accepts_html(headers:&HeaderMap)->bool{
 fn internal_allowed(rules:Option<&crate::sakerfile::Policy>,root:&File,path:&str,query:Option<&str>,method:&str)->bool{
     rules.is_none_or(|p|matches!(p.evaluate_with(path,query,method,Some(root)),crate::sakerfile::Decision::Pass))
 }
+// A bounded listing of public, independently routable entries. The open
+// directory descriptor pins the directory; /proc/self/fd is process-local
+// and no tenant path is passed to read_dir. Do not follow entry symlinks.
+fn list_directory(root:&File,path:&str,req:Request,policy:&Policy,permit:OwnedSemaphorePermit,
+    rules:Option<&crate::sakerfile::Policy>,query:Option<&str>,method:&str)->io::Result<Reply>{
+    use std::os::fd::AsRawFd;
+    use routing::PathKind;
+    const MAX_ENTRIES:usize=1024;
+    const MAX_HTML:usize=256*1024;
+    if !req.allowed{return Ok(Response::builder().status(StatusCode::METHOD_NOT_ALLOWED).header(header::ALLOW,"GET, HEAD")
+        .header(header::CACHE_CONTROL,"no-store").body(Body::empty()).unwrap())}
+    if req.encodings.identity==0{return Ok(Response::builder().status(StatusCode::NOT_ACCEPTABLE)
+        .header(header::CACHE_CONTROL,"no-store").header(header::VARY,"Accept-Encoding").body(Body::empty()).unwrap())}
+    fn escape(s:&str)->String{
+        let mut out=String::new();
+        for c in s.chars(){match c{'&'=>out.push_str("&amp;"),'<'=>out.push_str("&lt;"),'>'=>out.push_str("&gt;"),'"'=>out.push_str("&quot;"),'\''=>out.push_str("&#39;"),_=>out.push(c)}}
+        out
+    }
+    fn segment(s:&str)->String{
+        let mut out=String::new();
+        for b in s.bytes(){
+            if b.is_ascii_alphanumeric()||matches!(b,b'-'|b'_'|b'.'|b'~'){out.push(b as char)}
+            else{use std::fmt::Write as _;let _=write!(&mut out,"%{b:02X}");}
+        }
+        out
+    }
+    let dir=routing::open_directory(root,path)?;
+    let mut entries=Vec::new();
+    for (i,entry) in std::fs::read_dir(format!("/proc/self/fd/{}",dir.as_raw_fd()))?.enumerate(){
+        if i>=MAX_ENTRIES{return Err(bad())}
+        let name=entry?.file_name();
+        let Some(name)=name.to_str()else{continue};
+        let candidate=format!("{path}{name}");
+        if routing::normalize(&candidate).as_deref()!=Some(candidate.as_str()){continue}
+        let is_dir=match routing::path_kind(&dir,&format!("/{name}")){
+            Ok(PathKind::Directory)=>true,
+            Ok(PathKind::File) if policy.mime(&candidate).is_some()=>false,
+            _=>continue,
+        };
+        let suffix=if is_dir{"/"}else{""};
+        let target=format!("{candidate}{suffix}");
+        if routing::normalize(&target).as_deref()!=Some(target.as_str())||!internal_allowed(rules,root,&target,query,method){continue}
+        entries.push((name.to_owned(),is_dir));
+    }
+    entries.sort_unstable_by(|a,b|b.1.cmp(&a.1).then_with(||a.0.cmp(&b.0)));
+    let mut html=String::from("<!doctype html><html lang=\"en\"><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>Directory listing</title><h1>Directory listing</h1><ul>");
+    for (name,is_dir) in entries{
+        let suffix=if is_dir{"/"}else{""};
+        use std::fmt::Write as _;
+        let _=write!(&mut html,"<li><a href=\"{}{suffix}\">{}{suffix}</a></li>",segment(&name),escape(&name));
+        if html.len()>MAX_HTML-32{return Err(bad())}
+    }
+    html.push_str("</ul></html>");
+    let len=html.len();
+    let body=if req.head{Body::empty()}else{admitted_body(html.into_bytes(),Arc::new(permit))};
+    Ok(Response::builder().status(StatusCode::OK)
+        .header(header::CONTENT_TYPE,"text/html; charset=utf-8").header(header::CONTENT_LENGTH,len.to_string())
+        .header(header::CACHE_CONTROL,"no-store").header(header::VARY,"Accept-Encoding")
+        .header(header::X_CONTENT_TYPE_OPTIONS,"nosniff").header("content-security-policy","default-src 'none'; base-uri 'none'; frame-ancestors 'none'")
+        .header("referrer-policy","no-referrer").body(body).unwrap())
+}
 pub fn dispatch(root:&File,path:&str,req:Request,policy:&Policy,permit:OwnedSemaphorePermit,
-    rules:Option<&crate::sakerfile::Policy>,query:Option<&str>,method:&str,redirect:Option<&str>,spa:bool)->io::Result<Option<Reply>>{
+    rules:Option<&crate::sakerfile::Policy>,query:Option<&str>,method:&str,redirect:Option<&str>,spa:bool,listing:bool)->io::Result<Option<Reply>>{
     use routing::PathKind;
     if let Some(location)=redirect{
         if routing::path_kind(root,path)?==PathKind::Directory{
@@ -358,6 +424,9 @@ pub fn dispatch(root:&File,path:&str,req:Request,policy:&Policy,permit:OwnedSema
                     return serve(root,&candidate,policy.mime(&candidate).ok_or_else(bad)?,req,policy,permit).map(Some)
                 }
             }
+        }
+        if listing&&routing::path_kind(root,path)?==PathKind::Directory{
+            return list_directory(root,path,req,policy,permit,rules,query,method).map(Some)
         }
     }else if let Some(mime)=policy.mime(path){
         let allowed=req.allowed;

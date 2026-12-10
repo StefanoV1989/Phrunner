@@ -80,6 +80,16 @@ pub fn open_regular(root:&File,path:&str)->io::Result<File>{
     if !meta.is_file(){return Err(io::Error::from(io::ErrorKind::InvalidData))}
     Ok(file)
 }
+// Open a directory from the pinned public root without following symlinks.
+pub fn open_directory(root:&File,path:&str)->io::Result<File>{
+    if path=="/"{return root.try_clone()}
+    let relative=path.strip_prefix('/').ok_or_else(||io::Error::from(io::ErrorKind::InvalidInput))?;
+    let name=CString::new(relative).map_err(|_|io::Error::from(io::ErrorKind::InvalidInput))?;
+    let how=OpenHow{flags:(libc::O_RDONLY|libc::O_DIRECTORY|libc::O_CLOEXEC|libc::O_NONBLOCK) as u64,mode:0,resolve:0x02|0x04|0x08};
+    let fd=unsafe{libc::syscall(libc::SYS_openat2,root.as_raw_fd(),name.as_ptr(),&how,std::mem::size_of::<OpenHow>())};
+    if fd<0{return Err(io::Error::last_os_error())}
+    Ok(unsafe{File::from_raw_fd(fd as i32)})
+}
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub enum PathKind{Missing,File,Directory}
 // Metadata-only condition probe, confined to the same pinned public root.

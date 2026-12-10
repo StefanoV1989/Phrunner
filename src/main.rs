@@ -312,6 +312,7 @@ async fn handle_transport(app:Arc<App>,peer:SocketAddr,local:SocketAddr,tls:bool
     let static_method=req.method()==Method::GET||head;
     let directory_redirect=app.static_policy.directory_redirect&&static_method&&!index_candidate&&!rewritten_path;
     let spa=static_method&&!rewritten_path&&app.scripts.is_empty()&&app.static_policy.spa_matches(&path)&&static_http::accepts_html(req.headers());
+    let listing=index_candidate&&app.scripts.is_empty()&&app.static_policy.directory_listing_prefixes.iter().any(|prefix|path.starts_with(prefix));
     if index_candidate||app.static_policy.mime(&path).is_some()||directory_redirect||spa{
         let permit=match app.admission.clone().try_acquire_owned(){
             Ok(p)=>p,Err(_)=>return plain(StatusCode::SERVICE_UNAVAILABLE,"Request admission limit reached")
@@ -329,7 +330,7 @@ async fn handle_transport(app:Arc<App>,peer:SocketAddr,local:SocketAddr,tls:bool
             location
         });
         let result=tokio::task::spawn_blocking(move||{
-            static_http::dispatch(&root,&candidate,request,&static_policy,permit,rules.as_deref(),query.as_deref(),&method,redirect.as_deref(),spa)
+            static_http::dispatch(&root,&candidate,request,&static_policy,permit,rules.as_deref(),query.as_deref(),&method,redirect.as_deref(),spa,listing)
         }).await;
         match result{
             Ok(Ok(Some(reply)))=>return reply,

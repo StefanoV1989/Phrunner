@@ -235,3 +235,14 @@ spa_index = "/shell.html"
 [static.mime_types]
 xyz = "application/x-example"
 ```
+
+
+## Static HTTP batch D — scoped directory listing and closing gate (candidate)
+
+`[static] directory_listing_prefixes` is an array of up to 32 unique canonical ASCII slash-terminated directory URL prefixes (default empty, listing disabled). It applies only to PHP-free sites and real public directory URLs within those prefixes, after configured HTML index lookup; no override of PHP routing. Optional `directory_redirect` separately controls slash redirects. GET/HEAD only (405 otherwise); generated HTML identity only (406 if identity excluded), no-store, nosniff, restrictive CSP and no-referrer. Listing uses pinned no-symlink directory fd, Linux `/proc/self/fd` must be available, up to 1024 scanned entries and 256 KiB generated HTML; over-limit/error fails closed with 404. Only known static files and safe subdirectory names, independent SakerFile checks; omit hidden/protected, unknown extensions, symlinks, special objects and non-UTF8 names. Escape HTML labels and percent-encode relative links. No parent link, no file size or absolute filesystem path. This is not authorization; choose narrow administrator-controlled public prefixes. Restart or approved worker revision required. Test covers scope, ordered index priority, unsafe names/links, denied and oversize listings, HEAD/POST and encoding exclusion. Batch C/D now submitted together with full functional/security/compatibility and original fixed-baseline performance gate using `[benchmark]`. Do not mark static macroarea closed before both workflows and paired screen pass. No claim of performance or production readiness yet.
+
+```toml
+[static]
+directory_redirect = true
+directory_listing_prefixes = ["/downloads/"]
+```
