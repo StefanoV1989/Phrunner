@@ -64,6 +64,9 @@ with tempfile.TemporaryDirectory(prefix='saker-tls-expiry-') as td:
                     try:fn();break
                     except ConnectionRefusedError:time.sleep(.05)
                 else:raise RuntimeError('listener bind timeout '+logfile.read_text())
+            except Exception:
+                print(f'--- {label} server log ---\n'+logfile.read_text(),flush=True)
+                raise
             finally:
                 if p.poll() is None:p.send_signal(signal.SIGTERM)
                 try:p.wait(timeout=20)
@@ -74,7 +77,7 @@ with tempfile.TemporaryDirectory(prefix='saker-tls-expiry-') as td:
         rejected('strict.test',PORT)
         assert request('valid.test',PORT)==(200,b'ok')
         assert request('legacy.test',PORT)==(200,b'ok')
-    exercise([str(MASTER),'--config',str(master_cfg)],'master',lambda s:s.count('PHRUNNER_HANDOFF_READY')>=3,managed)
+    exercise([str(MASTER),'--config',str(master_cfg)],'master',lambda s:'PHRUNNER_MASTER_WORKERS_READY count=3' in s and 'PHRUNNER_HANDOFF_READY 127.0.0.1:'+str(PORT) in s,managed)
     for host in ['legacy.test','strict.test','valid.test']:
         cfg=cfgs[host]
         cfg.write_text(cfg.read_text().replace(f':{PORT}"',f':{DIRECT}"'))
