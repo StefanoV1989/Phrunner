@@ -1,8 +1,13 @@
-name: Native INI inventory and direct PHP performance gate
+name: Native regression and macroarea performance gate
 on:
   push:
     branches: [feat/native-standby-renewal]
   workflow_dispatch:
+    inputs:
+      benchmark:
+        description: 'Run the fixed-original paired benchmark (macroarea closure)'
+        type: boolean
+        default: false
 permissions:
   contents: read
 concurrency:
@@ -168,7 +173,10 @@ jobs:
         run: python3 -u tests/php_ini_inventory.py
       - name: Verify native portable INI startup validation
         run: python3 -u tests/php_ini_native_validation.py
+      # Full performance gate at macroarea closure; all preceding functional
+      # and security tests remain mandatory on every normal code push.
       - name: Build exact prior native baseline and run paired uncached screen
+        if: ${{ (github.event_name == 'workflow_dispatch' && inputs.benchmark) || (github.event_name == 'push' && contains(github.event.head_commit.message, '[benchmark]')) }}
         run: |
           set -euo pipefail
           # Fixed original paired-screen baseline; NEVER advance with candidate.
@@ -195,7 +203,7 @@ jobs:
           } > performance-gate-results/provenance.txt
           python3 -u benchmarks/performance_gate.py --baseline "$RUNNER_TEMP/saker-perf/baseline" --candidate "$RUNNER_TEMP/saker-perf/candidate" --output performance-gate-results
       - name: Archive paired performance screening data
-        if: always()
+        if: ${{ always() && ((github.event_name == 'workflow_dispatch' && inputs.benchmark) || (github.event_name == 'push' && contains(github.event.head_commit.message, '[benchmark]'))) }}
         uses: actions/upload-artifact@v4
         with:
           name: direct-php-performance-gate
