@@ -42,7 +42,7 @@ fn verify_extension(e:&Extension)->Result<()>{
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Config{#[serde(default)] acme_renewal:crate::acme_policy::Policy,listen:SocketAddr,http_listen:Option<SocketAddr>,sites:Vec<Site>,#[serde(default)] tls:bool,#[serde(default)] public_tls:bool,#[serde(default)] public_http:bool,#[serde(default)] isolate_users:bool,#[serde(default)] restart_workers:bool,cgroup_parent:Option<PathBuf>,#[serde(default)] runtimes:HashMap<String,Runtime>,catalog_marker:Option<PathBuf>}
+struct Config{tls_notifications:Option<crate::tls_notifications::Policy>,#[serde(default)] acme_renewal:crate::acme_policy::Policy,listen:SocketAddr,http_listen:Option<SocketAddr>,sites:Vec<Site>,#[serde(default)] tls:bool,#[serde(default)] public_tls:bool,#[serde(default)] public_http:bool,#[serde(default)] isolate_users:bool,#[serde(default)] restart_workers:bool,cgroup_parent:Option<PathBuf>,#[serde(default)] runtimes:HashMap<String,Runtime>,catalog_marker:Option<PathBuf>}
 #[derive(Deserialize,Serialize,Clone,PartialEq,Eq)]
 #[serde(deny_unknown_fields)]
 struct Runtime{binary:PathBuf,php_version:String,#[serde(default,skip_serializing_if="Option::is_none")] package:Option<RuntimePackagePin>,#[serde(default)] extensions:HashMap<String,Extension>}
@@ -1167,6 +1167,18 @@ fn validate_acme_email(email:&str)->Result<()>{
 }
 // Only explicit opt-in sites are enrolled. A site failure does not prevent
 // checking other certificates. No network or filesystem mutation in --plan.
+pub fn notify_tls(args:&[String])->Result<()>{
+    if unsafe{libc::geteuid()}!=0||!(args.len()==1||args.len()==2&&args[1]=="--status"){
+        return Err("usage (root): sakerphp tls notify MASTER_TOML [--status]".into())
+    }
+    let master=tls_trusted(&args[0],true,1024*1024)?;
+    let cfg:Config=toml::from_str(&read_toml(&master)?)?;
+    if !cfg.isolate_users{return Err("TLS notifications require isolated administrator master".into())}
+    let Some(policy)=cfg.tls_notifications.as_ref()else{
+        println!("SAKER_TLS_NOTIFY_DISABLED");return Ok(())
+    };
+    crate::tls_notifications::deliver(policy,args.len()==2)
+}
 pub fn renew_all_tls(args:&[String])->Result<()>{scheduled_tls(args,false)}
 pub fn failover_all_tls(args:&[String])->Result<()>{scheduled_tls(args,true)}
 fn scheduled_tls(args:&[String],selection:bool)->Result<()>{
@@ -1238,6 +1250,7 @@ fn scheduled_tls(args:&[String],selection:bool)->Result<()>{
         if failover_tls(&a).is_err(){
             fallback_failures+=1;
             eprintln!("SAKER_TLS_FAILOVER_SITE_FAILED host={host} mode={mode}");
+            if !plan&&!status{crate::tls_notifications::emit(cfg.tls_notifications.as_ref(),host,if selection{"failover-failed"}else{"standby-failed"},None,None);}
         }
     }
     println!("SAKER_TLS_FAILOVER_SUMMARY enrolled={} failed={fallback_failures} plan={plan} status={status} selection={selection}",fallbacks.len());
@@ -1255,6 +1268,7 @@ fn scheduled_tls(args:&[String],selection:bool)->Result<()>{
             failures+=1;
             // Sanitized logs; no certificate contents or account credentials.
             eprintln!("SAKER_ACME_RENEW_SITE_FAILED host={host}");
+            if !plan&&!status{crate::tls_notifications::emit(cfg.tls_notifications.as_ref(),host,"renewal-failed",None,None);}
         }
     }
     println!("SAKER_ACME_RENEW_SUMMARY enrolled={} failed={failures} plan={plan} status={status}",enrolled.len());
@@ -1356,7 +1370,10 @@ pub fn issue_tls(args:&[String])->Result<()>{
             protected(&path,false)?;
             let leaf=crate::acme_policy::leaf(&path)?;
             leaf_key=leaf.digest.clone();
-            if let Some(level)=crate::acme_policy::expiry_alert(now,leaf.end){eprintln!("SAKER_ACME_ALERT host={host} level={level} expires={} remaining_seconds={}",leaf.end,leaf.end.saturating_sub(now));}
+            if let Some(level)=crate::acme_policy::expiry_alert(now,leaf.end){
+                eprintln!("SAKER_ACME_ALERT host={host} level={level} expires={} remaining_seconds={}",leaf.end,leaf.end.saturating_sub(now));
+                crate::tls_notifications::expiry(cfg.tls_notifications.as_ref(),&host,"active",level,&leaf);
+            }
             let mut due=crate::acme_policy::fractional(leaf.start,leaf.end,policy.percent)?;
             let mut source="percent";
             if policy.strategy==crate::acme_policy::Strategy::Ari{
@@ -1369,6 +1386,7 @@ pub fn issue_tls(args:&[String])->Result<()>{
         }else{
             if !site.initial_tls{return Err("certificate-free revision is not an initial TLS site".into())}
             eprintln!("SAKER_ACME_ALERT host={host} level=pending certificate=missing");
+            crate::tls_notifications::emit(cfg.tls_notifications.as_ref(),&host,"certificate-pending",None,None);
         }
         if let Some(r)=crate::acme_client::renewal_status(dir,&lineage,&leaf_key)?{
             if now<r.next_retry{
@@ -1536,6 +1554,11 @@ pub fn failover_tls(args:&[String])->Result<()>{
     let active_previous=!active_primary&&!active_standby&&!explicit&&standby.is_some()&&
         crate::acme_client::previous_standby(dir,&lineage,&active_leaf.digest)?;
     if !active_primary&&!active_standby&&!active_previous{return Err("active leaf is neither configured primary nor standby; administrator reconciliation required".into())}
+    if apply{
+        if let Some(level)=crate::acme_policy::expiry_alert(now,active_leaf.end){
+            crate::tls_notifications::expiry(cfg.tls_notifications.as_ref(),&host,"active",level,&active_leaf);
+        }
+    }
     let primary_usable=primary.start<=now&&primary.end>now.saturating_add(policy.margin_seconds());
     let standby_usable=standby.as_ref().is_some_and(|s|s.start<=now&&s.end>now.saturating_add(300));
     let choice=crate::tls_failover::refresh_choice(choose(active_primary,primary_usable,standby_usable,policy.auto_restore),active_previous);
@@ -1556,6 +1579,7 @@ pub fn failover_tls(args:&[String])->Result<()>{
             }
             if let Some(level)=crate::acme_policy::expiry_alert(now,leaf.end){
                 eprintln!("SAKER_TLS_STANDBY_ALERT host={host} level={level} expires={}",leaf.end);
+                crate::tls_notifications::expiry(cfg.tls_notifications.as_ref(),&host,"standby",level,leaf);
             }
             let mut due=crate::acme_policy::fractional(leaf.start,leaf.end,effective.percent)?;
             let mut schedule="percent";
@@ -1620,6 +1644,7 @@ pub fn failover_tls(args:&[String])->Result<()>{
         Choice::KeepPrimary|Choice::KeepStandby=>return Ok(()),
         Choice::Unavailable=>{
             eprintln!("SAKER_TLS_FAILOVER_ALERT host={host} level=unavailable");
+            if apply{crate::tls_notifications::emit(cfg.tls_notifications.as_ref(),&host,"failover-unavailable",None,None);}
             return Err("no eligible failover certificate; existing accepted revision unchanged".into())
         },
         Choice::ActivateStandby|Choice::RefreshStandby=>{
@@ -1637,6 +1662,7 @@ pub fn failover_tls(args:&[String])->Result<()>{
     rotate_tls_checked(&[args[0].clone(),host.clone(),tls_strpath(cert)?.to_owned(),tls_strpath(key)?.to_owned(),tls_strpath(selected_ca)?.to_owned(),revision],
         false,Some((&active,&source_hash,&master_hash)))?;
     println!("SAKER_TLS_FAILOVER_PUBLICATION_REQUESTED host={host} action={}",choice.name());
+    crate::tls_notifications::emit(cfg.tls_notifications.as_ref(),&host,"failover-publication-requested",Some(choice.name()),None);
     Ok(())
 }
 

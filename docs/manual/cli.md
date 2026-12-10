@@ -80,3 +80,7 @@ Phase 3 candidate: `tls failover ... --prepare` also renews an existing native s
 ### Scheduled failover (phase 4 candidate)
 
 `sudo sakerphp tls failover-all MASTER_TOML [--plan|--status]`: default applies local switch/refresh/restore for all configured fallback sites; --plan and --status are read-only, equivalent selection reports, no CA access. Existing `tls renew-all` also prepares/renews managed native standby; plan/status include fallback plans. Explicit pre-provisioned standby omitted from hourly issuance. Aggregate nonzero if any site fails, other sites continue. See [TLS](tls.md) and deployment timer instructions. No new TOML settings.
+
+### TLS notification delivery (candidate)
+
+`sudo sakerphp tls notify MASTER_TOML [--status]`: absent tls_notifications prints disabled; status read-only reports pending/delivered counts and hook configured. Default processes up to 16 oldest pending via root-configured hook, retries failures on next invocation, nonzero for delivery errors; no CA or worker publication. Optional systemd example every five minutes. See TLS for event schema, at-least-once contract and limits.

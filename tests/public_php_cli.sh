@@ -39,6 +39,7 @@ assert $'phrunner-master\ntls-failover\nmaster.toml\nexample.com\n--plan' tls fa
 assert $'phrunner-master\ntls-failover\nmaster.toml\nexample.com\n--prepare' tls failover master.toml example.com --prepare
 assert $'phrunner-master\ntls-failover-all\nmaster.toml\n--plan' tls failover-all master.toml --plan
 assert $'phrunner-master\ntls-failover-all\nmaster.toml' tls failover-all master.toml
+assert $'phrunner-master\ntls-notify\nmaster.toml\n--status' tls notify master.toml --status
 assert $'phrunner-master\ntls-rotate\narg with spaces' tls rotate 'arg with spaces'
 assert $'phrunner-master\ntls-reconcile\narg with spaces' tls reconcile 'arg with spaces'
 assert $'phrunner-master\ntls-challenge-serve\nacme.toml' tls challenge-serve acme.toml

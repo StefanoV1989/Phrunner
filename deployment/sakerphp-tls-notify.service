@@ -1,0 +1,17 @@
+[Unit]
+Description=SakerPHP TLS notification outbox delivery
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=root
+Group=root
+UMask=0077
+ExecStart=/opt/sakerphp/sakerphp tls notify /etc/sakerphp/master.toml
+TimeoutStartSec=4min
+NoNewPrivileges=true
+PrivateTmp=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+StandardOutput=journal
+StandardError=journal

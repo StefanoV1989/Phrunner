@@ -135,3 +135,22 @@ reject_expired = true
 ```
 
 Strict mode checks the exact loaded leaf at certificate selection for new TLS handshakes, refuses before notBefore or at/after notAfter and when the clock is unavailable, disables TLS resumption and early data. Existing connections are not forcibly closed; no per-HTTP-request check. This is a leaf time validity policy, not chain trust/revocation verification. TLS missing or malformed certificate/key still cannot establish HTTPS; pending managed first issuance remains separately supported. Applies to managed HTTPS/dual worker and direct TLS, not legacy edge. HTTP transport is unchanged and no automatic downgrade occurs. Use an approved immutable revision/hot deploy or restart to change this setting; rotation preserves it. If a valid fallback has already been activated, its own leaf validity is checked. Offline integration tests use intentionally unverified clients, an expired/default site, expired/strict site and valid strict site; real CA lifecycle still pending. CI pending. No intermediate benchmark.
+
+## External TLS notifications (candidate)
+
+Opt in at master level, before `[[sites]]`:
+
+```toml
+[tls_notifications]
+directory = "/var/lib/sakerphp/tls-notifications"
+hook = "/usr/local/sbin/sakerphp-tls-alert"
+```
+
+Pre-create dedicated root-owned 0700 directory and keep ancestors protected. Hook is optional, protected canonical root-owned executable. Without it events remain queued. External email/webhook/monitoring integration is an administrator-supplied executable (no provider bundled), invoked as root with only absolute private JSON path as argument, PATH=/usr/bin:/bin, LC_ALL=C, no inherited environment/stdin/output. Return 0 only after acceptance; use protected provider credentials outside queue. Events schema v1: id, host, kind, optional detail and expires (Unix seconds), created (Unix seconds); no private keys, email or CA account credentials. Kind includes active-warning/critical/expired, standby-warning/critical/expired, certificate-pending, renewal-failed, standby-failed, failover-failed/unavailable, failover-publication-requested (not activation). Scheduled failures and active/standby expiry observed during applicable renewal/selection operations; disabled non-fallback renewals are not actively monitored by this feature. Plan/status never enqueue. Dedup by host/kind/detail/expiry and UTC hour (warning UTC day); may repeat at bucket boundary. Queue max 4096 JSON events, failures to queue are logged nonfatal. Independent delivery up to 16 oldest pending per invocation, ten-second hook timeout plus one-second termination grace, retries unsuccessful on subsequent runs; delivered IDs retained 48h and cleaned on delivery runs. At least once: deduplicate by id at receiver if a process crashes between successful external send and local receipt. No notification hook runs in serving or renewal/selector process. Optional five-minute sample timer, explicit installation; see deployment README.
+
+```sh
+sudo sakerphp tls notify /etc/sakerphp/master.toml --status
+sudo sakerphp tls notify /etc/sakerphp/master.toml
+```
+
+No full monitoring guarantee: failed queue writes, absent scheduler or hook, and disabled CA policy can prevent alerts. Inspect journal and outbox status. CI pending; actual provider/systemd deployment remains unverified.

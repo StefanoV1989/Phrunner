@@ -1,7 +1,7 @@
 name: Native regression and macroarea performance gate
 on:
   push:
-    branches: [feat/tls-expiry-policy]
+    branches: [feat/tls-notifications]
   workflow_dispatch:
     inputs:
       benchmark:
@@ -30,6 +30,8 @@ jobs:
           env -u PHP_CONFIG cargo test --release --manifest-path master/Cargo.toml --target-dir target/master
           if ldd target/master/release/phrunner-master | grep -E 'libphp|libpq|libmysql|libmariadb'; then exit 1; fi
           if nm target/master/release/phrunner-master | grep -E ' [Tt] (php_module_startup|zend_execute|pr_init)$'; then exit 1; fi
+      - name: Verify TLS notification outbox and independent hook delivery
+        run: sudo python3 -u tests/tls_notifications.py
       - name: Install build dependencies
         run: |
           sudo apt-get update

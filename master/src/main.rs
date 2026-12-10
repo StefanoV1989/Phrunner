@@ -7,6 +7,7 @@ mod acme_http01;
 mod acme_client;
 mod acme_policy;
 mod tls_failover;
+mod tls_notifications;
 mod http_ingress;
 mod php_ini_migration;
 #[path="../../src/ini_portable.rs"]
@@ -28,6 +29,9 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
     let args:Vec<String>=std::env::args().collect();
     if args.get(1).map(String::as_str)==Some("tls-challenge-serve"){
         return acme_http01::run(&args[2..])
+    }
+    if args.get(1).map(String::as_str)==Some("tls-notify"){
+        return supervisor::notify_tls(&args[2..])
     }
     if args.get(1).map(String::as_str)==Some("tls-failover-all"){
         return supervisor::failover_all_tls(&args[2..])

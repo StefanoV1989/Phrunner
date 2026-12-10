@@ -311,3 +311,7 @@ Independent standby renewal CI green. Candidate hourly renew-all prepares/renews
 ## Optional TLS expiry enforcement checkpoint
 
 Scheduled failover CI green; owner chose conventional browser behavior by default with opt-in worker [server.tls] reject_expired=true. Strict resolver refuses new leaf selection before notBefore or at/after notAfter, disables session resumption and early data for strict TLS only; no HTTP request-path work. Direct and managed worker TLS supported, existing connections drain normally; missing cert pending remains closed. Rotation preserves field via existing revision clone. No full revocation/chain validity guarantee. Tests/manual updated; CI pending, benchmark at HTTPS macroarea closure. Next actual ACME lifecycle/alerts and final gate.
+
+## TLS notification outbox checkpoint
+
+Expiry integration passed on prior runner, remaining old regressions still in progress at branch start. Candidate opt-in master tls_notifications directory/hook, persistent sanitized events, dedup, independent bounded root administrator delivery hook with retry and status, optional timer. No bundled provider, no HTTP-path work. Early focused master integration before PHP SDK. Docs/tests updated; CI pending. Next controlled real ACME lifecycle and deployment acceptance, then HTTPS closing benchmark; external provider setup and actual systemd installation require operator verification.
