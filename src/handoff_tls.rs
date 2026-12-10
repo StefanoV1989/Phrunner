@@ -1,20 +1,21 @@
 //! Worker-side TLS on the original client TCP connection. No TLS private
 //! keys or application data pass through the master. Bounded pending handshakes.
 use crate::handoff::{HandoffListener,HandoffPeer,valid_host};
+use crate::connection_limit::{LimitedListener,LimitedIo};
 use axum::{extract::connect_info::Connected,serve::{IncomingStream,Listener}};
 use futures_util::stream::{FuturesUnordered,StreamExt};
 use std::{future::Future,io,net::SocketAddr,pin::Pin,sync::Arc,time::Duration};
 use tokio::{net::TcpStream,time::timeout};
 use tokio_rustls::{server::TlsStream,TlsAcceptor};
-type Pending=Pin<Box<dyn Future<Output=Option<(TlsStream<TcpStream>,SocketAddr)>>+Send>>;
+type Pending=Pin<Box<dyn Future<Output=Option<(TlsStream<LimitedIo<TcpStream>>,SocketAddr)>>+Send>>;
 pub struct TlsHandoffListener{
-    inner:HandoffListener,
+    inner:LimitedListener<HandoffListener>,
     acceptor:TlsAcceptor,
     hosts:Arc<Vec<String>>,
     pending:FuturesUnordered<Pending>,
 }
 impl TlsHandoffListener{
-    pub fn new(inner:HandoffListener,config:Arc<rustls::ServerConfig>,hosts:Vec<String>)->Self{
+    pub fn new(inner:LimitedListener<HandoffListener>,config:Arc<rustls::ServerConfig>,hosts:Vec<String>)->Self{
         Self{inner,acceptor:TlsAcceptor::from(config),hosts:Arc::new(hosts),pending:FuturesUnordered::new()}
     }
 }
@@ -22,7 +23,7 @@ impl Connected<IncomingStream<'_,TlsHandoffListener>> for HandoffPeer{
     fn connect_info(stream:IncomingStream<'_,TlsHandoffListener>)->Self{Self(*stream.remote_addr())}
 }
 impl Listener for TlsHandoffListener{
-    type Io=TlsStream<TcpStream>;type Addr=SocketAddr;
+    type Io=TlsStream<LimitedIo<TcpStream>>;type Addr=SocketAddr;
     async fn accept(&mut self)->(Self::Io,Self::Addr){
         loop{
             tokio::select!{
@@ -49,7 +50,7 @@ impl Listener for TlsHandoffListener{
 // endpoint, never HTTP headers, determines whether a TLS handshake is needed.
 #[derive(Clone,Copy,Debug)]
 pub struct DualPeer{pub peer:SocketAddr,pub local:SocketAddr,pub tls:bool}
-pub enum DualIo{Plain(TcpStream),Tls(Box<TlsStream<TcpStream>>)}
+pub enum DualIo{Plain(LimitedIo<TcpStream>),Tls(Box<TlsStream<LimitedIo<TcpStream>>>)}
 impl tokio::io::AsyncRead for DualIo{
     fn poll_read(self:Pin<&mut Self>,cx:&mut std::task::Context<'_>,buf:&mut tokio::io::ReadBuf<'_>)->std::task::Poll<io::Result<()>>{
         match self.get_mut(){Self::Plain(s)=>Pin::new(s).poll_read(cx,buf),Self::Tls(s)=>Pin::new(s.as_mut()).poll_read(cx,buf)}
@@ -68,11 +69,11 @@ impl tokio::io::AsyncWrite for DualIo{
 }
 type DualPending=Pin<Box<dyn Future<Output=Option<(DualIo,DualPeer)>>+Send>>;
 pub struct DualHandoffListener{
-    inner:HandoffListener,acceptor:Option<TlsAcceptor>,hosts:Arc<Vec<String>>,
+    inner:LimitedListener<HandoffListener>,acceptor:Option<TlsAcceptor>,hosts:Arc<Vec<String>>,
     http:SocketAddr,pending:FuturesUnordered<DualPending>,
 }
 impl DualHandoffListener{
-    pub fn new(inner:HandoffListener,config:Arc<rustls::ServerConfig>,hosts:Vec<String>,http:SocketAddr)->Self{
+    pub fn new(inner:LimitedListener<HandoffListener>,config:Arc<rustls::ServerConfig>,hosts:Vec<String>,http:SocketAddr)->Self{
         Self{inner,acceptor:Some(TlsAcceptor::from(config)),hosts:Arc::new(hosts),http,pending:FuturesUnordered::new()}
     }
 }
@@ -80,7 +81,7 @@ impl Connected<IncomingStream<'_,DualHandoffListener>> for DualPeer{
     fn connect_info(stream:IncomingStream<'_,DualHandoffListener>)->Self{*stream.remote_addr()}
 }
 impl DualHandoffListener{
-    pub fn pending(inner:HandoffListener,http:SocketAddr)->Self{
+    pub fn pending(inner:LimitedListener<HandoffListener>,http:SocketAddr)->Self{
         Self{inner,acceptor:None,hosts:Arc::new(Vec::new()),http,pending:FuturesUnordered::new()}
     }
 }
@@ -93,7 +94,7 @@ impl Listener for DualHandoffListener{
                     if let Some(Some(pair))=result{return pair}
                 }
                 (stream,peer)=self.inner.accept(),if self.pending.len()<128=>{
-                    let Ok(local)=stream.local_addr()else{continue};
+                    let Ok(local)=stream.inner().local_addr()else{continue};
                     if local.port()==self.http.port(){
                         return (DualIo::Plain(stream),DualPeer{peer,local,tls:false})
                     }

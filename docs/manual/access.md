@@ -22,3 +22,14 @@ max_clients = 16384
 ```
 
 Remove the table or use empty ACLs to restore default behavior. Rate limiting is independent of concurrent request admission and TCP connection limits. Do not trust private networks indiscriminately. Check with the existing worker --check-config command; deploy a new approved worker revision or restart. Use a narrow trusted proxy list; the proxy must overwrite untrusted headers or append the observed sender address. No credentials or client identity logging is added.
+
+
+## HTTP access batch B — TCP admission (candidate)
+
+Optional `[access.connections]` with required integer `max_total` 1..65536, `max_per_ip` integer 0..max_total default 0 (off). Bounds actual accepted TCP sockets per site process/generation, not HTTP requests; shared across dual HTTP/HTTPS ports, actual socket peer IP (not forwarded identity), IPv4-mapped normalized. A lease follows socket through TLS handshake, keepalive and HTTP/2; release on failure/close. Global semaphore and optional 64 sharded active-IP maps bounded by active socket count, no queue; overload/contended shard closes new socket before HTTP/TLS handshake (not HTTP 429). TCP limit does not replace existing max_inflight PHP/static admission; HTTP/2 stream-specific policy and bandwidth remain separate. Managed handoff limit applies after master classification/descriptor transfer, before worker TLS; master classifier retains its existing bound, not a host-wide connection quota. Direct HTTP uses limited listener only when configured; direct TLS configured path uses bounded native handshake listener (128 pending, 5s) with same Rustls cert/expiry and ALPN H1/H2, while disabled path keeps existing axum-server. Across old/new generations limits are independent; no shared global quota or proxy-identity per TCP connection. Config restart/revision. Tests include direct HTTP/TLS keepalive and handshake lease, unit mapped IPv4 and global exhaustion; managed handoff tests existing, explicit enabled-policy managed coverage still required. Batch A/B checkpoint requested, no benchmark until macroarea closure. Trusted scheme, stream limits, Basic Auth and response policies remain.
+
+```toml
+[access.connections]
+max_total = 1024
+max_per_ip = 32
+```

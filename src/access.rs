@@ -46,6 +46,7 @@ pub struct Config{
     allow:Vec<String>,deny:Vec<String>,trusted_proxies:Vec<String>,
     forwarded:Forwarded,
     rate:Option<RateConfig>,
+    pub connections:Option<crate::connection_limit::Config>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]

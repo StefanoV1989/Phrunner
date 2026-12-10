@@ -59,6 +59,7 @@ pub struct Config {
     pub static_policy:crate::static_http::Policy,
     pub hosts:Vec<String>,
     pub access:Option<crate::access::Policy>,
+    pub connections:Option<std::sync::Arc<crate::connection_limit::Limit>>,
 }
 fn finish(base:&Path, raw:FileConfig, public_tls:bool,public_http:bool,pending_tls:bool)->Result<Config> {
     let hosts=raw.server.hosts.iter().map(|name|name.to_ascii_lowercase()).collect::<Vec<_>>();
@@ -130,8 +131,10 @@ fn finish(base:&Path, raw:FileConfig, public_tls:bool,public_http:bool,pending_t
         Some((certificate,key))
     }else{None};
     raw.static_policy.validate()?;
-    let access=raw.access.compile()?;
-    Ok(Config{listen,threads,inflight,root,public,entrypoints:scripts,ini,locked_ini:raw.php.locked_ini,required_extensions:raw.php.required_extensions,extensions:raw.php.extensions,forward_authorization:raw.php.forward_authorization,persistent_bootstrap:raw.php.persistent_bootstrap,persistent:raw.php.persistent,tls,reject_expired,static_policy:raw.static_policy,hosts,access})
+    let mut access_config=raw.access;
+    let connections=access_config.connections.take().map(|c|c.compile()).transpose()?;
+    let access=access_config.compile()?;
+    Ok(Config{listen,threads,inflight,root,public,entrypoints:scripts,ini,locked_ini:raw.php.locked_ini,required_extensions:raw.php.required_extensions,extensions:raw.php.extensions,forward_authorization:raw.php.forward_authorization,persistent_bootstrap:raw.php.persistent_bootstrap,persistent:raw.php.persistent,tls,reject_expired,static_policy:raw.static_policy,hosts,access,connections})
 }
 pub fn load(args:&[String])->Result<Config> {load_mode(args,false,false,false)}
 pub fn load_mode(args:&[String],public_tls:bool,public_http:bool,pending_tls:bool)->Result<Config> {
