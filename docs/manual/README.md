@@ -41,3 +41,5 @@ Incremental reference: real Pebble lifecycle CI green; live supervisor acceptanc
 Verified HTTPS macroarea: f8319e8, full CI 48482360097 and CLI 48482360056 green; see TLS for exact performance gate and operational checks still open.
 
 [Static HTTP guide](static-http.md) — candidate validators, cache headers, MIME and ranges; batch CI pending.
+
+Static HTTP batch B adds large-file streaming, gzip/Brotli and precompressed variants; see static guide. A/B not yet verified.

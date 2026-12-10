@@ -66,7 +66,7 @@ jobs:
         if: ${{ (github.event_name == 'push' && (contains(github.event.head_commit.message, '[checkpoint]') || contains(github.event.head_commit.message, '[benchmark]'))) || (github.event_name == 'workflow_dispatch' && (!inputs.master_only || inputs.benchmark)) }}
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential pkg-config autoconf bison re2c curl xz-utils libxml2-dev libssl-dev libcurl4-openssl-dev libonig-dev libicu-dev libpq-dev libzip-dev libjpeg-dev libpng-dev libfreetype6-dev libsodium-dev libsqlite3-dev zlib1g-dev wrk gdb pgbouncer
+          sudo apt-get install -y build-essential pkg-config autoconf bison re2c curl xz-utils libxml2-dev libssl-dev libcurl4-openssl-dev libonig-dev libicu-dev libpq-dev libzip-dev libjpeg-dev libpng-dev libfreetype6-dev libsodium-dev libsqlite3-dev zlib1g-dev wrk gdb pgbouncer brotli
       - name: Restore PHP SDK
         if: ${{ (github.event_name == 'push' && (contains(github.event.head_commit.message, '[checkpoint]') || contains(github.event.head_commit.message, '[benchmark]'))) || (github.event_name == 'workflow_dispatch' && (!inputs.master_only || inputs.benchmark)) }}
         id: php-cache
@@ -124,6 +124,7 @@ jobs:
         run: |
           PHP_CONFIG="$PWD/.build/php/bin/php-config" cargo test --release --bin phrunner static_http::tests::
           python3 -u tests/static_http.py
+          python3 -u tests/static_stream_compression.py
       - name: Verify gateway and direct response safety
         if: ${{ (github.event_name == 'push' && (contains(github.event.head_commit.message, '[checkpoint]') || contains(github.event.head_commit.message, '[benchmark]'))) || (github.event_name == 'workflow_dispatch' && (!inputs.master_only || inputs.benchmark)) }}
         run: |

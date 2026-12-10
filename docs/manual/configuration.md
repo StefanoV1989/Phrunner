@@ -204,3 +204,15 @@ Optional top-level `[tls_notifications]` table (absent disables). `directory` re
 ### Static HTTP options (candidate)
 
 Optional top-level worker `[static]` table. `cache_max_age` integer 0..31536000 seconds, default 0 (Cache-Control: no-cache). HTML always revalidates, approved other static assets may use configured max-age, with Expires. No effect on PHP, SakerFile cache or TLS. Use restart/approved worker revision to change. No custom MIME overrides in this batch. See [static guide](static-http.md).
+
+### Static large file and encoding options (candidate; supersedes 16 MiB cap)
+
+| Key | Type / default | Limits and behavior |
+|---|---|---|
+| static.max_file_mib | integer, 1024 | 1..16384 MiB; source and selected sidecar cap, over-limit source 404 |
+| static.stream_timeout_seconds | integer, 900 | 30..3600, checked on stream demand/read; not a socket idle deadline |
+| static.gzip | bool, false | Static gzip negotiation/encoding only |
+| static.brotli | bool, false | Static Brotli negotiation/encoding only |
+| static.precompressed | bool, true | Prefer fresh sibling .gz/.br for each enabled coding; no effect when both off |
+
+No PHP or upstream compression. On-demand compression is bounded to 256 B..1 MiB and four concurrent encoders per process. See static guide for negotiation, limits, cache and file-safety rules. Restart or approved revision required. CI pending.

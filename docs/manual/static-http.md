@@ -19,3 +19,21 @@ cache_max_age = 3600
 ```
 
 Use immutable/fingerprinted assets for long cache lifetime. ETags are weak and may expose file metadata; not an integrity or authorization mechanism. Date validators are second-resolution and not proof of byte identity. If-None-Match is preferred; If-Range with weak or unknown tag results in 200. Example: curl -H 'Range: bytes=0-99' http://127.0.0.1:8080/asset.txt. Existing unknown/forbidden files and symlinks remain inaccessible. Large-file streaming and compression are future batch work. Test: tests/static_http.py and src/static_http.rs. Candidate, CI not yet run.
+
+## Static HTTP batch B — large files and compression (candidate)
+
+Replace 16 MiB buffered static-file limit with configurable [static] max_file_mib=1024 (integer 1..16384; applies to source and selected sidecar, over-limit 404) and stream_timeout_seconds=900 (30..3600). Small selected bodies <=64 KiB remain buffered; larger GET/range streams use the pinned file descriptor, one demand-driven 64 KiB blocking pread at a time, metadata checked before/after each read, no unbounded producer or whole-file allocation; keep admission in the stream and every retained Bytes owner. Deadline checked on read/poll and in-flight read timeout; not a guarantee of interrupting a client whose connection stops polling or a blocked filesystem syscall. Mid-transfer mutation/error terminates the body, no PHP fallback; atomic deploy replacement recommended. HEAD/304 avoid file reads except dynamic compressed HEAD computes the length.
+
+[static] gzip=false and brotli=false (bool opt-in independently), precompressed=true (bool; only considered for enabled coding). Negotiate Accept-Encoding q=0..1, explicit over wildcard, absent prefers identity, ties br then gzip then identity; duplicates use minimum q. For GET with Range, choose identity when acceptable, otherwise negotiate full encoded response (no encoded range). If no acceptable available coding return 406 no-store. Static textual/JSON/manifest/WASM/SVG types only, no already compressed media, PHP or arbitrary upstream response compression. Vary: Accept-Encoding for enabled negotiation, including 304, representation-specific weak ETag (source metadata, coding, encoder revision or sidecar metadata), Last-Modified includes fresh sidecar mtime. Precompressed .br/.gz are sibling internal openat2 regular files of an existing allowed original, within cap, nonempty, mtime >= original and not future; no direct suffix serving, symlink, or missing original. Freshness is a timestamp heuristic, not proof of equivalent bytes; trusted deployment must generate and update matching sidecars atomically. Stale/missing/ineligible falls back to bounded on-demand encoding (256 B..1 MiB, fixed gzip level 4, Brotli quality 4 window 22; at most 4 encoders per process, nonblocking admission), otherwise another acceptable coding/identity. No large dynamic compression yet. At saturation with no acceptable alternative return 406. No PHP response compression; evaluate separate explicit safe policy later. No new CLI. Changes via worker restart/approved revision. Tests add actual decoding/HEAD/304, q values, stale and symlink sidecars, denies, range, >16 MiB stream, slow reader admission and disconnect recovery. Batch A/B unverified until checkpoint; remaining static index/directory/SPA/custom MIME and final baseline. No macroarea benchmark yet.
+
+```toml
+[static]
+cache_max_age = 3600
+max_file_mib = 1024
+stream_timeout_seconds = 900
+gzip = true
+brotli = true
+precompressed = true
+```
+
+Use e.g. `gzip -k asset.js` and `brotli -k asset.js` during a trusted asset build; publish matching original and sidecars together and keep original mtime no newer than sidecars. Browser requests negotiate encoding automatically. Inspect with `curl -I -H 'Accept-Encoding: br' http://127.0.0.1:8080/asset.js`. Test source: tests/static_stream_compression.py, src/static_http.rs. The earlier 16 MiB note is superseded by max_file_mib.

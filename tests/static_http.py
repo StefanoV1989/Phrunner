@@ -17,7 +17,7 @@ with tempfile.TemporaryDirectory(prefix='saker-static-http-') as td:
     (public/'code.php.txt').write_text('secret')
     (public/'huge.txt').write_bytes(b'');os.truncate(public/'huge.txt',16*1024*1024+1)
     cfg=base/'worker.toml'
-    cfg.write_text(f'[server]\nlisten="127.0.0.1:{PORT}"\n[application]\nroot={json.dumps(str(app))}\n[static]\ncache_max_age=120\n')
+    cfg.write_text(f'[server]\nlisten="127.0.0.1:{PORT}"\n[application]\nroot={json.dumps(str(app))}\n[static]\ncache_max_age=120\nmax_file_mib=16\n')
     def get(path='/asset.txt',method='GET',headers=None):
         c=http.client.HTTPConnection('127.0.0.1',PORT,timeout=3)
         try:

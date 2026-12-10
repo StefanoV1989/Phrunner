@@ -320,8 +320,8 @@ async fn handle_transport(app:Arc<App>,peer:SocketAddr,local:SocketAddr,tls:bool
         let root=app.public_fd.clone();
         let head=req.method()==Method::HEAD;
         let static_method=req.method()==Method::GET || head;
-        let request=static_http::Request::from_headers(req.headers(),head,static_method);
         let static_policy=app.static_policy;
+        let request=static_http::Request::from_headers(req.headers(),head,static_method,static_policy);
         let result=tokio::task::spawn_blocking(move||{
             // Keep the existing request admission alive with the response bytes.
             static_http::serve(&root,&candidate,kind,request,static_policy,permit)
