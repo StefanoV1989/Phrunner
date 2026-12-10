@@ -50,6 +50,8 @@ pub struct Config{
     pub requests:Option<crate::connection_limit::Config>,
     pub basic_auth:Option<crate::basic_auth::Config>,
     forwarded_scheme:bool,
+    pub hotlink:Option<crate::hotlink::Config>,
+    pub bandwidth:Option<crate::bandwidth::Config>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]

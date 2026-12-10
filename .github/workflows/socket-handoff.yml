@@ -134,6 +134,10 @@ jobs:
           python3 -u tests/http_access_extended.py
           PHP_CONFIG="$PWD/.build/php/bin/php-config" cargo test --release --bin phrunner response_policy::tests::
           python3 -u tests/response_policy.py
+          PHP_CONFIG="$PWD/.build/php/bin/php-config" cargo test --release --bin phrunner request_limit::tests::
+          PHP_CONFIG="$PWD/.build/php/bin/php-config" cargo test --release --bin phrunner hotlink::tests::
+          PHP_CONFIG="$PWD/.build/php/bin/php-config" cargo test --release --bin phrunner bandwidth::tests::
+          python3 -u tests/hotlink_bandwidth.py
       - name: Verify gateway and direct response safety
         if: ${{ (github.event_name == 'push' && (contains(github.event.head_commit.message, '[checkpoint]') || contains(github.event.head_commit.message, '[benchmark]'))) || (github.event_name == 'workflow_dispatch' && (!inputs.master_only || inputs.benchmark)) }}
         run: |
