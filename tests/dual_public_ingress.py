@@ -46,6 +46,9 @@ try:
             rules.write_text('Cache On\nCache Exact /cached TTL=60\n');os.chown(rules,23302,23302);rules.chmod(0o600)
             script=app/'public/index.php'
             script.write_text('<?php if ($_SERVER["REQUEST_URI"]==="/cached") header("Cache-Control: public, s-maxage=60"); echo json_encode(["host"=>"b.test","pid"=>getmypid(),"ip"=>$_SERVER["REMOTE_ADDR"],"https"=>$_SERVER["HTTPS"]??"off","scheme"=>$_SERVER["REQUEST_SCHEME"],"port"=>$_SERVER["SERVER_PORT"],"nonce"=>$_SERVER["REQUEST_URI"]==="/cached"?bin2hex(random_bytes(8)):null]);')
+        if DUAL and not INITIAL:
+            worker=base/'b.test.toml'
+            worker.write_text(worker.read_text().replace('[server.tls]\n','http2_max_streams=4\n[server.tls]\n')+'\n[access.connections]\nmax_total=8\nmax_per_ip=4\n')
         token='abcDEF0123456789_abcdefghijklmnop'
         challenge=base/'acme-b'/'.well-known/acme-challenge';challenge.mkdir(parents=True)
         (challenge/token).write_text(token+'.'+'x'*43)
@@ -128,6 +131,33 @@ try:
                 for host,tls in ([('a.test',True)] if POLICY or DUAL else [('a.test',True),('b.test',False)]):
                     try:get(host,tls);raise AssertionError('wrong transport routed')
                     except (OSError,http.client.HTTPException):pass
+                if DUAL and not INITIAL:
+                    from h2_settings import advertised_limit
+                    assert advertised_limit(ADDRESS,HTTPS,'b.test',str(cert))==4
+                    # Both listeners share one site TCP admission table. Keep
+                    # two HTTP and two TLS connections open, then try a fifth.
+                    held=[]
+                    try:
+                        for secure in (False,True,False,True):
+                            raw=socket.create_connection((ADDRESS,HTTPS if secure else HTTP),timeout=3)
+                            conn=ctx.wrap_socket(raw,server_hostname='b.test') if secure else raw
+                            held.append(conn)
+                            conn.sendall(b'GET / HTTP/1.1\r\nHost: b.test\r\n\r\n')
+                            response=http.client.HTTPResponse(conn);response.begin();assert response.status==200;response.read()
+                        for secure in (False,True):
+                            raw=socket.create_connection((ADDRESS,HTTPS if secure else HTTP),timeout=3)
+                            conn=raw
+                            try:
+                                if secure:conn=ctx.wrap_socket(raw,server_hostname='b.test')
+                                conn.sendall(b'GET / HTTP/1.1\r\nHost: b.test\r\n\r\n')
+                                assert conn.recv(1)==b'', 'fifth site connection accepted'
+                            except (ConnectionResetError,BrokenPipeError,ssl.SSLError):pass
+                            finally:conn.close()
+                        assert get('a.test',False)==a
+                    finally:
+                        for conn in held:conn.close()
+                    time.sleep(.2)
+                    assert get('b.test',True)['pid']==b['pid']
                 if DUAL:
                     plain=get('b.test',False,extra='X-Forwarded-Proto: https\r\n')
                     secure=get('b.test',True,extra='X-Forwarded-Proto: http\r\n')

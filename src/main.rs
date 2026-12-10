@@ -291,8 +291,8 @@ async fn handle_transport(app:Arc<App>,peer:SocketAddr,local:SocketAddr,tls:bool
     let mark_app=policy.is_some()||html;
     let mut reply=handle_access(app,peer,local,tls,mark_app,req).await;
     if let (Some(policy),Some(path))=(policy,path){policy.apply(&path,tls,head,&mut reply);}
-    if html{error_pages::apply(&mut reply,head);}
-    if private{reply.headers_mut().insert(header::CACHE_CONTROL,HeaderValue::from_static("private, no-store"));reply.headers_mut().remove(header::EXPIRES);}
+    if reply.status().is_client_error()||reply.status().is_server_error(){error_pages::apply(&mut reply,html,head);}
+    if private&&!reply.status().is_client_error()&&!reply.status().is_server_error(){reply.headers_mut().insert(header::CACHE_CONTROL,HeaderValue::from_static("private, no-store"));reply.headers_mut().remove(header::EXPIRES);}
     if hotlink&&reply.extensions_mut().remove::<hotlink::Restricted>().is_some(){
         reply.headers_mut().insert(header::CACHE_CONTROL,HeaderValue::from_static("private, no-store"));
         reply.headers_mut().remove(header::EXPIRES);
@@ -563,7 +563,7 @@ async fn handle_routed(app:Arc<App>,peer:SocketAddr,local:SocketAddr,tls:bool,ef
             }else if method=="HEAD"{
                 *r.body_mut()=Body::empty();
             }
-            if mark_app{r.extensions_mut().insert(response_policy::ApplicationResponse);}
+            if mark_app||r.status().is_client_error()||r.status().is_server_error(){r.extensions_mut().insert(response_policy::ApplicationResponse);}
             if restricted{r.extensions_mut().insert(hotlink::Restricted);}
             r
         },
