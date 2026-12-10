@@ -92,3 +92,8 @@ Exact C–E commit `f3c86f818d7b606f486c643bfa69773389e96552` passed [full funct
 [server]
 http2_max_streams = 64
 ```
+
+
+## Access batch G — branded browser errors and policy integration hardening (candidate)
+
+Default server-generated errors (400,401,403,404,405,408,413,429,500,502,503,504) use a self-contained HTML page with the existing approved unchanged Saker falcon mark when the request explicitly accepts text/html, without reflected URL, stack trace or version. Non-browser/default requests retain existing text/empty behavior. Preserve status and protocol headers (WWW-Authenticate, Retry-After, Allow), HEAD length, no-store/nosniff/CSP and no-referrer; no change to reserved ACME, malformed/unknown host or PHP-generated errors, configured custom HTML takes priority. Third-party PHP logo not bundled pending asset/license review; neutral Saker PHP branding. HTTP request lease now follows final decorated/paced response, not an intermediate body. Matched hotlink original/rewritten successful static/PHP responses now private,no-store and bypass internal cache to avoid shared-cache bypass. HTTP/2 cap tests read actual SETTINGS over ALPN on direct TLS and managed handoff; existing managed TLS test exercises TCP cap configured for one site and H1/H2 isolation. More explicit PHP authentication/cache and managed dual transport admission tests follow before final benchmark. Candidate code; no CI requested on F/G ordinary pushes.

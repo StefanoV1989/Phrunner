@@ -21,9 +21,12 @@ impl Config{
         Ok(Policy{prefixes:self.prefixes,allowed_hosts:hosts,allow_missing:self.allow_missing})
     }
 }
+#[derive(Clone,Copy)]
+pub struct Restricted;
 impl Policy{
+    pub fn matches(&self,path:&str)->bool{self.prefixes.iter().any(|p|path.starts_with(p))}
     pub fn permits(&self,path:&str,headers:&HeaderMap)->bool{
-        if !self.prefixes.iter().any(|p|path.starts_with(p)){return true}
+        if !self.matches(path){return true}
         if headers.get_all(header::CONNECTION).iter().any(|v|v.to_str().map_or(true,|s|s.split(',').any(|n|n.trim().eq_ignore_ascii_case("referer")))){return false}
         let mut values=headers.get_all(header::REFERER).iter();
         let Some(value)=values.next()else{return self.allow_missing};

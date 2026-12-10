@@ -7,10 +7,10 @@ with tempfile.TemporaryDirectory(prefix='saker-response-policy-') as td:
     err=base/'404.html';err.write_text('<h1>Not here</h1>');err.chmod(0o600)
     cfg=base/'worker.toml';orig=f'[server]\nlisten="127.0.0.1:{PORT}"\n[application]\nroot={json.dumps(str(app))}\n'
     cfg.write_text(orig+f'[response.headers]\nX-Frame-Options="DENY"\nStrict-Transport-Security="max-age=3600"\n[response.errors]\n"404"={json.dumps(str(err))}\n[[response.routes]]\nprefix="/docs/"\n[response.routes.headers]\nX-Frame-Options="SAMEORIGIN"\nAccess-Control-Allow-Origin="https://example.test"\n')
-    def get(path='/',method='GET'):
+    def get(path='/',method='GET',headers=None):
         c=http.client.HTTPConnection('127.0.0.1',PORT,timeout=3)
         try:
-            c.request(method,path);r=c.getresponse();return r.status,{k.lower():v for k,v in r.getheaders()},r.read()
+            c.request(method,path,headers=headers or {});r=c.getresponse();return r.status,{k.lower():v for k,v in r.getheaders()},r.read()
         finally:c.close()
     log=base/'run.log'
     with log.open('wb') as out:
@@ -28,6 +28,7 @@ with tempfile.TemporaryDirectory(prefix='saker-response-policy-') as td:
             s,h,d=get('/missing');assert s==404 and d==b'<h1>Not here</h1>' and h['cache-control']=='no-store'
             s,h,d=get('/missing','HEAD');assert s==404 and not d and h['content-length']==str(len(b'<h1>Not here</h1>'))
             assert get('/.env')[0]==404
+            s,h,d=get('/missing',headers={'Accept':'text/html'});assert d==b'<h1>Not here</h1>'
         except Exception:print(log.read_text(),flush=True);raise
         finally:
             if proc.poll() is None:proc.send_signal(signal.SIGTERM)

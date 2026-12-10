@@ -27,7 +27,7 @@ with tempfile.TemporaryDirectory(prefix='saker-hotlink-') as td:
                 s,h,d=get(path,ref);assert s==403 and h['cache-control']=='no-store'
             start=time.monotonic()
             s,h,d=get(path,'https://example.test/page')
-            assert s==200 and d==b'x'*8192 and h['content-length']=='8192'
+            assert s==200 and d==b'x'*8192 and h['content-length']=='8192' and h['cache-control']=='private, no-store'
             assert time.monotonic()-start>=.85
             s,h,d=get(path,'https://example.test/page','HEAD')
             assert s==200 and not d and h['content-length']=='8192'

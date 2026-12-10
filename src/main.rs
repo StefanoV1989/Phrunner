@@ -17,6 +17,7 @@ mod response_policy;
 mod hotlink;
 mod bandwidth;
 mod http2_limit;
+mod error_pages;
 mod sakerfile;
 mod http_cache;
 mod sakerfile_live;
@@ -280,21 +281,28 @@ async fn handle_transport(app:Arc<App>,peer:SocketAddr,local:SocketAddr,tls:bool
         }
     }
     let rate=app.bandwidth;
-    if let Some(policy)=app.response.clone(){
-        let head=req.method()==Method::HEAD;
-        let path=routing::normalize(req.uri().path()).map(|v|v.into_owned()).unwrap_or_default();
-        let private=app.basic_auth.is_some();
-        let mut reply=handle_access(app,peer,local,tls,req).await;
-        policy.apply(&path,tls,head,&mut reply);
-        if private{reply.headers_mut().insert(header::CACHE_CONTROL,HeaderValue::from_static("private, no-store"));reply.headers_mut().remove(header::EXPIRES);}
-        if let Some(rate)=rate{let (parts,body)=reply.into_parts();reply=Response::from_parts(parts,bandwidth::wrap(body,rate));}
-        return reply
+    let head=req.method()==Method::HEAD;
+    let html=req.headers().contains_key(header::ACCEPT)&&static_http::accepts_html(req.headers());
+    let policy=app.response.clone();
+    let path=policy.as_ref().map(|_|routing::normalize(req.uri().path()).map(|v|v.into_owned()).unwrap_or_default());
+    let private=app.basic_auth.is_some();
+    let hotlink=app.hotlink.is_some();
+    let limited=app.requests.is_some();
+    let mark_app=policy.is_some()||html;
+    let mut reply=handle_access(app,peer,local,tls,mark_app,req).await;
+    if let (Some(policy),Some(path))=(policy,path){policy.apply(&path,tls,head,&mut reply);}
+    if html{error_pages::apply(&mut reply,head);}
+    if private{reply.headers_mut().insert(header::CACHE_CONTROL,HeaderValue::from_static("private, no-store"));reply.headers_mut().remove(header::EXPIRES);}
+    if hotlink&&reply.extensions_mut().remove::<hotlink::Restricted>().is_some(){
+        reply.headers_mut().insert(header::CACHE_CONTROL,HeaderValue::from_static("private, no-store"));
+        reply.headers_mut().remove(header::EXPIRES);
     }
-    let reply=handle_access(app,peer,local,tls,req).await;
-    if let Some(rate)=rate{let (parts,body)=reply.into_parts();return Response::from_parts(parts,bandwidth::wrap(body,rate))}
+    let lease=if limited{reply.extensions_mut().remove::<request_limit::RequestLease>()}else{None};
+    if let Some(rate)=rate{let (parts,body)=reply.into_parts();reply=Response::from_parts(parts,bandwidth::wrap(body,rate));}
+    if let Some(lease)=lease{let (parts,body)=reply.into_parts();reply=Response::from_parts(parts,request_limit::hold(body,lease.0));}
     reply
 }
-async fn handle_access(app:Arc<App>,peer:SocketAddr,local:SocketAddr,tls:bool,mut req:Request)->Reply{
+async fn handle_access(app:Arc<App>,peer:SocketAddr,local:SocketAddr,tls:bool,mark_app:bool,mut req:Request)->Reply{
     // Site access applies before rewrite, static resolution, cache and PHP.
     // No IP map, clock, lock or header parse when access is disabled.
     let identity=if let Some(policy)=&app.access{
@@ -333,20 +341,20 @@ async fn handle_access(app:Arc<App>,peer:SocketAddr,local:SocketAddr,tls:bool,mu
         req.headers_mut().remove(header::AUTHORIZATION);
     }
     let authenticated=app.basic_auth.is_some();
-    let mut response=handle_routed(app,peer,local,tls,effective_tls,identity,req).await;
+    let mut response=handle_routed(app,peer,local,tls,effective_tls,identity,mark_app,req).await;
     if authenticated{
         response.headers_mut().insert(header::CACHE_CONTROL,HeaderValue::from_static("private, no-store"));
         response.headers_mut().remove(header::EXPIRES);
     }
     if let Some(lease)=request_lease{
-        let (parts,body)=response.into_parts();
-        response=Response::from_parts(parts,request_limit::hold(body,lease));
+        response.extensions_mut().insert(request_limit::RequestLease(Arc::new(lease)));
     }
     response
 }
-async fn handle_routed(app:Arc<App>,peer:SocketAddr,local:SocketAddr,tls:bool,effective_tls:bool,identity:access::Identity,req:Request)->Reply{
+async fn handle_routed(app:Arc<App>,peer:SocketAddr,local:SocketAddr,tls:bool,effective_tls:bool,identity:access::Identity,mark_app:bool,req:Request)->Reply{
     let Some(mut path)=routing::normalize(req.uri().path()) else {return plain(StatusCode::NOT_FOUND,"Not found");};
     if app.hotlink.as_ref().is_some_and(|p|!p.permits(&path,req.headers())){return hotlink_denial()}
+    let mut restricted=app.hotlink.as_ref().is_some_and(|p|p.matches(&path));
     // Pin only the compiled snapshot. No lock is held during evaluation, I/O,
     // PHP execution, or a response's lifetime.
     let (policy,cache_epoch)=match app.rules.read(){
@@ -389,6 +397,7 @@ async fn handle_routed(app:Arc<App>,peer:SocketAddr,local:SocketAddr,tls:bool,ef
         }
     }
     if rewritten_path&&app.hotlink.as_ref().is_some_and(|p|!p.permits(&path,req.headers())){return hotlink_denial()}
+    if rewritten_path{restricted|=app.hotlink.as_ref().is_some_and(|p|p.matches(&path));}
     // No optional filesystem probes on the disabled PHP route.
     let index_candidate=path.ends_with('/');
     let head=req.method()==Method::HEAD;
@@ -416,7 +425,7 @@ async fn handle_routed(app:Arc<App>,peer:SocketAddr,local:SocketAddr,tls:bool,ef
             static_http::dispatch(&root,&candidate,request,&static_policy,permit,rules.as_deref(),query.as_deref(),&method,redirect.as_deref(),spa,listing)
         }).await;
         match result{
-            Ok(Ok(Some(reply)))=>return reply,
+            Ok(Ok(Some(mut reply)))=>{if restricted{reply.extensions_mut().insert(hotlink::Restricted);}return reply},
             Ok(Ok(None))=>{},
             _=>return plain(StatusCode::NOT_FOUND,"Not found"),
         }
@@ -470,7 +479,7 @@ async fn handle_routed(app:Arc<App>,peer:SocketAddr,local:SocketAddr,tls:bool,ef
     // checks. This first integration caches only complete PHP responses.
     use axum::body::HttpBody as _;
     let mut ticket=None;
-    if app.basic_auth.is_none()&&cache_epoch.is_some()&&nominated.is_empty()&&req.body().size_hint().exact()==Some(0){
+    if !restricted&&app.basic_auth.is_none()&&cache_epoch.is_some()&&nominated.is_empty()&&req.body().size_hint().exact()==Some(0){
         if let (Some(p),Some(epoch),Some(authority))=(&policy,cache_epoch,authority.as_ref()){
             let mode=http_cache::request_mode(req.method(),req.headers());
             if mode!=http_cache::RequestMode::Bypass&&!p.cache().header_denied(req.headers()){
@@ -489,7 +498,8 @@ async fn handle_routed(app:Arc<App>,peer:SocketAddr,local:SocketAddr,tls:bool,ef
                                             headers.insert(header::AGE,HeaderValue::from_str(&value.age(Instant::now()).to_string()).expect("numeric Age"));
                                             let mut response=Response::new(Body::from(Bytes::from_owner(CachedBody{value,_permit:permit})));
                                             *response.headers_mut()=headers;
-                                            if app.response.is_some(){response.extensions_mut().insert(response_policy::ApplicationResponse);}
+                                            if mark_app{response.extensions_mut().insert(response_policy::ApplicationResponse);}
+                                            if restricted{response.extensions_mut().insert(hotlink::Restricted);}
                                             return response
                                         }
                                     }
@@ -553,7 +563,8 @@ async fn handle_routed(app:Arc<App>,peer:SocketAddr,local:SocketAddr,tls:bool,ef
             }else if method=="HEAD"{
                 *r.body_mut()=Body::empty();
             }
-            if app.response.is_some(){r.extensions_mut().insert(response_policy::ApplicationResponse);}
+            if mark_app{r.extensions_mut().insert(response_policy::ApplicationResponse);}
+            if restricted{r.extensions_mut().insert(hotlink::Restricted);}
             r
         },
         Ok(Err(_))=>plain(StatusCode::INTERNAL_SERVER_ERROR,"PHP worker stopped"),
@@ -882,7 +893,7 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
             ($listener:expr,$router:expr,$peer:ty,$identity:expr) => {{
                 let listener=$listener;
                 let router:Router=$router;
-                let stop=async move{if shutdown::wait(shutdown_fd).await.is_err(){std::process::abort()}};
+                let stop=async move{match shutdown::wait(shutdown_fd).await{Ok(signal)=>println!("PHrunner graceful shutdown requested signal={signal}"),Err(_)=>std::process::abort()}};
                 if let Some(n)=http2_max_streams{
                     http2_limit::serve(listener,router,$identity,n,stop).await
                 }else{

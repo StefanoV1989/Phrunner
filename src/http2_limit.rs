@@ -33,7 +33,8 @@ where L:Listener,L::Io:Send+'static,C:Clone+Send+Sync+'static,F:Fn(L::Addr)->C,
                     });
                     let conn=builder.serve_connection_with_upgrades(TokioIo::new(io),svc);
                     tokio::pin!(conn);
-                    if *stop.borrow(){
+                    let stopping=*stop.borrow();
+                    if stopping{
                         conn.as_mut().graceful_shutdown();
                         let _=tokio::time::timeout(Duration::from_secs(30),conn).await;
                     }else{

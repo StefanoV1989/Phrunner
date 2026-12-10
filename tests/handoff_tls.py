@@ -17,7 +17,7 @@ with tempfile.TemporaryDirectory(prefix='phrunner-handoff-tls-') as td:
         cfg=base/f'{host}.toml'
         cfg.write_text(f'[server]\nlisten="127.0.0.1:{PORT}"\nphp_threads=2\nmax_inflight=16\nhosts=["{host}"]\n[server.tls]\ncertificate={json.dumps(str(cert))}\nprivate_key={json.dumps(str(key))}\n[application]\nroot={json.dumps(str(app))}\n[php]\nini={json.dumps(str(ROOT/"php.ini"))}\n')
         if host=='b.test':
-            cfg.write_text(cfg.read_text().replace('[server.tls]\n','[server.tls]\nreject_expired=true\n'))
+            cfg.write_text(cfg.read_text().replace('[server.tls]\n','http2_max_streams=3\n[server.tls]\nreject_expired=true\n')+'\n[access.connections]\nmax_total=8\nmax_per_ip=4\n')
         text+=f'[[sites]]\nhosts=["{host}"]\nruntime={json.dumps(str(RUNTIME))}\nconfig={json.dumps(str(cfg))}\n'
     master_cfg=base/'master.toml';master_cfg.write_text(text)
     ca=base/'ca.pem';ca.write_text(''.join(p.read_text() for p in certs.values()))
@@ -54,6 +54,9 @@ with tempfile.TemporaryDirectory(prefix='phrunner-handoff-tls-') as td:
                     try:
                         with unverified.wrap_socket(raw,server_hostname=name):raise AssertionError('unexpected TLS route')
                     except (ssl.SSLError,OSError):pass
+            # Configured H2 cap is actually advertised on the wire by the managed worker.
+            from h2_settings import advertised_limit
+            assert advertised_limit('127.0.0.1',PORT,'b.test',str(ca))==3
             # Real HTTP/2 negotiated via ALPN; verify authority isolation.
             def curl(host,authority=None):
                 args=['curl','--silent','--show-error','--noproxy','*','--http2','--max-time','5','--cacert',str(ca),'--resolve',f'{host}:{PORT}:127.0.0.1','-w','\\n%{http_version} %{http_code}',f'https://{host}:{PORT}/']

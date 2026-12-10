@@ -11,13 +11,15 @@ with tempfile.TemporaryDirectory(prefix='saker-http-access-') as td:
     (pub/'index.html').write_text('public')
     cfg=base/'worker.toml';cert=base/'cert.pem';key=base/'key.pem'
     subprocess.run(['openssl','req','-x509','-newkey','rsa:2048','-nodes','-days','1','-subj','/CN=localhost','-keyout',str(key),'-out',str(cert)],check=True,capture_output=True)
-    settings=f'[server]\nlisten="127.0.0.1:{PORT}"\n[server.tls]\ncertificate={json.dumps(str(cert))}\nprivate_key={json.dumps(str(key))}\n[application]\nroot={json.dumps(str(app))}\n[access.basic_auth]\nrealm="Private"\n[access.basic_auth.users]\nuser={json.dumps(hash_value)}\n[access.requests]\nmax_total=4\nmax_per_ip=2\n'
+    settings=f'[server]\nlisten="127.0.0.1:{PORT}"\nhttp2_max_streams=5\n[server.tls]\ncertificate={json.dumps(str(cert))}\nprivate_key={json.dumps(str(key))}\n[application]\nroot={json.dumps(str(app))}\n[access.basic_auth]\nrealm="Private"\n[access.basic_auth.users]\nuser={json.dumps(hash_value)}\n[access.requests]\nmax_total=4\nmax_per_ip=2\n'
     cfg.write_text(settings)
     context=ssl._create_unverified_context()
-    def get(auth=None,method='GET',path='/'):
+    def get(auth=None,method='GET',path='/',accept=None):
         c=http.client.HTTPSConnection('127.0.0.1',PORT,timeout=4,context=context)
         try:
-            c.request(method,path,headers={'Authorization':auth} if auth else {});r=c.getresponse()
+            headers={'Authorization':auth} if auth else {}
+            if accept:headers['Accept']=accept
+            c.request(method,path,headers=headers);r=c.getresponse()
             return r.status,{k.lower():v for k,v in r.getheaders()},r.read()
         finally:c.close()
     token='Basic '+base64.b64encode(b'user:secret').decode()
@@ -32,6 +34,8 @@ with tempfile.TemporaryDirectory(prefix='saker-http-access-') as td:
                 except OSError:pass
                 time.sleep(.05)
             else:raise RuntimeError('readiness timeout '+log.read_text())
+            from h2_settings import advertised_limit
+            assert advertised_limit('127.0.0.1',PORT,'localhost')==5
             s,h,d=get();assert s==401 and h['www-authenticate']=='Basic realm="Private", charset="UTF-8"' and h['cache-control']=='no-store'
             for auth in ('Basic !!!','Bearer secret','Basic '+base64.b64encode(b'user:bad').decode(),'Basic '+base64.b64encode(b'unknown:secret').decode()):
                 assert get(auth)[0]==401,auth
@@ -39,6 +43,8 @@ with tempfile.TemporaryDirectory(prefix='saker-http-access-') as td:
             s,h,d=get(token,'HEAD');assert s==200 and not d and h['cache-control']=='private, no-store'
             assert get(path='/missing')[0]==401
             assert get(token,path='/missing')[0]==404
+            s,h,d=get(token,path='/missing',accept='text/html');assert s==404 and b'Saker PHP' in d and h['content-type'].startswith('text/html')
+            s,h,d=get(path='/',accept='text/html');assert s==401 and 'www-authenticate' in h and b'Saker PHP' in d
             assert get()[0]==401
         except Exception:print(log.read_text(),flush=True);raise
         finally:

@@ -95,6 +95,7 @@ impl Policy{
         if response.extensions().get::<ApplicationResponse>().is_none(){
             if let Some(data)=self.errors.get(&response.status().as_u16()){
                 *response.body_mut()=if head{Body::empty()}else{Body::from(data.clone())};
+                response.extensions_mut().insert(crate::error_pages::CustomError);
                 let h=response.headers_mut();
                 for n in [header::CONTENT_ENCODING,header::CONTENT_RANGE,header::ETAG,header::LAST_MODIFIED,header::EXPIRES,header::ACCEPT_RANGES]{h.remove(n);}
                 h.insert(header::CONTENT_TYPE,HeaderValue::from_static("text/html; charset=utf-8"));
