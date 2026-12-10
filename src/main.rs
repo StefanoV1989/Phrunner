@@ -13,6 +13,7 @@ mod access;
 mod connection_limit;
 mod basic_auth;
 mod request_limit;
+mod response_policy;
 mod sakerfile;
 mod http_cache;
 mod sakerfile_live;
@@ -74,7 +75,7 @@ struct Job {
     _admission: Arc<OwnedSemaphorePermit>,
 }
 struct Script { name:String, filename:String, native:CString }
-struct App { cache:Arc<http_cache::Cache>,rules:sakerfile_live::Snapshot, tx: crossbeam_channel::Sender<Job>, admission: Arc<Semaphore>, public: PathBuf, public_fd: Arc<std::fs::File>, static_policy:Arc<static_http::Policy>, access:Option<access::Policy>, requests:Option<Arc<connection_limit::Limit>>, basic_auth:Option<basic_auth::Policy>, scripts:HashMap<String,Arc<Script>>, default_script:Option<Arc<Script>>, forward_authorization:bool, local: SocketAddr, profile:bool, tls:bool, hosts:Vec<String> }
+struct App { cache:Arc<http_cache::Cache>,rules:sakerfile_live::Snapshot, tx: crossbeam_channel::Sender<Job>, admission: Arc<Semaphore>, public: PathBuf, public_fd: Arc<std::fs::File>, static_policy:Arc<static_http::Policy>, access:Option<access::Policy>, requests:Option<Arc<connection_limit::Limit>>, basic_auth:Option<basic_auth::Policy>, response:Option<Arc<response_policy::Policy>>, scripts:HashMap<String,Arc<Script>>, default_script:Option<Arc<Script>>, forward_authorization:bool, local: SocketAddr, profile:bool, tls:bool, hosts:Vec<String> }
 fn plain(status: StatusCode, msg: &'static str) -> Reply {
     Response::builder().status(status).header(header::CONTENT_TYPE,"text/plain; charset=utf-8")
         .body(Body::from(msg)).unwrap()
@@ -271,6 +272,18 @@ async fn handle_transport(app:Arc<App>,peer:SocketAddr,local:SocketAddr,tls:bool
             return plain(StatusCode::MISDIRECTED_REQUEST,"Unknown host")
         }
     }
+    if let Some(policy)=app.response.clone(){
+        let head=req.method()==Method::HEAD;
+        let path=routing::normalize(req.uri().path()).map(|v|v.into_owned()).unwrap_or_default();
+        let private=app.basic_auth.is_some();
+        let mut reply=handle_access(app,peer,local,tls,req).await;
+        policy.apply(&path,tls,head,&mut reply);
+        if private{reply.headers_mut().insert(header::CACHE_CONTROL,HeaderValue::from_static("private, no-store"));reply.headers_mut().remove(header::EXPIRES);}
+        return reply
+    }
+    handle_access(app,peer,local,tls,req).await
+}
+async fn handle_access(app:Arc<App>,peer:SocketAddr,local:SocketAddr,tls:bool,mut req:Request)->Reply{
     // Site access applies before rewrite, static resolution, cache and PHP.
     // No IP map, clock, lock or header parse when access is disabled.
     let identity=if let Some(policy)=&app.access{
@@ -463,6 +476,7 @@ async fn handle_routed(app:Arc<App>,peer:SocketAddr,local:SocketAddr,tls:bool,ef
                                             headers.insert(header::AGE,HeaderValue::from_str(&value.age(Instant::now()).to_string()).expect("numeric Age"));
                                             let mut response=Response::new(Body::from(Bytes::from_owner(CachedBody{value,_permit:permit})));
                                             *response.headers_mut()=headers;
+                                            if app.response.is_some(){response.extensions_mut().insert(response_policy::ApplicationResponse);}
                                             return response
                                         }
                                     }
@@ -526,6 +540,7 @@ async fn handle_routed(app:Arc<App>,peer:SocketAddr,local:SocketAddr,tls:bool,ef
             }else if method=="HEAD"{
                 *r.body_mut()=Body::empty();
             }
+            if app.response.is_some(){r.extensions_mut().insert(response_policy::ApplicationResponse);}
             r
         },
         Ok(Err(_))=>plain(StatusCode::INTERNAL_SERVER_ERROR,"PHP worker stopped"),
@@ -707,7 +722,7 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
     if args.iter().any(|x|x=="--help"||x=="-h"){
         println!("Usage: phrunner serve --config PATH (virtual hosts)\n       phrunner check-sites --config PATH\n       phrunner --config PATH\n       phrunner [application directory] [port] [PHP threads] [max in-flight PHP requests]\nDefault: applications/demo 8080 available CPU threads, max(128, threads*4) in-flight");return Ok(())
     }
-    let config::Config{listen:local,threads,inflight,root,public,entrypoints,ini,locked_ini,required_extensions,extensions,forward_authorization,persistent_bootstrap,persistent: inline_persistent,tls,reject_expired,static_policy,hosts,access,connections,requests,basic_auth}=config::load_mode(&args[1..],public_tls,public_http,pending_tls)?;
+    let config::Config{listen:local,threads,inflight,root,public,entrypoints,ini,locked_ini,required_extensions,extensions,forward_authorization,persistent_bootstrap,persistent: inline_persistent,tls,reject_expired,static_policy,hosts,access,connections,requests,basic_auth,response}=config::load_mode(&args[1..],public_tls,public_http,pending_tls)?;
     if handoff_sock.is_some()&&hosts.is_empty(){return Err("experimental handoff requires explicit site hosts".into())}
     let handoff_hosts=hosts.clone();
     let public_fd=Arc::new(std::fs::File::open(&public)?);
@@ -846,7 +861,7 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
         })?);
     }
     drop(rx);
-    let app=Arc::new(App{cache,rules:rules.snapshot.clone(),tx:tx.clone(),admission,public_fd,public,static_policy:Arc::new(static_policy),access,requests,basic_auth,scripts,default_script,forward_authorization,local,profile,tls:tls.is_some(),hosts});
+    let app=Arc::new(App{cache,rules:rules.snapshot.clone(),tx:tx.clone(),admission,public_fd,public,static_policy:Arc::new(static_policy),access,requests,basic_auth,response,scripts,default_script,forward_authorization,local,profile,tls:tls.is_some(),hosts});
     let result=rt.block_on(async move{
         let shutdown_fd=tokio::io::unix::AsyncFd::new(shutdown_fd)?;
         if let Some(sock)=handoff_sock{

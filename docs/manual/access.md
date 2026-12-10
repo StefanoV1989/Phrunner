@@ -51,3 +51,20 @@ admin = "<ARGON2ID_PHC_HASH>"
 max_total = 256
 max_per_ip = 16
 ```
+
+
+## Access batch D — administrator response headers and error pages (candidate)
+
+Optional top-level `[response.headers]` static header map and `[[response.routes]]` with canonical slash-terminated prefix and `[response.routes.headers]`. Up to 32 headers per map, 32 route prefixes, 4096 bytes per value; names case-insensitive, duplicate rejected. Apply site defaults then matching original normalized URL prefixes shortest-to-longest. Restricted security header/CORS allowlist, static CORS origin exact HTTP(S) origin or *, no credential enablement, no automatic preflight; HSTS only on actual TLS, nosniff cannot be disabled. Framing/hop-by-hop/Set-Cookie/identity/arbitrary fields rejected. Cache-Control only no-store/private/no-cache restrictions and cannot replace existing no-store. Application cache stores original response before decoration; no authorization change. `[response.errors]` maps status string 403/404/405/406/413/429/500/502/503/504 to administrator-protected UTF-8 HTML file (relative to config directory, outside application root, regular 1..65536 bytes, not group/world writable, owner root or worker effective uid). Load once at startup, no PHP or runtime file lookup, preserve original status and relevant headers e.g. Retry-After, correct HEAD content length, no-store/nosniff/default restrictive CSP. Do not replace PHP-generated responses or cached PHP responses; unknown host and reserved ACME responder not decorated. Operator may set CSP for its custom page via custom headers. Restart/approved revision. Test fixtures added; C/D not yet native-verified. No final benchmark until hotlink/bandwidth and remaining coverage complete. Final manual consolidation after macroarea gate mandatory.
+
+```toml
+[response.headers]
+X-Frame-Options = "DENY"
+Strict-Transport-Security = "max-age=31536000"
+[response.errors]
+"404" = "/etc/sakerphp/errors/404.html"
+[[response.routes]]
+prefix = "/assets/"
+[response.routes.headers]
+Access-Control-Allow-Origin = "https://example.com"
+```
