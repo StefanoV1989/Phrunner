@@ -18,7 +18,7 @@ impl Config{
             hash:RandomState::new(),shards:if self.max_per_ip==0{Vec::new()}else{(0..SHARDS).map(|_|Mutex::new(HashMap::new())).collect()}}))
     }
 }
-struct Lease{_global:OwnedSemaphorePermit,ip:Option<(Arc<Limit>,usize,IpAddr)>}
+pub(crate) struct Lease{_global:OwnedSemaphorePermit,ip:Option<(Arc<Limit>,usize,IpAddr)>}
 impl Drop for Lease{
     fn drop(&mut self){
         if let Some((limit,index,ip))=&self.ip{
@@ -28,7 +28,7 @@ impl Drop for Lease{
     }
 }
 impl Limit{
-    fn acquire(self:&Arc<Self>,peer:SocketAddr)->Option<Lease>{
+    pub(crate) fn acquire(self:&Arc<Self>,peer:SocketAddr)->Option<Lease>{
         let global=self.global.clone().try_acquire_owned().ok()?;
         if self.per_ip==0{return Some(Lease{_global:global,ip:None})}
         let ip=match peer.ip(){IpAddr::V6(v)=>v.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(IpAddr::V6(v)),ip=>ip};

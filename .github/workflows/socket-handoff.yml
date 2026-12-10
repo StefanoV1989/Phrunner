@@ -130,6 +130,8 @@ jobs:
           python3 -u tests/access_policy.py
           PHP_CONFIG="$PWD/.build/php/bin/php-config" cargo test --release --bin phrunner connection_limit::tests::
           python3 -u tests/connection_limit.py
+          PHP_CONFIG="$PWD/.build/php/bin/php-config" cargo test --release --bin phrunner basic_auth::tests::
+          python3 -u tests/http_access_extended.py
       - name: Verify gateway and direct response safety
         if: ${{ (github.event_name == 'push' && (contains(github.event.head_commit.message, '[checkpoint]') || contains(github.event.head_commit.message, '[benchmark]'))) || (github.event_name == 'workflow_dispatch' && (!inputs.master_only || inputs.benchmark)) }}
         run: |

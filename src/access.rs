@@ -47,22 +47,26 @@ pub struct Config{
     forwarded:Forwarded,
     rate:Option<RateConfig>,
     pub connections:Option<crate::connection_limit::Config>,
+    pub requests:Option<crate::connection_limit::Config>,
+    pub basic_auth:Option<crate::basic_auth::Config>,
+    forwarded_scheme:bool,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RateConfig{requests_per_second:u32,burst:u32,#[serde(default="default_clients")] max_clients:usize}
 fn default_clients()->usize{16384}
 pub struct Policy{
-    allow:Vec<Cidr>,deny:Vec<Cidr>,trusted:Vec<Cidr>,forwarded:Forwarded,rate:Option<Limiter>,
+    allow:Vec<Cidr>,deny:Vec<Cidr>,trusted:Vec<Cidr>,forwarded:Forwarded,rate:Option<Limiter>,forwarded_scheme:bool,
 }
 impl Config{
     pub fn compile(self)->Result<Option<Policy>,&'static str>{
         let allow=compile_cidrs(self.allow)?;let deny=compile_cidrs(self.deny)?;let trusted=compile_cidrs(self.trusted_proxies)?;
         if (self.forwarded==Forwarded::Off)!=trusted.is_empty(){return Err("access.forwarded and trusted_proxies must be configured together")}
         if trusted.iter().any(|c|c.bits==0){return Err("access.trusted_proxies cannot trust every address")}
+        if self.forwarded_scheme&&self.forwarded==Forwarded::Off{return Err("forwarded_scheme requires trusted proxy identity")}
         let rate=self.rate.map(Limiter::new).transpose()?;
         if allow.is_empty()&&deny.is_empty()&&rate.is_none()&&trusted.is_empty(){return Ok(None)}
-        Ok(Some(Policy{allow,deny,trusted,forwarded:self.forwarded,rate}))
+        Ok(Some(Policy{allow,deny,trusted,forwarded:self.forwarded,rate,forwarded_scheme:self.forwarded_scheme}))
     }
 }
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
@@ -86,6 +90,15 @@ impl Policy{
         if contains(&self.deny,identity.ip)||(!self.allow.is_empty()&&!contains(&self.allow,identity.ip)){return Err(Rejection::Forbidden)}
         if let Some(rate)=&self.rate{rate.check(identity.ip,Instant::now())?}
         Ok(identity)
+    }
+    pub fn scheme(&self,identity:Identity,tls:bool,headers:&HeaderMap)->Result<bool,Rejection>{
+        if !self.forwarded_scheme||!identity.forwarded{return Ok(tls)}
+        let name="x-forwarded-proto";
+        if nominated(headers,name){return Err(Rejection::InvalidForwarding)}
+        let mut values=headers.get_all(name).iter();
+        let value=values.next().ok_or(Rejection::InvalidForwarding)?;
+        if values.next().is_some(){return Err(Rejection::InvalidForwarding)}
+        match value.as_bytes(){b"https"=>Ok(true),b"http"=>Ok(false),_=>Err(Rejection::InvalidForwarding)}
     }
     fn identity(&self,peer:IpAddr,headers:&HeaderMap)->Result<Identity,Rejection>{
         let peer=canonical(peer);

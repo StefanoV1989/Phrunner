@@ -33,3 +33,21 @@ Optional `[access.connections]` with required integer `max_total` 1..65536, `max
 max_total = 1024
 max_per_ip = 32
 ```
+
+
+## Access batch C — Basic Authentication, concurrent HTTP admission and trusted scheme (candidate)
+
+A/B exact commit `dc29e94af420fafd5d85961721fa507f13919187` passed [full checkpoint](https://github.com/StefanoV1989/Phrunner/actions/runs/48515960804) and [public CLI](https://github.com/StefanoV1989/Phrunner/actions/runs/48515960793); paired benchmark intentionally skipped. C adds administrator-owned optional `[access.basic_auth]`: `realm` 1..128 printable ASCII except quote/backslash; `max_verifications` 1..16 default 4; `[access.basic_auth.users]` 1..128 ASCII usernames 1..128 no colon/space, values fixed Argon2id PHC v19 m=19456,t=2,p=1, 32-byte output and >=16-character encoded salt. Generate offline, never put plaintext in TOML; protect config as administrator-owned, site group readable only where necessary. HTTPS actual transport required (403 without challenge on HTTP); forwarded scheme never authorizes Basic. All site routes, before cache/rewrite/PHP; reserved ACME challenge excepted. 401 with WWW-Authenticate on missing/wrong credentials, 400 duplicate/nominated authorization, 503 saturated verification. Blocking pool with semaphore; unknown user performs dummy verification, no credential logging, consume Authorization instead of forwarding to PHP. Disable internal response cache and enforce private,no-store on authenticated responses. No path-specific Basic yet (site-wide avoids rewrite bypass). `[access.requests]` max_total 1..65536, max_per_ip 0..max_total default 0; site-generation active HTTP request admission including H2 streams, per effective client IP; 429/no-store/Retry-After 1 if full, lease through response body polling/drop; not an H2 SETTINGS per-connection cap, nor a guarantee that kernel socket buffers are drained; PHP work still governed by native admission after disconnect. `[access] forwarded_scheme` bool false; requires configured trusted identity mode, reads one strict X-Forwarded-Proto http/https only from trusted peers with validated identity, malformed/missing/duplicate/nominated 400. Effective scheme for PHP HTTPS/REQUEST_SCHEME and cache separation, not TLS or Basic Auth authority. Proxy must overwrite scheme, operator must protect proxy-origin path. No raw forwarding in PHP with active identity policy. New dependencies argon2/base64/http-body, tests added. Ordinary push only, no native test/benchmark yet for C. Actual H2 per-connection settings and enabled managed TCP coverage remain, as do scoped policies, headers, error pages, hotlink and bandwidth.
+
+Example (replace hash with actual PHC generated offline; placeholder is intentionally not a valid configuration):
+
+```toml
+[access.basic_auth]
+realm = "Private"
+max_verifications = 4
+[access.basic_auth.users]
+admin = "<ARGON2ID_PHC_HASH>"
+[access.requests]
+max_total = 256
+max_per_ip = 16
+```

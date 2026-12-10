@@ -11,6 +11,8 @@ mod routing;
 mod static_http;
 mod access;
 mod connection_limit;
+mod basic_auth;
+mod request_limit;
 mod sakerfile;
 mod http_cache;
 mod sakerfile_live;
@@ -72,7 +74,7 @@ struct Job {
     _admission: Arc<OwnedSemaphorePermit>,
 }
 struct Script { name:String, filename:String, native:CString }
-struct App { cache:Arc<http_cache::Cache>,rules:sakerfile_live::Snapshot, tx: crossbeam_channel::Sender<Job>, admission: Arc<Semaphore>, public: PathBuf, public_fd: Arc<std::fs::File>, static_policy:Arc<static_http::Policy>, access:Option<access::Policy>, scripts:HashMap<String,Arc<Script>>, default_script:Option<Arc<Script>>, forward_authorization:bool, local: SocketAddr, profile:bool, tls:bool, hosts:Vec<String> }
+struct App { cache:Arc<http_cache::Cache>,rules:sakerfile_live::Snapshot, tx: crossbeam_channel::Sender<Job>, admission: Arc<Semaphore>, public: PathBuf, public_fd: Arc<std::fs::File>, static_policy:Arc<static_http::Policy>, access:Option<access::Policy>, requests:Option<Arc<connection_limit::Limit>>, basic_auth:Option<basic_auth::Policy>, scripts:HashMap<String,Arc<Script>>, default_script:Option<Arc<Script>>, forward_authorization:bool, local: SocketAddr, profile:bool, tls:bool, hosts:Vec<String> }
 fn plain(status: StatusCode, msg: &'static str) -> Reply {
     Response::builder().status(status).header(header::CONTENT_TYPE,"text/plain; charset=utf-8")
         .body(Body::from(msg)).unwrap()
@@ -248,7 +250,7 @@ async fn handle_dual_acme(State(app):State<Arc<App>>,ConnectInfo(peer):ConnectIn
         Ok(Ok(body))=>response(StatusCode::OK,body),_=>response(StatusCode::NOT_FOUND,Vec::new())
     }
 }
-async fn handle_transport(app:Arc<App>,peer:SocketAddr,local:SocketAddr,tls:bool,req:Request)->Reply{
+async fn handle_transport(app:Arc<App>,peer:SocketAddr,local:SocketAddr,tls:bool,mut req:Request)->Reply{
     // Validate Host before even static dispatch. Explicit allowlists provide
     // defense in depth when several isolated backend instances share an edge.
     let mut host_values=req.headers().get_all(header::HOST).iter();
@@ -282,6 +284,43 @@ async fn handle_transport(app:Arc<App>,peer:SocketAddr,local:SocketAddr,tls:bool
             }
         }
     }else{access::Identity{ip:peer.ip(),forwarded:false}};
+    let effective_tls=match &app.access{
+        Some(p)=>match p.scheme(identity,tls,req.headers()){
+            Ok(v)=>v,Err(reason)=>return plain(reason.status(),reason.message())
+        },None=>tls
+    };
+    let request_lease=if let Some(limit)=&app.requests{
+        match limit.acquire(SocketAddr::new(identity.ip,0)){
+            Some(lease)=>Some(lease),None=>{
+                let mut response=plain(StatusCode::TOO_MANY_REQUESTS,"Concurrent request limit reached");
+                response.headers_mut().insert(header::CACHE_CONTROL,HeaderValue::from_static("no-store"));
+                response.headers_mut().insert(header::RETRY_AFTER,HeaderValue::from_static("1"));
+                return response
+            }
+        }
+    }else{None};
+    if let Some(auth)=&app.basic_auth{
+        if let Err(status)=auth.verify(tls,req.headers()).await{
+            let mut response=plain(status,"Authentication required");
+            response.headers_mut().insert(header::CACHE_CONTROL,HeaderValue::from_static("no-store"));
+            if status==StatusCode::UNAUTHORIZED{response.headers_mut().insert(header::WWW_AUTHENTICATE,auth.challenge());}
+            return response
+        }
+        req.headers_mut().remove(header::AUTHORIZATION);
+    }
+    let authenticated=app.basic_auth.is_some();
+    let mut response=handle_routed(app,peer,local,tls,effective_tls,identity,req).await;
+    if authenticated{
+        response.headers_mut().insert(header::CACHE_CONTROL,HeaderValue::from_static("private, no-store"));
+        response.headers_mut().remove(header::EXPIRES);
+    }
+    if let Some(lease)=request_lease{
+        let (parts,body)=response.into_parts();
+        response=Response::from_parts(parts,request_limit::hold(body,lease));
+    }
+    response
+}
+async fn handle_routed(app:Arc<App>,peer:SocketAddr,local:SocketAddr,tls:bool,effective_tls:bool,identity:access::Identity,req:Request)->Reply{
     let Some(mut path)=routing::normalize(req.uri().path()) else {return plain(StatusCode::NOT_FOUND,"Not found");};
     // Pin only the compiled snapshot. No lock is held during evaluation, I/O,
     // PHP execution, or a response's lifetime.
@@ -405,14 +444,14 @@ async fn handle_transport(app:Arc<App>,peer:SocketAddr,local:SocketAddr,tls:bool
     // checks. This first integration caches only complete PHP responses.
     use axum::body::HttpBody as _;
     let mut ticket=None;
-    if cache_epoch.is_some()&&nominated.is_empty()&&req.body().size_hint().exact()==Some(0){
+    if app.basic_auth.is_none()&&cache_epoch.is_some()&&nominated.is_empty()&&req.body().size_hint().exact()==Some(0){
         if let (Some(p),Some(epoch),Some(authority))=(&policy,cache_epoch,authority.as_ref()){
             let mode=http_cache::request_mode(req.method(),req.headers());
             if mode!=http_cache::RequestMode::Bypass&&!p.cache().header_denied(req.headers()){
                 if let Some(original)=if rewritten_path{routing::normalize(req.uri().path())}else{Some(std::borrow::Cow::Borrowed(path.as_ref()))}{
                     if let Some(eligibility)=p.cache().select(&original,&path){
                         if let Some(variant)=(!p.cache().denied(&[script.name.as_str()])).then(||http_cache::request_variant(req.headers(),protocol)).flatten(){
-                            if let Some(key)=http_cache::Key::new(authority.as_str(),req.uri().path(),&path,Some(&query)).and_then(|k|k.with_request(req.uri().query(),format!("{}:{}:{variant}",if tls{"https"}else{"http"},local.port()))){
+                            if let Some(key)=http_cache::Key::new(authority.as_str(),req.uri().path(),&path,Some(&query)).and_then(|k|k.with_request(req.uri().query(),format!("{}:{}:{}:{variant}",if tls{"https"}else{"http"},local.port(),if effective_tls{"https"}else{"http"}))){
                                 let epoch=if mode==http_cache::RequestMode::Refresh{app.cache.refresh(&key,epoch)}else{Some(epoch)};
                                 if let Some(epoch)=epoch{
                                     if mode==http_cache::RequestMode::Normal{
@@ -443,10 +482,10 @@ async fn handle_transport(app:Arc<App>,peer:SocketAddr,local:SocketAddr,tls:bool
         ("SERVER_PROTOCOL".into(),protocol.into()),("SERVER_SOFTWARE".into(),"PHrunner/0.1".into()),
         ("SERVER_NAME".into(),server_name),("SERVER_PORT".into(),local.port().to_string()),
         ("REMOTE_ADDR".into(),identity.ip.to_string()),("REMOTE_PORT".into(),if identity.forwarded{"0".into()}else{peer.port().to_string()}),
-        ("REQUEST_SCHEME".into(),if tls{"https"}else{"http"}.into()),("HTTP_HOST".into(),authority.as_ref().map(|a|a.as_str().to_owned()).unwrap_or_default()),("CONTENT_TYPE".into(),content_type.clone()),
+        ("REQUEST_SCHEME".into(),if effective_tls{"https"}else{"http"}.into()),("HTTP_HOST".into(),authority.as_ref().map(|a|a.as_str().to_owned()).unwrap_or_default()),("CONTENT_TYPE".into(),content_type.clone()),
         ("HTTP_COOKIE".into(),cookie.clone()),
     ];
-    if tls{vars.push(("HTTPS".into(),"on".into()));}
+    if effective_tls{vars.push(("HTTPS".into(),"on".into()));}
     if forward_authorization&&!authorization.is_empty(){vars.push(("HTTP_AUTHORIZATION".into(),authorization.clone()));}
     // HeaderMap keys are unique; combine repeated field values in wire order.
     // Underscores would collide with CGI's dash-to-underscore conversion.
@@ -668,7 +707,7 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
     if args.iter().any(|x|x=="--help"||x=="-h"){
         println!("Usage: phrunner serve --config PATH (virtual hosts)\n       phrunner check-sites --config PATH\n       phrunner --config PATH\n       phrunner [application directory] [port] [PHP threads] [max in-flight PHP requests]\nDefault: applications/demo 8080 available CPU threads, max(128, threads*4) in-flight");return Ok(())
     }
-    let config::Config{listen:local,threads,inflight,root,public,entrypoints,ini,locked_ini,required_extensions,extensions,forward_authorization,persistent_bootstrap,persistent: inline_persistent,tls,reject_expired,static_policy,hosts,access,connections}=config::load_mode(&args[1..],public_tls,public_http,pending_tls)?;
+    let config::Config{listen:local,threads,inflight,root,public,entrypoints,ini,locked_ini,required_extensions,extensions,forward_authorization,persistent_bootstrap,persistent: inline_persistent,tls,reject_expired,static_policy,hosts,access,connections,requests,basic_auth}=config::load_mode(&args[1..],public_tls,public_http,pending_tls)?;
     if handoff_sock.is_some()&&hosts.is_empty(){return Err("experimental handoff requires explicit site hosts".into())}
     let handoff_hosts=hosts.clone();
     let public_fd=Arc::new(std::fs::File::open(&public)?);
@@ -807,7 +846,7 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
         })?);
     }
     drop(rx);
-    let app=Arc::new(App{cache,rules:rules.snapshot.clone(),tx:tx.clone(),admission,public_fd,public,static_policy:Arc::new(static_policy),access,scripts,default_script,forward_authorization,local,profile,tls:tls.is_some(),hosts});
+    let app=Arc::new(App{cache,rules:rules.snapshot.clone(),tx:tx.clone(),admission,public_fd,public,static_policy:Arc::new(static_policy),access,requests,basic_auth,scripts,default_script,forward_authorization,local,profile,tls:tls.is_some(),hosts});
     let result=rt.block_on(async move{
         let shutdown_fd=tokio::io::unix::AsyncFd::new(shutdown_fd)?;
         if let Some(sock)=handoff_sock{
