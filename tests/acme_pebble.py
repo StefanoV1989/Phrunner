@@ -5,7 +5,7 @@ ROOT=pathlib.Path(__file__).resolve().parents[1]
 MASTER=ROOT/'target/master/release/phrunner-master'
 TEST=pathlib.Path(sys.argv[1]).resolve()
 assert os.geteuid()==0
-IMAGE='ghcr.io/letsencrypt/pebble:2.10.1@sha256:7b1fdd61a6d05bcb56e0f8fefe66c18c6281dbed152aad2e071c2b0d9dc6fae8'
+IMAGE='ghcr.io/letsencrypt/pebble:2.10.1@sha256:5080492187bea12909c053d7a2b90a9e95104ef1c82381828e7823db71ce7e54'
 HOSTS=('a.saker.test','b.saker.test')
 # Pebble's resolver uses this loopback-only test DNS server. No public DNS
 # or validation bypass; A records only for the two exact fixture names.
@@ -65,10 +65,15 @@ with tempfile.TemporaryDirectory(prefix='saker-pebble-',dir='/var/lib') as td:
                 if 'SAKER_ACME_HTTP01_READY' in log.read_text():break
                 time.sleep(.05)
             else:raise RuntimeError('challenge listener not ready')
-            run(['docker','run','-d','--name',name,'--network','host','-e','PEBBLE_VA_NOSLEEP=1','-e','PEBBLE_VA_ALWAYS_VALID=0','-e','PEBBLE_WFE_NONCEREJECT=0','-e','PEBBLE_AUTHZREUSE=0','-v',str(api)+':/fixture:ro',IMAGE,'-config','/fixture/config.json','-dnsserver','127.0.0.1:8053'])
+            run(['docker','pull','--platform','linux/amd64',IMAGE])
+            architecture=subprocess.check_output(['docker','image','inspect','--format','{{.Os}}/{{.Architecture}}',IMAGE],text=True).strip()
+            assert architecture=='linux/amd64',architecture
+            run(['docker','run','-d','--platform','linux/amd64','--name',name,'--network','host','-e','PEBBLE_VA_NOSLEEP=1','-e','PEBBLE_VA_ALWAYS_VALID=0','-e','PEBBLE_WFE_NONCEREJECT=0','-e','PEBBLE_WFE_AUTHZREUSE=0','-v',str(api)+':/fixture:ro',IMAGE,'-config','/fixture/config.json','-dnsserver','127.0.0.1:8053'])
             context=ssl.create_default_context(cafile=str(base/'api-ca.pem'))
             opener=urllib.request.build_opener(urllib.request.ProxyHandler({}),urllib.request.HTTPSHandler(context=context))
             for _ in range(100):
+                if subprocess.check_output(['docker','inspect','--format','{{.State.Running}}',name],text=True).strip()!='true':
+                    raise RuntimeError('Pebble container exited before readiness')
                 try:
                     with opener.open('https://localhost:14000/dir',timeout=2) as r:assert 'newOrder' in json.load(r)
                     with opener.open('https://localhost:15000/roots/0',timeout=2) as r:(base/'issued-root.pem').write_bytes(r.read())
