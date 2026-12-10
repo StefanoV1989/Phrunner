@@ -1,6 +1,7 @@
 mod shutdown;
 mod handoff;
 mod handoff_tls;
+mod tls_expiry;
 mod acme_files;
 mod edge;
 mod libpq_pool;
@@ -648,7 +649,7 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
     if args.iter().any(|x|x=="--help"||x=="-h"){
         println!("Usage: phrunner serve --config PATH (virtual hosts)\n       phrunner check-sites --config PATH\n       phrunner --config PATH\n       phrunner [application directory] [port] [PHP threads] [max in-flight PHP requests]\nDefault: applications/demo 8080 available CPU threads, max(128, threads*4) in-flight");return Ok(())
     }
-    let config::Config{listen:local,threads,inflight,root,public,entrypoints,ini,locked_ini,required_extensions,extensions,forward_authorization,persistent_bootstrap,persistent: inline_persistent,tls,hosts}=config::load_mode(&args[1..],public_tls,public_http,pending_tls)?;
+    let config::Config{listen:local,threads,inflight,root,public,entrypoints,ini,locked_ini,required_extensions,extensions,forward_authorization,persistent_bootstrap,persistent: inline_persistent,tls,reject_expired,hosts}=config::load_mode(&args[1..],public_tls,public_http,pending_tls)?;
     if handoff_sock.is_some()&&hosts.is_empty(){return Err("experimental handoff requires explicit site hosts".into())}
     let handoff_hosts=hosts.clone();
     let public_fd=Arc::new(std::fs::File::open(&public)?);
@@ -803,7 +804,7 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
                     }).await
             }
             if let Some((certificate,key))=tls{
-                let config=axum_server::tls_rustls::RustlsConfig::from_pem_file(certificate,key).await?;
+                let config=tls_expiry::load(&certificate,&key,reject_expired).await?;
                 let mut config=(*config.get_inner()).clone();
                 config.alpn_protocols=vec![b"h2".to_vec(),b"http/1.1".to_vec()];
                 config.max_early_data_size=0;
@@ -834,7 +835,7 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
                 }).await
         }
         if let Some((certificate,key))=tls{
-            let config=axum_server::tls_rustls::RustlsConfig::from_pem_file(certificate,key).await?;
+            let config=tls_expiry::load(&certificate,&key,reject_expired).await?;
             let control=axum_server::Handle::new();
             let stop=control.clone();
             let signal_task=tokio::spawn(async move{

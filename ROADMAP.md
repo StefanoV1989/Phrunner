@@ -307,3 +307,7 @@ Supersedes earlier per-feature paired benchmark requirements. Every normal code 
 ## Scheduled failover checkpoint
 
 Independent standby renewal CI green. Candidate hourly renew-all prepares/renews native standby under existing CA policy and retry; independent local failover-all selector every five minutes via opt-in systemd examples, plan/status offline, apply automatic switch/refresh/restore only configured fallback sites. Same-site locks and source guards retained; failures isolated, no local selection veto from CA disable. No new TOML keys. Test/manual updated. Ordinary CI skips benchmark per owner macroarea policy. Next explicit expiry fail-closed guard, live CA/supervisor acceptance and timer validation, alerts, HTTPS closing benchmark against fixed original baseline. No release claim.
+
+## Optional TLS expiry enforcement checkpoint
+
+Scheduled failover CI green; owner chose conventional browser behavior by default with opt-in worker [server.tls] reject_expired=true. Strict resolver refuses new leaf selection before notBefore or at/after notAfter, disables session resumption and early data for strict TLS only; no HTTP request-path work. Direct and managed worker TLS supported, existing connections drain normally; missing cert pending remains closed. Rotation preserves field via existing revision clone. No full revocation/chain validity guarantee. Tests/manual updated; CI pending, benchmark at HTTPS macroarea closure. Next actual ACME lifecycle/alerts and final gate.

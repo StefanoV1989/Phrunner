@@ -29,3 +29,5 @@ Incremental reference: failover selector CI 48414968309 green; native standby pr
 Incremental reference: native standby preparation CI 48427251107 green; independent standby renewal phase 3 candidate documented in tls.md, CI pending.
 
 Incremental reference: standby renewal CI 48449823313 green; scheduled failover phase 4 candidate in TLS/CLI, CI pending. Full performance benchmark now required at macroarea closure, not every feature.
+
+Incremental reference: scheduled failover CI 48453420895 green; optional TLS leaf-expiry enforcement candidate in TLS/configuration pages (CI pending).

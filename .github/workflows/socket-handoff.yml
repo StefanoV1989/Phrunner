@@ -1,7 +1,7 @@
 name: Native regression and macroarea performance gate
 on:
   push:
-    branches: [feat/scheduled-tls-failover]
+    branches: [feat/tls-expiry-policy]
   workflow_dispatch:
     inputs:
       benchmark:
@@ -98,6 +98,8 @@ jobs:
           /usr/bin/curl -V
           /usr/bin/curl -V | grep -q HTTP2
           PATH=/usr/bin:/bin:$PATH python3 -u tests/handoff_tls.py
+      - name: Verify opt-in TLS expiry guard and default compatibility
+        run: python3 -u tests/tls_expiry.py
       - name: Verify isolated ACME HTTP-01 responder
         run: sudo python3 -u tests/acme_http01.py
       - name: Verify isolated TLS certificate rotation and rollback

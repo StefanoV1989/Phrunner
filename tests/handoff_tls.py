@@ -16,6 +16,8 @@ with tempfile.TemporaryDirectory(prefix='phrunner-handoff-tls-') as td:
         key.chmod(0o600);certs[host]=cert
         cfg=base/f'{host}.toml'
         cfg.write_text(f'[server]\nlisten="127.0.0.1:{PORT}"\nphp_threads=2\nmax_inflight=16\nhosts=["{host}"]\n[server.tls]\ncertificate={json.dumps(str(cert))}\nprivate_key={json.dumps(str(key))}\n[application]\nroot={json.dumps(str(app))}\n[php]\nini={json.dumps(str(ROOT/"php.ini"))}\n')
+        if host=='b.test':
+            cfg.write_text(cfg.read_text().replace('[server.tls]\n','[server.tls]\nreject_expired=true\n'))
         text+=f'[[sites]]\nhosts=["{host}"]\nruntime={json.dumps(str(RUNTIME))}\nconfig={json.dumps(str(cfg))}\n'
     master_cfg=base/'master.toml';master_cfg.write_text(text)
     ca=base/'ca.pem';ca.write_text(''.join(p.read_text() for p in certs.values()))

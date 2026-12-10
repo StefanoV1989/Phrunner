@@ -23,7 +23,7 @@ impl Default for Server {
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Tls { certificate:PathBuf, private_key:PathBuf }
+struct Tls { certificate:PathBuf, private_key:PathBuf, #[serde(default)] reject_expired:bool }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Application { root:PathBuf, #[serde(default="default_public")] public:PathBuf }
@@ -53,6 +53,7 @@ pub struct Config {
     pub persistent_bootstrap:Option<PathBuf>,
     pub persistent:bool,
     pub tls:Option<(PathBuf,PathBuf)>,
+    pub reject_expired:bool,
     pub hosts:Vec<String>,
 }
 fn finish(base:&Path, raw:FileConfig, public_tls:bool,public_http:bool,pending_tls:bool)->Result<Config> {
@@ -115,6 +116,7 @@ fn finish(base:&Path, raw:FileConfig, public_tls:bool,public_http:bool,pending_t
         if !ini.is_file() || ini.starts_with(&root){return Err("PHP ini must be a file outside application root".into())}
         Some(ini)
     };
+    let reject_expired=raw.server.tls.as_ref().is_some_and(|tls|tls.reject_expired);
     let tls=if let Some(tls)=raw.server.tls{
         let certificate=std::fs::canonicalize(base.join(tls.certificate))?;
         let key=std::fs::canonicalize(base.join(tls.private_key))?;
@@ -123,7 +125,7 @@ fn finish(base:&Path, raw:FileConfig, public_tls:bool,public_http:bool,pending_t
         }
         Some((certificate,key))
     }else{None};
-    Ok(Config{listen,threads,inflight,root,public,entrypoints:scripts,ini,locked_ini:raw.php.locked_ini,required_extensions:raw.php.required_extensions,extensions:raw.php.extensions,forward_authorization:raw.php.forward_authorization,persistent_bootstrap:raw.php.persistent_bootstrap,persistent:raw.php.persistent,tls,hosts})
+    Ok(Config{listen,threads,inflight,root,public,entrypoints:scripts,ini,locked_ini:raw.php.locked_ini,required_extensions:raw.php.required_extensions,extensions:raw.php.extensions,forward_authorization:raw.php.forward_authorization,persistent_bootstrap:raw.php.persistent_bootstrap,persistent:raw.php.persistent,tls,reject_expired,hosts})
 }
 pub fn load(args:&[String])->Result<Config> {load_mode(args,false,false,false)}
 pub fn load_mode(args:&[String],public_tls:bool,public_http:bool,pending_tls:bool)->Result<Config> {

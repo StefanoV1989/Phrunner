@@ -122,3 +122,16 @@ The existing `tls failover MASTER_TOML HOST --prepare` now also renews a committ
 ## Scheduled standby and local failover (phase 4 candidate)
 
 Enable the existing hourly renewal timer and optional independent five-minute local failover timer (see [deployment instructions](../../deployment/README.md)). Hourly `tls renew-all` prepares/renews native standby where explicit standby paths are absent and effective CA renewal is enabled; explicit pre-provisioned standby is skipped. `tls failover-all MASTER_TOML` applies local selection, refresh and restoration for opted-in fallback sites, never contacts CA; `--plan` or `--status` reads and validates local selection without writes. Separate services prevent slow orders on unrelated sites from delaying local switches. Same-site issuance/publication locks still may defer work; timers are best-effort, not hard real-time. Retain default 75-minute margin or larger for many sites. A global/site CA renewal veto stops orders but does not disable local selection on opted-in fallback sites; remove fallback configuration to disable automatic local selection (explicitly reconcile the active pair first). Batch output SAKER_TLS_FAILOVER_SITE / SITE_FAILED / SUMMARY; per-site failures continue and aggregate nonzero. Publication requested is not actual acceptance. No new TOML fields. Example units must be installed/enabled by root; no automated package installation yet. Explicit server-side fail-closed expiry guard, real CA/live systemd/acceptance and external notifications remain open. CI pending; closing macroarea benchmark mandatory.
+
+## Optional rejection of expired certificates (candidate)
+
+Default `reject_expired = false` preserves normal TLS behavior: clients that validate a served expired certificate typically display a warning; an unverified client may still connect. To require server-side rejection, set in the worker TOML:
+
+```toml
+[server.tls]
+certificate = "/etc/sakerphp/certs/site.pem"
+private_key = "/etc/sakerphp/certs/site.key"
+reject_expired = true
+```
+
+Strict mode checks the exact loaded leaf at certificate selection for new TLS handshakes, refuses before notBefore or at/after notAfter and when the clock is unavailable, disables TLS resumption and early data. Existing connections are not forcibly closed; no per-HTTP-request check. This is a leaf time validity policy, not chain trust/revocation verification. TLS missing or malformed certificate/key still cannot establish HTTPS; pending managed first issuance remains separately supported. Applies to managed HTTPS/dual worker and direct TLS, not legacy edge. HTTP transport is unchanged and no automatic downgrade occurs. Use an approved immutable revision/hot deploy or restart to change this setting; rotation preserves it. If a valid fallback has already been activated, its own leaf validity is checked. Offline integration tests use intentionally unverified clients, an expired/default site, expired/strict site and valid strict site; real CA lifecycle still pending. CI pending. No intermediate benchmark.

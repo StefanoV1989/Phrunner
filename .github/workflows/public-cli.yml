@@ -1,7 +1,7 @@
 name: Saker public PHP CLI
 on:
   push:
-    branches: [feat/scheduled-tls-failover]
+    branches: [feat/tls-expiry-policy]
   workflow_dispatch:
 permissions:
   contents: read
