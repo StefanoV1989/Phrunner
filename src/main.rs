@@ -70,7 +70,7 @@ struct Job {
     _admission: Arc<OwnedSemaphorePermit>,
 }
 struct Script { name:String, filename:String, native:CString }
-struct App { cache:Arc<http_cache::Cache>,rules:sakerfile_live::Snapshot, tx: crossbeam_channel::Sender<Job>, admission: Arc<Semaphore>, public: PathBuf, public_fd: Arc<std::fs::File>, static_policy:static_http::Policy, scripts:HashMap<String,Arc<Script>>, default_script:Option<Arc<Script>>, forward_authorization:bool, local: SocketAddr, profile:bool, tls:bool, hosts:Vec<String> }
+struct App { cache:Arc<http_cache::Cache>,rules:sakerfile_live::Snapshot, tx: crossbeam_channel::Sender<Job>, admission: Arc<Semaphore>, public: PathBuf, public_fd: Arc<std::fs::File>, static_policy:Arc<static_http::Policy>, scripts:HashMap<String,Arc<Script>>, default_script:Option<Arc<Script>>, forward_authorization:bool, local: SocketAddr, profile:bool, tls:bool, hosts:Vec<String> }
 fn plain(status: StatusCode, msg: &'static str) -> Reply {
     Response::builder().status(status).header(header::CONTENT_TYPE,"text/plain; charset=utf-8")
         .body(Body::from(msg)).unwrap()
@@ -306,29 +306,34 @@ async fn handle_transport(app:Arc<App>,peer:SocketAddr,local:SocketAddr,tls:bool
             }
         }
     }
-    // Static resources bypass PHP dispatch. Directory indexes are explicit
-    // candidates; a missing index may proceed to the approved PHP controller.
+    // No optional filesystem probes on the disabled PHP route.
     let index_candidate=path.ends_with('/');
-    let static_candidate=if index_candidate{Some(format!("{path}index.html"))}
-        else if routing::mime(Path::new(path.as_ref())).is_some(){Some(path.to_string())}
-        else{None};
-    if let Some(candidate)=static_candidate{
-        let kind=routing::mime(Path::new(&candidate)).expect("known static MIME");
+    let head=req.method()==Method::HEAD;
+    let static_method=req.method()==Method::GET||head;
+    let directory_redirect=app.static_policy.directory_redirect&&static_method&&!index_candidate&&!rewritten_path;
+    let spa=static_method&&!rewritten_path&&app.scripts.is_empty()&&app.static_policy.spa_matches(&path)&&static_http::accepts_html(req.headers());
+    if index_candidate||app.static_policy.mime(&path).is_some()||directory_redirect||spa{
         let permit=match app.admission.clone().try_acquire_owned(){
             Ok(p)=>p,Err(_)=>return plain(StatusCode::SERVICE_UNAVAILABLE,"Request admission limit reached")
         };
         let root=app.public_fd.clone();
-        let head=req.method()==Method::HEAD;
-        let static_method=req.method()==Method::GET || head;
-        let static_policy=app.static_policy;
-        let request=static_http::Request::from_headers(req.headers(),head,static_method,static_policy);
+        let static_policy=app.static_policy.clone();
+        let request=static_http::Request::from_headers(req.headers(),head,static_method,&static_policy);
+        let candidate=path.to_string();
+        let rules=policy.clone();
+        let method=req.method().as_str().to_owned();
+        let query=match rewritten_query.as_ref(){Some(q)=>q.clone(),None=>req.uri().query().map(str::to_owned)};
+        let redirect=directory_redirect.then(||{
+            let mut location=format!("{}/",req.uri().path());
+            if let Some(q)=req.uri().query(){location.push('?');location.push_str(q)}
+            location
+        });
         let result=tokio::task::spawn_blocking(move||{
-            // Keep the existing request admission alive with the response bytes.
-            static_http::serve(&root,&candidate,kind,request,static_policy,permit)
+            static_http::dispatch(&root,&candidate,request,&static_policy,permit,rules.as_deref(),query.as_deref(),&method,redirect.as_deref(),spa)
         }).await;
         match result{
-            Ok(Ok(reply))=>return reply,
-            Ok(Err(e)) if e.kind()==std::io::ErrorKind::NotFound && (index_candidate||!static_method)=>{},
+            Ok(Ok(Some(reply)))=>return reply,
+            Ok(Ok(None))=>{},
             _=>return plain(StatusCode::NOT_FOUND,"Not found"),
         }
     }
@@ -783,7 +788,7 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
         })?);
     }
     drop(rx);
-    let app=Arc::new(App{cache,rules:rules.snapshot.clone(),tx:tx.clone(),admission,public_fd,public,static_policy,scripts,default_script,forward_authorization,local,profile,tls:tls.is_some(),hosts});
+    let app=Arc::new(App{cache,rules:rules.snapshot.clone(),tx:tx.clone(),admission,public_fd,public,static_policy:Arc::new(static_policy),scripts,default_script,forward_authorization,local,profile,tls:tls.is_some(),hosts});
     let result=rt.block_on(async move{
         let shutdown_fd=tokio::io::unix::AsyncFd::new(shutdown_fd)?;
         if let Some(sock)=handoff_sock{

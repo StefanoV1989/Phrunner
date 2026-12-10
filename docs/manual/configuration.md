@@ -216,3 +216,22 @@ Optional top-level worker `[static]` table. `cache_max_age` integer 0..31536000 
 | static.precompressed | bool, true | Prefer fresh sibling .gz/.br for each enabled coding; no effect when both off |
 
 No PHP or upstream compression. On-demand compression is bounded to 256 B..1 MiB and four concurrent encoders per process. See static guide for negotiation, limits, cache and file-safety rules. Restart or approved revision required. CI pending.
+
+
+## Static HTTP A/B verified — 2026-12-10
+
+[x] Candidate `11c0b261932eef2f2b9a260bc3df0f4c11419ec4`: full functional checkpoint [48507060469](https://github.com/StefanoV1989/Phrunner/actions/runs/48507060469) and public CLI [48507060475](https://github.com/StefanoV1989/Phrunner/actions/runs/48507060475) green, including static validators, ranges, streaming and Gzip/Brotli decoding/sidecars. Paired benchmark intentionally skipped; static macroarea remains open.
+
+## Static HTTP batch C — configured resolution (candidate)
+
+Optional worker `[static]` settings: `index_files` array 0..16 unique safe HTML basenames (.html/.htm), default `["index.html"]`, tried in order; empty disables static indexes, PHP fallback remains. `directory_redirect` bool false by default; GET/HEAD to actual confined directory without slash gets 308 preserving encoded query, except rewritten requests. `mime_types` table up to 64 new lowercase alphanumeric extensions (1..24 characters, no dot) to lowercase type/subtype (letters/digits/underscore/dot/plus/hyphen, no parameters, max 127 characters); no built-in overrides, protected/source/sidecar extensions rejected. Map trusted public assets only: this explicitly exposes otherwise unserved types, not a content detector; nosniff retained. `spa_prefixes` array up to 32 unique canonical slash-terminated ASCII URL prefixes, empty default; `spa_index` canonical public HTML path default `/index.html`. SPA only on PHP-free sites, GET/HEAD, non-rewritten, extensionless missing paths in explicit prefix with positive text/html Accept; no wildcard, existing object, unsafe path, denied route, dotted asset or non-HTML API fallback. Use narrow `/app/` instead of `/` if API namespaces exist. HTML revalidates and adds Vary: Accept. Index, redirect destination and SPA target independently checked against pinned SakerFile; any non-Pass refused, no recursive rewrite. openat2 confinement retained. Worker restart or approved revision required. No new CLI. Tests added in tests/static_routes.py; no native validation yet. Directory listing (scoped, bounded, disabled by default) and final macroarea benchmark remain. No benchmark requested for this intermediate push.
+
+```toml
+[static]
+index_files = ["home.htm", "index.html"]
+directory_redirect = true
+spa_prefixes = ["/app/"]
+spa_index = "/shell.html"
+[static.mime_types]
+xyz = "application/x-example"
+```

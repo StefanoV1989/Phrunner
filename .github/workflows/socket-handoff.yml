@@ -125,6 +125,7 @@ jobs:
           PHP_CONFIG="$PWD/.build/php/bin/php-config" cargo test --release --bin phrunner static_http::tests::
           python3 -u tests/static_http.py
           python3 -u tests/static_stream_compression.py
+          python3 -u tests/static_routes.py
       - name: Verify gateway and direct response safety
         if: ${{ (github.event_name == 'push' && (contains(github.event.head_commit.message, '[checkpoint]') || contains(github.event.head_commit.message, '[benchmark]'))) || (github.event_name == 'workflow_dispatch' && (!inputs.master_only || inputs.benchmark)) }}
         run: |

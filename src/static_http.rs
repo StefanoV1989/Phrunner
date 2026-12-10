@@ -10,7 +10,7 @@ const COMPRESS_MIN:u64=256;
 const COMPRESS_MAX:u64=1024*1024;
 const COMPRESS_SLOTS:usize=4;
 static COMPRESS_ADMISSION:OnceLock<Arc<Semaphore>>=OnceLock::new();
-#[derive(Clone,Copy,Debug,Deserialize)]
+#[derive(Clone,Debug,Deserialize)]
 #[serde(default,deny_unknown_fields)]
 pub struct Policy{
     pub cache_max_age:u32,
@@ -19,18 +19,58 @@ pub struct Policy{
     pub gzip:bool,
     pub brotli:bool,
     pub precompressed:bool,
+    pub index_files:Vec<String>,
+    pub mime_types:std::collections::BTreeMap<String,String>,
+    pub directory_redirect:bool,
+    pub spa_prefixes:Vec<String>,
+    pub spa_index:String,
 }
 impl Default for Policy{
-    fn default()->Self{Self{cache_max_age:0,max_file_mib:1024,stream_timeout_seconds:900,gzip:false,brotli:false,precompressed:true}}
+    fn default()->Self{Self{cache_max_age:0,max_file_mib:1024,stream_timeout_seconds:900,gzip:false,brotli:false,precompressed:true,index_files:vec!["index.html".into()],mime_types:Default::default(),directory_redirect:false,spa_prefixes:Vec::new(),spa_index:"/index.html".into()}}
 }
 impl Policy{
-    pub fn validate(self)->Result<(),&'static str>{
+    pub fn validate(&self)->Result<(),&'static str>{
         if self.cache_max_age>31_536_000{return Err("static.cache_max_age must be 0..31536000 seconds")}
         if !(1..=16384).contains(&self.max_file_mib){return Err("static.max_file_mib must be 1..16384")}
         if !(30..=3600).contains(&self.stream_timeout_seconds){return Err("static.stream_timeout_seconds must be 30..3600")}
+        self.validate_routes()?;
         Ok(())
     }
-    fn max_bytes(self)->u64{u64::from(self.max_file_mib)*1024*1024}
+
+    fn validate_routes(&self)->Result<(),&'static str>{
+        fn html_name(n:&str)->bool{
+            !n.is_empty()&&n.len()<=128&&n.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'_'|b'-'|b'.'))&&
+            (n.ends_with(".html")||n.ends_with(".htm"))&&routing::normalize(&format!("/{n}")).is_some()
+        }
+        if self.index_files.len()>16||self.index_files.iter().enumerate().any(|(i,n)|!html_name(n)||self.index_files[..i].contains(n)){
+            return Err("invalid static.index_files")
+        }
+        if self.mime_types.len()>64||self.mime_types.iter().any(|(ext,mime)|{
+            let Some((major,minor))=mime.split_once('/')else{return true};
+            let token=|s:&str|!s.is_empty()&&s.bytes().all(|b|b.is_ascii_lowercase()||b.is_ascii_digit()||matches!(b,b'_'|b'.'|b'+'|b'-'));
+            ext.is_empty()||ext.len()>24||!ext.bytes().all(|b|b.is_ascii_lowercase()||b.is_ascii_digit())||
+            ["php","phtml","phar","phps","gz","br","rs","toml","ini","sql","bak","env","pem","key","crt","cer","p12","pfx","log","conf","config","lock","sh","py","rb","pl","cgi","exe","dll","so","htaccess","yaml","yml"].contains(&ext.as_str())||
+            routing::mime(std::path::Path::new(&format!("asset.{ext}"))).is_some()||mime.len()>127||!token(major)||!token(minor)
+        }){return Err("invalid static.mime_types")}
+        if self.spa_prefixes.len()>32||self.spa_prefixes.iter().enumerate().any(|(i,n)|{
+            !n.ends_with('/')||n.len()>512||!n.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'/'|b'_'|b'-'))||
+            routing::normalize(n).as_deref()!=Some(n.as_str())||self.spa_prefixes[..i].contains(n)
+        }){return Err("invalid static.spa_prefixes")}
+        let Some((_,name))=self.spa_index.rsplit_once('/')else{return Err("invalid static.spa_index")};
+        if !html_name(name)||!self.spa_index.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'/'|b'_'|b'-'|b'.'))||
+            routing::normalize(&self.spa_index).as_deref()!=Some(self.spa_index.as_str()){return Err("invalid static.spa_index")}
+        Ok(())
+    }
+    pub fn mime<'a>(&'a self,path:&str)->Option<&'a str>{
+        if let Some(mime)=routing::mime(std::path::Path::new(path)){return Some(mime)}
+        if self.mime_types.is_empty(){return None}
+        let ext=std::path::Path::new(path).extension()?.to_str()?.to_ascii_lowercase();
+        self.mime_types.get(&ext).map(String::as_str)
+    }
+    pub fn spa_matches(&self,path:&str)->bool{
+        !path.contains('.')&&self.spa_prefixes.iter().any(|prefix|path.starts_with(prefix))
+    }
+    fn max_bytes(&self)->u64{u64::from(self.max_file_mib)*1024*1024}
 }
 #[derive(Debug)]
 pub struct Request{
@@ -45,7 +85,7 @@ fn single(headers:&HeaderMap,name:header::HeaderName)->Option<String>{
     first.to_str().ok().map(str::to_owned)
 }
 impl Request{
-    pub fn from_headers(headers:&HeaderMap,head:bool,allowed:bool,policy:Policy)->Self{
+    pub fn from_headers(headers:&HeaderMap,head:bool,allowed:bool,policy:&Policy)->Self{
         // Multiple If-None-Match lines form a list, within a strict total
         // budget. Invalid/present INM suppresses IMS per precedence.
         let mut tags=String::new();let mut valid=true;
@@ -138,7 +178,7 @@ fn qvalue(value:&str)->Option<u16>{
     if int=="1"{(fraction==0).then_some(1000)}else{Some(fraction)}
 }
 impl Encodings{
-    fn parse(headers:&HeaderMap,policy:Policy)->Self{
+    fn parse(headers:&HeaderMap,policy:&Policy)->Self{
         // Absent field: prefer identity. Keep explicit identity exclusion
         // meaningful even when compression is disabled for this site.
         let identity_only=Self{identity:1000,gzip:0,br:0};
@@ -205,7 +245,7 @@ struct Representation{
     variant:Option<(File,Metadata)>,
     compression:Option<OwnedSemaphorePermit>,
 }
-fn choose(root:&File,path:&str,source:&Metadata,req:&Request,policy:Policy,mime:&str)->io::Result<Option<Representation>>{
+fn choose(root:&File,path:&str,source:&Metadata,req:&Request,policy:&Policy,mime:&str)->io::Result<Option<Representation>>{
     let identity=||Representation{encoding:Encoding::Identity,variant:None,compression:None};
     // Prefer identity for GET ranges when acceptable; encoded ranges are
     // deliberately unsupported. HEAD has the same negotiation as plain GET.
@@ -267,7 +307,76 @@ fn stream_file(file:File,meta:Metadata,start:u64,count:u64,permit:Arc<OwnedSemap
     });
     Body::from_stream(stream)
 }
-pub fn serve(root:&File,path:&str,mime:&str,req:Request,policy:Policy,permit:OwnedSemaphorePermit)->io::Result<Reply>{
+
+pub fn accepts_html(headers:&HeaderMap)->bool{
+    let mut quality:Option<u16>=None;
+    let mut size=0usize;
+    for value in headers.get_all(header::ACCEPT).iter(){
+        size=size.saturating_add(value.as_bytes().len());
+        if size>4096{return false}
+        let Ok(value)=value.to_str()else{return false};
+        for entry in value.split(','){
+            let mut parts=entry.split(';');
+            if !parts.next().unwrap_or("").trim().eq_ignore_ascii_case("text/html"){continue}
+            let mut q=1000;let mut seen=false;
+            for param in parts{
+                if let Some((key,val))=param.trim().split_once('='){
+                    if key.trim().eq_ignore_ascii_case("q"){
+                        if seen{return false}seen=true;
+                        let Some(v)=qvalue(val.trim())else{return false};q=v;
+                    }
+                }
+            }
+            quality=Some(quality.map_or(q,|old|old.min(q)));
+        }
+    }
+    quality.is_some_and(|q|q>0)
+}
+fn internal_allowed(rules:Option<&crate::sakerfile::Policy>,root:&File,path:&str,query:Option<&str>,method:&str)->bool{
+    rules.is_none_or(|p|matches!(p.evaluate_with(path,query,method,Some(root)),crate::sakerfile::Decision::Pass))
+}
+pub fn dispatch(root:&File,path:&str,req:Request,policy:&Policy,permit:OwnedSemaphorePermit,
+    rules:Option<&crate::sakerfile::Policy>,query:Option<&str>,method:&str,redirect:Option<&str>,spa:bool)->io::Result<Option<Reply>>{
+    use routing::PathKind;
+    if let Some(location)=redirect{
+        if routing::path_kind(root,path)?==PathKind::Directory{
+            let target=format!("{path}/");
+            if !internal_allowed(rules,root,&target,query,method){return Err(bad())}
+            return Ok(Some(Response::builder().status(StatusCode::PERMANENT_REDIRECT)
+                .header(header::LOCATION,location).header(header::CACHE_CONTROL,"no-store").body(Body::empty()).map_err(|_|bad())?))
+        }
+    }
+    if path.ends_with('/'){
+        for name in &policy.index_files{
+            let candidate=format!("{path}{name}");
+            if routing::normalize(&candidate).as_deref()!=Some(candidate.as_str()){return Err(bad())}
+            match routing::path_kind(root,&candidate)?{
+                PathKind::Missing=>continue,
+                PathKind::Directory=>return Err(bad()),
+                PathKind::File=>{
+                    if !internal_allowed(rules,root,&candidate,query,method){return Err(bad())}
+                    return serve(root,&candidate,policy.mime(&candidate).ok_or_else(bad)?,req,policy,permit).map(Some)
+                }
+            }
+        }
+    }else if let Some(mime)=policy.mime(path){
+        let allowed=req.allowed;
+        return match serve(root,path,mime,req,policy,permit){
+            Ok(reply)=>Ok(Some(reply)),
+            Err(e) if e.kind()==io::ErrorKind::NotFound&&!allowed=>Ok(None),
+            Err(e)=>Err(e),
+        }
+    }
+    if spa&&routing::path_kind(root,path)?==PathKind::Missing{
+        let target=&policy.spa_index;
+        if !internal_allowed(rules,root,target,query,method){return Err(bad())}
+        let mut reply=serve(root,target,policy.mime(target).ok_or_else(bad)?,req,policy,permit)?;
+        reply.headers_mut().append(header::VARY,axum::http::HeaderValue::from_static("Accept"));
+        return Ok(Some(reply))
+    }
+    Ok(None)
+}
+pub fn serve(root:&File,path:&str,mime:&str,req:Request,policy:&Policy,permit:OwnedSemaphorePermit)->io::Result<Reply>{
     let file=routing::open_regular(root,path)?;
     let source=file.metadata()?;
     if source.len()>policy.max_bytes(){return Err(bad())}
@@ -356,13 +465,13 @@ mod tests{
         assert_eq!(qvalue("0.1234"),None);
         let mut h=HeaderMap::new();let policy=Policy{gzip:true,brotli:true,..Policy::default()};
         h.insert(header::ACCEPT_ENCODING,"gzip;q=0.5, br;q=0.8, identity;q=0".parse().unwrap());
-        let e=Encodings::parse(&h,policy);
+        let e=Encodings::parse(&h,&policy);
         assert_eq!((e.gzip,e.br,e.identity),(500,800,0));
         h.insert(header::ACCEPT_ENCODING,"*;q=0, gzip".parse().unwrap());
-        let e=Encodings::parse(&h,policy);
+        let e=Encodings::parse(&h,&policy);
         assert_eq!((e.gzip,e.br,e.identity),(1000,0,0));
         h.insert(header::ACCEPT_ENCODING,"br;q=1, br;q=0".parse().unwrap());
-        let e=Encodings::parse(&h,policy);
+        let e=Encodings::parse(&h,&policy);
         assert_eq!((e.gzip,e.br,e.identity),(0,0,1000));
     }
     #[test]fn tags(){
