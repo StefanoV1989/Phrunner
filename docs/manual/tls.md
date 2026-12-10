@@ -154,3 +154,7 @@ sudo sakerphp tls notify /etc/sakerphp/master.toml
 ```
 
 No full monitoring guarantee: failed queue writes, absent scheduler or hook, and disabled CA policy can prevent alerts. Inspect journal and outbox status. CI pending; actual provider/systemd deployment remains unverified.
+
+### Controlled CA integration (candidate)
+
+CI runs a disposable pinned Pebble CA with actual HTTP-01 validation, local test DNS, an ephemeral API trust root and the existing standalone responder. It exercises the shared issuance code, renewal order, account reuse, ARI, chain/key/hostname checks, recovery and standby history; only the Rust test binary can connect to this local test CA. Production/staging endpoints and platform verification are unchanged. Never install test CA roots into system trust. No new CLI or configuration. CI pending; live supervised deployment acceptance and public Let's Encrypt staging on an operator-controlled domain still need validation, plus final macroarea benchmark.

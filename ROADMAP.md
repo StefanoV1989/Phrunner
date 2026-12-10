@@ -315,3 +315,7 @@ Scheduled failover CI green; owner chose conventional browser behavior by defaul
 ## TLS notification outbox checkpoint
 
 Expiry integration passed on prior runner, remaining old regressions still in progress at branch start. Candidate opt-in master tls_notifications directory/hook, persistent sanitized events, dedup, independent bounded root administrator delivery hook with retry and status, optional timer. No bundled provider, no HTTP-path work. Early focused master integration before PHP SDK. Docs/tests updated; CI pending. Next controlled real ACME lifecycle and deployment acceptance, then HTTPS closing benchmark; external provider setup and actual systemd installation require operator verification.
+
+## Controlled real ACME CA integration checkpoint
+
+TLS notifications and expiry CI green. Candidate pinned Pebble test container uses real HTTP-01 with isolated local DNS and ephemeral API trust, shares issuance and persistence code; only cfg(test) uses alternate connector/directory. Tests issue/renew with account restoration, real ARI and replaces, key/chain/aliases, recovery and standby archive. Focused CI before SDK. No production CA URL/trust overrides. No public config changes. CI pending; still verify actual supervisor activation with CA-issued chain and public staging in a deployed test host, then closing fixed-baseline benchmark. No production-ready claim before required verification.

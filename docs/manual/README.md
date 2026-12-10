@@ -33,3 +33,5 @@ Incremental reference: standby renewal CI 48449823313 green; scheduled failover 
 Incremental reference: scheduled failover CI 48453420895 green; optional TLS leaf-expiry enforcement candidate in TLS/configuration pages (CI pending).
 
 Incremental reference: expiry integration passed (full prior regression still running at branch start); TLS notification candidate in TLS/configuration/CLI pages, CI pending.
+
+Incremental reference: expiry and notification regressions green; controlled Pebble integration candidate in TLS page, CI pending; no new public config/commands.

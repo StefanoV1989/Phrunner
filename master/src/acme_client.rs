@@ -161,10 +161,9 @@ impl Challenges{
 impl Drop for Challenges{
     fn drop(&mut self){for path in &self.paths{let _=fs::remove_file(path);}}
 }
-async fn order(dir:&Path,state:&Path,hosts:&[String],email:&str,staging:bool,replaces:Option<CertificateIdentifier<'static>>)->Result<(String,String)>{
+async fn order(dir:&Path,state:&Path,hosts:&[String],email:&str,staging:bool,replaces:Option<CertificateIdentifier<'static>>,
+    directory:&str,builder:instant_acme::AccountBuilder)->Result<(String,String)>{
     let account_path=state.join(if staging{"staging-account.json"}else{"production-account.json"});
-    let directory=if staging{STAGING}else{PRODUCTION};
-    let builder=guarded_builder(state,staging)?;
     let account=if let Some(credentials)=load_account(&account_path)?{
         builder.from_credentials(credentials).await.map_err(|_|bad("ACME account restoration failed"))?
     }else{
@@ -211,6 +210,14 @@ async fn order(dir:&Path,state:&Path,hosts:&[String],email:&str,staging:bool,rep
 // Production and staging accounts never share credentials or output paths.
 // Staging returns no deployable material. All CA failures are sanitized.
 pub(crate) fn issue(dir:&Path,deploy_dir:&Path,lineage:&str,hosts:&[String],email:&str,staging:bool,replaces:Option<CertificateIdentifier<'static>>,recovery:Option<&RecoveryScope>)->Result<Option<(PathBuf,PathBuf)>>{
+    issue_with(dir,deploy_dir,lineage,hosts,email,staging,replaces,recovery,
+        if staging{STAGING}else{PRODUCTION},guarded_builder)
+}
+// Internal shared issuance implementation; the production caller above
+// always uses fixed Let's Encrypt directories and the platform verifier.
+// Only the cfg(test) module supplies a local CA connector.
+fn issue_with<F>(dir:&Path,deploy_dir:&Path,lineage:&str,hosts:&[String],email:&str,staging:bool,replaces:Option<CertificateIdentifier<'static>>,recovery:Option<&RecoveryScope>,directory:&str,builder:F)->Result<Option<(PathBuf,PathBuf)>>
+where F:FnOnce(&Path,bool)->Result<instant_acme::AccountBuilder>{
     let state=deploy_dir.join(format!(".{lineage}.acme"));
     private_dir(&state)?;
     if let Some(until)=read_ca_delay(&ca_delay_path(&state,staging))?{
@@ -218,8 +225,11 @@ pub(crate) fn issue(dir:&Path,deploy_dir:&Path,lineage:&str,hosts:&[String],emai
     }
     let _=rustls::crypto::ring::default_provider().install_default();
     let rt=tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
-    let (cert,key)=rt.block_on(async{tokio::time::timeout(Duration::from_secs(300),order(dir,&state,hosts,email,staging,replaces)).await})?
-        ?;
+    let (cert,key)=rt.block_on(async{
+        let builder=builder(&state,staging)?;
+        Ok::<_,Box<dyn std::error::Error>>(tokio::time::timeout(Duration::from_secs(300),
+            order(dir,&state,hosts,email,staging,replaces,directory,builder)).await??)
+    })?;
     if staging{return Ok(None)}
     let stamp=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos();
     let output=state.join(format!("issued-{}-{stamp}",std::process::id()));
@@ -529,5 +539,95 @@ mod tests{
         }
         assert!(!dir.join(t).exists());
         fs::remove_dir(dir).unwrap();
+    }
+}
+
+// Real CA integration is compiled only into the Rust test executable.
+#[cfg(test)]
+mod pebble_tests{
+    use super::*;
+    const DIRECTORY:&str="https://localhost:14000/dir";
+    fn builder(state:&Path,staging:bool,root:&Path)->Result<instant_acme::AccountBuilder>{
+        let bytes=fs::read(root)?;
+        let (_,pem)=x509_parser::pem::parse_x509_pem(&bytes).map_err(|_|bad("invalid ephemeral test CA PEM"))?;
+        let mut roots=rustls::RootCertStore::empty();
+        roots.add(rustls::pki_types::CertificateDer::from(pem.contents))?;
+        let config=rustls::ClientConfig::builder().with_root_certificates(roots).with_no_client_auth();
+        let connector=hyper_rustls::HttpsConnectorBuilder::new().with_tls_config(config)
+            .https_only().enable_http1().enable_http2().build();
+        let inner:hyper_util::client::legacy::Client<_,instant_acme::BodyWrapper<bytes::Bytes>>=
+            hyper_util::client::legacy::Client::builder(hyper_util::rt::TokioExecutor::new()).build(connector);
+        Ok(Account::builder_with_http(Box::new(GuardedHttp{inner:Box::new(inner),deadline:ca_delay_path(state,staging)})))
+    }
+    fn openssl(args:&[&std::ffi::OsStr])->Vec<u8>{
+        let result=std::process::Command::new("/usr/bin/openssl").args(args).output().expect("openssl");
+        assert!(result.status.success(),"openssl validation failed: {}",String::from_utf8_lossy(&result.stderr));
+        result.stdout
+    }
+    fn verify(pair:&(PathBuf,PathBuf),root:&Path,hosts:&[String]){
+        use std::ffi::OsStr;
+        fn s(value:&str)->&OsStr{OsStr::new(value)}
+        for host in hosts{
+            openssl(&[s("verify"),s("-purpose"),s("sslserver"),s("-verify_hostname"),s(host),s("-CAfile"),root.as_os_str(),s("-untrusted"),pair.0.as_os_str(),pair.0.as_os_str()]);
+        }
+        let pubkey=openssl(&[s("x509"),s("-in"),pair.0.as_os_str(),s("-noout"),s("-pubkey")]);
+        assert_eq!(pubkey,openssl(&[s("pkey"),s("-in"),pair.1.as_os_str(),s("-pubout")]));
+        assert_eq!(fs::metadata(&pair.0).unwrap().mode()&0o777,0o600);
+        assert_eq!(fs::metadata(&pair.1).unwrap().mode()&0o777,0o600);
+    }
+    #[test]
+    #[ignore="requires disposable root-owned Pebble fixture; run tests/acme_pebble.py"]
+    fn local_ca_lifecycle(){
+        assert_eq!(unsafe{libc::geteuid()},0);
+        let base=PathBuf::from(std::env::var_os("SAKER_PEBBLE_FIXTURE").expect("fixture"));
+        let dir=base.join("web/.well-known/acme-challenge");
+        let deploy=base.join("deploy");
+        let api_ca=base.join("api-ca.pem");
+        let root=base.join("issued-root.pem");
+        let hosts=vec!["a.saker.test".to_owned(),"b.saker.test".to_owned()];
+        let lineage="sakerphp-test-local";
+        let scope=RecoveryScope{leaf:"pending".into(),master_sha256:"a".repeat(64),source_sha256:"b".repeat(64)};
+        let _lock=lock(&dir).unwrap();
+        let issue_local=|scope:&RecoveryScope,replaces:Option<CertificateIdentifier<'static>>|{
+            issue_with(&dir,&deploy,lineage,&hosts,"admin@example.com",false,replaces,Some(scope),DIRECTORY,
+                |state,staging|builder(state,staging,&api_ca)).expect("local ACME issuance").expect("issued pair")
+        };
+        let first=issue_local(&scope,None);
+        verify(&first,&root,&hosts);
+        let leaf=crate::acme_policy::leaf(&first.0).unwrap();
+        let now=crate::acme_policy::now().unwrap();
+        assert_eq!(recover_issued(&deploy,lineage,&scope,now).unwrap(),Some(first.clone()));
+        commit_standby(&deploy,lineage,&first.0,&first.1).unwrap();
+        assert_eq!(standby_material(&deploy,lineage).unwrap(),Some(first.clone()));
+        let account=deploy.join(format!(".{lineage}.acme/production-account.json"));
+        let credentials=fs::read(&account).unwrap();
+        assert_eq!(fs::metadata(&account).unwrap().mode()&0o777,0o600);
+        assert!(fs::read_dir(&dir).unwrap().all(|p|p.unwrap().file_name()==".saker-acme.lock"));
+        // Exercise ARI against the real test CA, using its actual issued ID.
+        let id=leaf.id.clone().expect("CA-issued leaf identifier");
+        let state=account.parent().unwrap();
+        let rt=tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async{
+            let client=builder(state,false,&api_ca).unwrap().from_credentials(load_account(&account).unwrap().unwrap()).await.expect("restore real account");
+            let (info,_retry)=tokio::time::timeout(Duration::from_secs(20),client.renewal_info(&id)).await.expect("ARI deadline").expect("ARI response");
+            assert!(info.suggested_window.end>info.suggested_window.start);
+        });
+        drop(rt);
+        std::thread::sleep(Duration::from_secs(2));
+        let next=RecoveryScope{leaf:leaf.digest.clone(),..scope.clone()};
+        let second=issue_local(&next,Some(id));
+        verify(&second,&root,&hosts);
+        let renewed=crate::acme_policy::leaf(&second.0).unwrap();
+        assert_ne!(renewed.digest,leaf.digest);
+        assert!(renewed.end>leaf.end);
+        assert_ne!(fs::read(&first.1).unwrap(),fs::read(&second.1).unwrap());
+        assert_eq!(fs::read(account).unwrap(),credentials);
+        assert_eq!(recover_issued(&deploy,lineage,&scope,crate::acme_policy::now().unwrap()).unwrap(),None);
+        assert_eq!(recover_issued(&deploy,lineage,&next,crate::acme_policy::now().unwrap()).unwrap(),Some(second.clone()));
+        commit_standby(&deploy,lineage,&second.0,&second.1).unwrap();
+        assert_eq!(standby_material(&deploy,lineage).unwrap(),Some(second));
+        assert!(previous_standby(&deploy,lineage,&leaf.digest).unwrap());
+        assert!(fs::read_dir(&dir).unwrap().all(|p|p.unwrap().file_name()==".saker-acme.lock"));
+        println!("SAKER_PEBBLE_LIFECYCLE_OK real HTTP-01, account reuse, ARI, replacement, recovery and standby archive");
     }
 }

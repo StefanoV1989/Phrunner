@@ -1,7 +1,7 @@
 name: Saker public PHP CLI
 on:
   push:
-    branches: [feat/tls-notifications]
+    branches: [feat/acme-pebble-e2e]
   workflow_dispatch:
 permissions:
   contents: read
