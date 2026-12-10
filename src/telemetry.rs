@@ -1,0 +1,160 @@
+//! Optional bounded per-worker request telemetry. No file I/O on HTTP threads.
+use axum::{body::{Body,Bytes},extract::Request,http::{HeaderValue,Response}};
+use http_body::{Body as HttpBody,Frame,SizeHint};
+use serde::{Deserialize,Serialize};
+use std::{collections::VecDeque,ffi::CString,fs::File,io::{self,Write},net::IpAddr,os::fd::{AsRawFd,FromRawFd},os::unix::fs::MetadataExt,path::{Path,PathBuf},pin::Pin,sync::{Arc,Mutex,atomic::{AtomicU64,Ordering::Relaxed}},task::{Context as TaskContext,Poll},thread,time::{Instant,SystemTime,UNIX_EPOCH}};
+fn default_queue()->usize{4096}
+fn default_mib()->u64{32}
+fn default_files()->usize{4}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Config{
+    directory:PathBuf,
+    #[serde(default="default_queue")] queue_capacity:usize,
+    #[serde(default="default_mib")] max_file_mib:u64,
+    #[serde(default="default_files")] keep_files:usize,
+    #[serde(default)] slow_ms:u64,
+}
+pub struct Settings{directory:PathBuf,queue:usize,max_bytes:u64,keep:usize,slow_ms:u64}
+impl Config{
+    pub fn compile(self,base:&Path,app:&Path)->Result<Settings,Box<dyn std::error::Error>>{
+        if !(64..=65536).contains(&self.queue_capacity)||!(1..=1024).contains(&self.max_file_mib)||
+            !(1..=32).contains(&self.keep_files)||self.slow_ms>3_600_000{return Err("invalid logging limits".into())}
+        let directory=std::fs::canonicalize(base.join(self.directory))?;
+        let meta=std::fs::metadata(&directory)?;
+        if directory.starts_with(app)||!meta.is_dir()||meta.uid()!=unsafe{libc::geteuid()}||meta.mode()&0o077!=0{
+            return Err("logging directory must be private (0700), worker-owned and outside application root".into())
+        }
+        Ok(Settings{directory,queue:self.queue_capacity,max_bytes:self.max_file_mib*1024*1024,keep:self.keep_files,slow_ms:self.slow_ms})
+    }
+}
+#[derive(Default)]
+pub struct Counters{
+    pub started:AtomicU64,pub finished:AtomicU64,pub cancelled:AtomicU64,pub body_errors:AtomicU64,
+    pub bytes:AtomicU64,pub dropped:AtomicU64,pub write_errors:AtomicU64,pub active:AtomicU64,
+    pub status_2xx:AtomicU64,pub status_3xx:AtomicU64,pub status_4xx:AtomicU64,pub status_5xx:AtomicU64,
+}
+pub struct Log{tx:crossbeam_channel::Sender<Record>,pub counters:Arc<Counters>,prefix:String,seq:AtomicU64,slow_ms:u64}
+#[derive(Serialize)]
+struct Record{
+    ts_unix_ms:u64,request_id:String,method:&'static str,peer_ip:IpAddr,effective_ip:Option<IpAddr>,
+    transport:&'static str,status:Option<u16>,body_bytes:u64,duration_us:u64,outcome:&'static str,slow:bool,
+}
+fn now_ms()->u64{SystemTime::now().duration_since(UNIX_EPOCH).map_or(0,|d|d.as_millis().min(u64::MAX as u128) as u64)}
+fn open_new(dir:&File,name:&str)->io::Result<File>{
+    let name=CString::new(name).map_err(io::Error::other)?;
+    let fd=unsafe{libc::openat(dir.as_raw_fd(),name.as_ptr(),libc::O_WRONLY|libc::O_CREAT|libc::O_EXCL|libc::O_CLOEXEC|libc::O_NOFOLLOW,0o600)};
+    if fd<0{return Err(io::Error::last_os_error())}
+    Ok(unsafe{File::from_raw_fd(fd)})
+}
+fn remove(dir:&File,name:&str)->io::Result<()>{
+    let name=CString::new(name).map_err(io::Error::other)?;
+    if unsafe{libc::unlinkat(dir.as_raw_fd(),name.as_ptr(),0)}!=0{return Err(io::Error::last_os_error())}
+    Ok(())
+}
+pub fn start(settings:Settings)->io::Result<(Arc<Log>,thread::JoinHandle<()>)>{
+    use std::os::unix::fs::OpenOptionsExt;
+    let dir=std::fs::OpenOptions::new().read(true).custom_flags(libc::O_DIRECTORY|libc::O_NOFOLLOW|libc::O_CLOEXEC).open(&settings.directory)?;
+    let meta=dir.metadata()?;
+    if meta.uid()!=unsafe{libc::geteuid()}||meta.mode()&0o077!=0{return Err(io::Error::other("unsafe logging directory"))}
+    let mut random=[0u8;16];getrandom::getrandom(&mut random).map_err(|_|io::Error::other("request ID entropy unavailable"))?;
+    let prefix=random.iter().map(|b|format!("{b:02x}")).collect::<String>();
+    let stem=format!("access-{}-{prefix}",std::process::id());
+    let first=format!("{stem}-0.jsonl");let file=open_new(&dir,&first)?;
+    let (tx,rx)=crossbeam_channel::bounded::<Record>(settings.queue);
+    let counters=Arc::new(Counters::default());let counts=counters.clone();
+    let log=Arc::new(Log{tx,counters,prefix,seq:AtomicU64::new(0),slow_ms:settings.slow_ms});
+    let writer=thread::Builder::new().name("saker-access-log".into()).spawn(move||{
+        let mut file=file;let mut size=0u64;let mut index=0u64;let mut names=VecDeque::from([first]);
+        let mut failed=false;
+        for record in rx{
+            if failed{counts.dropped.fetch_add(1,Relaxed);continue}
+            let result=(||->io::Result<()>{
+                let mut line=serde_json::to_vec(&record).map_err(io::Error::other)?;line.push(b'\n');
+                if size+line.len() as u64>settings.max_bytes{
+                    // Delete oldest before allocating a new file so retention
+                    // stays bounded within this process generation.
+                    if names.len()>=settings.keep{
+                        if let Some(old)=names.pop_front(){remove(&dir,&old)?;}
+                    }
+                    index=index.checked_add(1).ok_or_else(||io::Error::other("log rotation exhausted"))?;
+                    let name=format!("{stem}-{index}.jsonl");
+                    let next=open_new(&dir,&name)?;file=next;size=0;names.push_back(name);
+                }
+                file.write_all(&line)?;size+=line.len() as u64;Ok(())
+            })();
+            if result.is_err(){
+                counts.write_errors.fetch_add(1,Relaxed);counts.dropped.fetch_add(1,Relaxed);
+                // Fail logging closed on persistent disk errors, not HTTP.
+                failed=true;eprintln!("SAKER_ACCESS_LOG_DISABLED write or rotation failed");
+            }
+        }
+    })?;
+    Ok((log,writer))
+}
+#[derive(Clone)]
+pub struct Context{pub id:Arc<str>,effective:Arc<Mutex<Option<IpAddr>>>}
+impl Context{
+    pub fn effective(&self,ip:IpAddr){if let Ok(mut v)=self.effective.lock(){*v=Some(ip)}}
+}
+struct Observation{log:Arc<Log>,context:Context,started:Instant,method:&'static str,peer:IpAddr,tls:bool,status:Option<u16>,bytes:u64,outcome:&'static str}
+impl Observation{
+    fn finish(&mut self,outcome:&'static str){self.outcome=outcome}
+}
+impl Drop for Observation{
+    fn drop(&mut self){
+        let c=&self.log.counters;
+        c.active.fetch_sub(1,Relaxed);c.finished.fetch_add(1,Relaxed);c.bytes.fetch_add(self.bytes,Relaxed);
+        if self.outcome=="cancelled"{c.cancelled.fetch_add(1,Relaxed);}
+        if self.outcome=="body_error"{c.body_errors.fetch_add(1,Relaxed);}
+        if let Some(status)=self.status{
+            let count=match status/100{2=>Some(&c.status_2xx),3=>Some(&c.status_3xx),4=>Some(&c.status_4xx),5=>Some(&c.status_5xx),_=>None};
+            if let Some(count)=count{count.fetch_add(1,Relaxed);}
+        }
+        let elapsed=self.started.elapsed();
+        let record=Record{ts_unix_ms:now_ms(),request_id:self.context.id.to_string(),method:self.method,peer_ip:self.peer,
+            effective_ip:self.context.effective.lock().ok().and_then(|v|*v),transport:if self.tls{"https"}else{"http"},
+            status:self.status,body_bytes:self.bytes,duration_us:elapsed.as_micros().min(u64::MAX as u128) as u64,
+            outcome:self.outcome,slow:self.log.slow_ms!=0&&elapsed.as_millis()>=self.log.slow_ms as u128};
+        if self.log.tx.try_send(record).is_err(){c.dropped.fetch_add(1,Relaxed);}
+    }
+}
+pub struct Pending(Observation);
+impl Log{
+    pub fn begin(self:&Arc<Self>,req:&mut Request,peer:IpAddr,tls:bool)->Pending{
+        let id:Arc<str>=format!("{}-{:016x}",self.prefix,self.seq.fetch_add(1,Relaxed)).into();
+        let context=Context{id,effective:Arc::new(Mutex::new(None))};
+        req.headers_mut().remove("x-request-id");
+        req.extensions_mut().insert(context.clone());
+        self.counters.started.fetch_add(1,Relaxed);self.counters.active.fetch_add(1,Relaxed);
+        let method=match req.method().as_str(){"GET"=>"GET","HEAD"=>"HEAD","POST"=>"POST","PUT"=>"PUT","PATCH"=>"PATCH","DELETE"=>"DELETE","OPTIONS"=>"OPTIONS","CONNECT"=>"CONNECT","TRACE"=>"TRACE",_=>"OTHER"};
+        Pending(Observation{log:self.clone(),context,started:Instant::now(),method,peer,tls,status:None,bytes:0,outcome:"cancelled"})
+    }
+}
+impl Pending{
+    pub fn response(mut self,mut response:Response<Body>)->Response<Body>{
+        self.0.status=Some(response.status().as_u16());
+        response.headers_mut().insert("x-request-id",HeaderValue::from_str(&self.0.context.id).expect("generated ASCII ID"));
+        if response.body().is_end_stream(){self.0.finish("complete");return response}
+        let (parts,body)=response.into_parts();
+        Response::from_parts(parts,Body::new(ObservedBody{inner:body,observation:Some(self.0)}))
+    }
+}
+struct ObservedBody{inner:Body,observation:Option<Observation>}
+impl HttpBody for ObservedBody{
+    type Data=Bytes;type Error=axum::Error;
+    fn poll_frame(self:Pin<&mut Self>,cx:&mut TaskContext<'_>)->Poll<Option<Result<Frame<Bytes>,Self::Error>>>{
+        let this=self.get_mut();let result=Pin::new(&mut this.inner).poll_frame(cx);
+        if let Some(obs)=&mut this.observation{
+            match &result{
+                Poll::Ready(Some(Ok(frame)))=>{if let Some(data)=frame.data_ref(){obs.bytes=obs.bytes.saturating_add(data.len() as u64)}if this.inner.is_end_stream(){obs.finish("complete");this.observation.take();}},
+                Poll::Ready(Some(Err(_)))=>{obs.finish("body_error");this.observation.take();},
+                Poll::Ready(None)=>{obs.finish("complete");this.observation.take();},
+                Poll::Pending=>{}
+            }
+        }
+        result
+    }
+    fn is_end_stream(&self)->bool{self.inner.is_end_stream()}
+    fn size_hint(&self)->SizeHint{self.inner.size_hint()}
+}

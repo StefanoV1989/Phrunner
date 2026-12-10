@@ -41,6 +41,7 @@ struct FileConfig {
     #[serde(default)] php:Php,
     #[serde(default)] access:crate::access::Config,
     #[serde(default)] response:crate::response_policy::Config,
+    logging:Option<crate::telemetry::Config>,
 }
 pub struct Config {
     pub listen:SocketAddr,
@@ -68,6 +69,7 @@ pub struct Config {
     pub hotlink:Option<crate::hotlink::Policy>,
     pub bandwidth:Option<u64>,
     pub http2_max_streams:Option<u32>,
+    pub logging:Option<crate::telemetry::Settings>,
 }
 fn finish(base:&Path, raw:FileConfig, public_tls:bool,public_http:bool,pending_tls:bool)->Result<Config> {
     let hosts=raw.server.hosts.iter().map(|name|name.to_ascii_lowercase()).collect::<Vec<_>>();
@@ -150,7 +152,8 @@ fn finish(base:&Path, raw:FileConfig, public_tls:bool,public_http:bool,pending_t
     let bandwidth=access_config.bandwidth.take().map(|c|c.compile()).transpose()?;
     let access=access_config.compile()?;
     let response=raw.response.compile(base,&root)?.map(std::sync::Arc::new);
-    Ok(Config{listen,threads,inflight,root,public,entrypoints:scripts,ini,locked_ini:raw.php.locked_ini,required_extensions:raw.php.required_extensions,extensions:raw.php.extensions,forward_authorization:raw.php.forward_authorization,persistent_bootstrap:raw.php.persistent_bootstrap,persistent:raw.php.persistent,tls,reject_expired,static_policy:raw.static_policy,hosts,access,connections,requests,basic_auth,response,hotlink,bandwidth,http2_max_streams})
+    let logging=raw.logging.map(|c|c.compile(base,&root)).transpose()?;
+    Ok(Config{listen,threads,inflight,root,public,entrypoints:scripts,ini,locked_ini:raw.php.locked_ini,required_extensions:raw.php.required_extensions,extensions:raw.php.extensions,forward_authorization:raw.php.forward_authorization,persistent_bootstrap:raw.php.persistent_bootstrap,persistent:raw.php.persistent,tls,reject_expired,static_policy:raw.static_policy,hosts,access,connections,requests,basic_auth,response,hotlink,bandwidth,http2_max_streams,logging})
 }
 pub fn load(args:&[String])->Result<Config> {load_mode(args,false,false,false)}
 pub fn load_mode(args:&[String],public_tls:bool,public_http:bool,pending_tls:bool)->Result<Config> {
@@ -179,5 +182,6 @@ pub fn load_mode(args:&[String],public_tls:bool,public_http:bool,pending_tls:boo
         php:Php::default(),
         access:crate::access::Config::default(),
         response:crate::response_policy::Config::default(),
+        logging:None,
     },false,false,false)
 }

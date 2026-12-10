@@ -12,6 +12,7 @@ Development candidate; not a production release. This index links the current us
 | [TLS and ACME](tls.md) | Manual TLS, issuance, renewal, ARI, failover and notification delivery |
 | [Static HTTP, compression and SPA](static-http.md) | Verified file serving, validators, ranges, gzip/Brotli, custom MIME, indexes, listing and SPA |
 | [HTTP access](access.md) | Verified access, authentication, resource limits, headers/errors, hotlink and bandwidth |
+| [Logging and metrics](logging.md) | Structured access events and request IDs (candidate) |
 | [Documentation requirements](../DOCUMENTATION-ROADMAP.md) | Mandatory documentation and macroarea closure gate |
 
 ## Macroarea verification

@@ -1,0 +1,41 @@
+#!/usr/bin/env python3
+"""Request IDs, redaction, effective client, body bytes and status logging."""
+import http.client,json,pathlib,signal,subprocess,tempfile,time
+ROOT=pathlib.Path(__file__).resolve().parents[1];BIN=ROOT/'target/release/phrunner';PORT=18201
+with tempfile.TemporaryDirectory(prefix='saker-log-') as td:
+    base=pathlib.Path(td);app=base/'app';pub=app/'public';pub.mkdir(parents=True);logs=base/'logs';logs.mkdir(mode=0o700)
+    (pub/'index.html').write_text('public')
+    cfg=base/'site.toml';cfg.write_text(f'[server]\nlisten="127.0.0.1:{PORT}"\n[application]\nroot={json.dumps(str(app))}\n[access]\ntrusted_proxies=["127.0.0.1"]\nforwarded="x_forwarded_for"\n[logging]\ndirectory={json.dumps(str(logs))}\nqueue_capacity=64\nmax_file_mib=1\nkeep_files=2\nslow_ms=1\n')
+    def get(path,headers=None,method='GET'):
+        c=http.client.HTTPConnection('127.0.0.1',PORT,timeout=3)
+        try:
+            c.request(method,path,headers=headers or {});r=c.getresponse();return r.status,r.getheader('X-Request-ID'),r.read()
+        finally:c.close()
+    diagnostic=base/'diagnostic'
+    with diagnostic.open('wb') as out:
+        p=subprocess.Popen([str(BIN),'--config',str(cfg)],cwd=ROOT,stdout=out,stderr=subprocess.STDOUT)
+        try:
+            headers={'X-Forwarded-For':'192.0.2.7','Authorization':'Bearer SECRET-AUTH','Cookie':'token=SECRET-COOKIE','X-Request-ID':'SECRET-ID'}
+            for _ in range(200):
+                if p.poll() is not None:raise RuntimeError(diagnostic.read_text())
+                try:
+                    if get('/',headers)[0]==200:break
+                except OSError:pass
+                time.sleep(.05)
+            else:raise AssertionError('readiness')
+            s,id1,d=get('/?token=SECRET-QUERY',headers);assert s==200 and d==b'public' and id1!='SECRET-ID'
+            s,id2,d=get('/SECRET-PATH',headers);assert s==404 and id1!=id2
+            s,id3,d=get('/',headers,'HEAD');assert s==200 and not d and id3 not in (id1,id2)
+        finally:
+            if p.poll() is None:p.send_signal(signal.SIGTERM)
+            p.wait(timeout=15)
+        assert p.returncode==0,diagnostic.read_text()
+    data=''.join(x.read_text() for x in logs.glob('*.jsonl'))
+    for secret in ('SECRET-AUTH','SECRET-COOKIE','SECRET-ID','SECRET-QUERY','SECRET-PATH'):assert secret not in data
+    rows={r['request_id']:r for r in map(json.loads,data.splitlines())}
+    assert rows[id1]['status']==200 and rows[id1]['body_bytes']==6 and rows[id1]['effective_ip']=='192.0.2.7'
+    assert rows[id2]['status']==404 and rows[id3]['body_bytes']==0 and rows[id1]['outcome']=='complete'
+    assert all(x.stat().st_mode&0o077==0 for x in logs.glob('*.jsonl'))
+    logs.chmod(0o755)
+    assert subprocess.run([str(BIN),'--check-config',str(cfg)],capture_output=True,timeout=10).returncode!=0
+print('SAKER_TELEMETRY_OK',flush=True)

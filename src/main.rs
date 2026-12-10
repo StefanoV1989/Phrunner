@@ -18,6 +18,7 @@ mod hotlink;
 mod bandwidth;
 mod http2_limit;
 mod error_pages;
+mod telemetry;
 mod sakerfile;
 mod http_cache;
 mod sakerfile_live;
@@ -79,7 +80,7 @@ struct Job {
     _admission: Arc<OwnedSemaphorePermit>,
 }
 struct Script { name:String, filename:String, native:CString }
-struct App { cache:Arc<http_cache::Cache>,rules:sakerfile_live::Snapshot, tx: crossbeam_channel::Sender<Job>, admission: Arc<Semaphore>, public: PathBuf, public_fd: Arc<std::fs::File>, static_policy:Arc<static_http::Policy>, access:Option<access::Policy>, requests:Option<Arc<connection_limit::Limit>>, basic_auth:Option<basic_auth::Policy>, response:Option<Arc<response_policy::Policy>>, hotlink:Option<hotlink::Policy>, bandwidth:Option<u64>, scripts:HashMap<String,Arc<Script>>, default_script:Option<Arc<Script>>, forward_authorization:bool, local: SocketAddr, profile:bool, tls:bool, hosts:Vec<String> }
+struct App { cache:Arc<http_cache::Cache>,rules:sakerfile_live::Snapshot, tx: crossbeam_channel::Sender<Job>, admission: Arc<Semaphore>, public: PathBuf, public_fd: Arc<std::fs::File>, static_policy:Arc<static_http::Policy>, access:Option<access::Policy>, requests:Option<Arc<connection_limit::Limit>>, basic_auth:Option<basic_auth::Policy>, response:Option<Arc<response_policy::Policy>>, hotlink:Option<hotlink::Policy>, bandwidth:Option<u64>, logging:Option<Arc<telemetry::Log>>, scripts:HashMap<String,Arc<Script>>, default_script:Option<Arc<Script>>, forward_authorization:bool, local: SocketAddr, profile:bool, tls:bool, hosts:Vec<String> }
 fn plain(status: StatusCode, msg: &'static str) -> Reply {
     Response::builder().status(status).header(header::CONTENT_TYPE,"text/plain; charset=utf-8")
         .body(Body::from(msg)).unwrap()
@@ -259,7 +260,15 @@ async fn handle_dual_acme(State(app):State<Arc<App>>,ConnectInfo(peer):ConnectIn
         Ok(Ok(body))=>response(StatusCode::OK,body),_=>response(StatusCode::NOT_FOUND,Vec::new())
     }
 }
-async fn handle_transport(app:Arc<App>,peer:SocketAddr,local:SocketAddr,tls:bool,req:Request)->Reply{
+async fn handle_transport(app:Arc<App>,peer:SocketAddr,local:SocketAddr,tls:bool,mut req:Request)->Reply{
+    if let Some(log)=&app.logging{
+        let pending=log.begin(&mut req,peer.ip(),tls);
+        let response=handle_transport_inner(app,peer,local,tls,req).await;
+        return pending.response(response)
+    }
+    handle_transport_inner(app,peer,local,tls,req).await
+}
+async fn handle_transport_inner(app:Arc<App>,peer:SocketAddr,local:SocketAddr,tls:bool,req:Request)->Reply{
     // Validate Host before even static dispatch. Explicit allowlists provide
     // defense in depth when several isolated backend instances share an edge.
     let mut host_values=req.headers().get_all(header::HOST).iter();
@@ -316,6 +325,7 @@ async fn handle_access(app:Arc<App>,peer:SocketAddr,local:SocketAddr,tls:bool,ma
             }
         }
     }else{access::Identity{ip:peer.ip(),forwarded:false}};
+    if app.logging.is_some(){if let Some(context)=req.extensions().get::<telemetry::Context>(){context.effective(identity.ip)}}
     let effective_tls=match &app.access{
         Some(p)=>match p.scheme(identity,tls,req.headers()){
             Ok(v)=>v,Err(reason)=>return plain(reason.status(),reason.message())
@@ -523,6 +533,7 @@ async fn handle_routed(app:Arc<App>,peer:SocketAddr,local:SocketAddr,tls:bool,ef
         ("HTTP_COOKIE".into(),cookie.clone()),
     ];
     if effective_tls{vars.push(("HTTPS".into(),"on".into()));}
+    if app.logging.is_some(){if let Some(context)=req.extensions().get::<telemetry::Context>(){vars.push(("SAKER_REQUEST_ID".into(),context.id.to_string()));}}
     if forward_authorization&&!authorization.is_empty(){vars.push(("HTTP_AUTHORIZATION".into(),authorization.clone()));}
     // HeaderMap keys are unique; combine repeated field values in wire order.
     // Underscores would collide with CGI's dash-to-underscore conversion.
@@ -746,7 +757,7 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
     if args.iter().any(|x|x=="--help"||x=="-h"){
         println!("Usage: phrunner serve --config PATH (virtual hosts)\n       phrunner check-sites --config PATH\n       phrunner --config PATH\n       phrunner [application directory] [port] [PHP threads] [max in-flight PHP requests]\nDefault: applications/demo 8080 available CPU threads, max(128, threads*4) in-flight");return Ok(())
     }
-    let config::Config{listen:local,threads,inflight,root,public,entrypoints,ini,locked_ini,required_extensions,extensions,forward_authorization,persistent_bootstrap,persistent: inline_persistent,tls,reject_expired,static_policy,hosts,access,connections,requests,basic_auth,response,hotlink,bandwidth,http2_max_streams}=config::load_mode(&args[1..],public_tls,public_http,pending_tls)?;
+    let config::Config{listen:local,threads,inflight,root,public,entrypoints,ini,locked_ini,required_extensions,extensions,forward_authorization,persistent_bootstrap,persistent: inline_persistent,tls,reject_expired,static_policy,hosts,access,connections,requests,basic_auth,response,hotlink,bandwidth,http2_max_streams,logging}=config::load_mode(&args[1..],public_tls,public_http,pending_tls)?;
     if handoff_sock.is_some()&&hosts.is_empty(){return Err("experimental handoff requires explicit site hosts".into())}
     let handoff_hosts=hosts.clone();
     let public_fd=Arc::new(std::fs::File::open(&public)?);
@@ -885,7 +896,8 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
         })?);
     }
     drop(rx);
-    let app=Arc::new(App{cache,rules:rules.snapshot.clone(),tx:tx.clone(),admission,public_fd,public,static_policy:Arc::new(static_policy),access,requests,basic_auth,response,hotlink,bandwidth,scripts,default_script,forward_authorization,local,profile,tls:tls.is_some(),hosts});
+    let (logging,log_writer)=match logging{Some(settings)=>{let (log,writer)=telemetry::start(settings)?;(Some(log),Some(writer))},None=>(None,None)};
+    let app=Arc::new(App{cache,rules:rules.snapshot.clone(),tx:tx.clone(),admission,public_fd,public,static_policy:Arc::new(static_policy),access,requests,basic_auth,response,hotlink,bandwidth,logging,scripts,default_script,forward_authorization,local,profile,tls:tls.is_some(),hosts});
     let result=rt.block_on(async move{
         let shutdown_fd=tokio::io::unix::AsyncFd::new(shutdown_fd)?;
         // Preserve the ordinary Axum serving path when no per-connection cap is configured.
@@ -971,6 +983,7 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
         serve_worker!(listener,Router::new().fallback(handle).with_state(app),SocketAddr,|p|p)
     });
     drop(rules);drop(rt);drop(tx);
+    if let Some(writer)=log_writer{let _=writer.join();}
     for w in workers { let _=w.join(); }
     if php_enabled{unsafe{pr_shutdown()};phrunner::mysql_wire::stop_native();libpq_pool::shutdown();}
     result?;
