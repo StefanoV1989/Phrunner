@@ -10,7 +10,9 @@ regex = "1"
 rustls = { version = "0.23", default-features = false, features = ["std", "tls12"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["tls12"] }
 axum = { version = "0.8", features = ["http2"] }
-hyper-util = { version = "0.1", features = ["client-legacy", "http1", "tokio"] }
+hyper-util = { version = "0.1", features = ["client-legacy", "http1", "http2", "tokio", "server-auto"] }
+hyper = { version = "1", features = ["server", "http1", "http2"] }
+tower = { version = "0.5", features = ["util"] }
 axum-server = { version = "=0.9.2", features = ["tls-rustls"] }
 tokio-postgres = "=0.7.19"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "signal", "fs", "time"] }

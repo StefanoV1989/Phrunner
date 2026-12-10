@@ -16,6 +16,7 @@ mod request_limit;
 mod response_policy;
 mod hotlink;
 mod bandwidth;
+mod http2_limit;
 mod sakerfile;
 mod http_cache;
 mod sakerfile_live;
@@ -734,7 +735,7 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
     if args.iter().any(|x|x=="--help"||x=="-h"){
         println!("Usage: phrunner serve --config PATH (virtual hosts)\n       phrunner check-sites --config PATH\n       phrunner --config PATH\n       phrunner [application directory] [port] [PHP threads] [max in-flight PHP requests]\nDefault: applications/demo 8080 available CPU threads, max(128, threads*4) in-flight");return Ok(())
     }
-    let config::Config{listen:local,threads,inflight,root,public,entrypoints,ini,locked_ini,required_extensions,extensions,forward_authorization,persistent_bootstrap,persistent: inline_persistent,tls,reject_expired,static_policy,hosts,access,connections,requests,basic_auth,response,hotlink,bandwidth}=config::load_mode(&args[1..],public_tls,public_http,pending_tls)?;
+    let config::Config{listen:local,threads,inflight,root,public,entrypoints,ini,locked_ini,required_extensions,extensions,forward_authorization,persistent_bootstrap,persistent: inline_persistent,tls,reject_expired,static_policy,hosts,access,connections,requests,basic_auth,response,hotlink,bandwidth,http2_max_streams}=config::load_mode(&args[1..],public_tls,public_http,pending_tls)?;
     if handoff_sock.is_some()&&hosts.is_empty(){return Err("experimental handoff requires explicit site hosts".into())}
     let handoff_hosts=hosts.clone();
     let public_fd=Arc::new(std::fs::File::open(&public)?);
@@ -876,6 +877,19 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
     let app=Arc::new(App{cache,rules:rules.snapshot.clone(),tx:tx.clone(),admission,public_fd,public,static_policy:Arc::new(static_policy),access,requests,basic_auth,response,hotlink,bandwidth,scripts,default_script,forward_authorization,local,profile,tls:tls.is_some(),hosts});
     let result=rt.block_on(async move{
         let shutdown_fd=tokio::io::unix::AsyncFd::new(shutdown_fd)?;
+        // Preserve the ordinary Axum serving path when no per-connection cap is configured.
+        macro_rules! serve_worker {
+            ($listener:expr,$router:expr,$peer:ty,$identity:expr) => {{
+                let listener=$listener;
+                let router:Router=$router;
+                let stop=async move{if shutdown::wait(shutdown_fd).await.is_err(){std::process::abort()}};
+                if let Some(n)=http2_max_streams{
+                    http2_limit::serve(listener,router,$identity,n,stop).await
+                }else{
+                    axum::serve(listener,router.into_make_service_with_connect_info::<$peer>()).with_graceful_shutdown(stop).await
+                }
+            }};
+        }
         if let Some(sock)=handoff_sock{
             if pending_tls{
                 let http=dual_http.ok_or_else(||std::io::Error::new(std::io::ErrorKind::InvalidInput,"missing initial HTTP endpoint"))?;
@@ -883,10 +897,7 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
                 let inner=handoff::HandoffListener::new_pending_tls(sock,local,http)?;
                 let listener=handoff_tls::DualHandoffListener::pending(connection_limit::LimitedListener::new(inner,connections.clone()),http);
                 println!("SAKER_INITIAL_TLS_PENDING {local} {http}");
-                return axum::serve(listener,Router::new().fallback(handle_dual_acme).layer(axum::Extension(dir)).with_state(app).into_make_service_with_connect_info::<handoff_tls::DualPeer>())
-                    .with_graceful_shutdown(async move{
-                        if shutdown::wait(shutdown_fd).await.is_err(){std::process::abort()}
-                    }).await
+                return serve_worker!(listener,Router::new().fallback(handle_dual_acme).layer(axum::Extension(dir)).with_state(app),handoff_tls::DualPeer,|p|p)
             }
             if let Some((certificate,key))=tls{
                 let config=tls_expiry::load(&certificate,&key,reject_expired).await?;
@@ -899,36 +910,26 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
                     let listener=handoff_tls::DualHandoffListener::new(connection_limit::LimitedListener::new(inner,connections.clone()),Arc::new(config),handoff_hosts,http);
                     println!("SAKER_DUAL_HANDOFF_WORKER_READY {local} {http}");
                     let router=if let Some(dir)=dual_acme{Router::new().fallback(handle_dual_acme).layer(axum::Extension(dir))}else{Router::new().fallback(handle_dual)};
-                    return axum::serve(listener,router.with_state(app).into_make_service_with_connect_info::<handoff_tls::DualPeer>())
-                        .with_graceful_shutdown(async move{
-                            if shutdown::wait(shutdown_fd).await.is_err(){std::process::abort()}
-                        }).await
+                    return serve_worker!(listener,router.with_state(app),handoff_tls::DualPeer,|p|p)
                 }
                 let inner=handoff::HandoffListener::new_mode(sock,local,public_tls)?;
                 let listener=handoff_tls::TlsHandoffListener::new(connection_limit::LimitedListener::new(inner,connections.clone()),Arc::new(config),handoff_hosts);
                 println!("PHRUNNER_HANDOFF_TLS_WORKER_READY {local}");
-                return axum::serve(listener,Router::new().fallback(handle_handoff).with_state(app).into_make_service_with_connect_info::<handoff::HandoffPeer>())
-                    .with_graceful_shutdown(async move{
-                        if shutdown::wait(shutdown_fd).await.is_err(){std::process::abort()}
-                    }).await
+                return serve_worker!(listener,Router::new().fallback(handle_handoff).with_state(app),handoff::HandoffPeer,handoff::HandoffPeer)
             }
             let listener=handoff::HandoffListener::new_public_mode(sock,local,false,public_http)?;
             let listener=connection_limit::LimitedListener::new(listener,connections.clone());
             println!("PHRUNNER_HANDOFF_WORKER_READY {local}");
-            return axum::serve(listener,Router::new().fallback(handle_handoff).with_state(app).into_make_service_with_connect_info::<handoff::HandoffPeer>())
-                .with_graceful_shutdown(async move{
-                    if shutdown::wait(shutdown_fd).await.is_err(){std::process::abort()}
-                }).await
+            return serve_worker!(listener,Router::new().fallback(handle_handoff).with_state(app),handoff::HandoffPeer,handoff::HandoffPeer)
         }
         if let Some((certificate,key))=tls{
             let config=tls_expiry::load(&certificate,&key,reject_expired).await?;
-            if let Some(limit)=connections.clone(){
+            if connections.is_some()||http2_max_streams.is_some(){
                 let mut rustls=(*config.get_inner()).clone();
                 rustls.alpn_protocols=vec![b"h2".to_vec(),b"http/1.1".to_vec()];rustls.max_early_data_size=0;
-                let listener=connection_limit::DirectTlsListener::new(tokio::net::TcpListener::bind(local).await?,limit,Arc::new(rustls));
+                let listener=connection_limit::DirectTlsListener::new(tokio::net::TcpListener::bind(local).await?,connections.clone(),Arc::new(rustls));
                 println!("PHrunner listening on https://{local} (TCP admission enabled)");
-                return axum::serve(listener,Router::new().fallback(handle_limited).with_state(app).into_make_service_with_connect_info::<connection_limit::DirectPeer>())
-                    .with_graceful_shutdown(async move{if shutdown::wait(shutdown_fd).await.is_err(){std::process::abort()}}).await
+                return serve_worker!(listener,Router::new().fallback(handle_limited).with_state(app),connection_limit::DirectPeer,connection_limit::DirectPeer)
             }
             let control=axum_server::Handle::new();
             let stop=control.clone();
@@ -954,16 +955,9 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
         println!("PHrunner listening on http://{local} ({threads} PHP ZTS threads, {inflight} max in-flight PHP requests)");
         if connections.is_some(){
             let listener=connection_limit::LimitedListener::new(listener,connections);
-            return axum::serve(listener,Router::new().fallback(handle_limited).with_state(app).into_make_service_with_connect_info::<connection_limit::DirectPeer>())
-                .with_graceful_shutdown(async move{if shutdown::wait(shutdown_fd).await.is_err(){std::process::abort()}}).await
+            return serve_worker!(listener,Router::new().fallback(handle_limited).with_state(app),connection_limit::DirectPeer,connection_limit::DirectPeer)
         }
-        axum::serve(listener,Router::new().fallback(handle).with_state(app).into_make_service_with_connect_info::<SocketAddr>())
-            .with_graceful_shutdown(async move {
-                match shutdown::wait(shutdown_fd).await {
-                    Ok(signal)=>println!("PHrunner graceful shutdown requested signal={signal}"),
-                    Err(e)=>{eprintln!("PHrunner shutdown signal receiver failed: {e}");std::process::abort();}
-                }
-            }).await
+        serve_worker!(listener,Router::new().fallback(handle).with_state(app),SocketAddr,|p|p)
     });
     drop(rules);drop(rt);drop(tx);
     for w in workers { let _=w.join(); }

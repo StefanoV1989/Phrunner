@@ -17,9 +17,10 @@ struct Server {
     max_inflight:Option<usize>,
     #[serde(default)] tls:Option<Tls>,
     #[serde(default)] hosts:Vec<String>,
+    http2_max_streams:Option<u32>,
 }
 impl Default for Server {
-    fn default()->Self { Self { listen:default_listen(), php_threads:default_threads(),max_inflight:None,tls:None,hosts:Vec::new() } }
+    fn default()->Self { Self { listen:default_listen(), php_threads:default_threads(),max_inflight:None,tls:None,hosts:Vec::new(),http2_max_streams:None } }
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -66,10 +67,13 @@ pub struct Config {
     pub response:Option<std::sync::Arc<crate::response_policy::Policy>>,
     pub hotlink:Option<crate::hotlink::Policy>,
     pub bandwidth:Option<u64>,
+    pub http2_max_streams:Option<u32>,
 }
 fn finish(base:&Path, raw:FileConfig, public_tls:bool,public_http:bool,pending_tls:bool)->Result<Config> {
     let hosts=raw.server.hosts.iter().map(|name|name.to_ascii_lowercase()).collect::<Vec<_>>();
     if hosts.len()>128 || hosts.iter().any(|name|name.is_empty() || name.len()>253 || !name.split('.').all(|part|!part.is_empty() && part.len()<=63 && !part.starts_with('-') && !part.ends_with('-') && part.bytes().all(|b|b.is_ascii_alphanumeric() || b==b'-'))){return Err("server.hosts must contain valid DNS names or IPv4 literals".into())}
+    let http2_max_streams=raw.server.http2_max_streams;
+    if http2_max_streams.is_some_and(|n|!(1..=1024).contains(&n)){return Err("server.http2_max_streams must be 1..1024".into())}
     let threads=raw.server.php_threads;
     let listen=raw.server.listen;
     if listen.port()==0||(!public_tls&&!public_http&&!listen.ip().is_loopback())||
@@ -146,7 +150,7 @@ fn finish(base:&Path, raw:FileConfig, public_tls:bool,public_http:bool,pending_t
     let bandwidth=access_config.bandwidth.take().map(|c|c.compile()).transpose()?;
     let access=access_config.compile()?;
     let response=raw.response.compile(base,&root)?.map(std::sync::Arc::new);
-    Ok(Config{listen,threads,inflight,root,public,entrypoints:scripts,ini,locked_ini:raw.php.locked_ini,required_extensions:raw.php.required_extensions,extensions:raw.php.extensions,forward_authorization:raw.php.forward_authorization,persistent_bootstrap:raw.php.persistent_bootstrap,persistent:raw.php.persistent,tls,reject_expired,static_policy:raw.static_policy,hosts,access,connections,requests,basic_auth,response,hotlink,bandwidth})
+    Ok(Config{listen,threads,inflight,root,public,entrypoints:scripts,ini,locked_ini:raw.php.locked_ini,required_extensions:raw.php.required_extensions,extensions:raw.php.extensions,forward_authorization:raw.php.forward_authorization,persistent_bootstrap:raw.php.persistent_bootstrap,persistent:raw.php.persistent,tls,reject_expired,static_policy:raw.static_policy,hosts,access,connections,requests,basic_auth,response,hotlink,bandwidth,http2_max_streams})
 }
 pub fn load(args:&[String])->Result<Config> {load_mode(args,false,false,false)}
 pub fn load_mode(args:&[String],public_tls:bool,public_http:bool,pending_tls:bool)->Result<Config> {
@@ -168,6 +172,7 @@ pub fn load_mode(args:&[String],public_tls:bool,public_http:bool,pending_tls:boo
             max_inflight:args.get(3).map(|v|v.parse()).transpose()?,
             tls:None,
             hosts:Vec::new(),
+            http2_max_streams:None,
         },
         application:Application {root:args.first().map(PathBuf::from).unwrap_or_else(||"applications/demo".into()),public:default_public()},
         static_policy:crate::static_http::Policy::default(),

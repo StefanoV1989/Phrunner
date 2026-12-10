@@ -82,3 +82,13 @@ allow_missing = true
 [access.bandwidth]
 bytes_per_second = 1048576
 ```
+
+
+## Access batches C–E verified; batch F HTTP/2 SETTINGS (candidate)
+
+Exact C–E commit `f3c86f818d7b606f486c643bfa69773389e96552` passed [full functional/security/compatibility checkpoint](https://github.com/StefanoV1989/Phrunner/actions/runs/48518150044) and [public CLI](https://github.com/StefanoV1989/Phrunner/actions/runs/48518150011); logs confirm SAKER_HTTP_ACCESS_EXTENDED_OK, SAKER_RESPONSE_POLICY_OK and SAKER_HOTLINK_BANDWIDTH_OK, plus all unit tests. Benchmark intentionally skipped. Batch F optional worker `[server] http2_max_streams` integer 1..1024; omitted retains original Axum/axum-server behavior. Explicit value configures native HTTP/2 SETTINGS_MAX_CONCURRENT_STREAMS per connection across direct and managed HTTP/TLS/dual ingress, including h2 prior knowledge where supported. Separate from site/IP active request limits, not a quota on total lifetime requests. Configured serving path uses Hyper auto H1/H2, bounded 4096 connection tasks per worker, 30s H1 header read timeout and graceful draining up to 30s; existing TCP admission, handshake timeouts, Host/SNI and ACME remain. Direct TLS with this option uses bounded native TLS listener. Changes via restart/approved worker revision. No performance claim until final gate. Further tests and branded errors follow in same macroarea before final benchmark.
+
+```toml
+[server]
+http2_max_streams = 64
+```

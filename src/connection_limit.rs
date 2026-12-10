@@ -76,8 +76,8 @@ impl Connected<IncomingStream<'_,LimitedListener<crate::handoff::HandoffListener
 type Pending=Pin<Box<dyn Future<Output=Option<(TlsStream<LimitedIo<TcpStream>>,SocketAddr)>>+Send>>;
 pub struct DirectTlsListener{inner:LimitedListener<TcpListener>,acceptor:TlsAcceptor,pending:FuturesUnordered<Pending>}
 impl DirectTlsListener{
-    pub fn new(listener:TcpListener,limit:Arc<Limit>,config:Arc<rustls::ServerConfig>)->Self{
-        Self{inner:LimitedListener::new(listener,Some(limit)),acceptor:TlsAcceptor::from(config),pending:FuturesUnordered::new()}
+    pub fn new(listener:TcpListener,limit:Option<Arc<Limit>>,config:Arc<rustls::ServerConfig>)->Self{
+        Self{inner:LimitedListener::new(listener,limit),acceptor:TlsAcceptor::from(config),pending:FuturesUnordered::new()}
     }
 }
 impl Connected<IncomingStream<'_,DirectTlsListener>> for DirectPeer{
