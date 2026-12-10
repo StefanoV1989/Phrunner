@@ -29,6 +29,9 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
     if args.get(1).map(String::as_str)==Some("tls-challenge-serve"){
         return acme_http01::run(&args[2..])
     }
+    if args.get(1).map(String::as_str)==Some("tls-failover-all"){
+        return supervisor::failover_all_tls(&args[2..])
+    }
     if args.get(1).map(String::as_str)==Some("tls-failover"){
         return supervisor::failover_tls(&args[2..])
     }

@@ -76,3 +76,7 @@ Native CA Retry-After candidate: offline production `--status` also prints CA-im
 Phase 2 candidate: `sakerphp tls failover MASTER_TOML HOST --prepare` prepares a first native production standby when due, only if explicit standby paths are omitted and renewal enabled. Does not publish worker revision; use `--plan` / `--apply` separately. Existing valid standby reused; independent renewal and timer not yet implemented. See [TLS](tls.md).
 
 Phase 3 candidate: `tls failover ... --prepare` also renews an existing native standby based on effective ARI/percent. `--plan` can report `refresh-standby` when a previous committed standby is active; `--apply` requests latest validated revision. No new flags. Timer integration pending.
+
+### Scheduled failover (phase 4 candidate)
+
+`sudo sakerphp tls failover-all MASTER_TOML [--plan|--status]`: default applies local switch/refresh/restore for all configured fallback sites; --plan and --status are read-only, equivalent selection reports, no CA access. Existing `tls renew-all` also prepares/renews managed native standby; plan/status include fallback plans. Explicit pre-provisioned standby omitted from hourly issuance. Aggregate nonzero if any site fails, other sites continue. See [TLS](tls.md) and deployment timer instructions. No new TOML settings.

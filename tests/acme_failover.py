@@ -57,6 +57,13 @@ with tempfile.TemporaryDirectory(prefix='saker-failover-',dir='/var/lib') as td:
     hold.write_text(json.dumps(dict(until=int(time.time())+172800)));hold.chmod(0o600)
     deferred=run('--prepare')
     assert deferred.returncode==0 and 'SAKER_TLS_STANDBY_CA_DEFERRED' in deferred.stderr,(deferred.stdout,deferred.stderr)
+    def batch(command,*args):
+        return subprocess.run([str(MASTER),command,str(config),*args],capture_output=True,text=True,timeout=45)
+    hourly=batch('tls-renew-all')
+    assert hourly.returncode==0 and 'SAKER_TLS_FAILOVER_SITE host=a.test mode=--prepare' in hourly.stdout and 'SAKER_TLS_STANDBY_CA_DEFERRED' in hourly.stderr,(hourly.stdout,hourly.stderr)
+    assert marker.read_text().strip()==rev.name
+    offline=batch('tls-failover-all','--status')
+    assert offline.returncode==0 and 'action=keep-primary' in offline.stdout and 'apply=false' in offline.stdout,(offline.stdout,offline.stderr)
     assert not (native/'renewal-attempt.json').exists()
     assert marker.read_text().strip()==rev.name
     # Fixture simulates a native-issued pair with valid private-state hashes,
@@ -127,8 +134,24 @@ with tempfile.TemporaryDirectory(prefix='saker-failover-',dir='/var/lib') as td:
     write(extra='acme_email="admin@example.com"\n')
     assert run('--plan').returncode!=0
     write()
-    switched=run('--apply')
-    assert switched.returncode==0 and 'SAKER_TLS_FAILOVER_PUBLICATION_REQUESTED' in switched.stdout,(switched.stdout,switched.stderr)
+    # Pre-provisioned standby is never sent to the native preparation path.
+    hourly=batch('tls-renew-all')
+    assert hourly.returncode==0 and 'SAKER_TLS_FAILOVER_SUMMARY enrolled=0' in hourly.stdout,(hourly.stdout,hourly.stderr)
+    assert marker.read_text().strip()==rev.name
+    # Two distinct opted-in sites: first has a broken marker, second still
+    # gets its valid local fallback published. No CA is contacted.
+    other=base/'broken';other.mkdir(mode=0o755)
+    other_web=other/'acme';(other_web/'.well-known/acme-challenge').mkdir(parents=True)
+    other_marker=other/'active.marker';other_last=other/'.active.marker.last-good'
+    for path in (other_marker,other_last):path.write_text('missing.toml\n');path.chmod(0o600)
+    original_config=config.read_text()
+    broken=original_config[original_config.index('[[sites]]'):].replace('hosts=["a.test"]','hosts=["0.test"]').replace(q(webroot),q(other_web)).replace(q(marker),q(other_marker))
+    config.write_text(original_config+broken)
+    switched=batch('tls-failover-all')
+    assert switched.returncode!=0 and 'SAKER_TLS_FAILOVER_SITE_FAILED host=0.test' in switched.stderr and 'SAKER_TLS_FAILOVER_PUBLICATION_REQUESTED host=a.test' in switched.stdout,(switched.stdout,switched.stderr)
+    assert 'SAKER_TLS_FAILOVER_SUMMARY enrolled=2 failed=1' in switched.stdout
+    assert other_marker.read_text()=='missing.toml\n'
+    config.write_text(original_config)
     new=marker.read_text().strip()
     assert new!=rev.name and last.read_text().strip()==rev.name
     parsed=tomllib.loads((d/new).read_text())
@@ -140,7 +163,10 @@ with tempfile.TemporaryDirectory(prefix='saker-failover-',dir='/var/lib') as td:
     assert no_restore.returncode==0 and 'action=keep-standby' in no_restore.stdout,(no_restore.stdout,no_restore.stderr)
     assert marker.read_text().strip()==new
     write(pc=replacement,pk=replacement_key)
-    restored=run('--apply')
+    # The global CA renewal veto does not disable local failover/restoration
+    # on a site explicitly opted into the local selector.
+    config.write_text('acme_renewal={enabled=false}\n'+config.read_text())
+    restored=batch('tls-failover-all')
     assert restored.returncode==0 and 'action=restore-primary' in restored.stdout,(restored.stdout,restored.stderr)
     restored_rev=tomllib.loads((d/marker.read_text().strip()).read_text())
     assert pathlib.Path(restored_rev['server']['tls']['certificate']).read_bytes()==replacement.read_bytes()

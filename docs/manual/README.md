@@ -27,3 +27,5 @@ Incremental reference: native CA Retry-After CI 48306908934 green (real CA verif
 Incremental reference: failover selector CI 48414968309 green; native standby preparation phase 2 candidate in tls.md (CI pending).
 
 Incremental reference: native standby preparation CI 48427251107 green; independent standby renewal phase 3 candidate documented in tls.md, CI pending.
+
+Incremental reference: standby renewal CI 48449823313 green; scheduled failover phase 4 candidate in TLS/CLI, CI pending. Full performance benchmark now required at macroarea closure, not every feature.

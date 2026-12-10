@@ -1167,9 +1167,11 @@ fn validate_acme_email(email:&str)->Result<()>{
 }
 // Only explicit opt-in sites are enrolled. A site failure does not prevent
 // checking other certificates. No network or filesystem mutation in --plan.
-pub fn renew_all_tls(args:&[String])->Result<()>{
+pub fn renew_all_tls(args:&[String])->Result<()>{scheduled_tls(args,false)}
+pub fn failover_all_tls(args:&[String])->Result<()>{scheduled_tls(args,true)}
+fn scheduled_tls(args:&[String],selection:bool)->Result<()>{
     if unsafe{libc::geteuid()}!=0||!(args.len()==1||args.len()==2&&matches!(args[1].as_str(),"--plan"|"--status")){
-        return Err("usage (root): sakerphp tls renew-all MASTER_TOML [--plan|--status]".into())
+        return Err("usage (root): sakerphp tls renew-all|failover-all MASTER_TOML [--plan|--status]".into())
     }
     let plan=args.get(1).map(String::as_str)==Some("--plan");
     let status=args.get(1).map(String::as_str)==Some("--status");
@@ -1187,6 +1189,7 @@ pub fn renew_all_tls(args:&[String])->Result<()>{
     let mut aliases=std::collections::HashSet::new();
     let mut roots=std::collections::HashSet::new();
     let mut enrolled=Vec::new();
+    let mut fallbacks=Vec::new();
     for site in &cfg.sites{
         if site.hosts.is_empty()||site.hosts.iter().any(|h|!handoff::valid_host(h)||!aliases.insert(h.to_ascii_lowercase())){
             return Err("invalid or overlapping master host allowlists".into())
@@ -1197,6 +1200,17 @@ pub fn renew_all_tls(args:&[String])->Result<()>{
         }
         let policy=cfg.acme_renewal.effective(site.acme_renewal)?;
         validate_fallback_site(site,cfg.isolate_users,cfg.public_tls,cfg.listen,cfg.http_listen,site_endpoint(site,cfg.listen,cfg.tls,cfg.http_listen)?.1)?;
+        if let Some(fallback)=site.acme_fallback.as_ref(){
+            let mut hosts=site.hosts.iter().map(|h|h.to_ascii_lowercase()).collect::<Vec<_>>();
+            hosts.sort();
+            // The five-minute selector has no CA calls. It remains active
+            // for opted-in sites even if automatic CA renewal is vetoed.
+            if selection||plan||status||fallback.standby_certificate.is_none()&&policy.enabled{
+                fallbacks.push(hosts[0].clone());
+            }else if fallback.standby_certificate.is_none(){
+                println!("SAKER_TLS_STANDBY_DISABLED host={}",hosts[0]);
+            }
+        }
         if let Some(email)=site.acme_email.as_ref(){
             validate_acme_email(email)?;
             if site.acme_webroot.is_none()||site.runtime_id.is_none()||site.deploy.is_none()||
@@ -1206,12 +1220,31 @@ pub fn renew_all_tls(args:&[String])->Result<()>{
             }
             let mut hosts=site.hosts.iter().map(|h|h.to_ascii_lowercase()).collect::<Vec<_>>();
             hosts.sort();
-            if policy.enabled||status{enrolled.push((hosts[0].clone(),email.clone()));}
-            else{println!("SAKER_ACME_RENEW_DISABLED host={}",hosts[0]);}
+            if !selection{
+                if policy.enabled||status{enrolled.push((hosts[0].clone(),email.clone()));}
+                else{println!("SAKER_ACME_RENEW_DISABLED host={}",hosts[0]);}
+            }
         }
     }
     enrolled.sort_by(|a,b|a.0.cmp(&b.0));
+    fallbacks.sort();
     let mut failures=0usize;
+    let mut fallback_failures=0usize;
+    for host in &fallbacks{
+        if protected_digest(&master,true)?!=hash{return Err("ACME master changed during scheduled pass".into())}
+        let mode=if plan||status{"--plan"}else if selection{"--apply"}else{"--prepare"};
+        println!("SAKER_TLS_FAILOVER_SITE host={host} mode={mode}");
+        let a=[args[0].clone(),host.clone(),mode.to_owned()];
+        if failover_tls(&a).is_err(){
+            fallback_failures+=1;
+            eprintln!("SAKER_TLS_FAILOVER_SITE_FAILED host={host} mode={mode}");
+        }
+    }
+    println!("SAKER_TLS_FAILOVER_SUMMARY enrolled={} failed={fallback_failures} plan={plan} status={status} selection={selection}",fallbacks.len());
+    if selection{
+        if fallback_failures!=0{return Err("one or more failover sites failed; inspect accepted revision and logs".into())}
+        return Ok(())
+    }
     for (host,email) in &enrolled{
         if protected_digest(&master,true)?!=hash{return Err("ACME master changed during renewal pass".into())}
         println!("SAKER_ACME_RENEW_SITE host={host}");
@@ -1225,7 +1258,7 @@ pub fn renew_all_tls(args:&[String])->Result<()>{
         }
     }
     println!("SAKER_ACME_RENEW_SUMMARY enrolled={} failed={failures} plan={plan} status={status}",enrolled.len());
-    if failures!=0{return Err("one or more ACME sites failed; inspect accepted revision and logs".into())}
+    if failures!=0||fallback_failures!=0{return Err("one or more ACME or standby preparation sites failed; inspect accepted revision and logs".into())}
     Ok(())
 }
 pub fn issue_tls(args:&[String])->Result<()>{

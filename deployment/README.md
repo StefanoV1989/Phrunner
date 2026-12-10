@@ -40,3 +40,17 @@ sudo journalctl -u sakerphp-acme-renew.service
 The timer runs twice daily with randomized delay, persistent catch-up, and a single oneshot service. It is not installed or enabled automatically by the current package. Real CA issuance and systemd operation on a deployed host still require validation.
 
 The configurable policy candidate changes the example native ACME timer to hourly with five minutes randomized delay to observe ARI windows. Existing installations must update the unit and reload systemd. See TLS-ROTATION.md for global/site opt-out and fractional policy. The timer is still not automatically installed.
+
+## Scheduled manual-primary failover (phase 4 candidate)
+
+The existing hourly sakerphp-acme-renew.timer now prepares/renews native standby material for explicitly opted-in acme_fallback sites without publishing it. For automatic activation/restoration, additionally copy sakerphp-tls-failover.service and sakerphp-tls-failover.timer to /etc/systemd/system/, adjust the executable/master config paths as needed, and run:
+
+```sh
+sudo /opt/sakerphp/sakerphp tls failover-all /etc/sakerphp/master.toml --plan
+sudo systemctl daemon-reload
+sudo systemctl enable --now sakerphp-acme-renew.timer sakerphp-tls-failover.timer
+sudo systemctl list-timers sakerphp-acme-renew.timer sakerphp-tls-failover.timer
+sudo journalctl -u sakerphp-acme-renew.service -u sakerphp-tls-failover.service
+```
+
+The selector runs every five minutes (local selection, no CA orders); the independent hourly job performs CA requests. Root-only, explicit installation; package does not install/enable units automatically yet. Global/site ACME renewal veto stops native CA orders, not local switching for a configured fallback. Both services share per-webroot locks: same-site CA order or publication can defer selection; other sites still processed. Scheduler, server readiness and lock contention mean timing is best-effort, not a hard deadline. Prefer default 75-minute margin or larger for many sites. Verify accepted revision and served certificate, not just publication-requested. Real systemd/live CA and expiry enforcement pending; see TLS manual.
