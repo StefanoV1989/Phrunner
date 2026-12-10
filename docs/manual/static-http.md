@@ -67,3 +67,8 @@ xyz = "application/x-example"
 directory_redirect = true
 directory_listing_prefixes = ["/downloads/"]
 ```
+
+
+## Static HTTP and compression — automated macroarea CLOSED (2026-12-10)
+
+[x] Batches A–D verified at `72ac727f1009447b08ce58e02f03d8a21c56ffcd`: public CLI [48510100197](https://github.com/StefanoV1989/Phrunner/actions/runs/48510100197), full functional/security/compatibility and benchmark [48510100156](https://github.com/StefanoV1989/Phrunner/actions/runs/48510100156), both green. Logs confirm SAKER_STATIC_HTTP_OK, SAKER_STATIC_STREAM_COMPRESSION_OK and SAKER_STATIC_ROUTES_OK. Original fixed baseline `4f446dc7006d7b8d6c10e1817e3bbeecc186c3db`: /ping C25 RPS -0.092%, p95 -0.767%, p99 -4.263%; /ping C100 RPS +0.370%, p95 -2.262%, p99 -2.717%; /route/172/999999 C25 RPS -0.294%, p95 -0.323%, p99 -0.896%. All gates passed. [Raw results](https://github.com/StefanoV1989/Phrunner/actions/runs/48510100156/artifacts/16386062655). This is the uncached direct PHP regression screen, not a static/compression throughput benchmark; dedicated enabled-feature workloads, large dynamic/PHP compression policy review and final release benchmarks remain separate release work. Scope restrictions and documented operational limitations remain. Next macroarea: access policies, rate/connection limits, trusted identity dependencies, basic auth, custom response headers and error pages, in batches under existing CI cadence. No production readiness claim; no code change in this closure.
