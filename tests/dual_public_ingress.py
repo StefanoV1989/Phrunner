@@ -20,7 +20,7 @@ try:
         cert=base/'b.crt';key=base/'b.key'
         subprocess.run(['openssl','req','-x509','-newkey','rsa:2048','-nodes','-days','2','-subj','/CN=b.test','-addext','subjectAltName=DNS:b.test','-keyout',str(key),'-out',str(cert)],check=True,capture_output=True)
         os.chown(key,0,23302);key.chmod(0o640)
-        text=f'listen="0.0.0.0:{HTTPS}"\nhttp_listen="0.0.0.0:{HTTP}"\ntls=true\npublic_tls=true\nisolate_users=true\nrestart_workers=true\ncgroup_parent={json.dumps(str(parent))}\n[runtimes.php85]\nbinary={json.dumps(str(runtime))}\nphp_version="8.5.13"\n'
+        text=f'listen="0.0.0.0:{HTTPS}"\nhttp_listen="0.0.0.0:{HTTP}"\ntls=true\npublic_tls=true\nisolate_users=true\nrestart_workers=true\naudit_log=true\ncgroup_parent={json.dumps(str(parent))}\n[runtimes.php85]\nbinary={json.dumps(str(runtime))}\nphp_version="8.5.13"\n'
         for host,uid,port,transport in [('a.test',23301,HTTP,'http'),('b.test',23302,HTTPS,'https')]:
             app=base/host;(app/'public').mkdir(parents=True)
             script=app/'public/index.php'
@@ -230,9 +230,13 @@ try:
                         return subprocess.run([str(MASTER),'tls-issue',str(config),host,email,mode],capture_output=True,text=True,timeout=5)
                     marker_before=(base/'b.test.marker').read_bytes()
                     good=issue();assert good.returncode==0,(good.stdout,good.stderr)
+                    audit=[json.loads(l.split('SAKER_AUDIT ',1)[1]) for l in good.stderr.splitlines() if l.startswith('SAKER_AUDIT ')]
+                    assert any(e['kind']=='management' and e['event']=='tls-issue' and e['success'] is True for e in audit),good.stderr
                     assert 'domains=b.test' in good.stdout and 'lineage=sakerphp-' in good.stdout and 'SAKER_ACME_CLIENT native' in good.stdout
                     for denied in [issue('a.test'),issue('unknown.test'),issue(email='--force-renewal'),issue(mode='--unexpected'),issue(config=cfg)]:
                         assert denied.returncode!=0,(denied.stdout,denied.stderr)
+                        audit=[json.loads(l.split('SAKER_AUDIT ',1)[1]) for l in denied.stderr.splitlines() if l.startswith('SAKER_AUDIT ')]
+                        assert any(e['kind']=='management' and e['event']=='tls-issue' and e['success'] is False for e in audit),denied.stderr
                     assert (base/'b.test.marker').read_bytes()==marker_before
                     assert get('a.test',False)==a and get('b.test',True)==b
                 for host,uid,tls in [('a.test',23301,False),('b.test',23302,True)]:
@@ -257,6 +261,13 @@ try:
                 try:p.wait(timeout=25)
                 except subprocess.TimeoutExpired:p.kill();p.wait()
             assert p.returncode==0,logfile.read_text()
+            audit=[json.loads(l.split('SAKER_AUDIT ',1)[1]) for l in logfile.read_text().splitlines() if l.startswith('SAKER_AUDIT ')]
+            assert {'a.test','b.test'}<={e['site'] for e in audit if e['event']=='deploy_activated'},audit
+            if POLICY:
+                ingress=[e for e in audit if e['kind']=='http_policy']
+                assert {('https_redirect',308),('acme_challenge',200),('acme_challenge',404)}<={(e['event'],e['status']) for e in ingress},ingress
+                assert all(e['site']=='b.test' and e['peer_ip'] and e['duration_us']>=0 for e in ingress)
+                assert all('token' not in e and 'path' not in e and 'query' not in e for e in ingress)
     print('SAKER_DUAL_PUBLIC_INGRESS_OK simultaneous protocol-specific listeners and isolated site deployments',flush=True)
 finally:
     for group in parent.glob('saker-site-*'):

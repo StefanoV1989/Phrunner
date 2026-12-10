@@ -70,7 +70,7 @@ fn remove(dir:&File,name:&str)->io::Result<()>{
     if unsafe{libc::unlinkat(dir.as_raw_fd(),name.as_ptr(),0)}!=0{return Err(io::Error::last_os_error())}
     Ok(())
 }
-// Retention is serialized by a private lock file. Active writers hold flock
+// Retention is serialized by a directory flock. Active writers hold flock
 // on their current file. Only exact server-generated closed files are eligible.
 fn prune(dir:&File,keep:usize)->io::Result<()>{
     if unsafe{libc::flock(dir.as_raw_fd(),libc::LOCK_EX|libc::LOCK_NB)}!=0{
@@ -212,7 +212,7 @@ impl Pending{
     pub fn response(mut self,mut response:Response<Body>)->Response<Body>{
         self.0.status=Some(response.status().as_u16());
         response.headers_mut().insert("x-request-id",HeaderValue::from_str(&self.0.context.id).expect("generated ASCII ID"));
-        if response.body().is_end_stream(){self.0.finish("complete");return response}
+        if self.0.method=="HEAD"||matches!(response.status().as_u16(),100..=199|204|304)||response.body().is_end_stream(){self.0.finish("complete");return response}
         let (parts,body)=response.into_parts();
         Response::from_parts(parts,Body::new(ObservedBody{inner:body,observation:Some(self.0)}))
     }
@@ -244,6 +244,25 @@ mod tests{
         let log=Log{tx:Some(tx),counters:Arc::new(Counters::default()),prefix:"test".into(),seq:AtomicU64::new(0),slow_ms:0,redact_php_diagnostics:true};
         log.runtime("worker_started",None);log.runtime("worker_stopped",None);
         assert_eq!(rx.len(),1);assert_eq!(log.counters.dropped.load(Relaxed),1);
+    }
+    #[tokio::test]async fn completion_and_cancellation(){
+        let log=Arc::new(Log{tx:None,counters:Arc::new(Counters::default()),prefix:"test".into(),seq:AtomicU64::new(0),slow_ms:0,redact_php_diagnostics:true});
+        let peer="127.0.0.1".parse().unwrap();
+        let mut req=Request::new(Body::empty());
+        drop(log.begin(&mut req,peer,false));
+        assert_eq!(log.counters.cancelled.load(Relaxed),1);
+        let response=log.begin(&mut req,peer,false).response(Response::new(Body::from("hello")));
+        assert_eq!(axum::body::to_bytes(response.into_body(),64).await.unwrap().as_ref(),b"hello");
+        assert_eq!(log.counters.bytes.load(Relaxed),5);
+        let response=log.begin(&mut req,peer,false).response(Response::new(Body::from("not sent")));
+        drop(response);
+        assert_eq!(log.counters.cancelled.load(Relaxed),2);
+        *req.method_mut()=axum::http::Method::HEAD;
+        drop(log.begin(&mut req,peer,false).response(Response::new(Body::from("not sent"))));
+        assert_eq!(log.counters.cancelled.load(Relaxed),2);
+        assert_eq!(log.counters.active.load(Relaxed),0);
+        assert_eq!(log.counters.finished.load(Relaxed),4);
+        assert_eq!(log.counters.bytes.load(Relaxed),5);
     }
     #[test]fn rotate_bounded(){
         use std::os::unix::fs::PermissionsExt;

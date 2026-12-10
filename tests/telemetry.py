@@ -48,7 +48,7 @@ with tempfile.TemporaryDirectory(prefix='saker-log-') as td:
     assert {'worker_started','worker_stopped'}<=set(r['event'] for r in events if r.get('kind')=='runtime')
     assert rows[id1]['status']==200 and rows[id1]['body_bytes']==6 and rows[id1]['effective_ip']=='192.0.2.7'
     assert rows[denied_id]['status']==403 and rows[denied_id]['effective_ip']=='192.0.2.99'
-    assert rows[id2]['status']==404 and rows[id3]['body_bytes']==0 and rows[id1]['outcome']=='complete'
+    assert rows[id2]['status']==404 and rows[id3]['outcome']=='complete' and rows[id3]['body_bytes']==0 and rows[id1]['outcome']=='complete'
     assert all(x.stat().st_mode&0o077==0 for x in logs.glob('*.jsonl'))
     # Metric-only generation must not create new JSONL files.
     before=set(logs.glob('*.jsonl'))

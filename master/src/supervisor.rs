@@ -633,7 +633,7 @@ pub fn serve(path:&Path)->Result<()>{
             let http_listener=tokio::net::TcpListener::bind(http).await?;
             tokio::select!{
                 result=handoff::dispatch_bound(https_listener,cfg.listen,routes,true)=>result,
-                result=crate::http_ingress::dispatch(http_listener,http,http_routes,http_policies,cfg.listen.port())=>result
+                result=crate::http_ingress::dispatch(http_listener,http,http_routes,http_policies,cfg.listen.port(),audit_sink.clone())=>result
             }
         }else{
             handoff::dispatch_live_mode(cfg.listen,routes,cfg.tls,cfg.public_tls||cfg.public_http).await
@@ -642,7 +642,7 @@ pub fn serve(path:&Path)->Result<()>{
     stop.store(true,Ordering::Release);
     monitor.join().map_err(|_|"supervisor panicked")?;
     if let Some(a)=&audit_sink{a.emit("master_stopped",None,Some(std::process::id()),None,Some(result.is_ok()));}
-    drop(audit_sink);drop(audit);
+    drop(rt);drop(audit_sink);drop(audit);
     result?;
     Ok(())
 }
