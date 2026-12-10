@@ -4,6 +4,8 @@ import json,os,pathlib,shutil,signal,socket,socketserver,ssl,struct,subprocess,s
 ROOT=pathlib.Path(__file__).resolve().parents[1]
 MASTER=ROOT/'target/master/release/phrunner-master'
 TEST=pathlib.Path(sys.argv[1]).resolve()
+assert len(sys.argv) in (2,3)
+EXPORT=pathlib.Path(sys.argv[2]) if len(sys.argv)==3 else None
 assert os.geteuid()==0
 IMAGE='ghcr.io/letsencrypt/pebble:2.10.1@sha256:5080492187bea12909c053d7a2b90a9e95104ef1c82381828e7823db71ce7e54'
 HOSTS=('a.saker.test','b.saker.test')
@@ -83,6 +85,19 @@ with tempfile.TemporaryDirectory(prefix='saker-pebble-',dir='/var/lib') as td:
             result=subprocess.run([str(TEST),'--ignored','--exact','acme_client::pebble_tests::local_ca_lifecycle','--nocapture'],env={**os.environ,'SAKER_PEBBLE_FIXTURE':str(base)},capture_output=True,text=True,timeout=660)
             print(result.stdout,flush=True);print(result.stderr,flush=True)
             assert result.returncode==0 and 'SAKER_PEBBLE_LIFECYCLE_OK' in result.stdout,'real CA lifecycle failed or test not executed'
+            if EXPORT is not None:
+                # Root-private ephemeral handoff within this runner only, never
+                # a cache/artifact. Export only the two leaf pairs and trust root.
+                assert EXPORT.is_absolute() and EXPORT.parent==pathlib.Path('/var/lib') and EXPORT.name.startswith('saker-ci-pebble-')
+                EXPORT.mkdir(mode=0o700)
+                state=base/'deploy/.sakerphp-test-local.acme'
+                archives=list(state.glob('standby-leaf-*.json'));assert len(archives)==1,archives
+                for label,record in [('first',archives[0]),('second',state/'standby.json')]:
+                    directory=json.loads(record.read_text())['directory']
+                    assert pathlib.Path(directory).name==directory and directory.startswith('issued-')
+                    for source,suffix in [('fullchain.pem','crt'),('privkey.pem','key')]:
+                        dest=EXPORT/(label+'.'+suffix);shutil.copyfile(state/directory/source,dest);dest.chmod(0o600)
+                shutil.copyfile(base/'issued-root.pem',EXPORT/'root.pem');(EXPORT/'root.pem').chmod(0o600)
         finally:
             subprocess.run(['docker','logs',name],timeout=20,check=False)
             subprocess.run(['docker','rm','-f',name],timeout=20,check=False)

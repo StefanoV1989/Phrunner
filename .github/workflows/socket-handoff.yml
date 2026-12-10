@@ -55,7 +55,11 @@ jobs:
           set -euo pipefail
           env -u PHP_CONFIG cargo test --release --manifest-path master/Cargo.toml --target-dir target/master --no-run --message-format=json > "$RUNNER_TEMP/master-test-artifacts.json"
           TEST_BINARY="$(python3 -c 'import json,sys; a=[x["executable"] for l in open(sys.argv[1]) if (x:=json.loads(l)).get("reason")=="compiler-artifact" and x.get("profile",{}).get("test") and x.get("executable")]; assert len(a)==1,a; print(a[0])' "$RUNNER_TEMP/master-test-artifacts.json")"
-          sudo python3 -u tests/acme_pebble.py "$TEST_BINARY"
+          if [[ "${{ (github.event_name == 'push' && (contains(github.event.head_commit.message, '[checkpoint]') || contains(github.event.head_commit.message, '[benchmark]'))) || (github.event_name == 'workflow_dispatch' && (!inputs.master_only || inputs.benchmark)) }}" == "true" ]]; then
+            sudo python3 -u tests/acme_pebble.py "$TEST_BINARY" "/var/lib/saker-ci-pebble-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          else
+            sudo python3 -u tests/acme_pebble.py "$TEST_BINARY"
+          fi
       - name: Verify TLS notification outbox and independent hook delivery
         run: sudo python3 -u tests/tls_notifications.py
       - name: Install build dependencies
@@ -95,6 +99,12 @@ jobs:
           rustup toolchain install stable --profile minimal
           rustup override set stable
           bash scripts/build.sh
+      - name: Verify live initial TLS and renewal with real CA-issued SAN certificates
+        if: ${{ (github.event_name == 'push' && (contains(github.event.head_commit.message, '[checkpoint]') || contains(github.event.head_commit.message, '[benchmark]'))) || (github.event_name == 'workflow_dispatch' && (!inputs.master_only || inputs.benchmark)) }}
+        run: sudo python3 -u tests/acme_pebble_activation.py "/var/lib/saker-ci-pebble-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+      - name: Remove disposable CA activation fixture
+        if: always()
+        run: sudo rm -rf -- "/var/lib/saker-ci-pebble-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
       - name: Verify packaged unified PHP CLI
         if: ${{ (github.event_name == 'push' && (contains(github.event.head_commit.message, '[checkpoint]') || contains(github.event.head_commit.message, '[benchmark]'))) || (github.event_name == 'workflow_dispatch' && (!inputs.master_only || inputs.benchmark)) }}
         run: |

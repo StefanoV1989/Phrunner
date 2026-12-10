@@ -35,3 +35,5 @@ Incremental reference: scheduled failover CI 48453420895 green; optional TLS lea
 Incremental reference: expiry integration passed (full prior regression still running at branch start); TLS notification candidate in TLS/configuration/CLI pages, CI pending.
 
 Incremental reference: expiry and notification regressions green; controlled Pebble integration candidate in TLS page, CI pending; no new public config/commands.
+
+Incremental reference: real Pebble lifecycle CI green; live supervisor acceptance plus closing performance gate candidate, see TLS. No new public keys or commands.
