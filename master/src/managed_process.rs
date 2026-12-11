@@ -24,13 +24,17 @@ impl ManagedProcess{
         Ok(Self{def,uid,gid,parent,limits,journal,logs,intent,state:State::default(),running:None,clock:Instant::now(),faulted:false})
     }
     pub fn boot(&mut self,auto_start:bool)->io::Result<()>{
-        if self.intent.read()?.unwrap_or(auto_start){self.start()}else{self.intent.write(false)}
+        let result=(||{if self.intent.read()?.unwrap_or(auto_start){self.start()}else{self.intent.write(false)}})();
+        self.guard(result)
     }
     pub fn shutdown(&mut self)->io::Result<()>{
         // Do not replace the saved operator intent on a master shutdown.
-        if self.faulted{return Ok(())}
+        if self.faulted||self.pid().is_none()&&self.state.phase!=Phase::Backoff{return Ok(())}
         let now=self.now();let a=self.state.stop(now,&self.def.policy);
         let r=(||{self.record(Kind::StopRequested,self.pid(),None)?;self.apply(a)})();self.guard(r)
+    }
+    pub fn force_shutdown(&mut self)->io::Result<()>{
+        let r=(||{if self.running.is_some(){self.apply(Action::Kill)?;self.poll_inner()?;}Ok(())})();self.guard(r)
     }
     pub fn state(&self)->&State{&self.state}
     pub fn pid(&self)->Option<u32>{self.running.as_ref().map(Running::pid)}
