@@ -10,6 +10,24 @@ ROOT=pathlib.Path(__file__).resolve().parents[1]
 BIN=ROOT/'target/release/phrunner'
 DATA=bytes(range(256))*1024
 
+class MethodAwareH3(H3Connection):
+    """aioquic 1.3.0 fixture adapter: RFC 9114 §4.1.2 for HEAD only.
+
+    Keep all ordinary parser checks. A HEAD response advertises the GET
+    representation size, but must carry zero content bytes. The test below
+    independently asserts the exact original Content-Length and empty body.
+    """
+    def __init__(self,quic):
+        super().__init__(quic)
+        self.head_streams=set()
+
+    def _check_content_length(self,stream):
+        if stream.stream_id in self.head_streams:
+            if stream.content_length != 0:
+                raise AssertionError('HEAD response illegally contained data')
+            return
+        return super()._check_content_length(stream)
+
 class Client(QuicConnectionProtocol):
     def __init__(self,*args,**kwargs):
         super().__init__(*args,**kwargs)
@@ -18,7 +36,7 @@ class Client(QuicConnectionProtocol):
     def quic_event_received(self,event):
         if isinstance(event,ProtocolNegotiated):
             assert event.alpn_protocol=='h3'
-            self.h3=H3Connection(self._quic)
+            self.h3=MethodAwareH3(self._quic)
             print('CLIENT_HTTP3_NEGOTIATED',flush=True)
         if isinstance(event,StreamReset):
             pending=self.pending.pop(event.stream_id,None)
@@ -26,7 +44,7 @@ class Client(QuicConnectionProtocol):
             return
         if isinstance(event,ConnectionTerminated):
             for future,_,_ in self.pending.values():
-                if not future.done():future.set_exception(ConnectionError('QUIC closed'))
+                if not future.done():future.set_exception(ConnectionError(f'QUIC closed code={event.error_code} reason={event.reason_phrase}'))
             return
         if self.h3 is None:return
         for e in self.h3.handle_event(event):
@@ -42,13 +60,18 @@ class Client(QuicConnectionProtocol):
         sid=self._quic.get_next_available_stream_id()
         future=asyncio.get_running_loop().create_future()
         self.pending[sid]=(future,[],bytearray())
+        if method=='HEAD':self.h3.head_streams.add(sid)
         self.h3.send_headers(sid,[(b':method',method.encode()),(b':scheme',b'https'),(b':authority',authority.encode()),(b':path',path.encode()),*headers],end_stream=not data)
         if data:self.h3.send_data(sid,data,end_stream=True)
         self.transmit()
         # The request body server timeout is 15s; let the client observe the
         # resulting rejection rather than masking it with an earlier timeout.
-        h,b=await asyncio.wait_for(future,22)
-        return int(h[b':status']),h,b
+        try:
+            h,b=await asyncio.wait_for(future,22)
+            return int(h[b':status']),h,b
+        finally:
+            self.h3.head_streams.discard(sid)
+            self.pending.pop(sid,None)
 
 async def run(port,cert):
     cfg=QuicConfiguration(is_client=True,alpn_protocols=H3_ALPN,server_name='h3.test',verify_mode=ssl.CERT_REQUIRED)
