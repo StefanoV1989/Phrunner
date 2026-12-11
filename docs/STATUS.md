@@ -559,3 +559,8 @@ Final gate adds real MySQL 8.4 and PostgreSQL 17 disposable service tests, legac
 ### Multi-pool closing gate retry
 
 [Run 48788839209](https://github.com/StefanoV1989/Phrunner/actions/runs/48788839209) failed before integration tests at native Rust build: E0433 typo `phprunner::db_profiles::multi()` in PostgreSQL shutdown metrics. Corrected to `phrunner::db_profiles::multi()`. No behavior change, no test or threshold relaxation. Retry full closing gate on corrected source; database acceptance and paired benchmark remain pending.
+
+
+### Multi-pool closing gate: fixture administrative port correction
+
+[Run 48791150075](https://github.com/StefanoV1989/Phrunner/actions/runs/48791150075) compiled successfully; 9 MySQL wire unit tests, legacy native PDO MySQL 800 concurrent requests and PostgreSQL native PDO reset/recovery/saturation all passed. New multi-profile fixture aborted before satellite startup on administrative `CREATE ROLE` psql exit 2. The fixture omitted custom PostgreSQL port 15432, unlike the successful TCP readiness check. Explicitly use authenticated loopback TCP 127.0.0.1:15432 with fixture credentials, and expose bounded redacted subprocess stderr rather than hiding the failure detail. Cause inferred from command/config mismatch (original stderr unavailable). No pool logic or test assertion changed. Full integration and fixed-baseline benchmark still pending.
