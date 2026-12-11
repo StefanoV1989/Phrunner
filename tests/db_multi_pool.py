@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Disposable databases only; two actual isolated satellites, stock PHP PDO."""
-import concurrent.futures,http.client,json,os,pathlib,re,shutil,signal,socket,subprocess,tempfile,time
+import base64,concurrent.futures,http.client,json,os,pathlib,re,shutil,signal,socket,subprocess,tempfile,time
 ROOT=pathlib.Path(__file__).resolve().parents[1]
 BIN=ROOT/'target/release/phrunner'
 MASTER=ROOT/'target/master/release/phrunner-master'
@@ -26,8 +26,22 @@ for name in NAMES:
     pg(f"CREATE ROLE {name} LOGIN PASSWORD '{pw}'")
     pg(f"CREATE DATABASE {name} OWNER {name}")
     pg(f"REVOKE CONNECT ON DATABASE {name} FROM PUBLIC; GRANT CONNECT ON DATABASE {name} TO {name}")
-rsa=command(['docker','exec',MYSQL,'cat','/var/lib/mysql/public_key.pem'])
-assert 'BEGIN PUBLIC KEY' in rsa
+# Canonicalize the public key before transporting it through execve/TOML.
+# The disposable container's exported PEM may contain NUL padding; do not
+# propagate that padding into the worker environment. Verify the DER instead
+# of treating a mere BEGIN marker as proof of a valid RSA key.
+raw_rsa=command(['docker','exec',MYSQL,'cat','/var/lib/mysql/public_key.pem'])
+if '\x00' in raw_rsa:
+    print('DB_FIXTURE_PUBLIC_KEY_NUL_PADDING',flush=True)
+pem=raw_rsa.replace('\x00','').strip()
+match=re.fullmatch(r'-----BEGIN PUBLIC KEY-----\s+([A-Za-z0-9+/=\s]+?)\s+-----END PUBLIC KEY-----',pem)
+assert match,'unexpected fixture public-key encoding'
+der=base64.b64decode(''.join(match.group(1).split()),validate=True)
+parsed=subprocess.run(['openssl','rsa','-pubin','-inform','DER','-pubout'],input=der,capture_output=True,timeout=10)
+assert parsed.returncode==0,'invalid fixture RSA public key'
+rsa=parsed.stdout.decode('ascii').strip()
+assert '\x00' not in rsa and rsa.startswith('-----BEGIN PUBLIC KEY-----') and rsa.endswith('-----END PUBLIC KEY-----')
+print('DB_FIXTURE_RSA_CANONICAL_OK',flush=True)
 # No connection using these MySQL fixture accounts before lazy pool checkout.
 def sessions():
     m=int(mysql("SELECT COUNT(*) FROM information_schema.PROCESSLIST WHERE USER IN ('mp_a','mp_b','mp_c','mp_direct')"))
@@ -40,6 +54,8 @@ def env_for(names):
         m=f'PHRUNNER_MYSQL_POOL_{i}_';p=f'PHRUNNER_PG_POOL_{i}_'
         env.update({m+'NAME':'mysql_'+name,m+'MAX':'1',m+'IDLE_SECONDS':'5',m+'UPSTREAM':'127.0.0.1:13306',m+'USER':name,m+'DB':name,m+'PASSWORD':pw,m+'RSA_PUBLIC_KEY':rsa,
             p+'NAME':'pg_'+name,p+'MAX':'1',p+'IDLE_SECONDS':'5',p+'DSN':f'host=127.0.0.1 port=15432 dbname={name} user={name} password={pw} sslmode=disable connect_timeout=5'})
+    for k,v in env.items():
+        assert '\x00' not in k and '\x00' not in v,f'invalid fixture environment field {k}'
     return env
 def quote(x):return json.dumps(str(x))
 def wait(fn,seconds=25):
@@ -118,6 +134,11 @@ echo json_encode($out);
             marker=base/(host+'.marker');marker.write_text(worker.name+'\n');marker.chmod(0o600)
             master+=f'[[sites]]\nhosts=["{host}"]\nruntime_id="php85"\nconfig={quote(worker)}\nuid={uid}\ngid={uid}\n[sites.limits]\ncpu_millis=2000\nmemory_mib=1024\npids_max=128\n[sites.deploy]\nmarker={quote(marker)}\ngeneration_memory_mib=512\ngeneration_pids_max=64\n[sites.env]\n'
             master+=''.join(f'{k}={quote(v)}\n' for k,v in env_for(names).items())
+        # Validate the generated TOML and exact string roundtrip locally.
+        import tomllib
+        parsed_master=tomllib.loads(master)
+        assert parsed_master['sites'][0]['env']==env_for(('mp_a','mp_b'))
+        assert parsed_master['sites'][1]['env']==env_for(('mp_c',))
         cfg=base/'master.toml';cfg.write_text(master);cfg.chmod(0o600)
         # Invalid aggregate, duplicate profile names and mixed legacy must
         # fail startup without making any physical database connections.
@@ -127,6 +148,8 @@ echo json_encode($out);
         for bad in bads:
             r=subprocess.run([str(runtime),'--config',str(worker)],env=bad,cwd='/',capture_output=True,timeout=10)
             assert r.returncode!=0 and b'listening' not in r.stdout,'invalid database config accepted'
+            assert b'pool configuration' in r.stderr.lower() or b'pool configuration' in r.stdout.lower(), 'unexpected startup failure instead of pool validation'
+        print('DB_FIXTURE_INVALID_CONFIG_OK',flush=True)
         log=base/'master.log'
         def get(host,path='/all'):
             c=http.client.HTTPConnection('127.0.0.1',PORT,timeout=22)
