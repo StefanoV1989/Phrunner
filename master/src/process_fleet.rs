@@ -46,6 +46,11 @@ fn find_process<'a>(processes:&'a mut Prepared,uid:u32,name:&str)->io::Result<&'
 fn handle(root:&Path,parent:&Path,sites:&HashMap<String,SiteIdentity>,processes:&mut Prepared,registry:&mut Vec<Entry>,op:Operation)->io::Result<serde_json::Value>{
     match op{
         Operation::List=>Ok(serde_json::json!(processes.iter().map(|(p,_)|p.status()).collect::<Vec<_>>())),
+        Operation::Save=>{
+            for (p,_) in processes.iter(){p.checkpoint()?;}
+            crate::process_control::save(root,registry)?;
+            Ok(serde_json::json!({"saved":true,"registered":registry.len(),"managed":processes.len()}))
+        },
         Operation::Status{site,name}=>Ok(find_process(processes,find_site(sites,&site)?.uid,&name)?.status()),
         Operation::Start{site,name}=>{let p=find_process(processes,find_site(sites,&site)?.uid,&name)?;p.start()?;Ok(p.status())},
         Operation::Stop{site,name}=>{let p=find_process(processes,find_site(sites,&site)?.uid,&name)?;p.stop()?;Ok(p.status())},
