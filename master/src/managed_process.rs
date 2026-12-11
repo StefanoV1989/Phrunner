@@ -1,0 +1,118 @@
+//! Supervises one administrator-approved process. The outer manager serializes
+//! control requests and calls poll regularly on a dedicated management thread.
+use crate::{cgroup::Limits,process_events::{Event,Journal,Kind},process_executor::Running,process_logs::Logs,process_manager::{Action,Definition,Outcome,Phase,State}};
+use std::{io,path::{Path,PathBuf},time::{Instant,SystemTime,UNIX_EPOCH}};
+pub struct ManagedProcess{
+    def:Definition,
+    uid:u32,gid:u32,
+    parent:PathBuf,limits:Limits,
+    journal:Journal,logs:Logs,
+    state:State,running:Option<Running>,
+    clock:Instant,
+    faulted:bool,
+}
+fn invalid(msg:&str)->io::Error{io::Error::new(io::ErrorKind::InvalidInput,msg)}
+impl ManagedProcess{
+    pub fn new(def:Definition,uid:u32,gid:u32,parent:&Path,limits:Limits,dir:&Path)->io::Result<Self>{
+        def.validate().map_err(invalid)?;
+        limits.validate()?;
+        if unsafe{libc::geteuid()}!=0||uid<1000||gid<1000||uid==65534||gid==65534||uid==u32::MAX||gid==u32::MAX{return Err(invalid("invalid process manager identity"))}
+        let parent=crate::cgroup::parent(parent)?;
+        // Lock the per-process history before opening writable output files.
+        let journal=Journal::open(dir)?;let logs=Logs::open(dir)?;
+        Ok(Self{def,uid,gid,parent,limits,journal,logs,state:State::default(),running:None,clock:Instant::now(),faulted:false})
+    }
+    pub fn state(&self)->&State{&self.state}
+    pub fn pid(&self)->Option<u32>{self.running.as_ref().map(Running::pid)}
+    pub fn faulted(&self)->bool{self.faulted}
+    fn now(&self)->u64{self.clock.elapsed().as_millis().min(u64::MAX as u128) as u64}
+    fn record(&mut self,kind:Kind,pid:Option<u32>,outcome:Option<Outcome>)->io::Result<()>{
+        let unix_ms=SystemTime::now().duration_since(UNIX_EPOCH).map_err(io::Error::other)?.as_millis().min(u64::MAX as u128) as u64;
+        let event=Event{version:1,sequence:0,unix_ms,kind,phase:self.state.phase,pid,outcome,
+            uptime_ms:self.state.last_uptime_ms,downtime_ms:self.state.last_downtime_ms,
+            retry_delay_ms:self.state.retry_at_ms.map(|t|t.saturating_sub(self.now()))};
+        self.journal.append(event)?;Ok(())
+    }
+    fn guard(&mut self,result:io::Result<()>)->io::Result<()>{
+        if result.is_err(){
+            // Fail closed rather than silently run an unobservable child or
+            // start a new generation after a cgroup/log persistence fault.
+            self.faulted=true;self.running.take();
+            eprintln!("SAKER_PROCESS_SUPERVISION_FAULT uid={} process={}",self.uid,self.def.name);
+        }
+        result
+    }
+    pub fn start(&mut self)->io::Result<()>{
+        if self.faulted{return Err(invalid("process supervision fault; administrator recovery required"))}
+        let now=self.now();let a=self.state.start(now);
+        let r=(||{if a==Action::Spawn{self.record(Kind::StartRequested,None,None)?;self.apply(a)?;}Ok(())})();
+        self.guard(r)
+    }
+    pub fn stop(&mut self)->io::Result<()>{
+        if self.faulted{return Err(invalid("process supervision fault; administrator recovery required"))}
+        let now=self.now();let a=self.state.stop(now,&self.def.policy);
+        let r=(||{self.record(Kind::StopRequested,self.pid(),None)?;self.apply(a)?;
+            if self.state.phase==Phase::Stopped{self.record(Kind::Stopped,None,None)?;}Ok(())})();
+        self.guard(r)
+    }
+    pub fn restart(&mut self)->io::Result<()>{
+        if self.faulted{return Err(invalid("process supervision fault; administrator recovery required"))}
+        let now=self.now();let a=self.state.restart(now,&self.def.policy);
+        let r=(||{self.record(if a==Action::Spawn{Kind::StartRequested}else{Kind::StopRequested},self.pid(),None)?;self.apply(a)})();
+        self.guard(r)
+    }
+    fn apply(&mut self,action:Action)->io::Result<()>{
+        match action{
+            Action::None=>Ok(()),
+            Action::Spawn=>{
+                if self.running.is_some(){return Err(invalid("process already running"))}
+                match Running::launch(&self.def,self.uid,self.gid,&self.parent,&self.limits){
+                    Ok(run)=>{
+                        let pid=run.pid();let recovered=self.state.last_outcome.is_some()&&self.state.down_since_ms.is_some();
+                        self.running=Some(run);self.state.spawned(self.now()).map_err(invalid)?;
+                        self.record(Kind::Started,Some(pid),None)?;
+                        if recovered{self.record(Kind::Recovered,Some(pid),None)?;}Ok(())
+                    }
+                    Err(_)=>{
+                        // Never put argv, env, cwd or command error text into
+                        // externally consumable lifecycle events.
+                        let a=self.state.exited(self.now(),Outcome::SpawnFailed,&self.def.policy).map_err(invalid)?;
+                        self.record(Kind::SpawnFailed,None,Some(Outcome::SpawnFailed))?;
+                        self.after_exit(a)
+                    }
+                }
+            }
+            Action::Terminate=>self.running.as_mut().ok_or_else(||invalid("missing running process"))?.terminate(),
+            Action::Kill=>{
+                self.record(Kind::KillRequested,self.pid(),None)?;
+                self.running.as_ref().ok_or_else(||invalid("missing running process"))?.kill()
+            }
+        }
+    }
+    fn after_exit(&mut self,a:Action)->io::Result<()>{
+        match self.state.phase{
+            Phase::Backoff=>self.record(Kind::RestartScheduled,None,self.state.last_outcome)?,
+            Phase::Failed if self.state.consecutive_failures>self.def.policy.max_retries=>self.record(Kind::RestartLimit,None,self.state.last_outcome)?,
+            Phase::Stopped=>self.record(Kind::Stopped,None,self.state.last_outcome)?,
+            _=>{}
+        }
+        self.apply(a)
+    }
+    pub fn poll(&mut self)->io::Result<()>{
+        if self.faulted{return Err(invalid("process supervision fault; administrator recovery required"))}
+        let r=self.poll_inner();self.guard(r)
+    }
+    fn poll_inner(&mut self)->io::Result<()>{
+        if let Some(run)=self.running.as_mut(){
+            let pid=run.pid();
+            if let Some(outcome)=run.poll(&mut self.logs)?{
+                // Drop the old owned cgroup before attempting another launch.
+                self.running.take();
+                let now=self.now();let a=self.state.exited(now,outcome,&self.def.policy).map_err(invalid)?;
+                self.record(Kind::Exited,Some(pid),Some(outcome))?;
+                self.after_exit(a)?;
+            }
+        }
+        let now=self.now();let a=self.state.tick(now);self.apply(a)
+    }
+}
