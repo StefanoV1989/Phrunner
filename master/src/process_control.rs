@@ -51,6 +51,7 @@ pub struct Request{pub version:u8,pub operation:Operation}
 #[serde(tag="op",rename_all="snake_case",deny_unknown_fields)]
 pub enum Operation{
     List,
+    Save,
     Status{site:String,name:String},
     Start{site:String,name:String},
     Stop{site:String,name:String},
@@ -130,7 +131,7 @@ fn parse(args:&[String])->io::Result<(PathBuf,Operation)>{
     let mut i=0;
     if args.first().is_some_and(|x|x=="--state-dir"){root=PathBuf::from(take_flag(args,&mut i)?);}
     let op=args.get(i).ok_or_else(||invalid("process subcommand required"))?.as_str();i+=1;
-    if op=="list"&&i==args.len(){return Ok((root,Operation::List))}
+    if i==args.len(){match op{"list"=>return Ok((root,Operation::List)),"save"=>return Ok((root,Operation::Save)),_=>{}}}
     let mut site=None;let mut name=None;let mut cwd=None;
     let mut limits=Limits{cpu_millis:1000,memory_mib:256,pids_max:64};
     let mut policy=Policy{restart:Restart::Always,..Policy::default()};
