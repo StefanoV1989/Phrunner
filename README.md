@@ -7,24 +7,18 @@
   Universal by design. Faster by nature.
 
   [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-  [Releases](https://github.com/StefanoV1989/Phrunner/releases) · [Builds and tests](https://github.com/StefanoV1989/Phrunner/actions) · [Roadmap](ROADMAP.md)
+  [Preview builds](https://github.com/StefanoV1989/Phrunner/releases) · [Builds and tests](https://github.com/StefanoV1989/Phrunner/actions) · [Roadmap](ROADMAP.md)
 </div>
 
-> **Project status: active development / release candidate.** Saker Server is the public product name, succeeding SakerPHP (formerly PHrunner). Existing preview releases and internal command names still use `phrunner`. No production-ready claim: public hosting, security audit and packaging migration are not complete. The managed Rust master and native PHP satellites, socket handoff, TLS/SNI, HTTP/2 and Linux UID isolation are experimental features validated in separate development branches, not features of the current default-branch binary. See [development CI](https://github.com/StefanoV1989/Phrunner/actions).
+> **Status: active development / pre-release.** Saker Server is the current project name. No stable production release has been published. Earlier development snapshots, internal identifiers and benchmark artifacts belong to this same project, not to a predecessor product. Packaging and command names are transitional; examples retain actual executable, API and configuration identifiers until the release migration. Independent security review and production acceptance remain outstanding.
 
 ## About Saker Server
 
-**Universal by design. Faster by nature.**
+Saker Server is a general-purpose web server and reverse proxy written in Rust, designed for applications of any technology stack, with optional native PHP execution through the embedded Zend Engine. PHP runs in Zend, not as translated Rust code. Classic request mode preserves the PHP request lifecycle without PHP-FPM; an explicit persistent application adapter is experimental.
 
-Saker Server is being developed as a high-performance, general-purpose web server and reverse proxy built in Rust, designed to serve applications regardless of their programming language or technology stack. Native PHP execution is its distinguishing advantage: the project aims to accelerate existing PHP applications through an embedded Zend runtime, integrated runtime management and advanced performance optimizations, without requiring a framework switch.
+This default branch is an earlier development snapshot. Newer managed master/satellite hosting, native database pooling, TLS/ACME, reverse proxy, load balancing and protected download work is tracked on the [active development branch](https://github.com/StefanoV1989/Phrunner/tree/feat/static-http-semantics) and its [implementation manual](https://github.com/StefanoV1989/Phrunner/tree/feat/static-http-semantics/docs/manual). Features described there are not automatically included in default-branch preview binaries.
 
-The universal reverse-proxy capability and production-grade hosting are roadmap objectives, not claims about the current release. Performance comparisons must be supported by reproducible, equivalent-workload benchmarks.
-
-Saker Server is developed extensively with AI-assisted coding under project-owner direction. Build and integration tests, benchmark fixtures and raw CI results are available for inspection. Human supervision is not a substitute for independent code review or security audit; no such completed independent audit is claimed.
-
-PHrunner embeds PHP 8.5 ZTS (Zend Engine) in a Rust/Tokio/Axum HTTP server. Run existing PHP applications in classic request mode without PHP-FPM, or explicitly opt into a persistent application adapter. PHP code still executes in Zend; it is not translated into Rust.
-
-**Release candidate, experimental / trusted loopback deployments only.** Public Internet exposure, arbitrary application-state isolation in persistent mode, full multi-tenant virtual hosting, integrated TLS, transparent PostgreSQL pooling and security review are not complete. Do not use it as a production Nginx replacement yet.
+Development is AI-assisted under project-owner supervision. Published test and benchmark results are tied to the exact measured source revision; they do not establish production readiness or universal performance superiority.
 
 ## Quick start
 
@@ -58,7 +52,7 @@ entrypoints = ["/index.php"]
 
 ## Development workflow and hot deployment
 
-PHrunner is not PHP-FPM internally: it embeds the PHP/Zend runtime in Rust instead of forwarding FastCGI requests. Classic mode deliberately preserves the familiar full-request PHP lifecycle. Each PHP request starts and shuts down independently; the next request sees newly deployed PHP source when OPcache timestamp revalidation is enabled (the supplied php.ini uses `opcache.validate_timestamps=1` and `opcache.revalidate_freq=0`). Use atomic file replacement or an atomic deployment procedure. Immutable OPcache settings require a restart/cache invalidation. Native resources, extensions and process-wide state still require normal operational monitoring.
+Saker Server is not PHP-FPM internally: it embeds the PHP/Zend runtime in Rust instead of forwarding FastCGI requests. Classic mode deliberately preserves the familiar full-request PHP lifecycle. Each PHP request starts and shuts down independently; the next request sees newly deployed PHP source when OPcache timestamp revalidation is enabled (the supplied php.ini uses `opcache.validate_timestamps=1` and `opcache.revalidate_freq=0`). Use atomic file replacement or an atomic deployment procedure. Immutable OPcache settings require a restart/cache invalidation. Native resources, extensions and process-wide state still require normal operational monitoring.
 
 Persistent mode is explicitly different. Put only stable worker initialization (Composer autoload, framework boot and immutable configuration) in `phrunner_run_once`. Put request construction, authentication, middleware, routing, controllers, models, response generation **and the necessary per-request cleanup** inside `phrunner_on_request`. Framework-specific cleanup belongs in a `finally` block after dispatch, including rollback/disconnection of outstanding database leases and clearing mutable request-scoped state. Returning a response does not automatically reset arbitrary application globals, singletons or static properties. No second entrypoint or changes to framework vendor code are required for the documented synthetic Laravel example. The compatibility helper runs the same callbacks once per request on ordinary PHP/FPM.
 
@@ -96,7 +90,7 @@ phrunner_on_request(static function (array $request) use ($app): array {
 });
 ```
 
-The same index runs under normal PHP/FPM using the portable fallback. In PHrunner persistent mode the native functions are available before Composer: `phrunner_run_once` executes during worker bootstrap and returns its result; `phrunner_on_request` registers one callback for subsequent requests. In classic mode and FPM both callbacks run on each request. No second entrypoint. The callback receives method, uri, query, cookie, body and server; returns an explicit status, headers and body tuple. A bare include of an arbitrary router is not automatically safe. Use application-specific request cleanup. The worker recycles after 10,000 callbacks, invalid result or generation replacement; restart the process after code/ini/vendor deployment. No native SAPI sessions, uploads, php://input, arbitrary output/exit or streaming in this mode. See [contract](docs/PERSISTENT-CALLBACK-EXPERIMENT.md).
+The same index runs under normal PHP/FPM using the portable fallback. In Saker Server persistent mode the native functions are available before Composer: `phrunner_run_once` executes during worker bootstrap and returns its result; `phrunner_on_request` registers one callback for subsequent requests. In classic mode and FPM both callbacks run on each request. No second entrypoint. The callback receives method, uri, query, cookie, body and server; returns an explicit status, headers and body tuple. A bare include of an arbitrary router is not automatically safe. Use application-specific request cleanup. The worker recycles after 10,000 callbacks, invalid result or generation replacement; restart the process after code/ini/vendor deployment. No native SAPI sessions, uploads, php://input, arbitrary output/exit or streaming in this mode. See [contract](docs/PERSISTENT-CALLBACK-EXPERIMENT.md).
 
 ### Laravel example
 
@@ -106,7 +100,7 @@ The same index runs under normal PHP/FPM using the portable fallback. In PHrunne
 
 [Successful public run 47456557442](https://github.com/StefanoV1989/Phrunner/actions/runs/47456557442), 4 shared logical CPUs, C25, 5,000 fixture routes, median of two opposite-order rounds. Same ordinary Laravel app and dependency lock for all PHP arms. Tracing JIT enabled and checked via HTTP, immutable OPcache, no response cache. Exact response/body and DB checks passed. Rust uses a separate implementation of the synthetic workload, not identical framework internals. Results are not capacity or security guarantees.
 
-| Endpoint | FPM | FrankenPHP classic | PHrunner classic | PHrunner persistent | Laravel Rust | Persistent / FPM |
+| Endpoint | FPM | FrankenPHP classic | Saker Server classic | Saker Server persistent | Laravel Rust | Persistent / FPM |
 |---|---:|---:|---:|---:|---:|---:|
 | Ping | 2,269 | 2,140 | 2,696 | 12,101 | 95,788 | 5.33x |
 | Route | 2,243 | 2,138 | 2,632 | 11,158 | 98,226 | 4.97x |
@@ -115,7 +109,7 @@ The same index runs under normal PHP/FPM using the portable fallback. In PHrunne
 | Search | 738 | 634 | 792 | 1,362 | 7,359 | 1.84x |
 | CRUD | 967 | 891 | 1,082 | 1,909 | 2,798 | 1.97x |
 
-Ping memory (raw container cgroup usage): FPM 55.7 MiB, FrankenPHP 73.8, PHrunner classic 58.3, PHrunner persistent 140.4, Rust 35.7. Persistent mode is faster but retains application memory. PHP cannot be expected to match native Rust merely because the server is written in Rust.
+Ping memory (raw container cgroup usage): FPM 55.7 MiB, FrankenPHP 73.8, Saker Server classic 58.3, Saker Server persistent 140.4, Rust 35.7. Persistent mode is faster but retains application memory. PHP cannot be expected to match native Rust merely because the server is written in Rust.
 
 ## Optional native TLS (v0.2 candidate)
 
