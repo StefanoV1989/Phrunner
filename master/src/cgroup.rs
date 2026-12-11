@@ -38,8 +38,19 @@ pub fn parent(path:&Path)->io::Result<PathBuf>{
 pub struct Group{path:PathBuf}
 impl Group{
     pub fn create(parent:&Path,uid:u32,limits:&Limits)->io::Result<Self>{
+        Self::create_named(parent,&format!("saker-site-{uid}"),limits)
+    }
+    // Independent process envelope; no impact on HTTP generation groups.
+    pub fn create_process(parent:&Path,uid:u32,name:&str,limits:&Limits)->io::Result<Self>{
+        if uid<1000||uid==65534||uid==u32::MAX||name.is_empty()||name.len()>64||
+            !name.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'_'|b'-')){
+            return Err(invalid("invalid process cgroup identity"))
+        }
+        Self::create_named(parent,&format!("saker-process-{uid}-{name}"),limits)
+    }
+    fn create_named(parent:&Path,name:&str,limits:&Limits)->io::Result<Self>{
         limits.validate()?;
-        let path=parent.join(format!("saker-site-{uid}"));
+        let path=parent.join(name);
         // Never reuse or kill preexisting groups, including a previous crashed master.
         fs::create_dir(&path)?;
         let group=Self{path};
