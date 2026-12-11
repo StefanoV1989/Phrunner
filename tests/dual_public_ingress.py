@@ -273,7 +273,11 @@ try:
                 try:p.wait(timeout=25)
                 except subprocess.TimeoutExpired:p.kill();p.wait()
             assert p.returncode==0,logfile.read_text()
-            audit=[json.loads(l.split('SAKER_AUDIT ',1)[1]) for l in logfile.read_text().splitlines() if l.startswith('SAKER_AUDIT ')]
+            audit=[]
+            for line in logfile.read_text().splitlines():
+                if line.startswith('SAKER_AUDIT '):
+                    try:audit.append(json.loads(line.split('SAKER_AUDIT ',1)[1]))
+                    except json.JSONDecodeError as err:raise AssertionError(('invalid master audit framing',repr(line))) from err
             assert {'a.test','b.test'}<={e['site'] for e in audit if e['event']=='deploy_activated'},audit
             if POLICY:
                 ingress=[e for e in audit if e['kind']=='http_policy']
