@@ -23,6 +23,9 @@ mod metrics;
 mod reverse_proxy;
 mod load_balance;
 mod private_delivery;
+// Registry is intentionally not exposed until the trusted issuance/redeem adapter lands.
+#[allow(dead_code)]
+mod download_registry;
 mod sakerfile;
 mod http_cache;
 mod sakerfile_live;

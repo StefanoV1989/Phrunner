@@ -37,3 +37,8 @@ if (($_SERVER['SERVER_PRIVATE_DELIVERY'] ?? '0') === '1') {
 ```
 
 `SERVER_SOFTWARE` is the SAPI-provided software string (not a security boundary; reverse proxies and FastCGI settings may change it). The new capability variable is local to this runtime. No client-facing header is required. 
+
+
+## Protected delivery — batch C: bounded ghost-token state (candidate)
+
+New isolated Rust `download_registry` module: 256-bit OS CSPRNG opaque base64url tokens, only domain-separated SHA-256 token/credential digests kept; bounded entries (1..16384), TTL up to 24h, max uses 1..100, optional explicit authenticated credential/IP binding, one atomic active lease per token, revocation, expiry cleanup, limited-use accounting and bounded merged half-open byte intervals for resumable single-use transfers. Drop releases interrupted lease; completion counts only actual body emission supplied by future trusted adapter, not client disk receipt. HEAD inspection does not consume a use. Partial tracking is opt-in single-use; range fragmentation above 128 invalidates rather than grows without bound. Unit fixtures cover scope/expiry/revocation, concurrent claims, limited-use, overlapping ranges, optional IP and empty files. Process-local component ONLY: no public route, PHP API or cross-satellite claim yet. Next integrate confined descriptor issuance, explicit credential source, reserved route after site access checks, body emission/revocation and log redaction, then native PHP registration and grouped midpoint CI without benchmark. Shared state/generation handling, dynamic data and final gate remain mandatory. No CI result claimed.
