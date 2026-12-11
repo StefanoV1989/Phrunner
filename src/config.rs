@@ -43,6 +43,7 @@ struct FileConfig {
     #[serde(default)] response:crate::response_policy::Config,
     logging:Option<crate::telemetry::Config>,
     proxy:Option<crate::reverse_proxy::Config>,
+    private_delivery:Option<crate::private_delivery::Config>,
 }
 pub struct Config {
     pub listen:SocketAddr,
@@ -72,6 +73,7 @@ pub struct Config {
     pub http2_max_streams:Option<u32>,
     pub logging:Option<crate::telemetry::Settings>,
     pub proxy:Option<crate::reverse_proxy::Policy>,
+    pub private_delivery:Option<std::sync::Arc<crate::private_delivery::Policy>>,
 }
 fn finish(base:&Path, raw:FileConfig, public_tls:bool,public_http:bool,pending_tls:bool)->Result<Config> {
     let hosts=raw.server.hosts.iter().map(|name|name.to_ascii_lowercase()).collect::<Vec<_>>();
@@ -156,8 +158,9 @@ fn finish(base:&Path, raw:FileConfig, public_tls:bool,public_http:bool,pending_t
     let response=raw.response.compile(base,&root)?.map(std::sync::Arc::new);
     let logging=raw.logging.map(|c|c.compile(base,&root)).transpose()?;
     let proxy=raw.proxy.map(|c|c.compile(base,&root,listen)).transpose()?;
+    let private_delivery=raw.private_delivery.map(|c|c.compile(&root,&public)).transpose()?;
     if bandwidth.is_some()&&proxy.as_ref().is_some_and(|p|p.has_websocket()){return Err("WebSocket routes cannot use HTTP response bandwidth policy".into())}
-    Ok(Config{listen,threads,inflight,root,public,entrypoints:scripts,ini,locked_ini:raw.php.locked_ini,required_extensions:raw.php.required_extensions,extensions:raw.php.extensions,forward_authorization:raw.php.forward_authorization,persistent_bootstrap:raw.php.persistent_bootstrap,persistent:raw.php.persistent,tls,reject_expired,static_policy:raw.static_policy,hosts,access,connections,requests,basic_auth,response,hotlink,bandwidth,http2_max_streams,logging,proxy})
+    Ok(Config{listen,threads,inflight,root,public,entrypoints:scripts,ini,locked_ini:raw.php.locked_ini,required_extensions:raw.php.required_extensions,extensions:raw.php.extensions,forward_authorization:raw.php.forward_authorization,persistent_bootstrap:raw.php.persistent_bootstrap,persistent:raw.php.persistent,tls,reject_expired,static_policy:raw.static_policy,hosts,access,connections,requests,basic_auth,response,hotlink,bandwidth,http2_max_streams,logging,proxy,private_delivery})
 }
 pub fn load(args:&[String])->Result<Config> {load_mode(args,false,false,false)}
 pub fn load_mode(args:&[String],public_tls:bool,public_http:bool,pending_tls:bool)->Result<Config> {
@@ -188,5 +191,6 @@ pub fn load_mode(args:&[String],public_tls:bool,public_http:bool,pending_tls:boo
         response:crate::response_policy::Config::default(),
         logging:None,
         proxy:None,
+        private_delivery:None,
     },false,false,false)
 }

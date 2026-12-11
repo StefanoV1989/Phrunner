@@ -51,7 +51,11 @@ impl State{
                 _=>Some((Err(io::Error::other("PHP stream interrupted")),(rx,permit,flag,true))),
             }
         });
-        let response=response_headers(code,headers,Body::from_stream(body));
+        let mut response=response_headers(code,headers,Body::from_stream(body));
+        // A flush cannot authorize an internal delivery before execution completes.
+        if response.extensions_mut().remove::<crate::private_delivery::Directive>().is_some(){
+            let _=reply.send(crate::private_delivery::reject(StatusCode::BAD_GATEWAY));return false
+        }
         if reply.send(response).is_err(){return false}
         self.started=Some(Instant::now());self.sender=Some(tx);self.failed=Some(failed);
         true

@@ -22,6 +22,7 @@ mod telemetry;
 mod metrics;
 mod reverse_proxy;
 mod load_balance;
+mod private_delivery;
 mod sakerfile;
 mod http_cache;
 mod sakerfile_live;
@@ -84,7 +85,7 @@ struct Job {
     _admission: Arc<OwnedSemaphorePermit>,
 }
 struct Script { name:String, filename:String, native:CString }
-struct App { cache:Arc<http_cache::Cache>,rules:sakerfile_live::Snapshot, tx: crossbeam_channel::Sender<Job>, admission: Arc<Semaphore>, public: PathBuf, public_fd: Arc<std::fs::File>, static_policy:Arc<static_http::Policy>, access:Option<access::Policy>, requests:Option<Arc<connection_limit::Limit>>, basic_auth:Option<basic_auth::Policy>, response:Option<Arc<response_policy::Policy>>, hotlink:Option<hotlink::Policy>, bandwidth:Option<u64>, logging:Option<Arc<telemetry::Log>>, proxy:Option<reverse_proxy::Policy>, scripts:HashMap<String,Arc<Script>>, default_script:Option<Arc<Script>>, forward_authorization:bool, local: SocketAddr, profile:bool, tls:bool, hosts:Vec<String> }
+struct App { cache:Arc<http_cache::Cache>,rules:sakerfile_live::Snapshot, tx: crossbeam_channel::Sender<Job>, admission: Arc<Semaphore>, public: PathBuf, public_fd: Arc<std::fs::File>, static_policy:Arc<static_http::Policy>, access:Option<access::Policy>, requests:Option<Arc<connection_limit::Limit>>, basic_auth:Option<basic_auth::Policy>, response:Option<Arc<response_policy::Policy>>, hotlink:Option<hotlink::Policy>, bandwidth:Option<u64>, logging:Option<Arc<telemetry::Log>>, proxy:Option<reverse_proxy::Policy>, private_delivery:Option<Arc<private_delivery::Policy>>, scripts:HashMap<String,Arc<Script>>, default_script:Option<Arc<Script>>, forward_authorization:bool, local: SocketAddr, profile:bool, tls:bool, hosts:Vec<String> }
 fn plain(status: StatusCode, msg: &'static str) -> Reply {
     Response::builder().status(status).header(header::CONTENT_TYPE,"text/plain; charset=utf-8")
         .body(Body::from(msg)).unwrap()
@@ -173,7 +174,7 @@ fn cache_response_safe(raw:&[u8])->bool{
     raw.split(|b|*b==b'\n').filter(|l|!l.is_empty()).all(|line|{
         let Some(i)=line.iter().position(|b|*b==b':')else{return false};
         let Ok(n)=HeaderName::from_bytes(&line[..i])else{return false};
-        !hop_by_hop(n.as_str())&&HeaderValue::from_bytes(&line[i+1..]).is_ok()
+        !hop_by_hop(n.as_str())&&!matches!(n.as_str(),private_delivery::DIRECTIVE|private_delivery::LEGACY)&&HeaderValue::from_bytes(&line[i+1..]).is_ok()
     })
 }
 struct CachedBody{value:Arc<http_cache::Value>,_permit:OwnedSemaphorePermit}
@@ -205,6 +206,10 @@ fn response_headers(status:StatusCode,headers:&[u8],body:Body)->Reply{
     // Connection-nominated response fields must never escape the origin hop.
     for name in connection_tokens(res.headers()){res.headers_mut().remove(name);}
     res.headers_mut().remove(header::CONNECTION);
+    if let Some(directive)=private_delivery::take(res.headers_mut()){
+        res.headers_mut().insert(header::CACHE_CONTROL,HeaderValue::from_static("private, no-store"));
+        res.extensions_mut().insert(directive);
+    }
     if !res.headers().contains_key(header::CONTENT_TYPE){
         res.headers_mut().insert(header::CONTENT_TYPE,HeaderValue::from_static("text/html; charset=UTF-8"));
     }
@@ -314,7 +319,19 @@ async fn handle_transport_inner(app:Arc<App>,peer:SocketAddr,local:SocketAddr,tl
     let hotlink=app.hotlink.is_some();
     let limited=app.requests.is_some();
     let mark_app=policy.is_some()||html;
+    let delivery=app.private_delivery.as_ref().filter(|p|p.allow_php).map(|p|(p.clone(),p.prepare(req.method(),req.headers())));
     let mut reply=handle_access(app,peer,local,tls,mark_app,req).await;
+    if let Some(directive)=reply.extensions_mut().remove::<private_delivery::Directive>(){
+        if let Some((delivery,prepared))=delivery{
+            let lease=reply.extensions_mut().remove::<request_limit::RequestLease>();
+            let restricted=reply.extensions_mut().remove::<hotlink::Restricted>();
+            let authorized=reply.status()==StatusCode::OK;
+            drop(reply);
+            reply=if authorized{Box::pin(delivery.deliver(directive,prepared)).await}else{private_delivery::reject(StatusCode::BAD_GATEWAY)};
+            if let Some(lease)=lease{reply.extensions_mut().insert(lease);}
+            if let Some(restricted)=restricted{reply.extensions_mut().insert(restricted);}
+        }
+    }
     if let (Some(policy),Some(path))=(policy,path){policy.apply(&path,tls,head,&mut reply);}
     if reply.status().is_client_error()||reply.status().is_server_error(){error_pages::apply(&mut reply,html,head);}
     if private&&!reply.status().is_client_error()&&!reply.status().is_server_error(){reply.headers_mut().insert(header::CACHE_CONTROL,HeaderValue::from_static("private, no-store"));reply.headers_mut().remove(header::EXPIRES);}
@@ -533,7 +550,7 @@ async fn handle_routed(app:Arc<App>,peer:SocketAddr,local:SocketAddr,tls:bool,ef
     // checks. This first integration caches only complete PHP responses.
     use axum::body::HttpBody as _;
     let mut ticket=None;
-    if !restricted&&app.basic_auth.is_none()&&cache_epoch.is_some()&&nominated.is_empty()&&req.body().size_hint().exact()==Some(0){
+    if !restricted&&app.basic_auth.is_none()&&!app.private_delivery.as_ref().is_some_and(|p|p.allow_php)&&cache_epoch.is_some()&&nominated.is_empty()&&req.body().size_hint().exact()==Some(0){
         if let (Some(p),Some(epoch),Some(authority))=(&policy,cache_epoch,authority.as_ref()){
             let mode=http_cache::request_mode(req.method(),req.headers());
             if mode!=http_cache::RequestMode::Bypass&&!p.cache().header_denied(req.headers()){
@@ -585,7 +602,7 @@ async fn handle_routed(app:Arc<App>,peer:SocketAddr,local:SocketAddr,tls:bool,ef
     for name in req.headers().keys(){
         let n=name.as_str();
         if n.contains('_') || hop_by_hop(n) || nominated.contains(name) || (app.access.is_some()&&access::forwarding_header(n)) ||
-            matches!(n,"host"|"cookie"|"authorization"|"content-type"|"proxy"){continue}
+            matches!(n,"host"|"cookie"|"authorization"|"content-type"|"proxy"|private_delivery::DIRECTIVE|private_delivery::LEGACY){continue}
         let mut values=req.headers().get_all(name).iter().filter_map(|v|v.to_str().ok());
         if let Some(first)=values.next(){
             let mut combined=first.to_owned();
@@ -802,7 +819,7 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
     if args.iter().any(|x|x=="--help"||x=="-h"){
         println!("Usage: phrunner serve --config PATH (virtual hosts)\n       phrunner check-sites --config PATH\n       phrunner --config PATH\n       phrunner [application directory] [port] [PHP threads] [max in-flight PHP requests]\nDefault: applications/demo 8080 available CPU threads, max(128, threads*4) in-flight");return Ok(())
     }
-    let config::Config{listen:local,threads,inflight,root,public,entrypoints,ini,locked_ini,required_extensions,extensions,forward_authorization,persistent_bootstrap,persistent: inline_persistent,tls,reject_expired,static_policy,hosts,access,connections,requests,basic_auth,response,hotlink,bandwidth,http2_max_streams,logging,proxy}=config::load_mode(&args[1..],public_tls,public_http,pending_tls)?;
+    let config::Config{listen:local,threads,inflight,root,public,entrypoints,ini,locked_ini,required_extensions,extensions,forward_authorization,persistent_bootstrap,persistent: inline_persistent,tls,reject_expired,static_policy,hosts,access,connections,requests,basic_auth,response,hotlink,bandwidth,http2_max_streams,logging,proxy,private_delivery}=config::load_mode(&args[1..],public_tls,public_http,pending_tls)?;
     if handoff_sock.is_some()&&hosts.is_empty(){return Err("experimental handoff requires explicit site hosts".into())}
     let handoff_hosts=hosts.clone();
     let public_fd=Arc::new(std::fs::File::open(&public)?);
@@ -943,7 +960,7 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
     drop(rx);
     let (logging,log_writer,metrics_endpoint)=match logging{Some(settings)=>{let (log,writer,endpoint)=telemetry::start(settings)?;(Some(log),writer,endpoint)},None=>(None,None,None)};
     let shutdown_log=logging.clone();
-    let app=Arc::new(App{cache,rules:rules.snapshot.clone(),tx:tx.clone(),admission,public_fd,public,static_policy:Arc::new(static_policy),access,requests,basic_auth,response,hotlink,bandwidth,logging,proxy,scripts,default_script,forward_authorization,local,profile,tls:tls.is_some(),hosts});
+    let app=Arc::new(App{cache,rules:rules.snapshot.clone(),tx:tx.clone(),admission,public_fd,public,static_policy:Arc::new(static_policy),access,requests,basic_auth,response,hotlink,bandwidth,logging,proxy,private_delivery,scripts,default_script,forward_authorization,local,profile,tls:tls.is_some(),hosts});
     let result=rt.block_on(async move{
         if let Some(proxy)=&app.proxy{proxy.start_reaper();}
         if let (Some(endpoint),Some(log))=(metrics_endpoint,app.logging.as_ref()){

@@ -447,6 +447,9 @@ pub fn dispatch(root:&File,path:&str,req:Request,policy:&Policy,permit:OwnedSema
 }
 pub fn serve(root:&File,path:&str,mime:&str,req:Request,policy:&Policy,permit:OwnedSemaphorePermit)->io::Result<Reply>{
     let file=routing::open_regular(root,path)?;
+    serve_open(root,path,mime,req,policy,permit,file)
+}
+pub(crate) fn serve_open(root:&File,path:&str,mime:&str,req:Request,policy:&Policy,permit:OwnedSemaphorePermit,file:File)->io::Result<Reply>{
     let source=file.metadata()?;
     if source.len()>policy.max_bytes(){return Err(bad())}
     if !req.allowed{

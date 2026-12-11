@@ -15,6 +15,7 @@ Development candidate; not a production release. This index links the current us
 | [Logging and metrics](logging.md) | Verified asynchronous access/runtime logging, retention, private metrics and master audit |
 | [Reverse proxy HTTP/HTTPS](proxy.md) | Verified pinned HTTP(S), streaming, pooling, SSE and WebSocket |
 | [Load balancing](load-balancing.md) | Verified grouped upstreams, weighted round robin and passive health |
+| [Protected delivery](private-delivery.md) | Confined authorized attachments, candidate |
 | [Documentation requirements](../DOCUMENTATION-ROADMAP.md) | Mandatory documentation and macroarea closure gate |
 
 ## Macroarea verification
