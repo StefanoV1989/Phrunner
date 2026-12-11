@@ -1,0 +1,192 @@
+//! Versioned root-only local control protocol and durable CLI definitions.
+//! The daemon resolves site identities; requests never specify UID/GID.
+use crate::{process_fleet::Spec,process_logs::private_dir,process_manager::{Definition,Policy,Restart,safe_name},cgroup::Limits};
+use serde::{Deserialize,Serialize};
+use std::{collections::HashMap,fs::{self,File,OpenOptions},io::{self,Read,Write},os::{fd::AsRawFd,unix::{fs::{MetadataExt,OpenOptionsExt,PermissionsExt},net::{UnixListener,UnixStream}}},path::{Path,PathBuf},time::Duration};
+const MAX:usize=128*1024;
+const REGISTRY_MAX:u64=8*1024*1024;
+pub const SOCKET:&str="control.sock";
+fn invalid(s:&str)->io::Error{io::Error::new(io::ErrorKind::InvalidInput,s)}
+#[derive(Clone)]
+pub struct SiteIdentity{pub host:String,pub uid:u32,pub gid:u32}
+#[derive(Clone,Deserialize,Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Entry{pub host:String,pub uid:u32,pub gid:u32,pub spec:Spec}
+#[derive(Deserialize,Serialize)]
+#[serde(deny_unknown_fields)]
+struct Registry{version:u8,entries:Vec<Entry>}
+fn checked(f:&File,limit:u64)->io::Result<()>{
+    let m=f.metadata()?;
+    if !m.is_file()||m.uid()!=0||m.nlink()!=1||m.mode()&0o777!=0o600||m.len()>limit{return Err(invalid("invalid private process registry file"))}
+    Ok(())
+}
+pub fn load(root:&Path)->io::Result<Vec<Entry>>{
+    private_dir(root)?;
+    let f=match OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW|libc::O_NONBLOCK).open(root.join("registry.json")){
+        Ok(f)=>f,Err(e) if e.kind()==io::ErrorKind::NotFound=>return Ok(Vec::new()),Err(e)=>return Err(e)
+    };
+    checked(&f,REGISTRY_MAX)?;
+    let mut data=Vec::new();f.take(REGISTRY_MAX+1).read_to_end(&mut data)?;
+    if data.len() as u64>REGISTRY_MAX{return Err(invalid("process registry too large"))}
+    let r:Registry=serde_json::from_slice(&data).map_err(io::Error::other)?;
+    if r.version!=1||r.entries.len()>crate::process_fleet::MAX_PROCESSES{return Err(invalid("invalid process registry version or count"))}
+    Ok(r.entries)
+}
+pub fn save(root:&Path,entries:&[Entry])->io::Result<()>{
+    private_dir(root)?;
+    if entries.len()>crate::process_fleet::MAX_PROCESSES{return Err(invalid("too many registered processes"))}
+    let data=serde_json::to_vec(&Registry{version:1,entries:entries.to_vec()}).map_err(io::Error::other)?;
+    if data.len() as u64>REGISTRY_MAX{return Err(invalid("process registry too large"))}
+    let mut nonce=[0u8;16];getrandom::getrandom(&mut nonce).map_err(|_|invalid("registry nonce unavailable"))?;
+    let hex:String=nonce.iter().map(|b|format!("{b:02x}")).collect();
+    let tmp=root.join(format!(".registry-{hex}"));
+    let mut f=OpenOptions::new().write(true).create_new(true).mode(0o600).custom_flags(libc::O_NOFOLLOW).open(&tmp)?;
+    let r=(||{f.write_all(&data)?;f.sync_all()?;fs::rename(&tmp,root.join("registry.json"))?;File::open(root)?.sync_all()})();
+    if r.is_err(){let _=fs::remove_file(tmp);}r
+}
+#[derive(Deserialize,Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Request{pub version:u8,pub operation:Operation}
+#[derive(Deserialize,Serialize)]
+#[serde(tag="op",rename_all="snake_case",deny_unknown_fields)]
+pub enum Operation{
+    List,
+    Status{site:String,name:String},
+    Start{site:String,name:String},
+    Stop{site:String,name:String},
+    Restart{site:String,name:String},
+    Register{site:String,spec:Spec},
+}
+#[derive(Deserialize,Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Response{pub version:u8,pub ok:bool,pub data:serde_json::Value}
+impl Response{
+    pub fn ok(data:serde_json::Value)->Self{Self{version:1,ok:true,data}}
+    pub fn error(message:&str)->Self{Self{version:1,ok:false,data:serde_json::json!({"error":message})}}
+}
+fn root_peer(s:&UnixStream)->io::Result<()>{
+    let mut cred:libc::ucred=unsafe{std::mem::zeroed()};
+    let mut size=std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    if unsafe{libc::getsockopt(s.as_raw_fd(),libc::SOL_SOCKET,libc::SO_PEERCRED,(&mut cred as *mut libc::ucred).cast(),&mut size)}!=0{return Err(io::Error::last_os_error())}
+    if cred.uid!=0||size as usize!=std::mem::size_of::<libc::ucred>(){return Err(io::Error::new(io::ErrorKind::PermissionDenied,"process control requires root peer"))}
+    Ok(())
+}
+fn read_frame<T:for<'a>Deserialize<'a>>(s:&mut UnixStream)->io::Result<T>{
+    let mut header=[0u8;4];s.read_exact(&mut header)?;
+    let n=u32::from_be_bytes(header) as usize;
+    if n==0||n>MAX{return Err(invalid("invalid process control frame length"))}
+    let mut data=vec![0;n];s.read_exact(&mut data)?;
+    serde_json::from_slice(&data).map_err(io::Error::other)
+}
+fn write_frame<T:Serialize>(s:&mut UnixStream,v:&T)->io::Result<()>{
+    let data=serde_json::to_vec(v).map_err(io::Error::other)?;
+    if data.is_empty()||data.len()>MAX{return Err(invalid("process control frame too large"))}
+    s.write_all(&(data.len() as u32).to_be_bytes())?;s.write_all(&data)
+}
+pub struct Control{listener:UnixListener,path:PathBuf,_lock:File}
+impl Control{
+    pub fn bind(root:&Path)->io::Result<Self>{
+        private_dir(root)?;
+        let lock=OpenOptions::new().read(true).write(true).create(true).mode(0o600).custom_flags(libc::O_NOFOLLOW|libc::O_NONBLOCK).open(root.join(".manager.lock"))?;
+        checked(&lock,1024)?;
+        if unsafe{libc::flock(lock.as_raw_fd(),libc::LOCK_EX|libc::LOCK_NB)}!=0{return Err(io::Error::last_os_error())}
+        let path=root.join(SOCKET);
+        // Never unlink a stale socket automatically; explicit admin recovery.
+        let listener=UnixListener::bind(&path)?;
+        let control=Self{listener,path,_lock:lock};
+        fs::set_permissions(&control.path,fs::Permissions::from_mode(0o600))?;
+        control.listener.set_nonblocking(true)?;
+        Ok(control)
+    }
+    pub fn accept(&self)->io::Result<Option<(UnixStream,Request)>>{
+        let(mut stream,_)=match self.listener.accept(){Ok(x)=>x,Err(e) if e.kind()==io::ErrorKind::WouldBlock=>return Ok(None),Err(e)=>return Err(e)};
+        root_peer(&stream)?;
+        stream.set_nonblocking(false)?;
+        stream.set_read_timeout(Some(Duration::from_millis(250)))?;
+        stream.set_write_timeout(Some(Duration::from_millis(250)))?;
+        let request:Request=read_frame(&mut stream)?;
+        if request.version!=1{return Err(invalid("unsupported process control version"))}
+        Ok(Some((stream,request)))
+    }
+    pub fn reply(mut s:UnixStream,response:&Response)->io::Result<()>{write_frame(&mut s,response)}
+}
+impl Drop for Control{fn drop(&mut self){let _=fs::remove_file(&self.path);}}
+fn exchange(root:&Path,operation:Operation)->io::Result<Response>{
+    if unsafe{libc::geteuid()}!=0{return Err(io::Error::new(io::ErrorKind::PermissionDenied,"process control requires root"))}
+    private_dir(root)?;
+    let mut stream=UnixStream::connect(root.join(SOCKET))?;
+    root_peer(&stream)?;
+    stream.set_read_timeout(Some(Duration::from_secs(15)))?;stream.set_write_timeout(Some(Duration::from_secs(2)))?;
+    write_frame(&mut stream,&Request{version:1,operation})?;
+    let r:Response=read_frame(&mut stream)?;
+    if r.version!=1{return Err(invalid("unsupported process control response version"))}
+    Ok(r)
+}
+fn take_flag(args:&[String],i:&mut usize)->io::Result<String>{
+    *i+=1;let v=args.get(*i).ok_or_else(||invalid("missing option value"))?.clone();*i+=1;Ok(v)
+}
+fn parse(args:&[String])->io::Result<(PathBuf,Operation)>{
+    let mut root=PathBuf::from("/var/lib/saker/processes");
+    let mut i=0;
+    if args.first().is_some_and(|x|x=="--state-dir"){root=PathBuf::from(take_flag(args,&mut i)?);}
+    let op=args.get(i).ok_or_else(||invalid("process subcommand required"))?.as_str();i+=1;
+    if op=="list"&&i==args.len(){return Ok((root,Operation::List))}
+    let mut site=None;let mut name=None;let mut cwd=None;
+    let mut limits=Limits{cpu_millis:1000,memory_mib:256,pids_max:64};
+    let mut policy=Policy{restart:Restart::Always,..Policy::default()};
+    let mut env=HashMap::from([("PATH".into(),"/usr/bin:/bin".into())]);
+    let mut custom=false;let mut command=None;
+    while i<args.len(){
+        let key=args[i].as_str();
+        if key=="--"{i+=1;command=Some(&args[i..]);break}
+        match key{
+            "--site" if site.is_none()=>site=Some(take_flag(args,&mut i)?),
+            "--name" if name.is_none()=>name=Some(take_flag(args,&mut i)?),
+            "--cwd" if cwd.is_none()=>{cwd=Some(PathBuf::from(take_flag(args,&mut i)?));custom=true;},
+            "--cpu-millis"=>{limits.cpu_millis=take_flag(args,&mut i)?.parse().map_err(io::Error::other)?;custom=true;},
+            "--memory-mib"=>{limits.memory_mib=take_flag(args,&mut i)?.parse().map_err(io::Error::other)?;custom=true;},
+            "--pids-max"=>{limits.pids_max=take_flag(args,&mut i)?.parse().map_err(io::Error::other)?;custom=true;},
+            "--max-retries"=>{policy.max_retries=take_flag(args,&mut i)?.parse().map_err(io::Error::other)?;custom=true;},
+            "--restart"=>{policy.restart=match take_flag(args,&mut i)?.as_str(){"always"=>Restart::Always,"on_failure"=>Restart::OnFailure,"never"=>Restart::Never,_=>return Err(invalid("invalid restart policy"))};custom=true;},
+            "--env"=>{let v=take_flag(args,&mut i)?;let(k,v)=v.split_once('=').ok_or_else(||invalid("expected KEY=VALUE"))?;env.insert(k.to_owned(),v.to_owned());custom=true;},
+            _=>return Err(invalid("unknown or duplicate process option"))
+        }
+    }
+    let site=site.ok_or_else(||invalid("--site required"))?;
+    let name=name.ok_or_else(||invalid("--name required"))?;
+    if !safe_name(&name){return Err(invalid("invalid process name"))}
+    let operation=match (op,command){
+        ("start",Some(argv))=>{
+            let executable=argv.first().ok_or_else(||invalid("missing executable after --"))?;
+            let executable=if executable=="php"{PathBuf::from("/usr/bin/php")}else{PathBuf::from(executable)};
+            let spec=Spec{command:Definition{name,executable,args:argv[1..].to_vec(),cwd:cwd.ok_or_else(||invalid("--cwd required when registering"))?,env,policy},limits,auto_start:true};
+            spec.command.validate().map_err(invalid)?;spec.limits.validate()?;Operation::Register{site,spec}
+        }
+        ("start",None) if !custom=>Operation::Start{site,name},
+        ("stop",None) if !custom=>Operation::Stop{site,name},
+        ("restart",None) if !custom=>Operation::Restart{site,name},
+        ("status",None) if !custom=>Operation::Status{site,name},
+        _=>return Err(invalid("invalid process command/options"))
+    };
+    Ok((root,operation))
+}
+pub fn cli(args:&[String])->Result<(),Box<dyn std::error::Error>>{
+    let(root,op)=parse(args)?;
+    let r=exchange(&root,op)?;
+    println!("{}",serde_json::to_string_pretty(&r.data)?);
+    if !r.ok{return Err("process operation rejected".into())}
+    Ok(())
+}
+#[cfg(test)]
+mod tests{
+    use super::*;
+    #[test]fn cli_register_and_existing_start(){
+        let args=["start","--site","ariel.test","--name","sync","--cwd","/srv/ariel","--","php","ariel","sync:run"].map(str::to_owned);
+        let(_,op)=parse(&args).unwrap();
+        match op{Operation::Register{site,spec}=>{assert_eq!(site,"ariel.test");assert_eq!(spec.command.executable,PathBuf::from("/usr/bin/php"));assert_eq!(spec.command.args,vec!["ariel","sync:run"]);},_=>panic!("wrong operation")}
+        let args=["start","--site","ariel.test","--name","sync"].map(str::to_owned);
+        assert!(matches!(parse(&args).unwrap().1,Operation::Start{..}));
+        let args=["stop","--site","ariel.test","--name","sync","--cpu-millis","500"].map(str::to_owned);
+        assert!(parse(&args).is_err());
+    }
+}
