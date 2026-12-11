@@ -18,6 +18,7 @@ mod managed_process;
 mod process_intent;
 mod process_fleet;
 mod process_control;
+mod process_owner;
 mod audit;
 mod acme_http01;
 mod acme_client;
