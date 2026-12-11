@@ -83,7 +83,7 @@ pub fn shutdown(){
     for (i,p) in all().iter().enumerate(){if let Ok(mut s)=p.state.lock(){
         let idle=std::mem::take(&mut s.idle);
         for (conn,_) in idle{unsafe{pr_pg_close_physical(conn)};s.total-=1;}
-        if phprunner::db_profiles::multi(){eprintln!("POSTGRES_LIBPQ_POOL_PROFILE index={}",i+1);}
+        if phrunner::db_profiles::multi(){eprintln!("POSTGRES_LIBPQ_POOL_PROFILE index={}",i+1);}
         eprintln!("POSTGRES_LIBPQ_POOL_STATS created={} reused={} reset={} discarded={} saturated={} drained={}",s.created,s.reused,s.reset,s.discarded,s.saturated,s.total==0&&s.active.is_empty());
         eprintln!("POSTGRES_LIBPQ_POOL_EXPIRED {}",s.expired);
     }}
