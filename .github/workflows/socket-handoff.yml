@@ -150,6 +150,10 @@ jobs:
           PHP_CONFIG="$PWD/.build/php/bin/php-config" cargo test --release --bin phrunner download_registry::tests::
           PHP_CONFIG="$PWD/.build/php/bin/php-config" cargo test --release --bin phrunner ghost_delivery::tests::
           PHP_CONFIG="$PWD/.build/php/bin/php-config" cargo test --release --bin phrunner download_wire::tests::
+          PHP_CONFIG="$PWD/.build/php/bin/php-config" cargo test --release --bin phrunner quic_transport::tests::
+          PHP_CONFIG="$PWD/.build/php/bin/php-config" cargo test --release --bin phrunner quic_identity::tests::
+          PHP_CONFIG="$PWD/.build/php/bin/php-config" cargo test --release --bin phrunner quic_datagram::tests::
+          PHP_CONFIG="$PWD/.build/php/bin/php-config" cargo test --release --bin phrunner http3_ingress::tests::
           python3 -u tests/ghost_delivery.py
           PHP_CONFIG="$PWD/.build/php/bin/php-config" cargo test --release --bin phrunner metrics::tests::
           PHP_CONFIG="$PWD/.build/php/bin/php-config" cargo test --release --bin phrunner telemetry::tests::
@@ -201,6 +205,7 @@ jobs:
           python3 -m venv "$RUNNER_TEMP/http3-client"
           "$RUNNER_TEMP/http3-client/bin/pip" install aioquic==1.3.0
           "$RUNNER_TEMP/http3-client/bin/python" -u tests/http3_ingress.py
+          sudo "$RUNNER_TEMP/http3-client/bin/python" -u tests/http3_managed.py
       - name: Verify simultaneous public HTTP and HTTPS site routing
         if: ${{ (github.event_name == 'push' && (contains(github.event.head_commit.message, '[checkpoint]') || contains(github.event.head_commit.message, '[benchmark]'))) || (github.event_name == 'workflow_dispatch' && (!inputs.master_only || inputs.benchmark)) }}
         run: sudo python3 -u tests/dual_public_ingress.py

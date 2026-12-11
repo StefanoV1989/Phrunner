@@ -1067,12 +1067,12 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
                     let listener=handoff_tls::DualHandoffListener::new(connection_limit::LimitedListener::new(inner,connections.clone()),Arc::new(config),handoff_hosts,http);
                     println!("SAKER_DUAL_HANDOFF_WORKER_READY {local} {http}");
                     let router=if let Some(dir)=dual_acme{Router::new().fallback(handle_dual_acme).layer(axum::Extension(dir))}else{Router::new().fallback(handle_dual)};
-                    return serve_worker!(listener,http3_ingress::tcp_router(router.with_state(app),http3_guard.as_ref().map(|_|local.port())),handoff_tls::DualPeer,|p|p)
+                    return serve_worker!(listener,http3_ingress::tcp_router(router.with_state(app),http3_guard.as_ref().map(|g|g.advertisement(local.port()))),handoff_tls::DualPeer,|p|p)
                 }
                 let inner=handoff::HandoffListener::new_mode(sock,local,public_tls)?;
                 let listener=handoff_tls::TlsHandoffListener::new(connection_limit::LimitedListener::new(inner,connections.clone()),Arc::new(config),handoff_hosts);
                 println!("PHRUNNER_HANDOFF_TLS_WORKER_READY {local}");
-                return serve_worker!(listener,http3_ingress::tcp_router(Router::new().fallback(handle_handoff).with_state(app),http3_guard.as_ref().map(|_|local.port())),handoff::HandoffPeer,handoff::HandoffPeer)
+                return serve_worker!(listener,http3_ingress::tcp_router(Router::new().fallback(handle_handoff).with_state(app),http3_guard.as_ref().map(|g|g.advertisement(local.port()))),handoff::HandoffPeer,handoff::HandoffPeer)
             }
             let listener=handoff::HandoffListener::new_public_mode(sock,local,false,public_http)?;
             let listener=connection_limit::LimitedListener::new(listener,connections.clone());
@@ -1089,7 +1089,7 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
                 rustls.alpn_protocols=vec![b"h2".to_vec(),b"http/1.1".to_vec()];rustls.max_early_data_size=0;
                 let listener=connection_limit::DirectTlsListener::new(tokio::net::TcpListener::bind(local).await?,connections.clone(),Arc::new(rustls));
                 println!("PHrunner listening on https://{local} (TCP admission enabled)");
-                return serve_worker!(listener,http3_ingress::tcp_router(Router::new().fallback(handle_limited).with_state(app),http3_guard.as_ref().map(|_|local.port())),connection_limit::DirectPeer,connection_limit::DirectPeer)
+                return serve_worker!(listener,http3_ingress::tcp_router(Router::new().fallback(handle_limited).with_state(app),http3_guard.as_ref().map(|g|g.advertisement(local.port()))),connection_limit::DirectPeer,connection_limit::DirectPeer)
             }
             let control=axum_server::Handle::new();
             let stop=control.clone();
@@ -1102,7 +1102,7 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
             });
             println!("PHrunner listening on https://{local} ({threads} PHP ZTS threads, {inflight} max in-flight PHP requests)");
             let result=axum_server::bind_rustls(local,config).handle(control)
-                .serve(http3_ingress::tcp_router(Router::new().fallback(handle).with_state(app),http3_guard.as_ref().map(|_|local.port())).into_make_service_with_connect_info::<SocketAddr>()).await;
+                .serve(http3_ingress::tcp_router(Router::new().fallback(handle).with_state(app),http3_guard.as_ref().map(|g|g.advertisement(local.port()))).into_make_service_with_connect_info::<SocketAddr>()).await;
             signal_task.abort();
             if let Some(g)=http3_guard.take(){g.shutdown().await;}
             return result;

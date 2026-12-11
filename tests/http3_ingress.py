@@ -82,6 +82,9 @@ async def run(port,cert):
         payload=b'hello-quic'
         s,h,b=await client.request('/api','POST',[(b'content-type',b'application/octet-stream'),(b'content-length',str(len(payload)).encode())],payload)
         assert s==200 and json.loads(b)['body']==payload.decode(),(s,b)
+        payload=b'a'*524288
+        s,h,b=await client.request('/api','POST',[(b'content-type',b'application/octet-stream'),(b'content-length',str(len(payload)).encode())],payload)
+        assert s==200 and json.loads(b)['body']==payload.decode(),(s,len(b))
         assert (await client.request('/asset.txt'))[::2]==(200,DATA)
         s,h,b=await client.request('/asset.txt','HEAD')
         assert s==200 and b==b'' and int(h[b'content-length'])==len(DATA)
@@ -102,52 +105,53 @@ async def run(port,cert):
         assert all(s==200 and json.loads(b)['protocol']=='HTTP/3.0' for s,_,b in results)
         assert (await client.request('/api',authority='wrong.test'))[0] in (400,421)
 
-with tempfile.TemporaryDirectory(prefix='server-http3-') as td:
-    base=pathlib.Path(td);app=base/'app';public=app/'public';private=app/'private'
-    public.mkdir(parents=True);private.mkdir()
-    (public/'asset.txt').write_bytes(DATA);(private/'report.pdf').write_bytes(DATA)
-    (public/'index.php').write_text("""<?php
-$path = parse_url($_SERVER['REQUEST_URI'], PHP_URL_PATH);
-if ($path === '/download' || $path === '/issue') {
-    if (($_SERVER['HTTP_AUTHORIZATION'] ?? '') !== 'Bearer fixture') {http_response_code(403);return;}
-    if ($path === '/download') {header('X-Server-Internal: files/report.pdf');return;}
+if __name__=='__main__':
+    with tempfile.TemporaryDirectory(prefix='server-http3-') as td:
+        base=pathlib.Path(td);app=base/'app';public=app/'public';private=app/'private'
+        public.mkdir(parents=True);private.mkdir()
+        (public/'asset.txt').write_bytes(DATA);(private/'report.pdf').write_bytes(DATA)
+        (public/'index.php').write_text("""<?php
+    $path = parse_url($_SERVER['REQUEST_URI'], PHP_URL_PATH);
+    if ($path === '/download' || $path === '/issue') {
+        if (($_SERVER['HTTP_AUTHORIZATION'] ?? '') !== 'Bearer fixture') {http_response_code(403);return;}
+        if ($path === '/download') {header('X-Server-Internal: files/report.pdf');return;}
+        header('Content-Type: application/json');
+        echo json_encode(['url'=>server_create_download('files/report.pdf')]);return;
+    }
     header('Content-Type: application/json');
-    echo json_encode(['url'=>server_create_download('files/report.pdf')]);return;
-}
-header('Content-Type: application/json');
-echo json_encode(['protocol'=>$_SERVER['SERVER_PROTOCOL'],'scheme'=>$_SERVER['REQUEST_SCHEME'],'peer'=>$_SERVER['REMOTE_ADDR'],'body'=>file_get_contents('php://input')]);
-""")
-    cert=base/'cert.pem';key=base/'key.pem'
-    subprocess.run(['openssl','req','-x509','-newkey','rsa:2048','-nodes','-days','2','-subj','/CN=h3.test','-addext','subjectAltName=DNS:h3.test,IP:127.0.0.1','-keyout',str(key),'-out',str(cert)],check=True,capture_output=True)
-    with socket.socket() as s:
-        s.bind(('127.0.0.1',0));port=s.getsockname()[1]
-    config=base/'site.toml'
-    config.write_text(f'[server]\nlisten="127.0.0.1:{port}"\nhosts=["h3.test"]\nphp_threads=2\n[server.tls]\ncertificate={json.dumps(str(cert))}\nprivate_key={json.dumps(str(key))}\n[server.http3]\nmax_streams=16\n[application]\nroot={json.dumps(str(app))}\n[php]\nini={json.dumps(str(ROOT/"php.ini"))}\n[private_delivery]\nallow_php=true\nghost_links=true\n[private_delivery.mappings]\nfiles="private"\n')
-    log=base/'log'
-    def tcp():
-        c=http.client.HTTPSConnection('127.0.0.1',port,context=ssl.create_default_context(cafile=str(cert)),timeout=3)
-        try:
-            c.request('GET','/api',headers={'Host':'h3.test'});r=c.getresponse()
-            return r.status,r.getheader('Alt-Svc'),json.loads(r.read())
-        finally:c.close()
-    with log.open('wb') as out:
-        p=subprocess.Popen([str(BIN),'--config',str(config)],cwd=ROOT,stdout=out,stderr=subprocess.STDOUT,env={**os.environ,'SAKER_HTTP3_TEST_TRACE':'1'})
-        try:
-            for _ in range(200):
-                if p.poll() is not None:raise RuntimeError(log.read_text())
-                try:
-                    status,alt,b=tcp()
-                    if status==200:break
-                except (OSError,http.client.HTTPException):pass
-                time.sleep(.05)
-            else:raise AssertionError('readiness')
-            assert b['protocol']=='HTTP/1.1' and alt==f'h3=":{port}"; ma=60',(b,alt)
-            asyncio.run(asyncio.wait_for(run(port,cert),45))
-            assert tcp()[0]==200
-        except Exception:
-            print(log.read_text(),flush=True);raise
-        finally:
-            if p.poll() is None:p.send_signal(signal.SIGTERM)
-            p.wait(timeout=20)
-        assert p.returncode==0,log.read_text()
-print('SERVER_HTTP3_INGRESS_OK',flush=True)
+    echo json_encode(['protocol'=>$_SERVER['SERVER_PROTOCOL'],'scheme'=>$_SERVER['REQUEST_SCHEME'],'peer'=>$_SERVER['REMOTE_ADDR'],'body'=>file_get_contents('php://input')]);
+    """)
+        cert=base/'cert.pem';key=base/'key.pem'
+        subprocess.run(['openssl','req','-x509','-newkey','rsa:2048','-nodes','-days','2','-subj','/CN=h3.test','-addext','subjectAltName=DNS:h3.test,IP:127.0.0.1','-keyout',str(key),'-out',str(cert)],check=True,capture_output=True)
+        with socket.socket() as s:
+            s.bind(('127.0.0.1',0));port=s.getsockname()[1]
+        config=base/'site.toml'
+        config.write_text(f'[server]\nlisten="127.0.0.1:{port}"\nhosts=["h3.test"]\nphp_threads=2\n[server.tls]\ncertificate={json.dumps(str(cert))}\nprivate_key={json.dumps(str(key))}\n[server.http3]\nmax_streams=16\n[application]\nroot={json.dumps(str(app))}\n[php]\nini={json.dumps(str(ROOT/"php.ini"))}\n[private_delivery]\nallow_php=true\nghost_links=true\n[private_delivery.mappings]\nfiles="private"\n')
+        log=base/'log'
+        def tcp():
+            c=http.client.HTTPSConnection('127.0.0.1',port,context=ssl.create_default_context(cafile=str(cert)),timeout=3)
+            try:
+                c.request('GET','/api',headers={'Host':'h3.test'});r=c.getresponse()
+                return r.status,r.getheader('Alt-Svc'),json.loads(r.read())
+            finally:c.close()
+        with log.open('wb') as out:
+            p=subprocess.Popen([str(BIN),'--config',str(config)],cwd=ROOT,stdout=out,stderr=subprocess.STDOUT,env={**os.environ,'SAKER_HTTP3_TEST_TRACE':'1'})
+            try:
+                for _ in range(200):
+                    if p.poll() is not None:raise RuntimeError(log.read_text())
+                    try:
+                        status,alt,b=tcp()
+                        if status==200:break
+                    except (OSError,http.client.HTTPException):pass
+                    time.sleep(.05)
+                else:raise AssertionError('readiness')
+                assert b['protocol']=='HTTP/1.1' and alt==f'h3=":{port}"; ma=60',(b,alt)
+                asyncio.run(asyncio.wait_for(run(port,cert),45))
+                assert tcp()[0]==200
+            except Exception:
+                print(log.read_text(),flush=True);raise
+            finally:
+                if p.poll() is None:p.send_signal(signal.SIGTERM)
+                p.wait(timeout=20)
+            assert p.returncode==0,log.read_text()
+    print('SERVER_HTTP3_INGRESS_OK',flush=True)

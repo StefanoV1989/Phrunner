@@ -5,31 +5,40 @@ use axum::http::{header,Method,StatusCode,Version,Response,HeaderValue};
 use axum::{Router,middleware::{self,Next},extract::Request};
 use bytes::Buf;
 use http_body::Body as HttpBody;
-use std::{future::poll_fn,io,net::SocketAddr,pin::Pin,sync::Arc,time::Duration};
+use std::{future::poll_fn,io,net::SocketAddr,pin::Pin,sync::{Arc,atomic::{AtomicBool,Ordering}},time::Duration};
 use tokio::{sync::{Semaphore,watch},task::{JoinHandle,JoinSet},time::{timeout,timeout_at,Instant}};
 const HANDSHAKE:Duration=Duration::from_secs(5);
 const REQUEST_BODY:Duration=Duration::from_secs(15);
 const WRITE:Duration=Duration::from_secs(30);
 const BODY_SLOTS:usize=8;
+const REQUEST_SLOTS:usize=256;
 // Test-only diagnostics are deliberately phase labels, never request paths,
 // credentials, cookie values, body bytes or raw protocol error strings.
 fn phase(enabled:bool,label:&'static str){if enabled{eprintln!("SERVER_HTTP3_PHASE {label}")}}
 // Only the enabled TCP router acquires this layer; the ordinary router
 // remains unchanged. Short lifetime bounds stale hints on restart.
-pub fn tcp_router(router:Router,port:Option<u16>)->Router{
-    let Some(port)=port else{return router};
+#[derive(Clone)]
+pub struct Advertisement{port:u16,alive:Arc<AtomicBool>,drain:watch::Receiver<bool>}
+pub fn tcp_router(router:Router,advertise:Option<Advertisement>)->Router{
+    let Some(advertise)=advertise else{return router};let port=advertise.port;
     let value=HeaderValue::from_str(&format!("h3=\":{port}\"; ma=60")).expect("valid Alt-Svc");
     router.layer(middleware::from_fn(move|req:Request,next:Next|{
-        let value=value.clone();async move{
+        let value=value.clone();let advertise=advertise.clone();async move{
             let tls=req.extensions().get::<axum::extract::ConnectInfo<crate::handoff_tls::DualPeer>>().is_none_or(|p|p.0.tls);
             let mut response=next.run(req).await;
-            if tls&&response.status().is_success(){response.headers_mut().insert(header::ALT_SVC,value);}
+            if tls&&response.status().is_success(){
+                let value=if advertise.alive.load(Ordering::Acquire)&&!*advertise.drain.borrow(){value}else{HeaderValue::from_static("clear")};
+                response.headers_mut().insert(header::ALT_SVC,value);
+            }
             response
         }
     }))
 }
-pub struct Running{endpoint:quinn::Endpoint,task:Option<JoinHandle<()>>,drain:watch::Sender<bool>}
+pub struct Running{endpoint:quinn::Endpoint,task:Option<JoinHandle<()>>,drain:watch::Sender<bool>,alive:Arc<AtomicBool>}
+struct TaskHealth(Arc<AtomicBool>);
+impl Drop for TaskHealth{fn drop(&mut self){self.0.store(false,Ordering::Release);}}
 impl Running{
+    pub fn advertisement(&self,port:u16)->Advertisement{Advertisement{port,alive:self.alive.clone(),drain:self.drain.subscribe()}}
     pub fn drain_signal(&self)->watch::Sender<bool>{self.drain.clone()}
     pub async fn shutdown(mut self){
         let _=self.drain.send(true);
@@ -39,7 +48,7 @@ impl Running{
     }
 }
 impl Drop for Running{
-    fn drop(&mut self){self.endpoint.close(0u32.into(),b"shutdown");if let Some(task)=self.task.take(){task.abort();}}
+    fn drop(&mut self){self.alive.store(false,Ordering::Release);self.endpoint.close(0u32.into(),b"shutdown");if let Some(task)=self.task.take(){task.abort();}}
 }
 pub fn start(app:Arc<App>,local:SocketAddr,tls:&rustls::ServerConfig,limits:Limits,access:Option<Arc<connection_limit::Limit>>)->io::Result<Running>{
     let endpoint=quic_transport::endpoint(quic_transport::bind_loopback(local)?,quic_transport::server_config(tls,&limits)?)?;
@@ -49,9 +58,12 @@ pub fn start_endpoint(app:Arc<App>,local:SocketAddr,endpoint:quinn::Endpoint,lim
     let worker=endpoint.clone();
     let (drain,mut draining)=watch::channel(false);
     let diagnostics=std::env::var_os("SAKER_HTTP3_TEST_TRACE").as_deref()==Some(std::ffi::OsStr::new("1"));
+    let alive=Arc::new(AtomicBool::new(true));let health=TaskHealth(alive.clone());
     let task=tokio::spawn(async move{
+        let _health=health;
         let slots=Arc::new(Semaphore::new(limits.max_connections));
         let bodies=Arc::new(Semaphore::new(BODY_SLOTS));
+        let total_requests=Arc::new(Semaphore::new(REQUEST_SLOTS));
         let mut connections=JoinSet::new();
         loop{
             tokio::select!{
@@ -67,7 +79,7 @@ pub fn start_endpoint(app:Arc<App>,local:SocketAddr,endpoint:quinn::Endpoint,lim
                     let peer=incoming.remote_address();
                     let ip_lease=match &access{Some(l)=>match l.acquire(peer){Some(p)=>Some(p),None=>{incoming.refuse();continue}},None=>None};
                     let (app,limits,bodies)=(app.clone(),limits.clone(),bodies.clone());
-                    let mut drain_connection=draining.clone();
+                    let mut drain_connection=draining.clone();let total_requests=total_requests.clone();
                     connections.spawn(async move{
                         let (_permit,_ip_lease)=(permit,ip_lease);
                         let Ok(Ok(conn))=timeout(HANDSHAKE,async move{incoming.await}).await else{phase(diagnostics,"handshake_failed");return};
@@ -92,9 +104,10 @@ pub fn start_endpoint(app:Arc<App>,local:SocketAddr,endpoint:quinn::Endpoint,lim
                                     let Ok(Some(resolver))=resolved else{phase(diagnostics,"accept_closed");break};
                                     phase(diagnostics,"request_accepted");
                                     let Ok(slot)=request_slots.clone().try_acquire_owned()else{drop(resolver);continue};
+                                    let Ok(total)=total_requests.clone().try_acquire_owned()else{drop(resolver);continue};
                                     let (app,bodies,sni)=(app.clone(),bodies.clone(),sni.clone());
                                     requests.spawn(async move{
-                                        let _slot=slot;
+                                        let (_slot,_total)=(slot,total);
                                         let Ok(Ok((mut req,mut stream)))=timeout(HANDSHAKE,resolver.resolve_request()).await else{phase(diagnostics,"headers_failed");return};
                                         phase(diagnostics,"headers_ok");
                                         *req.version_mut()=Version::HTTP_3;
@@ -109,6 +122,8 @@ pub fn start_endpoint(app:Arc<App>,local:SocketAddr,endpoint:quinn::Endpoint,lim
                                         let response:Reply=if invalid||declared==Some(None){
                                             recv.stop_sending(h3::error::Code::H3_MESSAGE_ERROR);
                                             plain(StatusCode::BAD_REQUEST,"Invalid HTTP/3 request")
+                                        }else if req.uri().path().starts_with(crate::acme_files::PREFIX){
+                                            recv.stop_sending(h3::error::Code::H3_REQUEST_CANCELLED);plain(StatusCode::NOT_FOUND,"Not found")
                                         }else if req.method()==Method::CONNECT{
                                             recv.stop_sending(h3::error::Code::H3_REQUEST_CANCELLED);
                                             plain(StatusCode::METHOD_NOT_ALLOWED,"HTTP/3 CONNECT unsupported")
@@ -189,7 +204,7 @@ pub fn start_endpoint(app:Arc<App>,local:SocketAddr,endpoint:quinn::Endpoint,lim
                                 }
                             }
                         }
-                        if closing{while requests.join_next().await.is_some(){}}
+                        if closing{while requests.join_next().await.is_some(){} tokio::time::sleep(Duration::from_millis(250)).await;}
                         drop(guard);
                     });
                 }
@@ -203,7 +218,7 @@ pub fn start_endpoint(app:Arc<App>,local:SocketAddr,endpoint:quinn::Endpoint,lim
         }}
     });
     println!("SERVER_HTTP3_ENDPOINT_READY {local}");
-    Ok(Running{endpoint,task:Some(task),drain})
+    Ok(Running{endpoint,task:Some(task),drain,alive})
 }
 struct Upload{
     recv:h3::server::RequestStream<h3_quinn::RecvStream,Bytes>,

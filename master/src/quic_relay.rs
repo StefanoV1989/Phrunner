@@ -100,7 +100,7 @@ impl State{
         if self.hello_budget==0{return false}self.hello_budget-=1;true
     }
     fn incoming(&mut self,udp:&UdpSocket,peer:SocketAddr,packet:&[u8],now:Instant,frame:&mut Vec<u8>){
-        if packet.len()>MAX_PACKET{return}
+        if packet.len()>MAX_PACKET||quic_datagram::encode(peer,packet,frame).is_none(){return}
         let Some(h)=header(packet)else{return};
         // A master-issued token is the only way to add a previously unknown
         // peer to a generation's egress allowlist. A worker cannot add peers.
@@ -232,6 +232,27 @@ mod tests{
         assert_eq!(varint(&[0x40,0x40]),Some((64,2)));
         let mut bucket=Bucket::new(Instant::now());assert!(bucket.allow(1200,Instant::now()));
         assert!(!bucket.allow(8*1024*1024,Instant::now()));
+    }
+    #[test]fn unvalidated_egress_and_wrong_generation_denied(){
+        let now=Instant::now();let mut s=State::new();
+        let receiver=UdpSocket::bind("127.0.0.1:0").unwrap();receiver.set_nonblocking(true).unwrap();
+        let sender=UdpSocket::bind("127.0.0.1:0").unwrap();let peer=receiver.local_addr().unwrap();
+        for g in [1,2]{
+            let identity=Identity::random().unwrap();let retry=retry_endpoint(&identity).unwrap();
+            let (socket,_other)=UnixDatagram::pair().unwrap();
+            s.workers.insert(g,Worker{site:g as u32,hosts:vec![],socket:Arc::new(socket),identity,retry,active:true,peers:HashMap::new(),egress:Bucket::new(now)});
+        }
+        let mut frame=Vec::new();quic_datagram::encode(peer,b"quic",&mut frame).unwrap();
+        s.outgoing(&sender,1,&frame,now);
+        let mut buf=[0;32];assert_eq!(receiver.recv(&mut buf).unwrap_err().kind(),io::ErrorKind::WouldBlock);
+        s.workers.get_mut(&1).unwrap().peers.insert(peer,Peer{until:now+PEER_TTL});
+        s.outgoing(&sender,2,&frame,now);
+        assert_eq!(receiver.recv(&mut buf).unwrap_err().kind(),io::ErrorKind::WouldBlock);
+        s.outgoing(&sender,1,&frame,now);
+        receiver.set_nonblocking(false).unwrap();receiver.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        let n=receiver.recv(&mut buf).unwrap();assert_eq!(&buf[..n],b"quic");
+        receiver.set_nonblocking(true).unwrap();s.outgoing(&sender,1,&frame,now+PEER_TTL);
+        assert_eq!(receiver.recv(&mut buf).unwrap_err().kind(),io::ErrorKind::WouldBlock);
     }
     #[test]fn generation_prepare_and_remove(){
         let r=Relay::start("127.0.0.1:0".parse().unwrap());
