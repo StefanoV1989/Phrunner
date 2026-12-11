@@ -4,7 +4,7 @@
 
 Verified source [effdaf6](https://github.com/StefanoV1989/Phrunner/commit/effdaf6400a153ad8d131f9521265b0779a5b807), [full regression and paired benchmark](https://github.com/StefanoV1989/Phrunner/actions/runs/48729861944), [public CLI](https://github.com/StefanoV1989/Phrunner/actions/runs/48729861925), [raw results](https://github.com/StefanoV1989/Phrunner/actions/runs/48729861944/artifacts/16494790895).
 
-Optional worker configuration; omit [proxy] entirely to retain the normal PHP/static path. Up to 32 routes per worker. Restart or activate a protected approved worker revision to change config; old and new generations have independent admission and connection pools. This is a native HTTP reverse proxy, not a forward proxy, FastCGI gateway, Node runtime, load balancer (separate roadmap) or WAF.
+Optional worker configuration; omit [proxy] entirely to retain the normal PHP/static path. Up to 32 routes per worker. Optional grouped upstreams are documented in [load balancing](load-balancing.md); up to 64 total endpoints including single routes. Restart or activate a protected approved worker revision to change config; old and new generations have independent admission and connection pools. This is a native HTTP reverse proxy, not a forward proxy, FastCGI gateway, Node runtime, standalone load-balancing service or WAF.
 
 | Key in [proxy] | Default | Range / meaning |
 |---|---|---|
@@ -20,8 +20,8 @@ Optional worker configuration; omit [proxy] entirely to retain the normal PHP/st
 | Key in [[proxy.routes]] | Default | Range / meaning |
 |---|---|---|
 | prefix | required | Unique normalized slash-terminated ASCII prefix, <=512 bytes |
-| address | required | Literal IP:port; bracket IPv6; see endpoint restrictions |
-| host | required | DNS/IPv4 name, <=253 bytes, each label <=63 bytes |
+| address | required for single endpoint | Literal IP:port; bracket IPv6; see endpoint restrictions |
+| host | required for single endpoint | DNS/IPv4 name, <=253 bytes, each label <=63 bytes |
 | tls | false | Verified upstream TLS when true |
 | ca_file | absent | Required with TLS; protected PEM trust roots |
 | forward_authorization | false | Also subject to PHP/SakerFile forwarding policy |
@@ -79,7 +79,7 @@ Site access, trusted identity, rate/request limits, Basic Auth, SakerFile and ho
 
 ## Body streaming and pooling
 
-Known oversized Content-Length/size hint rejected before upstream connection (413; client writing concurrently may see connection close). Buffered default reads at most configured MiB; stream_upload forwards bounded body frames with backpressure, no full-body buffering, discards trailers. Streaming unknown-length overflow may deliver a partial body before rejection; never promise rollback. Early upstream response may precede full upload; incomplete connections not reused. Admission 503; upload timeout 408 when detected in upload, upstream failure 502, connection/header deadline 504; timeout/error or byte limit after headers aborts response stream rather than sending another status. Ordinary absolute deadline covers body, connect, headers and download. Body sizes are application bytes, not network framing. HTTP/1.1 upstream, fresh TCP/TLS by default. Optional idle pool isolated by route, site and generation, <=32*8 idle plus <=128 admitted requests; only complete HTTP/1.1 request/response without Connection: close is returned. Cancel/error/deadline drops connection, expired/closed sender replaced only before sending. Never replay after send_request, even GET. Idle reaper runs roughly every second. No automatic retries or redirect following.
+Known oversized Content-Length/size hint rejected before upstream connection (413; client writing concurrently may see connection close). Buffered default reads at most configured MiB; stream_upload forwards bounded body frames with backpressure, no full-body buffering, discards trailers. Streaming unknown-length overflow may deliver a partial body before rejection; never promise rollback. Early upstream response may precede full upload; incomplete connections not reused. Admission 503; upload timeout 408 when detected in upload, upstream failure 502, connection/header deadline 504; timeout/error or byte limit after headers aborts response stream rather than sending another status. Ordinary absolute deadline covers body, connect, headers and download. Body sizes are application bytes, not network framing. HTTP/1.1 upstream, fresh TCP/TLS by default. Optional idle pool isolated by route, site and generation, <=64*8 idle plus <=128 admitted requests; only complete HTTP/1.1 request/response without Connection: close is returned. Cancel/error/deadline drops connection, expired/closed sender replaced only before sending. Never replay after send_request, even GET. Idle reaper runs roughly every second. No automatic retries or redirect following.
 
 ## SSE
 

@@ -303,3 +303,25 @@ See [logging manual](logging.md) for events, metrics names, examples, retention,
 Verified source [effdaf6](https://github.com/StefanoV1989/Phrunner/commit/effdaf6400a153ad8d131f9521265b0779a5b807), [full regression and paired benchmark](https://github.com/StefanoV1989/Phrunner/actions/runs/48729861944), [public CLI](https://github.com/StefanoV1989/Phrunner/actions/runs/48729861925), [raw results](https://github.com/StefanoV1989/Phrunner/actions/runs/48729861944/artifacts/16494790895).
 
 See [reverse proxy manual](proxy.md) for endpoint constraints, TLS, precedence, authorization, upload/response limits, SSE, WebSocket, managed deployment, failures and rollback.
+
+## Load balancing — verified
+
+| Group-only key in [[proxy.routes]] | Default | Meaning |
+|---|---|---|
+| upstreams | absent | 2–8 endpoint tables; <=64 total endpoints per worker including single routes |
+| balance | round_robin | round_robin or weighted_round_robin |
+| max_fails | 2 | 1–10 consecutive observed upstream failures |
+| fail_timeout_ms | 10000 | 100–300000 ms quarantine |
+| failure_statuses | [] | unique subset of 502, 503, 504; count without retry |
+
+| Key in [[proxy.routes.upstreams]] | Default | Meaning |
+|---|---|---|
+| address | required | unique literal SocketAddr within group |
+| host | required | DNS/IPv4 name for HTTP Host and TLS verification |
+| tls | false | verified TLS; mandatory for remote endpoint |
+| ca_file | absent | protected PEM trust roots, required for TLS |
+| weight | 1 | 1–100; must be 1 for round_robin |
+
+Verified source [f117c48](https://github.com/StefanoV1989/Phrunner/commit/f117c48246075a6c37b5cee7084a1a4bec4eee89), [full regression and paired benchmark](https://github.com/StefanoV1989/Phrunner/actions/runs/48733312500), [CLI](https://github.com/StefanoV1989/Phrunner/actions/runs/48733312535), [raw results](https://github.com/StefanoV1989/Phrunner/actions/runs/48733312500/artifacts/16495114513).
+
+See [load balancing](load-balancing.md) for configuration compatibility, failure/recovery, resource bounds and rollback.

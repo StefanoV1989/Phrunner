@@ -14,7 +14,7 @@ Development candidate; not a production release. This index links the current us
 | [HTTP access](access.md) | Verified access, authentication, resource limits, headers/errors, hotlink and bandwidth |
 | [Logging and metrics](logging.md) | Verified asynchronous access/runtime logging, retention, private metrics and master audit |
 | [Reverse proxy HTTP/HTTPS](proxy.md) | Verified pinned HTTP(S), streaming, pooling, SSE and WebSocket |
-| [Load balancing](load-balancing.md) | Grouped upstreams and passive health, candidate |
+| [Load balancing](load-balancing.md) | Verified grouped upstreams, weighted round robin and passive health |
 | [Documentation requirements](../DOCUMENTATION-ROADMAP.md) | Mandatory documentation and macroarea closure gate |
 
 ## Macroarea verification
@@ -25,8 +25,9 @@ Development candidate; not a production release. This index links the current us
 | Static HTTP / compression | [72ac727](https://github.com/StefanoV1989/Phrunner/commit/72ac727f1009447b08ce58e02f03d8a21c56ffcd), [CI](https://github.com/StefanoV1989/Phrunner/actions/runs/48510100156) | Consolidated user manual and configuration reference; automated suites passed |
 | HTTP access | [1df1382](https://github.com/StefanoV1989/Phrunner/commit/1df1382d81e01fcbc0d1c850e55e2c8a7f137b56), [CI](https://github.com/StefanoV1989/Phrunner/actions/runs/48528011462) | Consolidated manual and configuration reference; automated suites and benchmark passed |
 | Logging and metrics | [b1bba37](https://github.com/StefanoV1989/Phrunner/commit/b1bba37d9350904089614b6f02e933f1285f6145), [CI](https://github.com/StefanoV1989/Phrunner/actions/runs/48669949931) | Consolidated manual, configuration and benchmark passed; tail latency follow-up |
-
 | Reverse Proxy | [effdaf6](https://github.com/StefanoV1989/Phrunner/commit/effdaf6400a153ad8d131f9521265b0779a5b807), [CI](https://github.com/StefanoV1989/Phrunner/actions/runs/48729861944) | Consolidated manual and configuration; full regression and fixed benchmark passed |
+
+| Load Balancing | [f117c48](https://github.com/StefanoV1989/Phrunner/commit/f117c48246075a6c37b5cee7084a1a4bec4eee89), [CI](https://github.com/StefanoV1989/Phrunner/actions/runs/48733312500) | Consolidated manual/configuration; full regression and fixed benchmark passed |
 
 Conventions: `sakerphp` is the public command; `phrunner` and `phrunner-master` are internal executables. `SakerFile` is case-sensitive, without extension. Examples use illustrative paths, users, domains and placeholders; provision actual files, permissions and DNS before running them. Do not copy placeholders as secrets or assume global installation. Never expose experimental builds as production-ready.
 
