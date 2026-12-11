@@ -3,6 +3,11 @@
 #[path = "../../src/handoff.rs"]
 mod handoff;
 mod supervisor;
+// Process-manager foundation; executor/control plane wired in subsequent batches.
+#[allow(dead_code)]
+mod process_manager;
+#[allow(dead_code)]
+mod process_events;
 mod audit;
 mod acme_http01;
 mod acme_client;
