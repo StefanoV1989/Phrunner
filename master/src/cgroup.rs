@@ -1,8 +1,8 @@
 //! Linux cgroup v2 resource envelope for one site's HTTP worker and descendants.
 //! Administrator supplies a dedicated, delegated, root-owned parent. No fallback.
-use serde::Deserialize;
+use serde::{Deserialize,Serialize};
 use std::{fs::{self,File,OpenOptions},io::{self,Write},os::unix::{ffi::OsStrExt,fs::MetadataExt},path::{Path,PathBuf},time::{Duration,Instant}};
-#[derive(Deserialize)]
+#[derive(Clone,Deserialize,Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Limits{pub cpu_millis:u64,pub memory_mib:u64,pub pids_max:u64}
 impl Limits{
