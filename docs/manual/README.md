@@ -15,7 +15,7 @@ Development candidate; not a production release. This index links the current us
 | [Logging and metrics](logging.md) | Verified asynchronous access/runtime logging, retention, private metrics and master audit |
 | [Reverse proxy HTTP/HTTPS](proxy.md) | Verified pinned HTTP(S), streaming, pooling, SSE and WebSocket |
 | [Load balancing](load-balancing.md) | Verified grouped upstreams, weighted round robin and passive health |
-| [Protected delivery](private-delivery.md) | Confined authorized attachments, candidate |
+| [Protected delivery](private-delivery.md) | Verified confined attachments, Ghost URLs, generated files, shared registry |
 | [Documentation requirements](../DOCUMENTATION-ROADMAP.md) | Mandatory documentation and macroarea closure gate |
 
 ## Macroarea verification
@@ -29,6 +29,8 @@ Development candidate; not a production release. This index links the current us
 | Reverse Proxy | [effdaf6](https://github.com/StefanoV1989/Phrunner/commit/effdaf6400a153ad8d131f9521265b0779a5b807), [CI](https://github.com/StefanoV1989/Phrunner/actions/runs/48729861944) | Consolidated manual and configuration; full regression and fixed benchmark passed |
 
 | Load Balancing | [f117c48](https://github.com/StefanoV1989/Phrunner/commit/f117c48246075a6c37b5cee7084a1a4bec4eee89), [CI](https://github.com/StefanoV1989/Phrunner/actions/runs/48733312500) | Consolidated manual/configuration; full regression and fixed benchmark passed |
+
+| Private & Dynamic File Delivery | [6ecbd30](https://github.com/StefanoV1989/Phrunner/commit/6ecbd308fcd243291ae3a522772a271bfa5f3782), [CI](https://github.com/StefanoV1989/Phrunner/actions/runs/48752435558) | Consolidated manual/configuration, regression and paired benchmark passed |
 
 Conventions: `sakerphp` is the public command; `phrunner` and `phrunner-master` are internal executables. `SakerFile` is case-sensitive, without extension. Examples use illustrative paths, users, domains and placeholders; provision actual files, permissions and DNS before running them. Do not copy placeholders as secrets or assume global installation. Never expose experimental builds as production-ready.
 
