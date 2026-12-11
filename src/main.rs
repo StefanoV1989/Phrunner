@@ -1010,17 +1010,21 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
             tokio::spawn(endpoint.serve(log.counters.clone(),app.admission.clone(),inflight));
         }
         let shutdown_fd=tokio::io::unix::AsyncFd::new(shutdown_fd)?;
+        let mut http3_guard:Option<http3_ingress::Running>=None;
         // Preserve the ordinary Axum serving path when no per-connection cap is configured.
         macro_rules! serve_worker {
             ($listener:expr,$router:expr,$peer:ty,$identity:expr) => {{
                 let listener=$listener;
                 let router:Router=$router;
-                let stop=async move{match shutdown::wait(shutdown_fd).await{Ok(signal)=>println!("PHrunner graceful shutdown requested signal={signal}"),Err(_)=>std::process::abort()}};
-                if let Some(n)=http2_max_streams{
+                let h3_drain=http3_guard.as_ref().map(|g|g.drain_signal());
+                let stop=async move{match shutdown::wait(shutdown_fd).await{Ok(signal)=>{println!("PHrunner graceful shutdown requested signal={signal}");if let Some(d)=h3_drain{let _=d.send(true);}},Err(_)=>std::process::abort()}};
+                let result=if let Some(n)=http2_max_streams{
                     http2_limit::serve(listener,router,$identity,n,stop).await
                 }else{
                     axum::serve(listener,router.into_make_service_with_connect_info::<$peer>()).with_graceful_shutdown(stop).await
-                }
+                };
+                if let Some(g)=http3_guard.take(){g.shutdown().await;}
+                result
             }};
         }
         if let Some(sock)=handoff_sock{
@@ -1057,7 +1061,7 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
         }
         if let Some((certificate,key))=tls{
             let config=tls_expiry::load(&certificate,&key,reject_expired).await?;
-            let _http3_guard=if let Some(limits)=http3{
+            http3_guard=if let Some(limits)=http3{
                 Some(http3_ingress::start(app.clone(),local,config.get_inner().as_ref(),limits,connections.clone())?)
             }else{None};
             if connections.is_some()||http2_max_streams.is_some(){
@@ -1065,20 +1069,22 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
                 rustls.alpn_protocols=vec![b"h2".to_vec(),b"http/1.1".to_vec()];rustls.max_early_data_size=0;
                 let listener=connection_limit::DirectTlsListener::new(tokio::net::TcpListener::bind(local).await?,connections.clone(),Arc::new(rustls));
                 println!("PHrunner listening on https://{local} (TCP admission enabled)");
-                return serve_worker!(listener,http3_ingress::tcp_router(Router::new().fallback(handle_limited).with_state(app),_http3_guard.as_ref().map(|_|local.port())),connection_limit::DirectPeer,connection_limit::DirectPeer)
+                return serve_worker!(listener,http3_ingress::tcp_router(Router::new().fallback(handle_limited).with_state(app),http3_guard.as_ref().map(|_|local.port())),connection_limit::DirectPeer,connection_limit::DirectPeer)
             }
             let control=axum_server::Handle::new();
             let stop=control.clone();
+            let h3_drain=http3_guard.as_ref().map(|g|g.drain_signal());
             let signal_task=tokio::spawn(async move{
                 match shutdown::wait(shutdown_fd).await{
-                    Ok(signal)=>{println!("PHrunner TLS shutdown requested signal={signal}");stop.graceful_shutdown(Some(Duration::from_secs(30)));},
+                    Ok(signal)=>{println!("PHrunner TLS shutdown requested signal={signal}");if let Some(d)=h3_drain{let _=d.send(true);}stop.graceful_shutdown(Some(Duration::from_secs(30)));},
                     Err(e)=>{eprintln!("PHrunner shutdown signal receiver failed: {e}");std::process::abort();}
                 }
             });
             println!("PHrunner listening on https://{local} ({threads} PHP ZTS threads, {inflight} max in-flight PHP requests)");
             let result=axum_server::bind_rustls(local,config).handle(control)
-                .serve(http3_ingress::tcp_router(Router::new().fallback(handle).with_state(app),_http3_guard.as_ref().map(|_|local.port())).into_make_service_with_connect_info::<SocketAddr>()).await;
+                .serve(http3_ingress::tcp_router(Router::new().fallback(handle).with_state(app),http3_guard.as_ref().map(|_|local.port())).into_make_service_with_connect_info::<SocketAddr>()).await;
             signal_task.abort();
+            if let Some(g)=http3_guard.take(){g.shutdown().await;}
             return result;
         }
         // Small streamed HTTP responses must not wait for a delayed TCP ACK.

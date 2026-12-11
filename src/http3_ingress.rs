@@ -1,12 +1,12 @@
 //! Standalone HTTP/3 ingress candidate. Existing HTTP request pipeline is
 //! shared, TLS identity comes only from the QUIC handshake.
-use crate::{App,Body,Bytes,Reply,MAX_REQUEST,quic_transport::{self,Limits},connection_limit,handle_transport,admitted_body,plain};
+use crate::{App,Body,Bytes,Reply,MAX_REQUEST,quic_transport::{self,Limits},connection_limit,handle_transport,plain};
 use axum::http::{header,Method,StatusCode,Version,Response,HeaderValue};
 use axum::{Router,middleware::{self,Next},extract::Request};
 use bytes::Buf;
 use http_body::Body as HttpBody;
 use std::{future::poll_fn,io,net::SocketAddr,pin::Pin,sync::Arc,time::Duration};
-use tokio::{sync::Semaphore,task::{JoinHandle,JoinSet},time::timeout};
+use tokio::{sync::{Semaphore,watch},task::{JoinHandle,JoinSet},time::{timeout,timeout_at,Instant}};
 const HANDSHAKE:Duration=Duration::from_secs(5);
 const REQUEST_BODY:Duration=Duration::from_secs(15);
 const WRITE:Duration=Duration::from_secs(30);
@@ -27,13 +27,26 @@ pub fn tcp_router(router:Router,port:Option<u16>)->Router{
         }
     }))
 }
-pub struct Running{endpoint:quinn::Endpoint,task:JoinHandle<()>}
+pub struct Running{endpoint:quinn::Endpoint,task:Option<JoinHandle<()>>,drain:watch::Sender<bool>}
+impl Running{
+    pub fn drain_signal(&self)->watch::Sender<bool>{self.drain.clone()}
+    pub async fn shutdown(mut self){
+        let _=self.drain.send(true);
+        if let Some(mut task)=self.task.take(){if timeout(Duration::from_secs(8),&mut task).await.is_err(){task.abort();}}
+        self.endpoint.close(0u32.into(),b"shutdown");
+        let _=timeout(Duration::from_secs(1),self.endpoint.wait_idle()).await;
+    }
+}
 impl Drop for Running{
-    fn drop(&mut self){self.endpoint.close(0u32.into(),b"shutdown");self.task.abort();}
+    fn drop(&mut self){self.endpoint.close(0u32.into(),b"shutdown");if let Some(task)=self.task.take(){task.abort();}}
 }
 pub fn start(app:Arc<App>,local:SocketAddr,tls:&rustls::ServerConfig,limits:Limits,access:Option<Arc<connection_limit::Limit>>)->io::Result<Running>{
     let endpoint=quic_transport::endpoint(quic_transport::bind_loopback(local)?,quic_transport::server_config(tls,&limits)?)?;
+    start_endpoint(app,local,endpoint,limits,access)
+}
+pub fn start_endpoint(app:Arc<App>,local:SocketAddr,endpoint:quinn::Endpoint,limits:Limits,access:Option<Arc<connection_limit::Limit>>)->io::Result<Running>{
     let worker=endpoint.clone();
+    let (drain,mut draining)=watch::channel(false);
     let diagnostics=std::env::var_os("SAKER_HTTP3_TEST_TRACE").as_deref()==Some(std::ffi::OsStr::new("1"));
     let task=tokio::spawn(async move{
         let slots=Arc::new(Semaphore::new(limits.max_connections));
@@ -42,6 +55,7 @@ pub fn start(app:Arc<App>,local:SocketAddr,tls:&rustls::ServerConfig,limits:Limi
         loop{
             tokio::select!{
                 _=connections.join_next(),if !connections.is_empty()=>{},
+                _=draining.changed()=>{break;},
                 incoming=worker.accept()=>{
                     let Some(incoming)=incoming else{break};
                     phase(diagnostics,"incoming");
@@ -50,6 +64,7 @@ pub fn start(app:Arc<App>,local:SocketAddr,tls:&rustls::ServerConfig,limits:Limi
                     let peer=incoming.remote_address();
                     let ip_lease=match &access{Some(l)=>match l.acquire(peer){Some(p)=>Some(p),None=>{incoming.refuse();continue}},None=>None};
                     let (app,limits,bodies)=(app.clone(),limits.clone(),bodies.clone());
+                    let mut drain_connection=draining.clone();
                     connections.spawn(async move{
                         let (_permit,_ip_lease)=(permit,ip_lease);
                         let Ok(Ok(conn))=timeout(HANDSHAKE,async move{incoming.await}).await else{phase(diagnostics,"handshake_failed");return};
@@ -62,9 +77,14 @@ pub fn start(app:Arc<App>,local:SocketAddr,tls:&rustls::ServerConfig,limits:Limi
                         phase(diagnostics,"h3_setup_ok");
                         let mut requests=JoinSet::new();
                         let request_slots=Arc::new(Semaphore::new(limits.max_streams as usize));
+                        let mut closing=false;
                         loop{
                             tokio::select!{
                                 _=requests.join_next(),if !requests.is_empty()=>{},
+                                _=drain_connection.changed(),if !closing=>{
+                                    closing=true;
+                                    if !matches!(timeout(HANDSHAKE,h3.shutdown(0)).await,Ok(Ok(()))){break}
+                                },
                                 resolved=h3.accept()=>{
                                     let Ok(Some(resolver))=resolved else{phase(diagnostics,"accept_closed");break};
                                     phase(diagnostics,"request_accepted");
@@ -82,35 +102,63 @@ pub fn start(app:Arc<App>,local:SocketAddr,tls:&rustls::ServerConfig,limits:Limi
                                             req.headers().get_all(header::TE).iter().any(|v|!v.as_bytes().eq_ignore_ascii_case(b"trailers"))||
                                             req.headers().get_all(header::CONTENT_LENGTH).iter().count()>1;
                                         let declared=req.headers().get(header::CONTENT_LENGTH).map(|v|v.to_str().ok().and_then(|s|s.parse::<usize>().ok()));
+                                        let (mut stream,mut recv)=stream.split();
                                         let response:Reply=if invalid||declared==Some(None){
+                                            recv.stop_sending(h3::error::Code::H3_MESSAGE_ERROR);
                                             plain(StatusCode::BAD_REQUEST,"Invalid HTTP/3 request")
                                         }else if req.method()==Method::CONNECT{
+                                            recv.stop_sending(h3::error::Code::H3_REQUEST_CANCELLED);
                                             plain(StatusCode::METHOD_NOT_ALLOWED,"HTTP/3 CONNECT unsupported")
                                         }else if declared.flatten().is_some_and(|n|n>MAX_REQUEST){
+                                            recv.stop_sending(h3::error::Code::H3_REQUEST_CANCELLED);
                                             plain(StatusCode::PAYLOAD_TOO_LARGE,"Request too large")
                                         }else{
-                                            let result=timeout(REQUEST_BODY,async{
-                                                let mut data=Vec::new();
-                                                let mut permit=None;
-                                                while let Some(mut chunk)=stream.recv_data().await.map_err(|_|StatusCode::BAD_REQUEST)?{
-                                                    let len=chunk.remaining();
-                                                    if len>MAX_REQUEST-data.len(){return Err(StatusCode::PAYLOAD_TOO_LARGE)}
-                                                    if len!=0&&permit.is_none(){
-                                                        permit=Some(Arc::new(bodies.clone().try_acquire_owned().map_err(|_|StatusCode::SERVICE_UNAVAILABLE)?));
-                                                    }
-                                                    if len!=0{data.extend_from_slice(&chunk.copy_to_bytes(len));}
-                                                }
-                                                phase(diagnostics,"data_eof");
-                                                if declared.flatten().is_some_and(|n|n!=data.len()){return Err(StatusCode::BAD_REQUEST)}
-                                                // Trailers are not part of the current ingress contract.
-                                                if stream.recv_trailers().await.map_err(|_|StatusCode::BAD_REQUEST)?.is_some(){return Err(StatusCode::BAD_REQUEST)}
-                                                phase(diagnostics,"trailers_ok");
-                                                Ok(match permit{Some(p)=>admitted_body(data,p),None=>Body::empty()})
-                                            }).await;
-                                            match result{
-                                                Ok(Ok(body))=>handle_transport(app,peer,local,true,req.map(|_|body)).await,
-                                                Ok(Err(status))=>plain(status,"HTTP/3 request rejected"),
-                                                Err(_)=>plain(StatusCode::REQUEST_TIMEOUT,"Request body timeout"),
+                                            // Read at most one data frame before dispatch; subsequent
+                                            // frames are pulled only when the application consumes Body.
+                                            // Empty requests retain an exact zero size hint for cache/ACL.
+                                            let deadline=Instant::now()+REQUEST_BODY;
+                                            match timeout_at(deadline,recv.recv_data()).await{
+                                                Ok(Ok(None))=>{
+                                                    let good=declared.flatten().unwrap_or(0)==0&&matches!(timeout_at(deadline,recv.recv_trailers()).await,Ok(Ok(None)));
+                                                    if good{handle_transport(app,peer,local,true,req.map(|_|Body::empty())).await}
+                                                    else{recv.stop_sending(h3::error::Code::H3_MESSAGE_ERROR);plain(StatusCode::BAD_REQUEST,"Invalid HTTP/3 request body")}
+                                                },
+                                                Ok(Ok(Some(mut first)))=>{
+                                                    let first=first.copy_to_bytes(first.remaining());
+                                                    if first.len()>MAX_REQUEST||declared.flatten().is_some_and(|n|first.len()>n){
+                                                        recv.stop_sending(h3::error::Code::H3_MESSAGE_ERROR);plain(StatusCode::BAD_REQUEST,"Invalid HTTP/3 request body")
+                                                    }else if let Ok(permit)=bodies.clone().try_acquire_owned(){
+                                                        // Body stream owns the receive half and admission permit;
+                                                        // cancelled consumers stop the QUIC receive stream on drop.
+                                                        let upload=Upload{recv,first:Some(first),seen:0,declared:declared.flatten(),deadline,_permit:permit,done:false};
+                                                        let body=Body::from_stream(futures_util::stream::unfold(upload,|mut u|async move{
+                                                            if u.done{return None}
+                                                            let next=if let Some(first)=u.first.take(){Ok(Some(first))}
+                                                            else{match timeout_at(u.deadline,u.recv.recv_data()).await{
+                                                                Ok(Ok(Some(mut data)))=>Ok(Some(data.copy_to_bytes(data.remaining()))),
+                                                                Ok(Ok(None))=>Ok(None),
+                                                                _=>Err(io::Error::new(io::ErrorKind::InvalidData,"HTTP/3 upload failed")),
+                                                            }};
+                                                            match next{
+                                                                Ok(Some(bytes))=>{
+                                                                    u.seen=u.seen.saturating_add(bytes.len());
+                                                                    if u.seen>MAX_REQUEST||u.declared.is_some_and(|n|u.seen>n){
+                                                                        u.cancel();return Some((Err(io::Error::new(io::ErrorKind::InvalidData,"HTTP/3 body limit")),u))
+                                                                    }
+                                                                    Some((Ok(bytes),u))
+                                                                }
+                                                                Ok(None)=>{
+                                                                    let valid=u.declared.is_none_or(|n|n==u.seen)&&matches!(timeout_at(u.deadline,u.recv.recv_trailers()).await,Ok(Ok(None)));
+                                                                    if valid{u.done=true;None}else{u.cancel();Some((Err(io::Error::new(io::ErrorKind::InvalidData,"HTTP/3 body length or trailers")),u))}
+                                                                }
+                                                                Err(e)=>{u.cancel();Some((Err(e),u))}
+                                                            }
+                                                        }));
+                                                        handle_transport(app,peer,local,true,req.map(|_|body)).await
+                                                    }else{recv.stop_sending(h3::error::Code::H3_REQUEST_CANCELLED);plain(StatusCode::SERVICE_UNAVAILABLE,"HTTP/3 upload admission")}
+                                                },
+                                                Ok(Err(_))=>plain(StatusCode::BAD_REQUEST,"Invalid HTTP/3 request body"),
+                                                Err(_)=>{recv.stop_sending(h3::error::Code::H3_REQUEST_CANCELLED);plain(StatusCode::REQUEST_TIMEOUT,"Request body timeout")}
                                             }
                                         };
                                         phase(diagnostics,"response_ready");
@@ -138,15 +186,29 @@ pub fn start(app:Arc<App>,local:SocketAddr,tls:&rustls::ServerConfig,limits:Limi
                                 }
                             }
                         }
+                        if closing{while requests.join_next().await.is_some(){}}
                         drop(guard);
                     });
                 }
             }
         }
+        // Existing connections keep their routing and finish in-flight work.
+        // Refuse new handshakes while waiting; outer shutdown bounds drain.
+        while !connections.is_empty(){tokio::select!{
+            _=connections.join_next()=>{},
+            incoming=worker.accept()=>{if let Some(incoming)=incoming{incoming.refuse();}else{break}}
+        }}
     });
-    println!("SERVER_HTTP3_STANDALONE_READY {local}");
-    Ok(Running{endpoint,task})
+    println!("SERVER_HTTP3_ENDPOINT_READY {local}");
+    Ok(Running{endpoint,task:Some(task),drain})
 }
+struct Upload{
+    recv:h3::server::RequestStream<h3_quinn::RecvStream,Bytes>,
+    first:Option<Bytes>,seen:usize,declared:Option<usize>,deadline:Instant,
+    _permit:tokio::sync::OwnedSemaphorePermit,done:bool,
+}
+impl Upload{fn cancel(&mut self){if !self.done{self.recv.stop_sending(h3::error::Code::H3_REQUEST_CANCELLED);self.done=true;}}}
+impl Drop for Upload{fn drop(&mut self){self.cancel();}}
 struct ConnectionGuard(quinn::Connection);
 impl Drop for ConnectionGuard{fn drop(&mut self){self.0.close(0u32.into(),b"connection closed");}}
 fn forbidden(name:&str)->bool{matches!(name,"connection"|"transfer-encoding"|"keep-alive"|"upgrade"|"proxy-connection"|"trailer"|"proxy-authenticate"|"proxy-authorization")}
