@@ -203,4 +203,14 @@ mod tests{
         let args=["stop","--site","ariel.test","--name","sync","--cpu-millis","500"].map(str::to_owned);
         assert!(parse(&args).is_err());
     }
+    #[test]fn save_checkpoint_parser(){
+        let args=["save"].map(str::to_owned);
+        assert!(matches!(parse(&args).unwrap().1,Operation::Save));
+        let args=["--state-dir","/var/lib/saker/custom","save"].map(str::to_owned);
+        let (root,op)=parse(&args).unwrap();
+        assert_eq!(root,PathBuf::from("/var/lib/saker/custom"));
+        assert!(matches!(op,Operation::Save));
+        let args=["save","--name","sync"].map(str::to_owned);
+        assert!(parse(&args).is_err());
+    }
 }
