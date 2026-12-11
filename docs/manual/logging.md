@@ -89,3 +89,8 @@ Fixed original PHP baseline 4f446dc7006d7b8d6c10e1817e3bbeecc186c3db:
 | /route/172/999999 C25 | -2.541% | +2.292% | +1.652% |
 
 All automated screens passed. C25 tail latency warrants follow-up measurement; do not reset baseline. Feature-off PHP benchmark, not enabled logging throughput or guarantee of no regression. Feature-on load/soak, operator retention/privacy policy and external collection acceptance remain release work.
+
+
+### Cross-macroarea correction — atomic master audit framing
+
+[Regression 48693185670](https://github.com/StefanoV1989/Phrunner/actions/runs/48693185670) compiled and passed SAKER_REVERSE_PROXY_OK, SAKER_REVERSE_PROXY_STREAM_OK and the proxy header unit test, then failed in simultaneous public HTTP/HTTPS routing when a SAKER_AUDIT line could not be parsed as JSON (JSONDecodeError). The raw malformed line was not captured; source review found a concrete framing race: writeln! may issue separate writes for prefix, JSON and newline, and stderr locks only serialize threads within one process, not inherited descriptors or merged stdout. Construct a complete bounded record <= Linux PIPE_BUF and use a single libc write (retry EINTR only; count short/error writes as dropped); same framing for drop summary. Add concurrent pipe stress with 800 records and oversize rejection; retain strict existing integration audit assertions. This removes split audit writes, not a guarantee against external collectors or arbitrary third-party partial diagnostic writes, disk failure or loss. CLI passed. Re-run full functional checkpoint because the failure was managed integration; no benchmark and no new proxy feature in this correction. Prior Logging sign-off remains historical; this correction is documented and requires verification.
