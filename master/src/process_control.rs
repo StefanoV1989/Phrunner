@@ -129,7 +129,7 @@ impl Control{
     pub fn reply(mut s:UnixStream,response:&Response)->io::Result<()>{write_frame(&mut s,response)}
 }
 impl Drop for Control{fn drop(&mut self){let _=fs::remove_file(&self.path);}}
-fn exchange(root:&Path,operation:Operation)->io::Result<Response>{
+pub(crate) fn exchange(root:&Path,operation:Operation)->io::Result<Response>{
     if unsafe{libc::geteuid()}!=0{return Err(io::Error::new(io::ErrorKind::PermissionDenied,"process control requires root"))}
     private_dir(root)?;
     let mut stream=UnixStream::connect(root.join(SOCKET))?;
@@ -214,9 +214,19 @@ pub fn cli(args:&[String])->Result<(),Box<dyn std::error::Error>>{
             if after>=r.data["latest"].as_u64().unwrap_or(after){std::thread::sleep(Duration::from_secs(1));}
         }
     }
+    let log_output=matches!(&op,Operation::Logs{..});
     let r=exchange(&root,op)?;
-    println!("{}",serde_json::to_string_pretty(&r.data)?);
-    if !r.ok{return Err("process operation rejected".into())}
+    if !r.ok{eprintln!("{}",serde_json::to_string_pretty(&r.data)?);return Err("process operation rejected".into())}
+    if log_output{
+        use base64::Engine;
+        let raw=base64::engine::general_purpose::STANDARD.decode(r.data["data"].as_str().ok_or("missing process log data")?)?;
+        // Never pass control characters from untrusted application output
+        // directly to an administrator terminal.
+        for c in String::from_utf8_lossy(&raw).chars(){
+            if c.is_control()&&c!='\n'&&c!='\t'{print!("{}",c.escape_default());}else{print!("{c}");}
+        }
+        std::io::stdout().flush()?;
+    }else{println!("{}",serde_json::to_string_pretty(&r.data)?);}
     Ok(())
 }
 #[cfg(test)]
