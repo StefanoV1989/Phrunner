@@ -916,7 +916,6 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
     let php_enabled=ini.is_some();
     if php_enabled{phrunner::db_profiles::validate()?;}
     if php_enabled && unsafe{pr_pg_pool_init()}==0{return Err("invalid experimental PostgreSQL pool configuration".into())}
-    if php_enabled{libpq_pool::start_reaper()?;}
     let threads=if php_enabled{threads}else{0};
     let ini_c=ini.as_ref().map(|p|p.to_str().ok_or("non-UTF8 ini path").map(c)).transpose()?;
     // Opt-in managed policy readback, once per generation, before readiness.
@@ -951,6 +950,9 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
     // Linux signalfd consumes them synchronously, irrespective of Zend's
     // process-wide sigaction registrations. Other signals are untouched.
     let shutdown_fd=shutdown::reserve()?;
+    // The reaper must inherit the blocked shutdown signals, like every
+    // other worker thread, so SIGTERM reaches signalfd rather than killing us.
+    if php_enabled{libpq_pool::start_reaper()?;}
     let cache=Arc::new(http_cache::Cache::new(32*1024*1024,1024,1024*1024));
     SITE_CACHE.set(cache.clone()).map_err(|_|"cache already initialized")?;
     download_client::install_inherited(handoff_sock.is_some())?;

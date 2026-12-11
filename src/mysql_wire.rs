@@ -449,7 +449,7 @@ pub fn start_native_from_env()->Result<()> {
             let user=cfg::value(&key("USER"))?.into_bytes();let db=cfg::value(&key("DB"))?.into_bytes();let password=cfg::value(&key("PASSWORD"))?.into_bytes();
             let max=cfg::number(&key("MAX"),1,64,None)?;
             if !upstream.ip().is_loopback()||upstream.port()==0||user.is_empty()||user.len()>64||db.is_empty()||db.len()>64||password.is_empty()||password.len()>1024{return Err(config_error())}
-            if configs.iter().any(|(s,_):&(Arc<Settings>,Option<Duration>)|s.upstream==upstream&&s.user==user&&s.db==db){return Err(config_error())}
+            if configs.iter().any(|(s,_):&(Arc<Settings>,Option<Duration>)|s.upstream==upstream&&s.user==user&&s.db==db){return Err(cfg::bad())}
             let rsa_key=cfg::optional(&key("RSA_PUBLIC_KEY"))?.map(|pem|{
                 let key=RsaPublicKey::from_public_key_pem(&pem).or_else(|_|RsaPublicKey::from_pkcs1_pem(&pem)).map_err(|_|config_error())?;
                 if !(256..=512).contains(&key.size())||password.len()+1>key.size()-42{return Err(config_error())}Ok(key)

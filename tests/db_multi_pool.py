@@ -39,10 +39,13 @@ assert match,'unexpected fixture public-key encoding'
 der=base64.b64decode(''.join(match.group(1).split()),validate=True)
 parsed=subprocess.run(['openssl','rsa','-pubin','-inform','DER','-pubout'],input=der,capture_output=True,timeout=10)
 assert parsed.returncode==0,'invalid fixture RSA public key'
-rsa=parsed.stdout.decode('ascii').strip()
-assert '\x00' not in rsa and rsa.startswith('-----BEGIN PUBLIC KEY-----') and rsa.endswith('-----END PUBLIC KEY-----')
+rsa=parsed.stdout.decode('ascii').strip()+'\n'
+assert '\x00' not in rsa and rsa.startswith('-----BEGIN PUBLIC KEY-----') and rsa.endswith('-----END PUBLIC KEY-----\n')
 print('DB_FIXTURE_RSA_CANONICAL_OK',flush=True)
-# No connection using these MySQL fixture accounts before lazy pool checkout.
+# Only the deliberately direct account is primed by a trusted local client;
+# pooled accounts must still exercise cold authentication.
+assert command(['docker','exec','-e','MYSQL_PWD='+password('mp_direct'),MYSQL,'mysql','--protocol=TCP','-h127.0.0.1','-P13306','--get-server-public-key','-ump_direct','mp_direct','-N','-e','SELECT 1'])=='1'
+# No connection using pooled MySQL fixture accounts before lazy checkout.
 def sessions():
     m=int(mysql("SELECT COUNT(*) FROM information_schema.PROCESSLIST WHERE USER IN ('mp_a','mp_b','mp_c','mp_direct')"))
     p=int(pg("SELECT count(*) FROM pg_stat_activity WHERE usename IN ('mp_a','mp_b','mp_c','mp_direct')"))
@@ -145,10 +148,14 @@ echo json_encode($out);
         worker=base/'a.test.toml'
         good=env_for(('mp_a','mp_b'))
         bads=[{**good,'PHRUNNER_DB_POOL_MAX_TOTAL':'3'},{**good,'PHRUNNER_MYSQL_POOL_2_NAME':good['PHRUNNER_MYSQL_POOL_1_NAME']},{**good,'PHRUNNER_NATIVE_MYSQL':'1'},{**good,'PHRUNNER_MYSQL_POOL_3_MAX':'1'},{**good,'PHRUNNER_MYSQL_POOL_2_USER':'mp_a','PHRUNNER_MYSQL_POOL_2_DB':'mp_a'}]
-        for bad in bads:
+        labels=['aggregate','duplicate-name','legacy-mixed','unknown-index','duplicate-identity']
+        for label,bad in zip(labels,bads,strict=True):
             r=subprocess.run([str(runtime),'--config',str(worker)],env=bad,cwd='/',capture_output=True,timeout=10)
-            assert r.returncode!=0 and b'listening' not in r.stdout,'invalid database config accepted'
-            assert b'pool configuration' in r.stderr.lower() or b'pool configuration' in r.stdout.lower(), 'unexpected startup failure instead of pool validation'
+            diagnostic=(r.stderr+r.stdout).decode(errors='replace')
+            diagnostic=re.sub(r'fixture-[a-zA-Z0-9_-]+-only|fixture-root-only|phrunner-ci-test-only','[redacted]',diagnostic)
+            assert r.returncode!=0 and b'listening' not in r.stdout,f'invalid database config accepted: {label}'
+            assert 'invalid native database pool configuration' in diagnostic.lower(),f'unexpected startup failure for {label}: {diagnostic[-1500:]}'
+            print(f'DB_FIXTURE_INVALID_CONFIG_CASE_OK {label}',flush=True)
         print('DB_FIXTURE_INVALID_CONFIG_OK',flush=True)
         log=base/'master.log'
         def get(host,path='/all'):
@@ -168,25 +175,30 @@ echo json_encode($out);
             try:
                 wait(lambda:get('a.test','/ping')['pid'] and get('b.test','/ping')['pid'])
                 assert sessions()==(0,0),'pool created physical sockets before request'
+                print('DB_MULTI_LAZY_OK',flush=True)
                 a=get('a.test');b=get('b.test');clean(a,('mp_a','mp_b'));clean(b,('mp_c',))
                 assert sessions()==(3,3),sessions()
+                print('DB_MULTI_FIRST_LEASES_OK',flush=True)
                 assert ids(get('a.test','/dirty'))==ids(a)
                 fresh=get('a.test');clean(fresh,('mp_a','mp_b'));assert ids(fresh)==ids(a)
                 assert ids(get('b.test'))==ids(b)
                 assert all(get('a.test','/bad').values())
                 assert get('a.test','/grant')=={'mysql':True,'pg':True}
+                print('DB_MULTI_RESET_AUTH_GRANTS_OK',flush=True)
                 d1=get('a.test','/direct');d2=get('a.test','/direct')
                 for e in ('mysql','pg'):
                     assert d1[e]['db']==d2[e]['db']=='mp_direct'
                     assert d1[e]['id']!=d2[e]['id'],'unmatched stock profile was pooled'
                 limited=get('a.test','/saturate')
                 assert limited['mysql'] and limited['pg'] and limited['held']==4 and 6<=limited['seconds']<15,limited
+                print('DB_MULTI_SATURATION_DIRECT_OK',flush=True)
                 # No new requests needed to evict inactive sockets.
                 wait(lambda:sessions()==(0,0),12)
                 next_a=get('a.test');next_b=get('b.test')
                 clean(next_a,('mp_a','mp_b'));clean(next_b,('mp_c',))
                 assert all(v!=ids(a)[k] for k,v in ids(next_a).items())
                 assert all(v!=ids(b)[k] for k,v in ids(next_b).items())
+                print('DB_MULTI_IDLE_EVICTION_OK',flush=True)
                 # Publish an identical site config as a new generation.
                 previous=get('a.test','/ping')['pid'];other=get('b.test','/ping')['pid']
                 revision=base/'a-next.toml';shutil.copyfile(worker,revision);os.chown(revision,0,23321);revision.chmod(0o640)
