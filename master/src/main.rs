@@ -8,6 +8,12 @@ mod supervisor;
 mod process_manager;
 #[allow(dead_code)]
 mod process_events;
+#[allow(dead_code)]
+mod process_logs;
+#[allow(dead_code)]
+mod process_executor;
+#[allow(dead_code)]
+mod managed_process;
 mod audit;
 mod acme_http01;
 mod acme_client;
