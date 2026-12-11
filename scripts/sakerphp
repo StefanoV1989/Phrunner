@@ -4,8 +4,10 @@ set -eu
 self=$(/usr/bin/readlink -f -- "$0")
 dir=${self%/*}
 usage() {
-    /bin/cat <<'HELP'
-SakerPHP — public CLI
+    cli_name=${0##*/}
+    case "$cli_name" in saker-server) cli_name=saker-server ;; *) cli_name=sakerphp ;; esac
+    /usr/bin/sed "s/sakerphp /$cli_name /g" <<'HELP'
+Saker Server — public CLI
   sakerphp run [APP PORT THREADS INFLIGHT | --config PATH]
   sakerphp serve --config PATH
   sakerphp host --config MASTER_TOML
