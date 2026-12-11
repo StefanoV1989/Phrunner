@@ -437,7 +437,10 @@ async fn handle_routed(app:Arc<App>,peer:SocketAddr,local:SocketAddr,tls:bool,ef
                 target
             }else{req.uri().path_and_query().map(|p|p.as_str()).unwrap_or("/").to_owned()};
             let id=req.extensions().get::<telemetry::Context>().map(|c|c.id.clone());
-            let mut reply=proxy.forward(&path,&target,req,identity.ip,effective_tls,id.as_deref(),forward_authorization).await;
+            // A normalized path can borrow the request URI. Own it only on
+            // the matched proxy branch before transferring the request body.
+            let proxy_path=path.into_owned();
+            let mut reply=proxy.forward(&proxy_path,&target,req,identity.ip,effective_tls,id.as_deref(),forward_authorization).await;
             if restricted{reply.extensions_mut().insert(hotlink::Restricted);}
             return reply
         }

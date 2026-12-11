@@ -17,3 +17,8 @@ prefix = "/api/"
 address = "127.0.0.1:9000"
 host = "backend.example"
 ```
+
+
+### Reverse proxy A/B checkpoint correction
+
+[Regression 48681395942](https://github.com/StefanoV1989/Phrunner/actions/runs/48681395942) stopped during worker release compilation (E0505: normalized Cow path borrows request URI while forwarding transfers request ownership). [Public CLI 48681396004](https://github.com/StefanoV1989/Phrunner/actions/runs/48681396004) passed. Own the normalized path only inside the matched proxy branch before moving the request; existing encoded target and original routing/security checks unchanged, no additional allocation on unmatched or disabled PHP/static paths. Re-run the same functional checkpoint, no benchmark or scope/threshold change. A/B remains candidate until the integration tests actually execute successfully.
