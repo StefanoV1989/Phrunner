@@ -611,3 +611,13 @@ Transport foundation: Quinn 0.11.12, h3 0.0.8, h3-quinn 0.0.10; existing rustls 
 
 
 Architecture and acceptance plan: [HTTP/3 manual](docs/manual/http3.md) (from repository root). Transport is not yet wired to HTTP or supervisor. No full CI or benchmark requested in this batch; grouped final gate only.
+
+
+## HTTP/3 QUIC — batch B: standalone ingress (candidate)
+
+## Batch B — standalone candidate
+
+Optional worker `[server.http3]` table (absent by default), TLS certificate/key and explicit DNS server.hosts required. Uses same loopback IP/port over UDP; TCP HTTPS stays available. Managed/public handoff explicitly rejected until supervisor integration. Keys: max_connections 1–4096 default128, max_streams 1–128 default32, idle_seconds 5–120 default30, max_header_bytes 4096–65536 default32768. Bound handshake and request-header resolution to 5s, request body 15s, individual response writes 30s. Share optional access.connections admission with TCP; no spoofed peer identity, SNI and authority must agree. Existing PHP SERVER_PROTOCOL=HTTP/3.0. Max request body 8MiB, eight concurrent buffered body permits retained in Bytes owner (up to 64MiB logical payload, not RSS); response frames streamed with QUIC backpressure. Request trailers and CONNECT unsupported; no Alt-Svc yet. QUIC endpoint closes when TCP serving scope exits; proper GOAWAY/draining and immediate cancellation are future batches. This is source-only candidate, not compiled or verified. Buffered uploads intentionally limit H3 proxy bodies until streaming-request work; do not claim parity for that yet.
+
+
+No native CI requested; next real-client tests, backpressure/shutdown and public UDP isolation architecture.

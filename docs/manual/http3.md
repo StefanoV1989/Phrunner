@@ -14,3 +14,17 @@ Transport foundation: Quinn 0.11.12, h3 0.0.8, h3-quinn 0.0.10; existing rustls 
 4. Alt-Svc only for healthy configured HTTPS sites; disable advertisement or clear it when unavailable, preserve H1/H2, validate SNI/authority and cross-site isolation. No public advertisement before readiness.
 5. Real client tests: static, PHP GET/POST, protected files/range, access rules, proxy/SSE, limits, malformed/denied requests, TLS rotation and multi-site UDP. HTTP/3 WebSocket extended CONNECT and WebTransport not enabled in initial implementation; document fallback rather than pretend support.
 6. Closing full regression and original fixed-baseline paired benchmark; separate enabled-H3 throughput/resource tests; consolidated manual after green. No production claim.
+
+## Batch B — standalone candidate
+
+Optional worker `[server.http3]` table (absent by default), TLS certificate/key and explicit DNS server.hosts required. Uses same loopback IP/port over UDP; TCP HTTPS stays available. Managed/public handoff explicitly rejected until supervisor integration. Keys: max_connections 1–4096 default128, max_streams 1–128 default32, idle_seconds 5–120 default30, max_header_bytes 4096–65536 default32768. Bound handshake and request-header resolution to 5s, request body 15s, individual response writes 30s. Share optional access.connections admission with TCP; no spoofed peer identity, SNI and authority must agree. Existing PHP SERVER_PROTOCOL=HTTP/3.0. Max request body 8MiB, eight concurrent buffered body permits retained in Bytes owner (up to 64MiB logical payload, not RSS); response frames streamed with QUIC backpressure. Request trailers and CONNECT unsupported; no Alt-Svc yet. QUIC endpoint closes when TCP serving scope exits; proper GOAWAY/draining and immediate cancellation are future batches. This is source-only candidate, not compiled or verified. Buffered uploads intentionally limit H3 proxy bodies until streaming-request work; do not claim parity for that yet.
+
+Example (append to existing standalone TLS config):
+
+```toml
+[server.http3]
+max_connections = 128
+max_streams = 32
+idle_seconds = 30
+max_header_bytes = 32768
+```

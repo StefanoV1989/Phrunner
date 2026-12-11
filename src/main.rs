@@ -2,8 +2,8 @@ mod shutdown;
 mod handoff;
 mod handoff_tls;
 mod tls_expiry;
-#[allow(dead_code)]
 mod quic_transport;
+mod http3_ingress;
 mod acme_files;
 mod edge;
 mod libpq_pool;
@@ -850,7 +850,8 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
     if args.iter().any(|x|x=="--help"||x=="-h"){
         println!("Usage: phrunner serve --config PATH (virtual hosts)\n       phrunner check-sites --config PATH\n       phrunner --config PATH\n       phrunner [application directory] [port] [PHP threads] [max in-flight PHP requests]\nDefault: applications/demo 8080 available CPU threads, max(128, threads*4) in-flight");return Ok(())
     }
-    let config::Config{listen:local,threads,inflight,root,public,entrypoints,ini,locked_ini,required_extensions,extensions,forward_authorization,persistent_bootstrap,persistent: inline_persistent,tls,reject_expired,static_policy,hosts,access,connections,requests,basic_auth,response,hotlink,bandwidth,http2_max_streams,logging,proxy,private_delivery}=config::load_mode(&args[1..],public_tls,public_http,pending_tls)?;
+    let config::Config{listen:local,threads,inflight,root,public,entrypoints,ini,locked_ini,required_extensions,extensions,forward_authorization,persistent_bootstrap,persistent: inline_persistent,tls,reject_expired,static_policy,hosts,access,connections,requests,basic_auth,response,hotlink,bandwidth,http2_max_streams,http3,logging,proxy,private_delivery}=config::load_mode(&args[1..],public_tls,public_http,pending_tls)?;
+    if handoff_sock.is_some()&&http3.is_some(){return Err("HTTP/3 managed UDP ingress not yet supported".into())}
     if handoff_sock.is_some()&&hosts.is_empty(){return Err("experimental handoff requires explicit site hosts".into())}
     let handoff_hosts=hosts.clone();
     let public_fd=Arc::new(std::fs::File::open(&public)?);
@@ -1056,6 +1057,9 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
         }
         if let Some((certificate,key))=tls{
             let config=tls_expiry::load(&certificate,&key,reject_expired).await?;
+            let _http3_guard=if let Some(limits)=http3{
+                Some(http3_ingress::start(app.clone(),local,config.get_inner().as_ref(),limits,connections.clone())?)
+            }else{None};
             if connections.is_some()||http2_max_streams.is_some(){
                 let mut rustls=(*config.get_inner()).clone();
                 rustls.alpn_protocols=vec![b"h2".to_vec(),b"http/1.1".to_vec()];rustls.max_early_data_size=0;

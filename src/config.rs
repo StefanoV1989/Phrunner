@@ -18,9 +18,10 @@ struct Server {
     #[serde(default)] tls:Option<Tls>,
     #[serde(default)] hosts:Vec<String>,
     http2_max_streams:Option<u32>,
+    http3:Option<crate::quic_transport::Limits>,
 }
 impl Default for Server {
-    fn default()->Self { Self { listen:default_listen(), php_threads:default_threads(),max_inflight:None,tls:None,hosts:Vec::new(),http2_max_streams:None } }
+    fn default()->Self { Self { listen:default_listen(), php_threads:default_threads(),max_inflight:None,tls:None,hosts:Vec::new(),http2_max_streams:None,http3:None } }
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -71,6 +72,7 @@ pub struct Config {
     pub hotlink:Option<crate::hotlink::Policy>,
     pub bandwidth:Option<u64>,
     pub http2_max_streams:Option<u32>,
+    pub http3:Option<crate::quic_transport::Limits>,
     pub logging:Option<crate::telemetry::Settings>,
     pub proxy:Option<crate::reverse_proxy::Policy>,
     pub private_delivery:Option<std::sync::Arc<crate::private_delivery::Policy>>,
@@ -79,6 +81,13 @@ fn finish(base:&Path, raw:FileConfig, public_tls:bool,public_http:bool,pending_t
     let hosts=raw.server.hosts.iter().map(|name|name.to_ascii_lowercase()).collect::<Vec<_>>();
     if hosts.len()>128 || hosts.iter().any(|name|name.is_empty() || name.len()>253 || !name.split('.').all(|part|!part.is_empty() && part.len()<=63 && !part.starts_with('-') && !part.ends_with('-') && part.bytes().all(|b|b.is_ascii_alphanumeric() || b==b'-'))){return Err("server.hosts must contain valid DNS names or IPv4 literals".into())}
     let http2_max_streams=raw.server.http2_max_streams;
+    let http3=raw.server.http3;
+    if let Some(limits)=&http3{
+        limits.validate()?;
+        if raw.server.tls.is_none()||public_tls||public_http||pending_tls||hosts.is_empty()||hosts.iter().any(|h|h.parse::<std::net::IpAddr>().is_ok()){
+            return Err("HTTP/3 candidate requires standalone TLS and explicit DNS hosts".into())
+        }
+    }
     if http2_max_streams.is_some_and(|n|!(1..=1024).contains(&n)){return Err("server.http2_max_streams must be 1..1024".into())}
     let threads=raw.server.php_threads;
     let listen=raw.server.listen;
@@ -160,7 +169,7 @@ fn finish(base:&Path, raw:FileConfig, public_tls:bool,public_http:bool,pending_t
     let proxy=raw.proxy.map(|c|c.compile(base,&root,listen)).transpose()?;
     let private_delivery=raw.private_delivery.map(|c|c.compile(&root,&public)).transpose()?;
     if bandwidth.is_some()&&proxy.as_ref().is_some_and(|p|p.has_websocket()){return Err("WebSocket routes cannot use HTTP response bandwidth policy".into())}
-    Ok(Config{listen,threads,inflight,root,public,entrypoints:scripts,ini,locked_ini:raw.php.locked_ini,required_extensions:raw.php.required_extensions,extensions:raw.php.extensions,forward_authorization:raw.php.forward_authorization,persistent_bootstrap:raw.php.persistent_bootstrap,persistent:raw.php.persistent,tls,reject_expired,static_policy:raw.static_policy,hosts,access,connections,requests,basic_auth,response,hotlink,bandwidth,http2_max_streams,logging,proxy,private_delivery})
+    Ok(Config{listen,threads,inflight,root,public,entrypoints:scripts,ini,locked_ini:raw.php.locked_ini,required_extensions:raw.php.required_extensions,extensions:raw.php.extensions,forward_authorization:raw.php.forward_authorization,persistent_bootstrap:raw.php.persistent_bootstrap,persistent:raw.php.persistent,tls,reject_expired,static_policy:raw.static_policy,hosts,access,connections,requests,basic_auth,response,hotlink,bandwidth,http2_max_streams,http3,logging,proxy,private_delivery})
 }
 pub fn load(args:&[String])->Result<Config> {load_mode(args,false,false,false)}
 pub fn load_mode(args:&[String],public_tls:bool,public_http:bool,pending_tls:bool)->Result<Config> {
@@ -183,6 +192,7 @@ pub fn load_mode(args:&[String],public_tls:bool,public_http:bool,pending_tls:boo
             tls:None,
             hosts:Vec::new(),
             http2_max_streams:None,
+            http3:None,
         },
         application:Application {root:args.first().map(PathBuf::from).unwrap_or_else(||"applications/demo".into()),public:default_public()},
         static_policy:crate::static_http::Policy::default(),

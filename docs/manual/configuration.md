@@ -350,3 +350,8 @@ Operational hardening: per-token successful acquisition budget = max_downloads +
 ## Protected delivery — verified keys
 
 See [protected delivery](private-delivery.md) for exact PHP signatures and examples. All worker keys are under top-level private_delivery: allow_php bool false, ghost_links bool false (requires allow_php), mappings required table of 1–16 disjoint private roots relative to app, max_file_mib integer 1–16384 default1024, stream_timeout_seconds integer 30–3600 default900, max_inflight integer 1–128 default16, dynamic_spool_mapping optional existing mapping name (requires ghost_links). Master [[sites]].shared_downloads bool false, requires isolate_users and cgroup_parent. Apply via restart/approved worker revision; shared registry setting requires master restart. No CLI additions. Historical candidate notes above superseded by verified manual.
+
+
+### HTTP/3 standalone (unverified candidate)
+
+Optional server.http3 table; absent disables. Requires TLS and explicit DNS hosts, standalone loopback only. See [HTTP/3](http3.md) for ranges/defaults, security and limitations. No Alt-Svc or managed support yet.
