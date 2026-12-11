@@ -74,9 +74,19 @@ pub fn take(headers:&mut HeaderMap)->Option<Directive>{
     if obsolete{return Some(Directive(None))}
     first.map(|v|Directive(if duplicate{None}else{Some(v)}))
 }
+#[derive(Clone,Copy)]
+pub struct Protected;
+pub fn protect(r:&mut Reply){
+    let h=r.headers_mut();
+    h.insert(header::CACHE_CONTROL,HeaderValue::from_static("private, no-store"));
+    h.insert(header::REFERRER_POLICY,HeaderValue::from_static("no-referrer"));
+    h.insert(header::X_CONTENT_TYPE_OPTIONS,HeaderValue::from_static("nosniff"));
+    for n in [header::EXPIRES,header::ETAG,header::LAST_MODIFIED]{h.remove(n);}
+}
 pub fn reject(status:StatusCode)->Reply{
-    Response::builder().status(status).header(header::CACHE_CONTROL,"private, no-store")
-        .header(header::CONTENT_TYPE,"text/plain; charset=utf-8").body(Body::from("Private delivery unavailable")).unwrap()
+    let mut r=Response::builder().status(status).header(header::CACHE_CONTROL,"private, no-store")
+        .header(header::CONTENT_TYPE,"text/plain; charset=utf-8").body(Body::from("Private delivery unavailable")).unwrap();
+    r.extensions_mut().insert(Protected);protect(&mut r);r
 }
 pub(crate) fn attachment(filename:&str)->HeaderValue{
     HeaderValue::from_str(&format!("attachment; filename=\"{filename}\"")).expect("validated ASCII filename")
@@ -93,7 +103,11 @@ impl Policy{
     }
     pub fn prepare(&self,method:&Method,h:&HeaderMap)->Prepared{
         let allowed=matches!(*method,Method::GET|Method::HEAD);
-        Prepared{request:static_http::Request::from_headers(h,*method==Method::HEAD,allowed,&self.static_policy),allowed}
+        // Private endpoints must not emit filesystem-derived validators or
+        // produce a 304 based on a validator no longer exposed to the client.
+        let mut clean=HeaderMap::new();
+        for name in [header::RANGE,header::ACCEPT_ENCODING]{for v in h.get_all(&name).iter(){clean.append(name.clone(),v.clone());}}
+        Prepared{request:static_http::Request::from_headers(&clean,*method==Method::HEAD,allowed,&self.static_policy),allowed}
     }
     #[inline(never)]
     pub async fn deliver(self:Arc<Self>,directive:Directive,prepared:Prepared)->Reply{
@@ -117,7 +131,7 @@ impl Policy{
                 h.remove(header::EXPIRES);
                 h.insert(header::CONTENT_DISPOSITION,attachment(&filename));
                 h.insert(header::X_CONTENT_TYPE_OPTIONS,HeaderValue::from_static("nosniff"));
-                r
+                r.extensions_mut().insert(Protected);protect(&mut r);r
             },
             _=>reject(StatusCode::NOT_FOUND)
         }

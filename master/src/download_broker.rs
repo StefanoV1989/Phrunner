@@ -60,6 +60,8 @@ impl SiteBroker{
 impl Channel{
     fn handle(&mut self,request:Request,fd:Option<OwnedFd>)->Result<(Response,Option<File>),Error>{
         let now=Instant::now();
+        // Stale leases must not pin the quota/FD budget until channel exit.
+        self.leases.retain(|_,(_,lease)|lease.live(now));
         if !matches!(&request,Request::Issue{..})&&fd.is_some(){return Err(Error::Invalid)}
         match request{
             Request::Issue{filename,ttl,count,resume,proof}=>{

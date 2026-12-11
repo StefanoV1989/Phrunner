@@ -1,5 +1,5 @@
-//! Bounded process-local ghost-download state. No HTTP or PHP entrypoint yet.
-//! A later adapter must supply authenticated credentials and confine/open files.
+//! Bounded ghost-download state, used locally or in the site master broker.
+//! Trusted adapters supply credentials and confined descriptors.
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD,Engine};
 use sha2::{Digest,Sha256};
 use subtle::ConstantTimeEq;
@@ -9,6 +9,7 @@ type Key=[u8;32];
 const MAX_TTL:Duration=Duration::from_secs(86400);
 const MAX_CREDENTIAL:usize=8192;
 const MAX_RANGES:usize=128;
+const EXTRA_ATTEMPTS:u16=128;
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
 pub enum Error{Invalid,Unavailable,Busy,Capacity,Entropy}
 #[derive(Clone)]
@@ -34,7 +35,7 @@ impl Binding{
 pub struct Options{pub ttl:Duration,pub max_downloads:u16,pub resume:bool,pub binding:Binding}
 struct Entry<T>{
     value:Arc<T>,len:u64,deadline:Instant,remaining:u16,resume:bool,binding:Binding,
-    active:bool,ranges:Vec<(u64,u64)>
+    active:bool,attempts_left:u16,ranges:Vec<(u64,u64)>
 }
 pub struct Registry<T>{entries:Mutex<HashMap<Key,Entry<T>>>,capacity:usize}
 fn digest(bytes:&[u8])->Key{
@@ -63,7 +64,7 @@ impl<T> Registry<T>{
             let key=digest(&raw);
             if entries.contains_key(&key){continue}
             entries.insert(key,Entry{value:Arc::new(value),len,deadline,remaining:options.max_downloads,
-                resume:options.resume,binding:options.binding,active:false,ranges:Vec::new()});
+                resume:options.resume,binding:options.binding,active:false,attempts_left:options.max_downloads+EXTRA_ATTEMPTS,ranges:Vec::new()});
             return Ok(URL_SAFE_NO_PAD.encode(raw))
         }
         Err(Error::Entropy)
@@ -81,11 +82,12 @@ impl<T> Registry<T>{
         let e=entries.get_mut(&key).filter(|e|now<e.deadline&&e.binding.matches(binding)).ok_or(Error::Unavailable)?;
         if e.active{return Err(Error::Busy)}
         if start>end||end>e.len||(start==end&&e.len!=0)||(!e.resume&&(start!=0||end!=e.len)){return Err(Error::Invalid)}
+        if e.attempts_left==0{entries.remove(&key);return Err(Error::Unavailable)}
+        e.attempts_left-=1;
         e.active=true;
         Ok(Lease{registry:self.clone(),key,value:e.value.clone(),start,end,finished:false})
     }
-    // Trusted issuer only. Revocation prevents new leases; the future HTTP adapter
-    // must also consult live() during streaming to cancel an in-flight body.
+    // Trusted issuer only. Streaming adapters check live() before emission.
     pub fn revoke(&self,token:&str)->bool{
         token_key(token).ok().and_then(|key|self.entries.lock().ok().and_then(|mut e|e.remove(&key))).is_some()
     }
@@ -105,7 +107,7 @@ impl<T> Lease<T>{
         let mut entries=self.registry.entries.lock().map_err(|_|Error::Unavailable)?;
         let Some(e)=entries.get_mut(&self.key)else{self.finished=true;return Err(Error::Unavailable)};
         if now>=e.deadline{entries.remove(&self.key);self.finished=true;return Err(Error::Unavailable)}
-        if emitted>self.end-self.start{return Err(Error::Invalid)}
+        if emitted>self.end-self.start{entries.remove(&self.key);self.finished=true;return Err(Error::Invalid)}
         e.active=false;
         let complete=if e.resume{
             if emitted>0{
@@ -184,6 +186,16 @@ mod tests{
         let lease=r.acquire(&t,&b,0,10,now).unwrap();
         assert!(lease.live(now));assert!(r.revoke(&t));assert!(!lease.live(now));
         assert_eq!(lease.finish(10,now),Err(Error::Unavailable));
+    }
+    #[test]fn retry_budget_is_bounded_and_invalid_finish_revokes(){
+        let now=Instant::now();let r=Registry::new(2).unwrap();let b=bind("session-a");
+        let t=r.issue((),10,opts(false,1),now).unwrap();
+        for _ in 0..129{assert!(!r.acquire(&t,&b,0,10,now).unwrap().finish(1,now).unwrap());}
+        assert!(matches!(r.acquire(&t,&b,0,10,now),Err(Error::Unavailable)));
+        assert!(r.inspect(&t,&b,now).is_err());
+        let t=r.issue((),10,opts(false,1),now).unwrap();
+        assert_eq!(r.acquire(&t,&b,0,10,now).unwrap().finish(11,now),Err(Error::Invalid));
+        assert!(r.inspect(&t,&b,now).is_err());
     }
     #[test]fn optional_ip_and_empty_file(){
         let now=Instant::now();let r=Registry::new(1).unwrap();let mut o=opts(true,1);

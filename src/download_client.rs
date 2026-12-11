@@ -89,7 +89,11 @@ pub fn tracked(body:Body,lease:RemoteLease,expected:u64)->Body{
             let lease=state.lease;
             // Commit the final frame before releasing it to Hyper. On an
             // uncertain reply fail closed rather than permit another download.
-            if !tokio::task::spawn_blocking(move||lease.finish(emitted)).await.is_ok_and(|r|r.is_ok()){return fail()}
+            match tokio::task::spawn_blocking(move||lease.finish(emitted)).await{
+                Ok(Ok(true))=>crate::ghost_delivery::audit("download_consumed"),
+                Ok(Ok(false))=>{},
+                _=>return fail()
+            }
             Some((Ok(data),None))
         }else{
             state.lease.emitted=emitted;Some((Ok(data),Some(state)))

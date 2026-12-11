@@ -1,4 +1,4 @@
-//! TLS-only candidate adapter for process-local ghost links.
+//! TLS-only ghost links, with local or site-master registry.
 //! Cookie proof is independent of the application's JWT/session implementation.
 use crate::{download_client,download_wire,download_registry::{Binding,Options,Lease,Error},private_delivery::{Policy,reject,attachment},routing,static_http,Reply};
 use axum::{body::{Body,Bytes},http::{header,HeaderMap,HeaderValue,Method,StatusCode,Response}};
@@ -8,6 +8,9 @@ use std::{fs::{File,Metadata},io::Write,net::IpAddr,os::{fd::{AsRawFd,FromRawFd}
 pub const PREFIX:&str="/_server/download/";
 const COOKIE:&str="__Secure-server-download";
 static SITE:OnceLock<Arc<Policy>>=OnceLock::new();
+static AUDIT:OnceLock<std::sync::Weak<crate::telemetry::Log>>=OnceLock::new();
+pub fn install_audit(log:Arc<crate::telemetry::Log>){let _=AUDIT.set(Arc::downgrade(&log));}
+pub(crate) fn audit(event:&'static str){if let Some(log)=AUDIT.get().and_then(|w|w.upgrade()){log.runtime(event,None)}}
 pub fn install(policy:Arc<Policy>)->Result<(),&'static str>{SITE.set(policy).map_err(|_|"ghost policy already installed")}
 pub fn reserved(path:&str)->bool{path=="/_server/download"||path.starts_with(PREFIX)}
 pub struct GhostFile{root:Arc<File>,path:String,file:File,meta:Metadata,_storage:Option<tokio::sync::OwnedSemaphorePermit>}
@@ -81,6 +84,7 @@ impl Policy{
             let binding=Binding::new(bind.then_some(cookie.as_bytes()),ip)?;
             registry.issue(value,len,Options{ttl:Duration::from_secs(ttl.into()),max_downloads:count,resume,binding},Instant::now())?
         };
+        audit("download_issued");
         Ok((token,cookie))
     }
     pub async fn redeem(&self,path:&str,method:&Method,headers:&HeaderMap,ip:IpAddr)->Reply{
@@ -117,7 +121,10 @@ impl Policy{
         let response=tokio::task::spawn_blocking(move||{
             let file=value.file.try_clone()?;
             if !same(&value.meta,&file.metadata()?){return Err(std::io::Error::other("ghost file changed"))}
-            static_http::serve_open(&value.root,&value.path,"application/octet-stream",request,&policy,permit,file)
+            let check=file.try_clone()?;
+            let response=static_http::serve_open(&value.root,&value.path,"application/octet-stream",request,&policy,permit,file)?;
+            if !same(&value.meta,&check.metadata()?){return Err(std::io::Error::other("ghost file changed"))}
+            Ok::<_,std::io::Error>(response)
         }).await;
         let Ok(Ok(mut r))=response else{return reject(StatusCode::NOT_FOUND)};
         let h=r.headers_mut();
@@ -155,18 +162,23 @@ impl Policy{
             Err(Error::Invalid)=>return reject(StatusCode::RANGE_NOT_SATISFIABLE),
             _=>return reject(StatusCode::NOT_FOUND)
         };
-        if start==end{let _=lease.finish(0,Instant::now());return r}
+        if start==end{if lease.finish(0,Instant::now()).is_err(){return reject(StatusCode::NOT_FOUND)}return r}
         let (parts,body)=r.into_parts();
         Response::from_parts(parts,Body::new(Tracked{inner:body,lease:Some(lease),emitted:0,expected:end-start}))
     }
 }
 struct Tracked{inner:Body,lease:Option<Lease<GhostFile>>,emitted:u64,expected:u64}
 impl Tracked{
-    fn finish(&mut self){
-        if let Some(lease)=self.lease.take(){let _=lease.finish(self.emitted,Instant::now());}
+    fn finish(&mut self)->bool{
+        if let Some(lease)=self.lease.take(){
+            let result=lease.finish(self.emitted,Instant::now());
+            if result==Ok(true){audit("download_consumed");}
+            return result.is_ok()
+        }
+        false
     }
 }
-impl Drop for Tracked{fn drop(&mut self){if self.emitted>0{self.finish();}}}
+impl Drop for Tracked{fn drop(&mut self){if self.emitted>0{let _=self.finish();}}}
 impl HttpBody for Tracked{
     type Data=Bytes;type Error=axum::Error;
     fn poll_frame(self:Pin<&mut Self>,cx:&mut Context<'_>)->Poll<Option<Result<Frame<Bytes>,Self::Error>>>{
@@ -179,15 +191,18 @@ impl HttpBody for Tracked{
         let result=Pin::new(&mut this.inner).poll_frame(cx);
         match &result{
             Poll::Ready(Some(Ok(frame)))=>{
+                if !this.lease.as_ref().is_some_and(|l|l.live(Instant::now())){
+                    this.lease.take();return Poll::Ready(Some(Err(axum::Error::new(std::io::Error::other("download unavailable")))))
+                }
                 if let Some(data)=frame.data_ref(){
                     this.emitted=this.emitted.saturating_add(data.len() as u64);
                     if this.emitted>this.expected{
                         this.lease.take();return Poll::Ready(Some(Err(axum::Error::new(std::io::Error::other("download length mismatch")))))
                     }
                 }
-                if this.emitted==this.expected{this.finish();}
+                if this.emitted==this.expected&&!this.finish(){return Poll::Ready(Some(Err(axum::Error::new(std::io::Error::other("download unavailable")))))}
             },
-            Poll::Ready(Some(Err(_)))|Poll::Ready(None)=>this.finish(),
+            Poll::Ready(Some(Err(_)))|Poll::Ready(None)=>{let _=this.finish();},
             Poll::Pending=>{}
         }
         result
@@ -235,8 +250,9 @@ pub extern "C" fn pr_download_revoke(token:*const u8,len:usize)->i32{
     if token.is_null()||len!=43{return 0}
     std::panic::catch_unwind(||{
         let Ok(token)=std::str::from_utf8(unsafe{std::slice::from_raw_parts(token,len)})else{return 0};
-        if let Some(client)=download_client::get(){return i32::from(client.revoke(token.to_owned()).unwrap_or(false))}
-        i32::from(SITE.get().and_then(|p|p.ghosts.as_ref()).is_some_and(|r|r.revoke(token)))
+        let revoked=if let Some(client)=download_client::get(){client.revoke(token.to_owned()).unwrap_or(false)}
+        else{SITE.get().and_then(|p|p.ghosts.as_ref()).is_some_and(|r|r.revoke(token))};
+        if revoked{audit("download_revoked");}i32::from(revoked)
     }).unwrap_or(0)
 }
 #[cfg(test)]

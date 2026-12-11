@@ -350,6 +350,7 @@ async fn handle_transport_inner(app:Arc<App>,peer:SocketAddr,local:SocketAddr,tl
         reply.headers_mut().remove(header::EXPIRES);
     }
     let lease=if limited{reply.extensions_mut().remove::<request_limit::RequestLease>()}else{None};
+    if reply.extensions_mut().remove::<private_delivery::Protected>().is_some(){private_delivery::protect(&mut reply);}
     if let Some(rate)=rate{let (parts,body)=reply.into_parts();reply=Response::from_parts(parts,bandwidth::wrap(body,rate));}
     if let Some(lease)=lease{let (parts,body)=reply.into_parts();reply=Response::from_parts(parts,request_limit::hold(body,lease.0));}
     reply
@@ -419,10 +420,16 @@ async fn handle_routed(app:Arc<App>,peer:SocketAddr,local:SocketAddr,tls:bool,ef
     // Reserved namespace: never dispatch token URLs to PHP, static files or upstreams.
     if ghost_delivery::reserved(&path){
         if req.uri().path()!=path.as_ref()||req.uri().query().is_some()||!effective_tls{return private_delivery::reject(StatusCode::NOT_FOUND)}
-        return match &app.private_delivery{
+        let mut reply=match &app.private_delivery{
             Some(p)=>p.redeem(&path,req.method(),req.headers(),identity.ip).await,
             None=>private_delivery::reject(StatusCode::NOT_FOUND)
+        };
+        reply.extensions_mut().insert(private_delivery::Protected);
+        if let Some(log)=&app.logging{
+            let event=if reply.status().is_success(){"download_authorized"}else{"download_denied"};
+            log.runtime(event,req.extensions().get::<telemetry::Context>().map(|c|c.id.as_ref()));
         }
+        return reply
     }
     let mut restricted=app.hotlink.as_ref().is_some_and(|p|p.matches(&path));
     // Pin only the compiled snapshot. No lock is held during evaluation, I/O,
@@ -991,6 +998,7 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
     }
     drop(rx);
     let (logging,log_writer,metrics_endpoint)=match logging{Some(settings)=>{let (log,writer,endpoint)=telemetry::start(settings)?;(Some(log),writer,endpoint)},None=>(None,None,None)};
+    if private_delivery.as_ref().is_some_and(|p|p.ghosts_enabled()){if let Some(log)=&logging{ghost_delivery::install_audit(log.clone());}}
     let shutdown_log=logging.clone();
     let app=Arc::new(App{cache,rules:rules.snapshot.clone(),tx:tx.clone(),admission,public_fd,public,static_policy:Arc::new(static_policy),access,requests,basic_auth,response,hotlink,bandwidth,logging,proxy,private_delivery,scripts,default_script,forward_authorization,local,profile,tls:tls.is_some(),hosts});
     let result=rt.block_on(async move{

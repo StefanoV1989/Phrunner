@@ -34,7 +34,7 @@ echo json_encode(['url'=>$url,
     with socket.socket() as s:
         s.bind(('127.0.0.1',0));port=s.getsockname()[1]
     cfg=base/'site.toml'
-    cfg.write_text(f'[server]\nlisten="127.0.0.1:{port}"\nphp_threads=2\nmax_inflight=16\n[server.tls]\ncertificate={json.dumps(str(cert))}\nprivate_key={json.dumps(str(key))}\n[application]\nroot={json.dumps(str(app))}\n[php]\nini={json.dumps(str(ROOT/"php.ini"))}\n[private_delivery]\nallow_php=true\nghost_links=true\ndynamic_spool_mapping="files"\n[private_delivery.mappings]\nfiles="private/downloads"\n')
+    cfg.write_text(f'[server]\nlisten="127.0.0.1:{port}"\nphp_threads=2\nmax_inflight=16\n[server.tls]\ncertificate={json.dumps(str(cert))}\nprivate_key={json.dumps(str(key))}\n[application]\nroot={json.dumps(str(app))}\n[php]\nini={json.dumps(str(ROOT/"php.ini"))}\n[response.headers]\nreferrer-policy="unsafe-url"\n[private_delivery]\nallow_php=true\nghost_links=true\ndynamic_spool_mapping="files"\n[private_delivery.mappings]\nfiles="private/downloads"\n')
     def call(path,headers=None,method='GET'):
         c=http.client.HTTPSConnection('127.0.0.1',port,context=ctx,timeout=5)
         try:
@@ -73,7 +73,7 @@ echo json_encode(['url'=>$url,
             s,h,b=call(url,{**proof,'Range':'bytes=65536-'})
             assert s==206 and b==DATA[65536:] and 'no-store' in h['cache-control']
             assert h['content-disposition']=='attachment; filename="report.pdf"'
-            assert 'etag' not in h and h['referrer-policy']=='no-referrer'
+            assert 'etag' not in h and 'last-modified' not in h and h['referrer-policy']=='no-referrer'
             s,h,b=call(url,{**proof,'Range':'bytes=0-65535'})
             assert s==206 and b==DATA[:65536]
             assert call(url,proof)[0]==404
