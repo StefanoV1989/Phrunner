@@ -938,6 +938,7 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
     let shutdown_log=logging.clone();
     let app=Arc::new(App{cache,rules:rules.snapshot.clone(),tx:tx.clone(),admission,public_fd,public,static_policy:Arc::new(static_policy),access,requests,basic_auth,response,hotlink,bandwidth,logging,proxy,scripts,default_script,forward_authorization,local,profile,tls:tls.is_some(),hosts});
     let result=rt.block_on(async move{
+        if let Some(proxy)=&app.proxy{proxy.start_reaper();}
         if let (Some(endpoint),Some(log))=(metrics_endpoint,app.logging.as_ref()){
             tokio::spawn(endpoint.serve(log.counters.clone(),app.admission.clone(),inflight));
         }

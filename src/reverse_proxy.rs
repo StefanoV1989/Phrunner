@@ -3,13 +3,14 @@ use axum::{body::{Body,Bytes},extract::Request,http::{header,HeaderMap,HeaderNam
 use http_body::{Body as HttpBody,Frame,SizeHint};
 use hyper_util::rt::TokioIo;
 use serde::Deserialize;
-use std::{collections::HashSet,future::Future,io::{self,Read},net::{IpAddr,SocketAddr},path::{Path,PathBuf},pin::Pin,sync::Arc,task::{Context,Poll},time::Duration};
+use std::{collections::HashSet,future::Future,io::{self,Read},net::{IpAddr,SocketAddr},path::{Path,PathBuf},pin::Pin,sync::{Arc,Mutex,atomic::{AtomicU8,Ordering}},task::{Context,Poll},time::Duration};
 use tokio::{io::{AsyncRead,AsyncWrite},net::TcpStream,sync::{Semaphore,OwnedSemaphorePermit},task::JoinHandle,time::{Instant,Sleep,timeout,timeout_at}};
 fn default_slots()->usize{32}
 fn default_connect()->u64{3000}
 fn default_timeout()->u64{30000}
 fn default_upload()->usize{8}
 fn default_download()->u64{256}
+fn default_idle_ms()->u64{15000}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config{
@@ -19,6 +20,8 @@ pub struct Config{
     #[serde(default="default_timeout")] timeout_ms:u64,
     #[serde(default="default_upload")] max_request_mib:usize,
     #[serde(default="default_download")] max_response_mib:u64,
+    #[serde(default)] pool_idle_per_route:usize,
+    #[serde(default="default_idle_ms")] pool_idle_timeout_ms:u64,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -27,11 +30,13 @@ struct RouteConfig{
     #[serde(default)] tls:bool,
     ca_file:Option<PathBuf>,
     #[serde(default)] forward_authorization:bool,
+    #[serde(default)] stream_upload:bool,
 }
 struct Route{
     prefix:String,address:SocketAddr,host:HeaderValue,
     tls:Option<(Arc<rustls::ClientConfig>,rustls::pki_types::ServerName<'static>)>,
     forward_authorization:bool,
+    stream_upload:bool,pool:Arc<Pool>,
 }
 pub struct Policy{routes:Vec<Route>,slots:Arc<Semaphore>,connect:Duration,total:Duration,upload:usize,download:u64}
 fn valid_prefix(p:&str)->bool{
@@ -45,7 +50,7 @@ impl Config{
         if self.routes.is_empty()||self.routes.len()>32||!(1..=128).contains(&self.max_inflight)||
             !(100..=10000).contains(&self.connect_timeout_ms)||!(1000..=300000).contains(&self.timeout_ms)||
             self.connect_timeout_ms>self.timeout_ms||!(1..=16).contains(&self.max_request_mib)||
-            !(1..=1024).contains(&self.max_response_mib){return Err("invalid proxy limits".into())}
+            !(1..=1024).contains(&self.max_response_mib)||self.pool_idle_per_route>8||!(1000..=60000).contains(&self.pool_idle_timeout_ms){return Err("invalid proxy limits".into())}
         let mut seen=HashSet::new();let mut routes=Vec::new();
         for r in self.routes{
             // The initial upstream boundary deliberately allows only a pinned
@@ -74,7 +79,7 @@ impl Config{
             };
             let default_port=if r.tls{443}else{80};
             let host=if r.address.port()==default_port{r.host.clone()}else{format!("{}:{}",r.host,r.address.port())};
-            routes.push(Route{prefix:r.prefix,address:r.address,host:HeaderValue::from_str(&host)?,tls,forward_authorization:r.forward_authorization});
+            routes.push(Route{prefix:r.prefix,address:r.address,host:HeaderValue::from_str(&host)?,tls,forward_authorization:r.forward_authorization,stream_upload:r.stream_upload,pool:Arc::new(Pool{max:self.pool_idle_per_route,idle_for:Duration::from_millis(self.pool_idle_timeout_ms),idle:Mutex::new(Vec::new())})});
         }
         routes.sort_by_key(|r|std::cmp::Reverse(r.prefix.len()));
         Ok(Policy{routes,slots:Arc::new(Semaphore::new(self.max_inflight)),connect:Duration::from_millis(self.connect_timeout_ms),total:Duration::from_millis(self.timeout_ms),upload:self.max_request_mib*1024*1024,download:self.max_response_mib*1024*1024})
@@ -111,8 +116,7 @@ fn request_headers(headers:&HeaderMap,route:&Route,ip:IpAddr,https:bool,id:Optio
     result.insert("x-forwarded-for",HeaderValue::from_str(&ip.to_string()).map_err(|_|())?);
     result.insert("x-forwarded-proto",HeaderValue::from_static(if https{"https"}else{"http"}));
     if let Some(id)=id{result.insert("x-request-id",HeaderValue::from_str(id).map_err(|_|())?);}
-    // One request per connection initially; no ambiguous reuse or retry.
-    result.insert(header::CONNECTION,HeaderValue::from_static("close"));
+    if route.pool.max==0{result.insert(header::CONNECTION,HeaderValue::from_static("close"));}
     Ok(result)
 }
 fn response_headers(headers:&mut HeaderMap)->Result<(),()>{
@@ -129,31 +133,133 @@ trait Io:AsyncRead+AsyncWrite+Unpin+Send{}
 impl<T:AsyncRead+AsyncWrite+Unpin+Send> Io for T{}
 struct ConnectionGuard(JoinHandle<()>);
 impl Drop for ConnectionGuard{fn drop(&mut self){self.0.abort();}}
-struct Download{inner:hyper::body::Incoming,_connection:ConnectionGuard,_permit:OwnedSemaphorePermit,deadline:Pin<Box<Sleep>>,left:u64,ended:bool}
+struct Connection{sender:hyper::client::conn::http1::SendRequest<Body>,_driver:ConnectionGuard}
+struct Idle{connection:Connection,expires:Instant}
+struct Pool{max:usize,idle_for:Duration,idle:Mutex<Vec<Idle>>}
+impl Pool{
+    fn prune(&self){
+        if let Ok(mut idle)=self.idle.lock(){let now=Instant::now();idle.retain(|e|e.expires>now&&!e.connection.sender.is_closed());}
+    }
+    fn take(&self)->Option<Connection>{
+        let mut idle=self.idle.lock().ok()?;
+        while let Some(e)=idle.pop(){
+            if e.expires>Instant::now()&&!e.connection.sender.is_closed(){return Some(e.connection)}
+        }
+        None
+    }
+    fn put(&self,connection:Connection){
+        if self.max==0||connection.sender.is_closed(){return}
+        if let Ok(mut idle)=self.idle.lock(){
+            let now=Instant::now();idle.retain(|e|e.expires>now&&!e.connection.sender.is_closed());
+            if idle.len()<self.max{idle.push(Idle{connection,expires:now+self.idle_for});}
+        }
+    }
+}
+const UP_PENDING:u8=0;
+const UP_COMPLETE:u8=1;
+const UP_LIMIT:u8=2;
+const UP_TIMEOUT:u8=3;
+const UP_ERROR:u8=4;
+struct Upload{inner:Body,state:Arc<AtomicU8>,deadline:Pin<Box<Sleep>>,left:u64,ended:bool}
+impl HttpBody for Upload{
+    type Data=Bytes;type Error=io::Error;
+    fn poll_frame(self:Pin<&mut Self>,cx:&mut Context<'_>)->Poll<Option<Result<Frame<Bytes>,Self::Error>>>{
+        let this=self.get_mut();
+        if this.ended{return Poll::Ready(None)}
+        if this.deadline.as_mut().poll(cx).is_ready(){
+            this.state.store(UP_TIMEOUT,Ordering::Release);this.ended=true;
+            return Poll::Ready(Some(Err(io::Error::new(io::ErrorKind::TimedOut,"upload deadline"))))
+        }
+        loop{match Pin::new(&mut this.inner).poll_frame(cx){
+            Poll::Ready(Some(Ok(frame)))=>match frame.into_data(){
+                Ok(data)=>{
+                    if data.len() as u64>this.left{
+                        this.state.store(UP_LIMIT,Ordering::Release);this.ended=true;
+                        return Poll::Ready(Some(Err(io::Error::other("upload body limit"))))
+                    }
+                    this.left-=data.len() as u64;
+                    if this.inner.is_end_stream(){this.state.store(UP_COMPLETE,Ordering::Release);this.ended=true;}
+                    return Poll::Ready(Some(Ok(Frame::data(data))))
+                },Err(_)=>continue
+            },
+            Poll::Ready(Some(Err(_)))=>{
+                this.state.store(UP_ERROR,Ordering::Release);this.ended=true;
+                return Poll::Ready(Some(Err(io::Error::other("upload body failed"))))
+            },
+            Poll::Ready(None)=>{this.state.store(UP_COMPLETE,Ordering::Release);this.ended=true;return Poll::Ready(None)},
+            Poll::Pending=>return Poll::Pending,
+        }}
+    }
+    fn is_end_stream(&self)->bool{self.ended}
+    fn size_hint(&self)->SizeHint{self.inner.size_hint()}
+}
+fn upload_failure(state:u8)->Option<(StatusCode,&'static str)>{
+    match state{UP_LIMIT=>Some((StatusCode::PAYLOAD_TOO_LARGE,"Proxy request body limit")),UP_TIMEOUT=>Some((StatusCode::REQUEST_TIMEOUT,"Proxy upload timeout")),UP_ERROR=>Some((StatusCode::BAD_REQUEST,"Proxy request body failed")),_=>None}
+}
+struct Download{inner:hyper::body::Incoming,connection:Option<Connection>,pool:Arc<Pool>,upload:Arc<AtomicU8>,_permit:OwnedSemaphorePermit,deadline:Pin<Box<Sleep>>,left:u64,ended:bool,reusable:bool}
+impl Download{
+    fn finish(&mut self,success:bool){
+        self.ended=true;
+        if let Some(connection)=self.connection.take(){
+            if success&&self.reusable&&self.upload.load(Ordering::Acquire)==UP_COMPLETE{self.pool.put(connection)}
+        }
+    }
+}
 impl HttpBody for Download{
     type Data=Bytes;type Error=io::Error;
     fn poll_frame(self:Pin<&mut Self>,cx:&mut Context<'_>)->Poll<Option<Result<Frame<Bytes>,Self::Error>>>{
         let this=self.get_mut();
         if this.ended{return Poll::Ready(None)}
         if this.deadline.as_mut().poll(cx).is_ready(){
-            this.ended=true;return Poll::Ready(Some(Err(io::Error::new(io::ErrorKind::TimedOut,"upstream deadline"))))
+            this.finish(false);return Poll::Ready(Some(Err(io::Error::new(io::ErrorKind::TimedOut,"upstream deadline"))))
         }
         loop{match Pin::new(&mut this.inner).poll_frame(cx){
             Poll::Ready(Some(Ok(frame)))=>match frame.into_data(){
                 Ok(bytes)=>{
-                    if bytes.len() as u64>this.left{this.ended=true;return Poll::Ready(Some(Err(io::Error::other("upstream body limit"))))}
-                    this.left-=bytes.len() as u64;return Poll::Ready(Some(Ok(Frame::data(bytes))))
-                },Err(_)=>continue // trailers are deliberately not forwarded
+                    if bytes.len() as u64>this.left{this.finish(false);return Poll::Ready(Some(Err(io::Error::other("upstream body limit"))))}
+                    this.left-=bytes.len() as u64;
+                    if this.inner.is_end_stream(){this.finish(true)}
+                    return Poll::Ready(Some(Ok(Frame::data(bytes))))
+                },Err(_)=>{if this.inner.is_end_stream(){this.finish(true);return Poll::Ready(None)}}
             },
-            Poll::Ready(Some(Err(_)))=>{this.ended=true;return Poll::Ready(Some(Err(io::Error::other("upstream body failed"))))},
-            Poll::Ready(None)=>{this.ended=true;return Poll::Ready(None)},
+            Poll::Ready(Some(Err(_)))=>{this.finish(false);return Poll::Ready(Some(Err(io::Error::other("upstream body failed"))))},
+            Poll::Ready(None)=>{this.finish(true);return Poll::Ready(None)},
             Poll::Pending=>return Poll::Pending,
         }}
     }
-    fn is_end_stream(&self)->bool{self.ended||self.inner.is_end_stream()}
+    fn is_end_stream(&self)->bool{self.ended}
     fn size_hint(&self)->SizeHint{self.inner.size_hint()}
 }
+async fn connect(route:&Route,connect_timeout:Duration,deadline:Instant)->Result<Connection,Response<Body>>{
+    let socket=match timeout_at(deadline,timeout(connect_timeout,async{
+        let stream=TcpStream::connect(route.address).await?;
+        stream.set_nodelay(true)?;
+        let io:Box<dyn Io>=if let Some((config,name))=&route.tls{
+            Box::new(tokio_rustls::TlsConnector::from(config.clone()).connect(name.clone(),stream).await?)
+        }else{Box::new(stream)};
+        Ok::<_,io::Error>(io)
+    })).await{
+        Ok(Ok(Ok(io)))=>io,Ok(Ok(Err(_)))=>return Err(failure(StatusCode::BAD_GATEWAY,"Upstream unavailable")),
+        _=>return Err(failure(StatusCode::GATEWAY_TIMEOUT,"Upstream connect timeout"))
+    };
+    let mut builder=hyper::client::conn::http1::Builder::new();
+    builder.max_headers(100).max_buf_size(65536);
+    let (sender,connection)=match timeout_at(deadline,builder.handshake(TokioIo::new(socket))).await{
+        Ok(Ok(pair))=>pair,Ok(Err(_))=>return Err(failure(StatusCode::BAD_GATEWAY,"Upstream handshake failed")),
+        Err(_)=>return Err(failure(StatusCode::GATEWAY_TIMEOUT,"Upstream handshake timeout"))
+    };
+    Ok(Connection{sender,_driver:ConnectionGuard(tokio::spawn(async move{let _=connection.await;}))})
+}
 impl Policy{
+    pub fn start_reaper(&self){
+        let pools:Vec<_>=self.routes.iter().filter(|r|r.pool.max!=0).map(|r|Arc::downgrade(&r.pool)).collect();
+        if pools.is_empty(){return}
+        tokio::spawn(async move{loop{
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let mut live=false;for p in &pools{if let Some(p)=p.upgrade(){p.prune();live=true;}}
+            if !live{break}
+        }});
+    }
     pub fn matches(&self,path:&str)->bool{self.routes.iter().any(|r|path.starts_with(&r.prefix))}
     pub async fn forward(&self,path:&str,target:&str,req:Request,ip:IpAddr,https:bool,id:Option<&str>,allow_auth:bool)->Response<Body>{
         let Some(route)=self.routes.iter().find(|r|path.starts_with(&r.prefix))else{return failure(StatusCode::NOT_FOUND,"Proxy route not found")};
@@ -167,42 +273,54 @@ impl Policy{
         let Ok(permit)=self.slots.clone().try_acquire_owned()else{return failure(StatusCode::SERVICE_UNAVAILABLE,"Proxy admission limit")};
         let deadline=Instant::now()+self.total;
         let method=req.method().clone();
-        // Bounded initial upload mode. Chunked uploads are decoded by Hyper;
-        // all body data is checked before contacting upstream.
-        let body=match timeout_at(deadline,axum::body::to_bytes(req.into_body(),self.upload)).await{
-            Ok(Ok(body))=>body,Ok(Err(_))=>return failure(StatusCode::PAYLOAD_TOO_LARGE,"Proxy request body limit"),
-            Err(_)=>return failure(StatusCode::REQUEST_TIMEOUT,"Proxy upload timeout")
+        if req.body().size_hint().lower()>self.upload as u64||
+            req.headers().get(header::CONTENT_LENGTH).and_then(|v|v.to_str().ok()).and_then(|v|v.parse::<u64>().ok()).is_some_and(|n|n>self.upload as u64){
+            return failure(StatusCode::PAYLOAD_TOO_LARGE,"Proxy request body limit")
+        }
+        let upload=Arc::new(AtomicU8::new(UP_PENDING));
+        let body=if route.stream_upload{
+            let inner=req.into_body();
+            if inner.is_end_stream()||inner.size_hint().exact()==Some(0){upload.store(UP_COMPLETE,Ordering::Release);Body::empty()}else{
+                Body::new(Upload{inner,state:upload.clone(),deadline:Box::pin(tokio::time::sleep_until(deadline)),left:self.upload as u64,ended:false})
+            }
+        }else{
+            match timeout_at(deadline,axum::body::to_bytes(req.into_body(),self.upload)).await{
+                Ok(Ok(body))=>{upload.store(UP_COMPLETE,Ordering::Release);Body::from(body)},
+                Ok(Err(_))=>return failure(StatusCode::PAYLOAD_TOO_LARGE,"Proxy request body limit"),
+                Err(_)=>return failure(StatusCode::REQUEST_TIMEOUT,"Proxy upload timeout")
+            }
         };
-        let socket=match timeout_at(deadline,timeout(self.connect,async{
-            let stream=TcpStream::connect(route.address).await?;
-            stream.set_nodelay(true)?;
-            let io:Box<dyn Io>=if let Some((config,name))=&route.tls{
-                Box::new(tokio_rustls::TlsConnector::from(config.clone()).connect(name.clone(),stream).await?)
-            }else{Box::new(stream)};
-            Ok::<_,io::Error>(io)
-        })).await{
-            Ok(Ok(Ok(io)))=>io,Ok(Ok(Err(_)))=>return failure(StatusCode::BAD_GATEWAY,"Upstream unavailable"),
-            _=>return failure(StatusCode::GATEWAY_TIMEOUT,"Upstream connect timeout")
+        // A stale pooled sender may be replaced ONLY before send_request.
+        // Never replay once any request may have reached the upstream.
+        let mut connection=loop{
+            if let Some(mut c)=route.pool.take(){
+                match timeout_at(deadline,c.sender.ready()).await{
+                    Ok(Ok(()))=>break c,
+                    Ok(Err(_))=>continue,
+                    Err(_)=>return failure(StatusCode::GATEWAY_TIMEOUT,"Upstream ready timeout")
+                }
+            }
+            match connect(route,self.connect,deadline).await{Ok(c)=>break c,Err(response)=>return response}
         };
-        let mut builder=hyper::client::conn::http1::Builder::new();
-        builder.max_headers(100).max_buf_size(65536);
-        let (mut sender,connection)=match timeout_at(deadline,builder.handshake(TokioIo::new(socket))).await{
-            Ok(Ok(pair))=>pair,Ok(Err(_))=>return failure(StatusCode::BAD_GATEWAY,"Upstream handshake failed"),
-            Err(_)=>return failure(StatusCode::GATEWAY_TIMEOUT,"Upstream handshake timeout")
-        };
-        let connection=ConnectionGuard(tokio::spawn(async move{let _=connection.await;}));
-        let mut outgoing=Request::new(Body::from(body));
+        let mut outgoing=Request::new(body);
         *outgoing.method_mut()=method.clone();*outgoing.uri_mut()=uri;*outgoing.version_mut()=Version::HTTP_11;*outgoing.headers_mut()=headers;
-        let response=match timeout_at(deadline,sender.send_request(outgoing)).await{
+        let result=timeout_at(deadline,connection.sender.send_request(outgoing)).await;
+        if let Some((status,message))=upload_failure(upload.load(Ordering::Acquire)){return failure(status,message)}
+        let response=match result{
             Ok(Ok(response))=>response,Ok(Err(_))=>return failure(StatusCode::BAD_GATEWAY,"Upstream response failed"),
             Err(_)=>return failure(StatusCode::GATEWAY_TIMEOUT,"Upstream response timeout")
         };
         let (mut parts,inner)=response.into_parts();
+        let close=parts.headers.get_all(header::CONNECTION).iter().any(|v|v.to_str().map_or(true,|s|s.split(',').any(|n|n.trim().eq_ignore_ascii_case("close"))));
+        let reusable=route.pool.max!=0&&parts.version==Version::HTTP_11&&!close;
         if parts.status.is_informational()||response_headers(&mut parts.headers).is_err(){return failure(StatusCode::BAD_GATEWAY,"Invalid upstream response")}
         let bodyless=method==Method::HEAD||matches!(parts.status.as_u16(),204|304);
         if !bodyless&&inner.size_hint().upper().is_some_and(|n|n>self.download){return failure(StatusCode::BAD_GATEWAY,"Upstream body limit")}
-        let body=if bodyless||inner.is_end_stream(){Body::empty()}else{
-            Body::new(Download{inner,_connection:connection,_permit:permit,deadline:Box::pin(tokio::time::sleep_until(deadline)),left:self.download,ended:false})
+        let body=if bodyless||inner.is_end_stream(){
+            if reusable&&inner.is_end_stream()&&upload.load(Ordering::Acquire)==UP_COMPLETE{route.pool.put(connection)}
+            Body::empty()
+        }else{
+            Body::new(Download{inner,connection:Some(connection),pool:route.pool.clone(),upload,_permit:permit,deadline:Box::pin(tokio::time::sleep_until(deadline)),left:self.download,ended:false,reusable})
         };
         parts.version=Version::HTTP_11;
         let mut response=Response::from_parts(parts,body);
@@ -214,7 +332,7 @@ impl Policy{
 mod tests{
     use super::*;
     #[test]fn header_boundary(){
-        let route=Route{prefix:"/".into(),address:"127.0.0.1:9000".parse().unwrap(),host:"backend.test:9000".parse().unwrap(),tls:None,forward_authorization:false};
+        let route=Route{prefix:"/".into(),address:"127.0.0.1:9000".parse().unwrap(),host:"backend.test:9000".parse().unwrap(),tls:None,forward_authorization:false,stream_upload:false,pool:Arc::new(Pool{max:0,idle_for:Duration::from_secs(1),idle:Mutex::new(Vec::new())})};
         let mut h=HeaderMap::new();h.insert("connection","x-private".parse().unwrap());h.insert("x-private","secret".parse().unwrap());h.insert("x-forwarded-for","fake".parse().unwrap());h.insert("authorization","Bearer secret".parse().unwrap());
         let out=request_headers(&h,&route,"192.0.2.4".parse().unwrap(),true,None).unwrap();
         assert_eq!(out["x-forwarded-for"],"192.0.2.4");assert_eq!(out["x-forwarded-proto"],"https");assert_eq!(out["host"],"backend.test:9000");
