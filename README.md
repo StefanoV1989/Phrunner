@@ -1,10 +1,26 @@
-# PHrunner — Rust-powered PHP application server
+<div align="center">
+  <img src="branding/saker-mark.svg" width="112" height="112" alt="Saker Server falcon logo">
 
-PHrunner embeds PHP 8.5 ZTS (Zend Engine) in a Rust/Tokio/Axum HTTP server. Run existing PHP applications in classic request mode without PHP-FPM, or explicitly opt into a persistent application adapter. PHP code still executes in Zend; it is not translated into Rust.
+  <h1>Saker Server</h1>
+  <strong>Built for everything. Optimized for PHP.</strong>
 
-**Release candidate, experimental / trusted loopback deployments only.** Public Internet exposure, arbitrary application-state isolation in persistent mode, full multi-tenant virtual hosting, production-grade transparent PostgreSQL pooling and security review are not complete. Do not use it as a production Nginx replacement yet.
+  Universal by design. Faster by nature.
 
-## Current SakerPHP manual
+  [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+  [Preview builds](https://github.com/StefanoV1989/Phrunner/releases) · [Builds and tests](https://github.com/StefanoV1989/Phrunner/actions) · [Roadmap](ROADMAP.md)
+</div>
+
+> **Status: active development / pre-release.** Saker Server is the current project name. No stable production release has been published. Earlier development snapshots, internal identifiers and benchmark artifacts belong to this same project, not to a predecessor product. Packaging and command names are transitional; examples retain actual executable, API and configuration identifiers until the release migration. Independent security review and production acceptance remain outstanding.
+
+## About Saker Server
+
+Saker Server is a general-purpose web server and reverse proxy written in Rust, designed for applications of any technology stack, with optional native PHP execution through the embedded Zend Engine. PHP runs in Zend, not as translated Rust code. Classic request mode preserves the PHP request lifecycle without PHP-FPM; an explicit persistent application adapter is experimental.
+
+This active development branch includes automated-verified isolated master/satellite hosting, HTTP/1.1 and HTTP/2, native TLS/ACME, static HTTP, access policies, logging, reverse proxy, load balancing and protected delivery. HTTP/3/QUIC is under development. No stable or production-ready release claim. See the manual and linked CI for exact verification scope.
+
+Development is AI-assisted under project-owner supervision. Published test and benchmark results are tied to the exact measured source revision; they do not establish production readiness or universal performance superiority.
+
+## Current implementation manual
 
 Start with the [current implementation manual](docs/manual/README.md): [SakerFile syntax](docs/manual/sakerfile.md), [TOML configuration](docs/manual/configuration.md), [CLI](docs/manual/cli.md), [PHP and databases](docs/manual/php-databases.md), and [TLS/ACME](docs/manual/tls.md). The manual describes the current candidate; older design notes below retain historical context. See its status labels before deploying.
 
@@ -44,13 +60,13 @@ The v0.3 candidate adds `server.hosts = ["example.com"]` (in the `[server]` tabl
 
 ## Native virtual host edge (v0.4 candidate)
 
-`phrunner serve --config /etc/phrunner/phrunner.toml` starts the Rust host router without loading Zend. Use [example global configuration](deployment/phrunner-edge.toml) and [systemd unit](deployment/phrunner-edge.service); each backend remains a separate PHrunner service, preferably a separate Unix account. `phrunner check-sites --config PATH` validates routing config; SIGHUP replaces only the host map atomically and retains last-good routes on invalid input. Listener/TLS/limit changes require restart. The edge implements `max_buffered_mib` (default 512, range 24–4096): each admitted request reserves 24 MiB (8 MiB request + 16 MiB response maxima) and retains its reservation while the owned request/response payload remains referenced. Effective admitted concurrency is at most min(max_inflight, floor(max_buffered_mib/24)); excess work receives 503. This is a conservative payload budget, not a bound on total process RSS or HTTP/TLS/kernel buffers. Slow-client admission, disconnect recovery, full response and aggregate budget passed in [CI #47](https://github.com/StefanoV1989/Phrunner/actions/runs/47547083774). Unknown hosts are rejected. Both upstream and listener are loopback-only. The current edge buffers request/response, does not support WebSocket upgrades, CONNECT or SSE, and is not a public production gateway. [v0.4 CI 47543018616](https://github.com/StefanoV1989/Phrunner/actions/runs/47543018616) passed routing, isolated backend processes, forwarding, unknown host rejection, invalid/valid route reload and upstream failure checks. Backend service lifecycle is administered by systemd, not automatically spawned by the edge.
+`phrunner serve --config /etc/phrunner/phrunner.toml` starts the Rust host router without loading Zend. Use [example global configuration](deployment/phrunner-edge.toml) and [systemd unit](deployment/phrunner-edge.service); each backend remains a separate Saker Server service, preferably a separate Unix account. `phrunner check-sites --config PATH` validates routing config; SIGHUP replaces only the host map atomically and retains last-good routes on invalid input. Listener/TLS/limit changes require restart. The edge implements `max_buffered_mib` (default 512, range 24–4096): each admitted request reserves 24 MiB (8 MiB request + 16 MiB response maxima) and retains its reservation while the owned request/response payload remains referenced. Effective admitted concurrency is at most min(max_inflight, floor(max_buffered_mib/24)); excess work receives 503. This is a conservative payload budget, not a bound on total process RSS or HTTP/TLS/kernel buffers. Slow-client admission, disconnect recovery, full response and aggregate budget passed in [CI #47](https://github.com/StefanoV1989/Phrunner/actions/runs/47547083774). Unknown hosts are rejected. Both upstream and listener are loopback-only. The current edge buffers request/response, does not support WebSocket upgrades, CONNECT or SSE, and is not a public production gateway. [v0.4 CI 47543018616](https://github.com/StefanoV1989/Phrunner/actions/runs/47543018616) passed routing, isolated backend processes, forwarding, unknown host rejection, invalid/valid route reload and upstream failure checks. Backend service lifecycle is administered by systemd, not automatically spawned by the edge.
 
 ## Development workflow and hot deployment
 
-**Deploy PHP application code, not a newly compiled server.** Classic mode supports atomic source updates with timestamp revalidation; persistent mode supports worker generation recycling and can use externally orchestrated rolling deployment without recompiling PHrunner. Native zero-downtime multi-file deployment across both modes is a target, not yet a verified turnkey capability. See [hot deployment contract and CI/CD guidance](docs/HOT-DEPLOY.md).
+**Deploy PHP application code, not a newly compiled server.** Classic mode supports atomic source updates with timestamp revalidation; persistent mode supports worker generation recycling and can use externally orchestrated rolling deployment without recompiling Saker Server. Managed generation replacement and rollback have automated coverage; application-specific persistent-state safety and production deployment acceptance remain separate. See [hot deployment contract and CI/CD guidance](docs/HOT-DEPLOY.md).
 
-PHrunner is not PHP-FPM internally: it embeds the PHP/Zend runtime in Rust instead of forwarding FastCGI requests. Classic mode deliberately preserves the familiar full-request PHP lifecycle. Each PHP request starts and shuts down independently; the next request sees newly deployed PHP source when OPcache timestamp revalidation is enabled (the supplied php.ini uses `opcache.validate_timestamps=1` and `opcache.revalidate_freq=0`). Use atomic file replacement or an atomic deployment procedure. Immutable OPcache settings require a restart/cache invalidation. Native resources, extensions and process-wide state still require normal operational monitoring.
+Saker Server is not PHP-FPM internally: it embeds the PHP/Zend runtime in Rust instead of forwarding FastCGI requests. Classic mode deliberately preserves the familiar full-request PHP lifecycle. Each PHP request starts and shuts down independently; the next request sees newly deployed PHP source when OPcache timestamp revalidation is enabled (the supplied php.ini uses `opcache.validate_timestamps=1` and `opcache.revalidate_freq=0`). Use atomic file replacement or an atomic deployment procedure. Immutable OPcache settings require a restart/cache invalidation. Native resources, extensions and process-wide state still require normal operational monitoring.
 
 Persistent mode is explicitly different. Put only stable worker initialization (Composer autoload, framework boot and immutable configuration) in `phrunner_run_once`. Put request construction, authentication, middleware, routing, controllers, models, response generation **and the necessary per-request cleanup** inside `phrunner_on_request`. Framework-specific cleanup belongs in a `finally` block after dispatch, including rollback/disconnection of outstanding database leases and clearing mutable request-scoped state. Returning a response does not automatically reset arbitrary application globals, singletons or static properties. No second entrypoint or changes to framework vendor code are required for the documented synthetic Laravel example. The compatibility helper runs the same callbacks once per request on ordinary PHP/FPM.
 
@@ -88,7 +104,7 @@ phrunner_on_request(static function (array $request) use ($app): array {
 });
 ```
 
-The same index runs under normal PHP/FPM using the portable fallback. In PHrunner persistent mode the native functions are available before Composer: `phrunner_run_once` executes during worker bootstrap and returns its result; `phrunner_on_request` registers one callback for subsequent requests. In classic mode and FPM both callbacks run on each request. No second entrypoint. The callback receives method, uri, query, cookie, body and server; returns an explicit status, headers and body tuple. A bare include of an arbitrary router is not automatically safe. Use application-specific request cleanup. The worker recycles after 10,000 callbacks, invalid result or generation replacement; restart the process after code/ini/vendor deployment. No native SAPI sessions, uploads, php://input, arbitrary output/exit or streaming in this mode. See [contract](docs/PERSISTENT-CALLBACK-EXPERIMENT.md).
+The same index runs under normal PHP/FPM using the portable fallback. In Saker Server persistent mode the native functions are available before Composer: `phrunner_run_once` executes during worker bootstrap and returns its result; `phrunner_on_request` registers one callback for subsequent requests. In classic mode and FPM both callbacks run on each request. No second entrypoint. The callback receives method, uri, query, cookie, body and server; returns an explicit status, headers and body tuple. A bare include of an arbitrary router is not automatically safe. Use application-specific request cleanup. The worker recycles after 10,000 callbacks, invalid result or generation replacement; restart the process after code/ini/vendor deployment. No native SAPI sessions, uploads, php://input, arbitrary output/exit or streaming in this mode. See [contract](docs/PERSISTENT-CALLBACK-EXPERIMENT.md).
 
 ### Laravel example
 
@@ -96,9 +112,9 @@ The same index runs under normal PHP/FPM using the portable fallback. In PHrunne
 
 ## Verified benchmark — Laravel 12.75.0 (v0.3, full saturation sweep)
 
-[Public benchmark run 47542384518](https://github.com/StefanoV1989/Phrunner/actions/runs/47542384518) completed all three worker-budget jobs (8, 16, 32) and the summary, 648 measurements total. Exact v0.3 candidate binary from [green CI](https://github.com/StefanoV1989/Phrunner/actions/runs/47487105802), four shared logical CPUs per job, C25/C50/C100, two opposite-order rounds, tracing JIT verified, no response cache. Ordinary Laravel, native single-index API, identical application and DB; PHrunner uses its native MySQL pool. The table reports the best observed persistent result per endpoint in the corrected 32-worker job, with other runtimes matched at the same concurrency. It is not a universal maximum.
+[Public benchmark run 47542384518](https://github.com/StefanoV1989/Phrunner/actions/runs/47542384518) completed all three worker-budget jobs (8, 16, 32) and the summary, 648 measurements total. Exact v0.3 candidate binary from [green CI](https://github.com/StefanoV1989/Phrunner/actions/runs/47487105802), four shared logical CPUs per job, C25/C50/C100, two opposite-order rounds, tracing JIT verified, no response cache. Ordinary Laravel, native single-index API, identical application and DB; Saker Server uses its native MySQL pool. The table reports the best observed persistent result per endpoint in the corrected 32-worker job, with other runtimes matched at the same concurrency. It is not a universal maximum.
 
-| Endpoint | C | FPM | FPM keepalive | FrankenPHP classic | PHrunner classic | PHrunner persistent | Persistent / FPM keepalive | Persistent RAM MiB |
+| Endpoint | C | FPM | FPM keepalive | FrankenPHP classic | Saker Server classic | Saker Server persistent | Persistent / FPM keepalive | Persistent RAM MiB |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
 | Ping | 100 | 1836.82 | 1881.77 | 1758.77 | 1962.51 | 11148.36 | 5.924x | 246.7 |
 | Route | 100 | 1801.69 | 1853.58 | 1743.35 | 1926.85 | 10334.05 | 5.575x | 345.7 |
@@ -121,9 +137,11 @@ certificate = "/etc/phrunner/tls/fullchain.pem"
 private_key = "/etc/phrunner/tls/key.pem"
 ```
 
-The same instance accepts HTTPS directly, using rustls. The classic PHP SAPI reports HTTPS and the request scheme from the actual transport, not a forwarded header. The candidate remains loopback-only; multi-domain routing, certificate automation, public hardening and independent review remain gates. TLS was verified in [v0.2 CI](https://github.com/StefanoV1989/Phrunner/actions/runs/47478205906).
+The same instance accepts HTTPS directly, using rustls. The classic PHP SAPI reports HTTPS and the request scheme from the actual transport, not a forwarded header. Standalone is loopback-only; isolated managed public ingress and certificate automation have separate automated coverage. Production hardening and independent review remain gates. TLS was verified in [v0.2 CI](https://github.com/StefanoV1989/Phrunner/actions/runs/47478205906).
 
 ## Databases
+
+Native MySQL and PostgreSQL pooling is opt-in and configured per satellite process, not globally. Each currently supports one exact local connection profile per engine, with independent credentials and size; nonmatching connections use the ordinary PHP driver. Both engines may be configured together. Multiple pooled profiles per engine and native remote TLS pooling are not implemented. Database grants must enforce tenant isolation; the pool does not act as a database authorization boundary. See the [database manual](docs/manual/php-databases.md) for per-site configuration.
 
 - MySQL: stock PDO/MySQLi; experimental opt-in native Rust/mysqlnd pool, with physical session reset, discard on uncertainty and no write replay. See [protocol and constraints](docs/MYSQL-PROTOCOL.md).
 - PostgreSQL: embedded stock `pdo_pgsql` and `pgsql` extensions, using libpq. Direct PDO DSNs are unchanged. The release candidate adds real PostgreSQL integration tests; the v0.2 candidate adds a bounded Rust-native session pool with explicit ROLLBACK/DISCARD ALL; the v0.4 candidate provides an optional PgBouncer session-pooling configuration for ordinary PDO/pgsql; the separate tokio-postgres service is not wired to libpq. An additional opt-in, in-process libpq session pool uses a Rust exclusive-lease registry with ordinary PDO/pgsql calls for one exact loopback connection profile; [CI #50](https://github.com/StefanoV1989/Phrunner/actions/runs/47597272732) passed authentication, reset/isolation, saturation, backend failure recovery and 336 matched database samples on experimental commit `8578348`. Combined v0.4 integration validation and final security review are pending. See [PostgreSQL](docs/POSTGRESQL.md).
@@ -150,7 +168,7 @@ MIT licensed. Developed with AI assistance and developer supervision. No private
 These are fixture-specific medians, not Laravel application throughput or universal database rankings. PostgreSQL uses INSERT RETURNING; engines retain distinct cache, durability and authentication defaults. Direct PostgreSQL reconnects and authenticates on every request; its low baseline is not an engine-only comparison. Both pools use standard PHP query APIs. The measured revision predates the combined edge integration. See [benchmark source](benchmarks/db_matched.py) and run artifacts for all worker/concurrency combinations, latency, CPU and RSS. No public deployment claim.
 
 
-## Verified native HTTP cache benchmark (experimental SakerPHP cache)
+## Verified native HTTP cache benchmark (experimental native cache)
 
 The [100-sample matched CI run #21](https://github.com/StefanoV1989/Phrunner/actions/runs/47638188042/job/146046165400) compared cache enabled and disabled on the same release binary ([source](https://github.com/StefanoV1989/Phrunner/tree/2c4d876503c4385f3de2cec4a74162c2519c9138)). PHP 8.5.13 ZTS classic request lifecycle, AMD EPYC 7763 hosted runner with **4 available logical CPUs**, 32 configured PHP threads and 100 concurrent HTTP/1.1 loopback connections for the following subset. SQLite read-only fixture: 10,000 posts, indexed join returning 25 records. Median of two opposite-order passes, four-second measurements after one-second warmup. Hit rate measured from actual Age headers; response status and body markers validated.
 

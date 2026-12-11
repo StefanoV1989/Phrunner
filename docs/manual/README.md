@@ -1,4 +1,4 @@
-# SakerPHP — current implementation manual
+# Saker Server — current implementation manual
 
 Development candidate; not a production release. This index links the current user-facing reference. See individual chapters for source checkpoints, verified behavior and remaining operational limitations. Historical development entries belong in [STATUS](../STATUS.md) and [ROADMAP](../../ROADMAP.md).
 

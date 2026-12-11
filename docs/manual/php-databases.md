@@ -56,3 +56,23 @@ sakerphp run --config /etc/sakerphp/shop.toml
 Application uses matching standard PDO DSN with sslmode=disable, timeout 5 and same credentials. Require explicit trusted local plaintext profile and password authentication; unrelated profiles remain direct, matching failures do not silently bypass. Do not use persistent PDO or pg_pconnect. Reset/discard on uncertainty; no SQL replay. For remote direct libpq use verified TLS and appropriate trusted CA; native loopback pool is not remote TLS pooling. Separate internal tokio-postgres service is not wired to PDO. External PgBouncer is optional, see [POSTGRESQL.md](../POSTGRESQL.md) for exact behavior, configuration and verified checkpoint; example in deployment/pgbouncer.ini.example. Other database engines not covered.
 
 Performance profiling PHRUNNER_SAPI_PROFILE=1 is opt-in diagnostics only; benchmark without profiler and without response cache for comparative baseline. See [release benchmarks](../RELEASE-BENCHMARKS.md).
+
+
+## Per-satellite database pool ownership (current implementation)
+
+The managed master launches each satellite with `env_clear().envs(&site.env)`; each site has its own process and native pools. Configure separate settings in the root-private master TOML under the existing site's `[sites.env]` table (not in global environment or public application files). All values are strings. Example fragment for one existing site, replace secret placeholders with separately provisioned credentials:
+
+```toml
+[sites.env]
+PHRUNNER_NATIVE_MYSQL = "1"
+PHRUNNER_PROXY_UPSTREAM = "127.0.0.1:3306"
+PHRUNNER_PROXY_USER = "tenant_a"
+PHRUNNER_PROXY_DB = "tenant_a"
+PHRUNNER_PROXY_PASSWORD = "<secret>"
+PHRUNNER_PROXY_UPSTREAM_PASSWORD = "<secret>"
+PHRUNNER_PROXY_MAX = "16"
+PHRUNNER_PG_POOL_DSN = "host=127.0.0.1 port=5432 dbname=tenant_a user=tenant_a password=<secret> sslmode=disable connect_timeout=5"
+PHRUNNER_PG_POOL_SIZE = "8"
+````
+
+Each site's configuration can enable either, both or neither pool. Credentials and physical sessions are not shared across sites. A replacement generation starts its own pools; overlapping generations can temporarily consume the sum of their connection limits. The existing implementation has exactly one native profile per engine per process. Other DSNs remain direct driver connections; no native multi-profile registry or remote TLS pooling. Database users/roles and grants must enforce access to only the authorized databases; pooling is not an outbound-connection ACL and cannot prevent an application from using additional valid credentials. Keep the master config private; do not delegate root-managed credentials or unrestricted configuration edits to tenants. Per-site network isolation and aggregate connection quotas are distinct hosting controls. Changes to site.env require master configuration restart. Source-reviewed configuration example, not a new integration test or production certification.
