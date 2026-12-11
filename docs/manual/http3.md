@@ -28,3 +28,7 @@ max_streams = 32
 idle_seconds = 30
 max_header_bytes = 32768
 ```
+
+## Batch C — independent client fixture and TCP advertisement (candidate)
+
+TCP HTTPS router gains an Alt-Svc layer only when standalone UDP endpoint initialization succeeds: h3=":PORT"; ma=60 on successful responses, otherwise unchanged TCP path. Disabled sites acquire no middleware. Cached hints expire after 60 seconds; browser fallback remains TCP. Reject invalid TE (only trailers permitted), connection-specific headers, duplicate or invalid Content-Length. Independent aioquic 1.3.0 fixture verifies TLS, H3 PHP protocol and peer/scheme, binary POST, static range and HEAD, direct authenticated private handoff, bound single-use Ghost URL, multiplexed requests, authority mismatch and continued TCP HTTPS. Added to final gate and one focused [http3-midpoint] workflow, no paired benchmark or master suite. Tests written, actual run pending. Managed shared-port UDP and graceful generation draining are still open; standalone advertisement is not a managed deployment claim.

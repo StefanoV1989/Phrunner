@@ -1,7 +1,8 @@
 //! Standalone HTTP/3 ingress candidate. Existing HTTP request pipeline is
 //! shared, TLS identity comes only from the QUIC handshake.
 use crate::{App,Body,Bytes,Reply,MAX_REQUEST,quic_transport::{self,Limits},connection_limit,handle_transport,admitted_body,plain};
-use axum::http::{header,Method,StatusCode,Version,Request,Response};
+use axum::http::{header,Method,StatusCode,Version,Response,HeaderValue};
+use axum::{Router,middleware::{self,Next},extract::Request};
 use bytes::Buf;
 use http_body::Body as HttpBody;
 use std::{future::poll_fn,io,net::SocketAddr,pin::Pin,sync::Arc,time::Duration};
@@ -10,6 +11,19 @@ const HANDSHAKE:Duration=Duration::from_secs(5);
 const REQUEST_BODY:Duration=Duration::from_secs(15);
 const WRITE:Duration=Duration::from_secs(30);
 const BODY_SLOTS:usize=8;
+// Only the enabled TCP router acquires this layer; the ordinary router
+// remains unchanged. Short lifetime bounds stale hints on restart.
+pub fn tcp_router(router:Router,port:Option<u16>)->Router{
+    let Some(port)=port else{return router};
+    let value=HeaderValue::from_str(&format!("h3=\":{port}\"; ma=60")).expect("valid Alt-Svc");
+    router.layer(middleware::from_fn(move|req:Request,next:Next|{
+        let value=value.clone();async move{
+            let mut response=next.run(req).await;
+            if response.status().is_success(){response.headers_mut().insert(header::ALT_SVC,value);}
+            response
+        }
+    }))
+}
 pub struct Running{endpoint:quinn::Endpoint,task:JoinHandle<()>}
 impl Drop for Running{
     fn drop(&mut self){self.endpoint.close(0u32.into(),b"shutdown");self.task.abort();}
@@ -33,7 +47,7 @@ pub fn start(app:Arc<App>,local:SocketAddr,tls:&rustls::ServerConfig,limits:Limi
                     let (app,limits,bodies)=(app.clone(),limits.clone(),bodies.clone());
                     connections.spawn(async move{
                         let (_permit,_ip_lease)=(permit,ip_lease);
-                        let Ok(Ok(conn))=timeout(HANDSHAKE,incoming).await else{return};
+                        let Ok(Ok(conn))=timeout(HANDSHAKE,async move{incoming.await}).await else{return};
                         let guard=ConnectionGuard(conn.clone());
                         let Some(data)=conn.handshake_data().and_then(|v|v.downcast::<quinn::crypto::rustls::HandshakeData>().ok())else{return};
                         let Some(sni)=data.server_name else{return};
@@ -56,6 +70,7 @@ pub fn start(app:Arc<App>,local:SocketAddr,tls:&rustls::ServerConfig,limits:Limi
                                         let invalid=req.uri().scheme_str()!=Some("https")||
                                             req.uri().authority().is_none_or(|a|a.as_str().contains('@')||!a.host().eq_ignore_ascii_case(&sni))||
                                             req.headers().keys().any(|n|forbidden(n.as_str()))||
+                                            req.headers().get_all(header::TE).iter().any(|v|!v.as_bytes().eq_ignore_ascii_case(b"trailers"))||
                                             req.headers().get_all(header::CONTENT_LENGTH).iter().count()>1;
                                         let declared=req.headers().get(header::CONTENT_LENGTH).map(|v|v.to_str().ok().and_then(|s|s.parse::<usize>().ok()));
                                         let response:Reply=if invalid||declared==Some(None){

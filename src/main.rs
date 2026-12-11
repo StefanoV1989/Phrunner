@@ -1065,7 +1065,7 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
                 rustls.alpn_protocols=vec![b"h2".to_vec(),b"http/1.1".to_vec()];rustls.max_early_data_size=0;
                 let listener=connection_limit::DirectTlsListener::new(tokio::net::TcpListener::bind(local).await?,connections.clone(),Arc::new(rustls));
                 println!("PHrunner listening on https://{local} (TCP admission enabled)");
-                return serve_worker!(listener,Router::new().fallback(handle_limited).with_state(app),connection_limit::DirectPeer,connection_limit::DirectPeer)
+                return serve_worker!(listener,http3_ingress::tcp_router(Router::new().fallback(handle_limited).with_state(app),_http3_guard.as_ref().map(|_|local.port())),connection_limit::DirectPeer,connection_limit::DirectPeer)
             }
             let control=axum_server::Handle::new();
             let stop=control.clone();
@@ -1077,7 +1077,7 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
             });
             println!("PHrunner listening on https://{local} ({threads} PHP ZTS threads, {inflight} max in-flight PHP requests)");
             let result=axum_server::bind_rustls(local,config).handle(control)
-                .serve(Router::new().fallback(handle).with_state(app).into_make_service_with_connect_info::<SocketAddr>()).await;
+                .serve(http3_ingress::tcp_router(Router::new().fallback(handle).with_state(app),_http3_guard.as_ref().map(|_|local.port())).into_make_service_with_connect_info::<SocketAddr>()).await;
             signal_task.abort();
             return result;
         }
