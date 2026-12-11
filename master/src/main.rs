@@ -16,6 +16,7 @@ mod process_executor;
 mod managed_process;
 #[allow(dead_code)]
 mod process_intent;
+mod process_fleet;
 mod audit;
 mod acme_http01;
 mod acme_client;
