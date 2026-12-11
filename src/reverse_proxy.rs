@@ -31,12 +31,14 @@ struct RouteConfig{
     ca_file:Option<PathBuf>,
     #[serde(default)] forward_authorization:bool,
     #[serde(default)] stream_upload:bool,
+    sse_max_duration_ms:Option<u64>,
+    sse_idle_timeout_ms:Option<u64>,
 }
 struct Route{
     prefix:String,address:SocketAddr,host:HeaderValue,
     tls:Option<(Arc<rustls::ClientConfig>,rustls::pki_types::ServerName<'static>)>,
     forward_authorization:bool,
-    stream_upload:bool,pool:Arc<Pool>,
+    stream_upload:bool,pool:Arc<Pool>,sse:Option<(Duration,Duration)>,
 }
 pub struct Policy{routes:Vec<Route>,slots:Arc<Semaphore>,connect:Duration,total:Duration,upload:usize,download:u64}
 fn valid_prefix(p:&str)->bool{
@@ -77,9 +79,18 @@ impl Config{
             }else{
                 if r.ca_file.is_some(){return Err("CA file requires upstream TLS".into())}None
             };
+            let sse=match (r.sse_max_duration_ms,r.sse_idle_timeout_ms){
+                (None,None)=>None,
+                (Some(total),idle)=>{
+                    let idle=idle.unwrap_or(15000);
+                    if !(1000..=3600000).contains(&total)||!(100..=120000).contains(&idle)||idle>total{return Err("invalid SSE timeout limits".into())}
+                    Some((Duration::from_millis(total),Duration::from_millis(idle)))
+                },
+                (None,Some(_))=>return Err("SSE idle timeout requires sse_max_duration_ms".into()),
+            };
             let default_port=if r.tls{443}else{80};
             let host=if r.address.port()==default_port{r.host.clone()}else{format!("{}:{}",r.host,r.address.port())};
-            routes.push(Route{prefix:r.prefix,address:r.address,host:HeaderValue::from_str(&host)?,tls,forward_authorization:r.forward_authorization,stream_upload:r.stream_upload,pool:Arc::new(Pool{max:self.pool_idle_per_route,idle_for:Duration::from_millis(self.pool_idle_timeout_ms),idle:Mutex::new(Vec::new())})});
+            routes.push(Route{prefix:r.prefix,address:r.address,host:HeaderValue::from_str(&host)?,tls,forward_authorization:r.forward_authorization,stream_upload:r.stream_upload,sse,pool:Arc::new(Pool{max:self.pool_idle_per_route,idle_for:Duration::from_millis(self.pool_idle_timeout_ms),idle:Mutex::new(Vec::new())})});
         }
         routes.sort_by_key(|r|std::cmp::Reverse(r.prefix.len()));
         Ok(Policy{routes,slots:Arc::new(Semaphore::new(self.max_inflight)),connect:Duration::from_millis(self.connect_timeout_ms),total:Duration::from_millis(self.timeout_ms),upload:self.max_request_mib*1024*1024,download:self.max_response_mib*1024*1024})
@@ -196,7 +207,7 @@ impl HttpBody for Upload{
 fn upload_failure(state:u8)->Option<(StatusCode,&'static str)>{
     match state{UP_LIMIT=>Some((StatusCode::PAYLOAD_TOO_LARGE,"Proxy request body limit")),UP_TIMEOUT=>Some((StatusCode::REQUEST_TIMEOUT,"Proxy upload timeout")),UP_ERROR=>Some((StatusCode::BAD_REQUEST,"Proxy request body failed")),_=>None}
 }
-struct Download{inner:hyper::body::Incoming,connection:Option<Connection>,pool:Arc<Pool>,upload:Arc<AtomicU8>,_permit:OwnedSemaphorePermit,deadline:Pin<Box<Sleep>>,left:u64,ended:bool,reusable:bool}
+struct Download{inner:hyper::body::Incoming,connection:Option<Connection>,pool:Arc<Pool>,upload:Arc<AtomicU8>,_permit:OwnedSemaphorePermit,deadline:Pin<Box<Sleep>>,idle:Option<(Duration,Pin<Box<Sleep>>)>,left:u64,ended:bool,reusable:bool}
 impl Download{
     fn finish(&mut self,success:bool){
         self.ended=true;
@@ -213,11 +224,15 @@ impl HttpBody for Download{
         if this.deadline.as_mut().poll(cx).is_ready(){
             this.finish(false);return Poll::Ready(Some(Err(io::Error::new(io::ErrorKind::TimedOut,"upstream deadline"))))
         }
+        if this.idle.as_mut().is_some_and(|(_,timer)|timer.as_mut().poll(cx).is_ready()){
+            this.finish(false);return Poll::Ready(Some(Err(io::Error::new(io::ErrorKind::TimedOut,"upstream event idle timeout"))))
+        }
         loop{match Pin::new(&mut this.inner).poll_frame(cx){
             Poll::Ready(Some(Ok(frame)))=>match frame.into_data(){
                 Ok(bytes)=>{
                     if bytes.len() as u64>this.left{this.finish(false);return Poll::Ready(Some(Err(io::Error::other("upstream body limit"))))}
                     this.left-=bytes.len() as u64;
+                    if !bytes.is_empty(){if let Some((duration,timer))=&mut this.idle{timer.as_mut().reset(Instant::now()+*duration);}}
                     if this.inner.is_end_stream(){this.finish(true)}
                     return Poll::Ready(Some(Ok(Frame::data(bytes))))
                 },Err(_)=>{if this.inner.is_end_stream(){this.finish(true);return Poll::Ready(None)}}
@@ -312,15 +327,18 @@ impl Policy{
         };
         let (mut parts,inner)=response.into_parts();
         let close=parts.headers.get_all(header::CONNECTION).iter().any(|v|v.to_str().map_or(true,|s|s.split(',').any(|n|n.trim().eq_ignore_ascii_case("close"))));
-        let reusable=route.pool.max!=0&&parts.version==Version::HTTP_11&&!close;
+        let sse=if method==Method::GET&&parts.status==StatusCode::OK&&parts.headers.get(header::CONTENT_TYPE).and_then(|v|v.to_str().ok()).is_some_and(|v|v.split(';').next().is_some_and(|s|s.trim().eq_ignore_ascii_case("text/event-stream"))){route.sse}else{None};
+        let reusable=route.pool.max!=0&&parts.version==Version::HTTP_11&&!close&&sse.is_none();
         if parts.status.is_informational()||response_headers(&mut parts.headers).is_err(){return failure(StatusCode::BAD_GATEWAY,"Invalid upstream response")}
+        if sse.is_some(){parts.headers.insert(header::CACHE_CONTROL,HeaderValue::from_static("no-store"));parts.headers.remove(header::EXPIRES);}
         let bodyless=method==Method::HEAD||matches!(parts.status.as_u16(),204|304);
         if !bodyless&&inner.size_hint().upper().is_some_and(|n|n>self.download){return failure(StatusCode::BAD_GATEWAY,"Upstream body limit")}
         let body=if bodyless||inner.is_end_stream(){
             if reusable&&inner.is_end_stream()&&upload.load(Ordering::Acquire)==UP_COMPLETE{route.pool.put(connection)}
             Body::empty()
         }else{
-            Body::new(Download{inner,connection:Some(connection),pool:route.pool.clone(),upload,_permit:permit,deadline:Box::pin(tokio::time::sleep_until(deadline)),left:self.download,ended:false,reusable})
+            let (deadline,idle)=match sse{Some((total,idle))=>{let now=Instant::now();(now+total,Some((idle,Box::pin(tokio::time::sleep_until(now+idle)))))},None=>(deadline,None)};
+            Body::new(Download{inner,connection:Some(connection),pool:route.pool.clone(),upload,_permit:permit,deadline:Box::pin(tokio::time::sleep_until(deadline)),idle,left:self.download,ended:false,reusable})
         };
         parts.version=Version::HTTP_11;
         let mut response=Response::from_parts(parts,body);
@@ -332,7 +350,7 @@ impl Policy{
 mod tests{
     use super::*;
     #[test]fn header_boundary(){
-        let route=Route{prefix:"/".into(),address:"127.0.0.1:9000".parse().unwrap(),host:"backend.test:9000".parse().unwrap(),tls:None,forward_authorization:false,stream_upload:false,pool:Arc::new(Pool{max:0,idle_for:Duration::from_secs(1),idle:Mutex::new(Vec::new())})};
+        let route=Route{prefix:"/".into(),address:"127.0.0.1:9000".parse().unwrap(),host:"backend.test:9000".parse().unwrap(),tls:None,forward_authorization:false,stream_upload:false,sse:None,pool:Arc::new(Pool{max:0,idle_for:Duration::from_secs(1),idle:Mutex::new(Vec::new())})};
         let mut h=HeaderMap::new();h.insert("connection","x-private".parse().unwrap());h.insert("x-private","secret".parse().unwrap());h.insert("x-forwarded-for","fake".parse().unwrap());h.insert("authorization","Bearer secret".parse().unwrap());
         let out=request_headers(&h,&route,"192.0.2.4".parse().unwrap(),true,None).unwrap();
         assert_eq!(out["x-forwarded-for"],"192.0.2.4");assert_eq!(out["x-forwarded-proto"],"https");assert_eq!(out["host"],"backend.test:9000");
