@@ -16,7 +16,7 @@ Development candidate; not a production release. This index links the current us
 | [Reverse proxy HTTP/HTTPS](proxy.md) | Verified pinned HTTP(S), streaming, pooling, SSE and WebSocket |
 | [Load balancing](load-balancing.md) | Verified grouped upstreams, weighted round robin and passive health |
 | [Protected delivery](private-delivery.md) | Verified confined attachments, Ghost URLs, generated files, shared registry |
-| [HTTP/3 and QUIC](http3.md) | Implementation in progress; not enabled |
+| [HTTP/3 and QUIC](http3.md) | Verified opt-in standalone and managed shared-port QUIC; operational limits |
 | [Documentation requirements](../DOCUMENTATION-ROADMAP.md) | Mandatory documentation and macroarea closure gate |
 
 ## Macroarea verification
@@ -36,3 +36,5 @@ Development candidate; not a production release. This index links the current us
 Conventions: `sakerphp` is the public command; `phrunner` and `phrunner-master` are internal executables. `SakerFile` is case-sensitive, without extension. Examples use illustrative paths, users, domains and placeholders; provision actual files, permissions and DNS before running them. Do not copy placeholders as secrets or assume global installation. Never expose experimental builds as production-ready.
 
 Examples may use illustrative paths/domains. Individual tests verify supported settings; illustrative combined examples are not necessarily executed verbatim. Ship the matching documentation with each release.
+
+| HTTP/3 / QUIC | [4eeb4ea](https://github.com/StefanoV1989/Phrunner/commit/4eeb4ea9e528df2018a469e89967619c4b880211), [CI](https://github.com/StefanoV1989/Phrunner/actions/runs/48778809644/attempts/2) | Consolidated manual/configuration; full regression and paired benchmark passed |
