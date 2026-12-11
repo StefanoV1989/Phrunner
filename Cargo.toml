@@ -6,6 +6,8 @@ license = "MIT"
 build = "build.rs"
 
 [dependencies]
+quinn-proto = { version = "=0.11.19", default-features = false, features = ["rustls-aws-lc-rs"] }
+aws-lc-rs = "1"
 regex = "1"
 rustls = { version = "0.23", default-features = false, features = ["std", "tls12"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["tls12"] }

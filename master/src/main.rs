@@ -38,6 +38,11 @@ mod quic_routes;
 #[allow(dead_code)]
 #[path="../../src/quic_datagram.rs"]
 mod quic_datagram;
+#[allow(dead_code)]
+#[path="../../src/quic_identity.rs"]
+mod quic_identity;
+#[allow(dead_code)]
+mod quic_relay;
 use std::net::SocketAddr;
 fn audited(command:&'static str,args:&[String],run:fn(&[String])->Result<(),Box<dyn std::error::Error>>)->Result<(),Box<dyn std::error::Error>>{
     let enabled=args.first().is_some_and(|path|supervisor::audit_enabled(std::path::Path::new(path)));

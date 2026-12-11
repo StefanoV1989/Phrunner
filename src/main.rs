@@ -3,6 +3,10 @@ mod handoff;
 mod handoff_tls;
 mod tls_expiry;
 mod quic_transport;
+#[allow(dead_code)]
+mod quic_identity;
+#[allow(dead_code)]
+mod quic_datagram;
 mod http3_ingress;
 mod acme_files;
 mod edge;

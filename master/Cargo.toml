@@ -5,6 +5,9 @@ edition = "2021"
 license = "MIT"
 
 [dependencies]
+quinn-proto = { version = "=0.11.19", default-features = false, features = ["rustls-aws-lc-rs"] }
+aws-lc-rs = "1"
+clienthello = "=0.2.2"
 base64 = "0.22"
 subtle = "2.6"
 sha2 = "0.10"
