@@ -57,6 +57,10 @@ pub enum Operation{
     Stop{site:String,name:String},
     Restart{site:String,name:String},
     Register{site:String,spec:Spec},
+    Delete{site:String,name:String},
+    Update{site:String,spec:Spec},
+    Logs{site:String,name:String,stderr:bool,bytes:usize},
+    Events{site:String,name:String,after:u64},
 }
 #[derive(Deserialize,Serialize)]
 #[serde(deny_unknown_fields)]
@@ -150,10 +154,14 @@ fn parse(args:&[String])->io::Result<(PathBuf,Operation)>{
     let mut policy=Policy{restart:Restart::Always,..Policy::default()};
     let mut env=HashMap::from([("PATH".into(),"/usr/bin:/bin".into())]);
     let mut custom=false;let mut command=None;
+    let mut stderr=false;let mut bytes=8192usize;let mut after=0u64;let mut read_options=false;
     while i<args.len(){
         let key=args[i].as_str();
         if key=="--"{i+=1;command=Some(&args[i..]);break}
         match key{
+            "--stderr" if op=="logs"=>{stderr=true;read_options=true;i+=1;},
+            "--bytes" if op=="logs"=>{bytes=take_flag(args,&mut i)?.parse().map_err(io::Error::other)?;read_options=true;},
+            "--after" if op=="watch"||op=="events"=>{after=take_flag(args,&mut i)?.parse().map_err(io::Error::other)?;read_options=true;},
             "--site" if site.is_none()=>site=Some(take_flag(args,&mut i)?),
             "--name" if name.is_none()=>name=Some(take_flag(args,&mut i)?),
             "--cwd" if cwd.is_none()=>{cwd=Some(PathBuf::from(take_flag(args,&mut i)?));custom=true;},
@@ -170,22 +178,42 @@ fn parse(args:&[String])->io::Result<(PathBuf,Operation)>{
     let name=name.ok_or_else(||invalid("--name required"))?;
     if !safe_name(&name){return Err(invalid("invalid process name"))}
     let operation=match (op,command){
-        ("start",Some(argv))=>{
+        ("start"|"update",Some(argv)) if !read_options=>{
             let executable=argv.first().ok_or_else(||invalid("missing executable after --"))?;
             let executable=if executable=="php"{PathBuf::from("/usr/bin/php")}else{PathBuf::from(executable)};
             let spec=Spec{command:Definition{name,executable,args:argv[1..].to_vec(),cwd:cwd.ok_or_else(||invalid("--cwd required when registering"))?,env,policy},limits,auto_start:true};
-            spec.command.validate().map_err(invalid)?;spec.limits.validate()?;Operation::Register{site,spec}
+            spec.command.validate().map_err(invalid)?;spec.limits.validate()?;
+            if op=="update"{Operation::Update{site,spec}}else{Operation::Register{site,spec}}
         }
         ("start",None) if !custom=>Operation::Start{site,name},
         ("stop",None) if !custom=>Operation::Stop{site,name},
         ("restart",None) if !custom=>Operation::Restart{site,name},
         ("status",None) if !custom=>Operation::Status{site,name},
+        ("delete",None) if !custom=>Operation::Delete{site,name},
+        ("logs",None) if !custom&&(1..=32768).contains(&bytes)=>Operation::Logs{site,name,stderr,bytes},
+        ("watch"|"events",None) if !custom=>Operation::Events{site,name,after},
         _=>return Err(invalid("invalid process command/options"))
     };
     Ok((root,operation))
 }
 pub fn cli(args:&[String])->Result<(),Box<dyn std::error::Error>>{
     let(root,op)=parse(args)?;
+    let sub=if args.first().is_some_and(|s|s=="--state-dir"){args.get(2)}else{args.first()};
+    if let Operation::Events{site,name,after}= &op{
+        let mut after=*after;
+        loop{
+            let r=exchange(&root,Operation::Events{site:site.clone(),name:name.clone(),after})?;
+            if !r.ok{return Err("process events rejected".into())}
+            if r.data["gap"].as_bool()==Some(true){eprintln!("SAKER_PROCESS_EVENT_GAP: older events rotated away");}
+            let next=r.data["next"].as_u64().ok_or("missing event cursor")?;
+            if sub.is_some_and(|s|s=="events"){println!("{}",serde_json::to_string_pretty(&r.data)?);return Ok(())}
+            let events=r.data["events"].as_array().ok_or("missing events")?;
+            for e in events{println!("{}",serde_json::to_string(e)?);}
+            std::io::stdout().flush()?;
+            after=next;
+            if after>=r.data["latest"].as_u64().unwrap_or(after){std::thread::sleep(Duration::from_secs(1));}
+        }
+    }
     let r=exchange(&root,op)?;
     println!("{}",serde_json::to_string_pretty(&r.data)?);
     if !r.ok{return Err("process operation rejected".into())}
