@@ -36,6 +36,12 @@ impl ManagedProcess{
     pub fn force_shutdown(&mut self)->io::Result<()>{
         let r=(||{if self.running.is_some(){self.apply(Action::Kill)?;self.poll_inner()?;}Ok(())})();self.guard(r)
     }
+    pub fn uid(&self)->u32{self.uid}
+    pub fn name(&self)->&str{&self.def.name}
+    pub fn status(&self)->serde_json::Value{
+        let now=self.now();
+        serde_json::json!({"name":self.name(),"uid":self.uid,"pid":self.pid(),"faulted":self.faulted,"state":self.state(),"uptime_ms":self.state.started_ms.map(|t|now.saturating_sub(t)),"downtime_ms":self.state.down_since_ms.map(|t|now.saturating_sub(t))})
+    }
     pub fn state(&self)->&State{&self.state}
     pub fn pid(&self)->Option<u32>{self.running.as_ref().map(Running::pid)}
     pub fn faulted(&self)->bool{self.faulted}
