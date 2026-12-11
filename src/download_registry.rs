@@ -42,9 +42,8 @@ fn digest(bytes:&[u8])->Key{
 }
 fn token_key(token:&str)->Result<Key,Error>{
     if token.len()!=43{return Err(Error::Unavailable)}
-    let mut bytes=[0u8;32];
-    if URL_SAFE_NO_PAD.decode_slice(token,&mut bytes).ok()!=Some(32)
-        || URL_SAFE_NO_PAD.encode(bytes)!=token{return Err(Error::Unavailable)}
+    let bytes=URL_SAFE_NO_PAD.decode(token).map_err(|_|Error::Unavailable)?;
+    if bytes.len()!=32||URL_SAFE_NO_PAD.encode(&bytes)!=token{return Err(Error::Unavailable)}
     Ok(digest(&bytes))
 }
 impl<T> Registry<T>{

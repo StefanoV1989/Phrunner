@@ -15,6 +15,7 @@ fn default_slots()->usize{16}
 #[serde(deny_unknown_fields)]
 pub struct Config{
     #[serde(default)] allow_php:bool,
+    #[serde(default)] ghost_links:bool,
     mappings:BTreeMap<String,String>,
     #[serde(default="default_max")] max_file_mib:u32,
     #[serde(default="default_timeout")] stream_timeout_seconds:u32,
@@ -22,9 +23,10 @@ pub struct Config{
 }
 pub struct Policy{
     pub allow_php:bool,
-    roots:BTreeMap<String,Arc<File>>,
-    static_policy:static_http::Policy,
-    slots:Arc<Semaphore>,
+    pub(crate) roots:BTreeMap<String,Arc<File>>,
+    pub(crate) static_policy:static_http::Policy,
+    pub(crate) slots:Arc<Semaphore>,
+    pub(crate) ghosts:Option<Arc<crate::download_registry::Registry<crate::ghost_delivery::GhostFile>>>,
 }
 fn identifier(s:&str)->bool{
     !s.is_empty()&&s.len()<=64&&s.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'_'|b'-'))
@@ -35,6 +37,7 @@ fn safe_relative(s:&str)->bool{
 impl Config{
     pub fn compile(self,root:&Path,public:&Path)->Result<Arc<Policy>,Box<dyn std::error::Error>>{
         if self.mappings.is_empty()||self.mappings.len()>16||!(1..=128).contains(&self.max_inflight){return Err("invalid private delivery limits".into())}
+        if self.ghost_links&&!self.allow_php{return Err("ghost_links requires allow_php".into())}
         let static_policy=static_http::Policy{max_file_mib:self.max_file_mib,stream_timeout_seconds:self.stream_timeout_seconds,precompressed:false,..Default::default()};
         static_policy.validate()?;
         let app=File::open(root)?;
@@ -48,7 +51,8 @@ impl Config{
             if !dir.metadata()?.is_dir(){return Err("private mapping must be a directory".into())}
             paths.push(absolute);roots.insert(id,Arc::new(dir));
         }
-        Ok(Arc::new(Policy{allow_php:self.allow_php,roots,static_policy,slots:Arc::new(Semaphore::new(self.max_inflight))}))
+        let ghosts=if self.ghost_links{Some(crate::download_registry::Registry::new(256).map_err(|_|"ghost registry limits")?)}else{None};
+        Ok(Arc::new(Policy{allow_php:self.allow_php,roots,static_policy,slots:Arc::new(Semaphore::new(self.max_inflight)),ghosts}))
     }
 }
 #[derive(Clone)]
@@ -68,8 +72,19 @@ pub fn reject(status:StatusCode)->Reply{
     Response::builder().status(status).header(header::CACHE_CONTROL,"private, no-store")
         .header(header::CONTENT_TYPE,"text/plain; charset=utf-8").body(Body::from("Private delivery unavailable")).unwrap()
 }
+pub(crate) fn attachment(filename:&str)->HeaderValue{
+    HeaderValue::from_str(&format!("attachment; filename=\"{filename}\"")).expect("validated ASCII filename")
+}
 pub struct Prepared{request:static_http::Request,allowed:bool}
 impl Policy{
+    pub fn ghosts_enabled(&self)->bool{self.ghosts.is_some()}
+    pub(crate) fn resolve(&self,value:&str)->Option<(Arc<File>,String)>{
+        let (id,relative)=value.split_once('/')?;
+        if !identifier(id)||!safe_relative(relative){return None}
+        let path=format!("/{relative}");
+        if routing::normalize(&path).as_deref()!=Some(path.as_str())||relative.to_ascii_lowercase().contains(".php"){return None}
+        Some((self.roots.get(id)?.clone(),path))
+    }
     pub fn prepare(&self,method:&Method,h:&HeaderMap)->Prepared{
         let allowed=matches!(*method,Method::GET|Method::HEAD);
         Prepared{request:static_http::Request::from_headers(h,*method==Method::HEAD,allowed,&self.static_policy),allowed}
@@ -80,11 +95,9 @@ impl Policy{
             let mut r=reject(StatusCode::METHOD_NOT_ALLOWED);r.headers_mut().insert(header::ALLOW,HeaderValue::from_static("GET, HEAD"));return r
         }
         let Some(value)=directive.0.as_ref().and_then(|v|v.to_str().ok())else{return reject(StatusCode::BAD_GATEWAY)};
-        let Some((id,relative))=value.split_once('/')else{return reject(StatusCode::BAD_GATEWAY)};
-        if !identifier(id)||!safe_relative(relative){return reject(StatusCode::NOT_FOUND)}
-        let path=format!("/{relative}");
-        if routing::normalize(&path).as_deref()!=Some(path.as_str())||relative.to_ascii_lowercase().contains(".php"){return reject(StatusCode::NOT_FOUND)}
-        let Some(root)=self.roots.get(id).cloned()else{return reject(StatusCode::NOT_FOUND)};
+        if !value.contains('/'){return reject(StatusCode::BAD_GATEWAY)}
+        let Some((root,path))=self.resolve(value)else{return reject(StatusCode::NOT_FOUND)};
+        let filename=path.rsplit('/').next().unwrap_or("download").to_owned();
         let Ok(permit)=self.slots.clone().try_acquire_owned()else{return reject(StatusCode::SERVICE_UNAVAILABLE)};
         match tokio::task::spawn_blocking(move||{
             let file=routing::open_regular(&root,&path)?;
@@ -96,7 +109,7 @@ impl Policy{
                 let h=r.headers_mut();
                 h.insert(header::CACHE_CONTROL,HeaderValue::from_static("private, no-store"));
                 h.remove(header::EXPIRES);
-                h.insert(header::CONTENT_DISPOSITION,HeaderValue::from_static("attachment"));
+                h.insert(header::CONTENT_DISPOSITION,attachment(&filename));
                 h.insert(header::X_CONTENT_TYPE_OPTIONS,HeaderValue::from_static("nosniff"));
                 r
             },

@@ -23,9 +23,8 @@ mod metrics;
 mod reverse_proxy;
 mod load_balance;
 mod private_delivery;
-// Registry is intentionally not exposed until the trusted issuance/redeem adapter lands.
-#[allow(dead_code)]
 mod download_registry;
+mod ghost_delivery;
 mod sakerfile;
 mod http_cache;
 mod sakerfile_live;
@@ -415,6 +414,14 @@ async fn handle_access(app:Arc<App>,peer:SocketAddr,local:SocketAddr,tls:bool,ma
 async fn handle_routed(app:Arc<App>,peer:SocketAddr,local:SocketAddr,tls:bool,effective_tls:bool,identity:access::Identity,mark_app:bool,req:Request)->Reply{
     let Some(mut path)=routing::normalize(req.uri().path()) else {return plain(StatusCode::NOT_FOUND,"Not found");};
     if app.hotlink.as_ref().is_some_and(|p|!p.permits(&path,req.headers())){return hotlink_denial()}
+    // Reserved namespace: never dispatch token URLs to PHP, static files or upstreams.
+    if ghost_delivery::reserved(&path){
+        if req.uri().path()!=path.as_ref()||req.uri().query().is_some()||!effective_tls{return private_delivery::reject(StatusCode::NOT_FOUND)}
+        return match &app.private_delivery{
+            Some(p)=>p.redeem(&path,req.method(),req.headers(),identity.ip).await,
+            None=>private_delivery::reject(StatusCode::NOT_FOUND)
+        }
+    }
     let mut restricted=app.hotlink.as_ref().is_some_and(|p|p.matches(&path));
     // Pin only the compiled snapshot. No lock is held during evaluation, I/O,
     // PHP execution, or a response's lifetime.
@@ -457,6 +464,7 @@ async fn handle_routed(app:Arc<App>,peer:SocketAddr,local:SocketAddr,tls:bool,ef
             }
         }
     }
+    if rewritten_path&&ghost_delivery::reserved(&path){return private_delivery::reject(StatusCode::NOT_FOUND)}
     if rewritten_path&&app.hotlink.as_ref().is_some_and(|p|!p.permits(&path,req.headers())){return hotlink_denial()}
     if rewritten_path{restricted|=app.hotlink.as_ref().is_some_and(|p|p.matches(&path));}
     if let Some(proxy)=&app.proxy{
@@ -604,6 +612,7 @@ async fn handle_routed(app:Arc<App>,peer:SocketAddr,local:SocketAddr,tls:bool,ef
     ];
     // These CGI values are generated locally, never taken from client headers.
     vars.push(("SERVER_PRIVATE_DELIVERY".into(), String::from(if app.private_delivery.as_ref().is_some_and(|p|p.allow_php) {"1"}else{"0"})));
+    vars.push(("SERVER_GHOST_DOWNLOADS".into(), String::from(if app.private_delivery.as_ref().is_some_and(|p|p.ghosts_enabled())&&effective_tls {"1"}else{"0"})));
     if effective_tls{vars.push(("HTTPS".into(),"on".into()));}
     if app.logging.is_some(){if let Some(context)=req.extensions().get::<telemetry::Context>(){vars.push(("SAKER_REQUEST_ID".into(),context.id.to_string()));}}
     if forward_authorization&&!authorization.is_empty(){vars.push(("HTTP_AUTHORIZATION".into(),authorization.clone()));}
@@ -914,6 +923,9 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
     let shutdown_fd=shutdown::reserve()?;
     let cache=Arc::new(http_cache::Cache::new(32*1024*1024,1024,1024*1024));
     SITE_CACHE.set(cache.clone()).map_err(|_|"cache already initialized")?;
+    if let Some(policy)=private_delivery.as_ref().filter(|p|p.ghosts_enabled()){
+        ghost_delivery::install(policy.clone())?;
+    }
     let rules=sakerfile_live::Watcher::start(&root,handoff_sock.is_some(),cache.clone())?;
     let rt=tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
     // Native MySQL transport owns only Rust sockets/tasks. Initialize it before

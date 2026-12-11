@@ -1,0 +1,169 @@
+//! TLS-only candidate adapter for process-local ghost links.
+//! Cookie proof is independent of the application's JWT/session implementation.
+use crate::{download_registry::{Binding,Options,Lease,Error},private_delivery::{Policy,reject,attachment},routing,static_http,Reply};
+use axum::{body::{Body,Bytes},http::{header,HeaderMap,HeaderValue,Method,StatusCode,Response}};
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD,Engine};
+use http_body::{Body as HttpBody,Frame,SizeHint};
+use std::{fs::{File,Metadata},net::IpAddr,os::unix::fs::MetadataExt,pin::Pin,sync::{Arc,OnceLock},task::{Context,Poll},time::{Duration,Instant}};
+pub const PREFIX:&str="/_server/download/";
+const COOKIE:&str="__Secure-server-download";
+static SITE:OnceLock<Arc<Policy>>=OnceLock::new();
+pub fn install(policy:Arc<Policy>)->Result<(),&'static str>{SITE.set(policy).map_err(|_|"ghost policy already installed")}
+pub fn reserved(path:&str)->bool{path=="/_server/download"||path.starts_with(PREFIX)}
+pub struct GhostFile{root:Arc<File>,path:String,file:File,meta:Metadata}
+fn same(a:&Metadata,b:&Metadata)->bool{
+    a.dev()==b.dev()&&a.ino()==b.ino()&&a.len()==b.len()&&a.mtime()==b.mtime()&&a.mtime_nsec()==b.mtime_nsec()&&
+    a.ctime()==b.ctime()&&a.ctime_nsec()==b.ctime_nsec()&&b.nlink()==1
+}
+fn proof(headers:&HeaderMap)->Result<Option<String>,()>{
+    let mut found=None;
+    for value in headers.get_all(header::COOKIE).iter(){
+        let s=value.to_str().map_err(|_|())?;
+        for part in s.split(';'){
+            let Some((name,value))=part.trim().split_once('=')else{continue};
+            if name==COOKIE{
+                if found.is_some()||value.len()!=43||!value.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'-'||b==b'_'){return Err(())}
+                found=Some(value.to_owned());
+            }
+        }
+    }
+    Ok(found)
+}
+impl Policy{
+    fn issue(&self,target:&str,ttl:u32,count:u16,resume:bool,bind:bool,ip:Option<IpAddr>)->Result<(String,String),Error>{
+        let registry=self.ghosts.as_ref().ok_or(Error::Unavailable)?;
+        let (root,path)=self.resolve(target).ok_or(Error::Invalid)?;
+        let file=routing::open_regular(&root,&path).map_err(|_|Error::Unavailable)?;
+        let meta=file.metadata().map_err(|_|Error::Unavailable)?;
+        let len=meta.len();
+        if meta.nlink()!=1||len>u64::from(self.static_policy.max_file_mib)*1024*1024{return Err(Error::Invalid)}
+        let cookie=if bind{
+            let mut raw=[0u8;32];getrandom::getrandom(&mut raw).map_err(|_|Error::Entropy)?;
+            URL_SAFE_NO_PAD.encode(raw)
+        }else{String::new()};
+        let binding=Binding::new(bind.then_some(cookie.as_bytes()),ip)?;
+        let token=registry.issue(GhostFile{root,path,file,meta},len,Options{ttl:Duration::from_secs(ttl.into()),max_downloads:count,resume,binding},Instant::now())?;
+        Ok((token,cookie))
+    }
+    pub async fn redeem(&self,path:&str,method:&Method,headers:&HeaderMap,ip:IpAddr)->Reply{
+        let Some(registry)=self.ghosts.as_ref()else{return reject(StatusCode::NOT_FOUND)};
+        let Some(token)=path.strip_prefix(PREFIX)else{return reject(StatusCode::NOT_FOUND)};
+        if !matches!(*method,Method::GET|Method::HEAD){
+            let mut r=reject(StatusCode::METHOD_NOT_ALLOWED);r.headers_mut().insert(header::ALLOW,HeaderValue::from_static("GET, HEAD"));return r
+        }
+        let Ok(cookie)=proof(headers)else{return reject(StatusCode::NOT_FOUND)};
+        let Ok(binding)=Binding::new(cookie.as_deref().map(str::as_bytes),Some(ip))else{return reject(StatusCode::NOT_FOUND)};
+        let Ok((value,len))=registry.inspect(token,&binding,Instant::now())else{return reject(StatusCode::NOT_FOUND)};
+        let Ok(permit)=self.slots.clone().try_acquire_owned()else{return reject(StatusCode::SERVICE_UNAVAILABLE)};
+        let head=*method==Method::HEAD;
+        let mut clean=HeaderMap::new();
+        // Ghost links never use conditional cache validators. Single byte ranges only.
+        for name in [header::RANGE,header::ACCEPT_ENCODING]{
+            for v in headers.get_all(&name).iter(){clean.append(name.clone(),v.clone());}
+        }
+        let policy=self.static_policy.clone();
+        let request=static_http::Request::from_headers(&clean,head,true,&policy);
+        let filename=value.path.rsplit('/').next().unwrap_or("download").to_owned();
+        let response=tokio::task::spawn_blocking(move||{
+            let file=value.file.try_clone()?;
+            if !same(&value.meta,&file.metadata()?){return Err(std::io::Error::other("ghost file changed"))}
+            static_http::serve_open(&value.root,&value.path,"application/octet-stream",request,&policy,permit,file)
+        }).await;
+        let Ok(Ok(mut r))=response else{return reject(StatusCode::NOT_FOUND)};
+        let h=r.headers_mut();
+        h.insert(header::CACHE_CONTROL,HeaderValue::from_static("private, no-store"));
+        h.insert(header::CONTENT_DISPOSITION,attachment(&filename));
+        h.insert(header::REFERRER_POLICY,HeaderValue::from_static("no-referrer"));
+        for n in [header::EXPIRES,header::ETAG,header::LAST_MODIFIED]{h.remove(n);}
+        if head||!matches!(r.status(),StatusCode::OK|StatusCode::PARTIAL_CONTENT){return r}
+        let selected=if r.status()==StatusCode::OK{Some((0,len))}
+            else{r.headers().get(header::CONTENT_RANGE).and_then(|v|v.to_str().ok()).and_then(|v|{
+                let (range,total)=v.strip_prefix("bytes ")?.split_once('/')?;
+                if total.parse::<u64>().ok()?!=len{return None}
+                let (a,b)=range.split_once('-')?;
+                Some((a.parse::<u64>().ok()?,b.parse::<u64>().ok()?.checked_add(1)?))
+            })};
+        let Some((start,end))=selected else{return reject(StatusCode::BAD_GATEWAY)};
+        let lease=match registry.acquire(token,&binding,start,end,Instant::now()){
+            Ok(v)=>v,
+            Err(Error::Busy)=>return reject(StatusCode::CONFLICT),
+            Err(Error::Invalid)=>return reject(StatusCode::RANGE_NOT_SATISFIABLE),
+            _=>return reject(StatusCode::NOT_FOUND)
+        };
+        if start==end{let _=lease.finish(0,Instant::now());return r}
+        let (parts,body)=r.into_parts();
+        Response::from_parts(parts,Body::new(Tracked{inner:body,lease:Some(lease),emitted:0,expected:end-start}))
+    }
+}
+struct Tracked{inner:Body,lease:Option<Lease<GhostFile>>,emitted:u64,expected:u64}
+impl Tracked{
+    fn finish(&mut self){
+        if let Some(lease)=self.lease.take(){let _=lease.finish(self.emitted,Instant::now());}
+    }
+}
+impl Drop for Tracked{fn drop(&mut self){if self.emitted>0{self.finish();}}}
+impl HttpBody for Tracked{
+    type Data=Bytes;type Error=axum::Error;
+    fn poll_frame(self:Pin<&mut Self>,cx:&mut Context<'_>)->Poll<Option<Result<Frame<Bytes>,Self::Error>>>{
+        let this=self.get_mut();
+        if let Some(lease)=this.lease.as_ref(){
+            if !lease.live(Instant::now()){
+                this.lease.take();return Poll::Ready(Some(Err(axum::Error::new(std::io::Error::other("download unavailable")))))
+            }
+        }else{return Poll::Ready(None)}
+        let result=Pin::new(&mut this.inner).poll_frame(cx);
+        match &result{
+            Poll::Ready(Some(Ok(frame)))=>{
+                if let Some(data)=frame.data_ref(){
+                    this.emitted=this.emitted.saturating_add(data.len() as u64);
+                    if this.emitted>this.expected{
+                        this.lease.take();return Poll::Ready(Some(Err(axum::Error::new(std::io::Error::other("download length mismatch")))))
+                    }
+                }
+                if this.emitted==this.expected{this.finish();}
+            },
+            Poll::Ready(Some(Err(_)))|Poll::Ready(None)=>this.finish(),
+            Poll::Pending=>{}
+        }
+        result
+    }
+    fn is_end_stream(&self)->bool{self.lease.is_none()}
+    fn size_hint(&self)->SizeHint{self.inner.size_hint()}
+}
+// The C bridge owns and validates the buffers; output is two fixed ASCII
+// fields (43-byte token and 43-byte proof, zero proof for explicitly unbound).
+#[no_mangle]
+pub extern "C" fn pr_download_issue(path:*const u8,len:usize,ttl:u32,count:u32,resume:i32,bind:i32,ip:*const u8,ip_len:usize,out:*mut u8)->i32{
+    if path.is_null()||out.is_null()||len==0||len>4161||count>100||ttl==0||ttl>86400||ip_len>64||(ip_len>0&&ip.is_null()){return 0}
+    std::panic::catch_unwind(||{
+        let Some(policy)=SITE.get()else{return 0};
+        let Ok(path)=std::str::from_utf8(unsafe{std::slice::from_raw_parts(path,len)})else{return 0};
+        let ip=if ip_len==0{None}else{
+            let Ok(ip)=std::str::from_utf8(unsafe{std::slice::from_raw_parts(ip,ip_len)})else{return 0};
+            let Ok(ip)=ip.parse::<IpAddr>()else{return 0};Some(ip)
+        };
+        let Ok((token,cookie))=policy.issue(path,ttl,count as u16,resume!=0,bind!=0,ip)else{return 0};
+        unsafe{std::ptr::write_bytes(out,0,86);std::ptr::copy_nonoverlapping(token.as_ptr(),out,43);
+            if !cookie.is_empty(){std::ptr::copy_nonoverlapping(cookie.as_ptr(),out.add(43),43);}}
+        1
+    }).unwrap_or(0)
+}
+#[no_mangle]
+pub extern "C" fn pr_download_revoke(token:*const u8,len:usize)->i32{
+    if token.is_null()||len!=43{return 0}
+    std::panic::catch_unwind(||{
+        let Ok(token)=std::str::from_utf8(unsafe{std::slice::from_raw_parts(token,len)})else{return 0};
+        i32::from(SITE.get().and_then(|p|p.ghosts.as_ref()).is_some_and(|r|r.revoke(token)))
+    }).unwrap_or(0)
+}
+#[cfg(test)]
+mod tests{
+    use super::*;
+    #[test]fn reserved_and_proof(){
+        assert!(reserved("/_server/download/a"));assert!(!reserved("/_server/downloaded"));
+        let mut h=HeaderMap::new();h.insert(header::COOKIE,HeaderValue::from_static("a=b; __Secure-server-download=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"));
+        assert_eq!(proof(&h).unwrap().unwrap().len(),43);
+        h.append(header::COOKIE,HeaderValue::from_static("__Secure-server-download=BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"));
+        assert!(proof(&h).is_err());
+    }
+}

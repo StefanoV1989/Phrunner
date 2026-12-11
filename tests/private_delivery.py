@@ -72,7 +72,7 @@ default: http_response_code(404);
                     return
                 status,h,body=call('/download',headers=auth)
                 assert status==200 and body==DATA
-                assert 'no-store' in h['cache-control'] and h['content-disposition']=='attachment'
+                assert 'no-store' in h['cache-control'] and h['content-disposition']=='attachment; filename="report.pdf"'
                 status,h,body=call('/download','HEAD',auth)
                 assert status==200 and body==b'' and int(h['content-length'])==len(DATA)
                 status,h,body=call('/download',headers={**auth,'Range':'bytes=2-5'})

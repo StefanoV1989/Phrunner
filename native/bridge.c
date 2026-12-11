@@ -189,14 +189,94 @@ PHP_FUNCTION(saker_cache_purge) {
     ZEND_PARSE_PARAMETERS_END();
     RETURN_BOOL(ctx() && pr_cache_purge((const uint8_t *)path,len));
 }
+extern int pr_download_issue(const uint8_t *,size_t,uint32_t,uint32_t,int,int,const uint8_t *,size_t,uint8_t *);
+extern int pr_download_revoke(const uint8_t *,size_t);
+#define DOWNLOAD_PREFIX "/_server/download/"
+static const char *pr_request_var(pr_context *c,const char *name) {
+    if (!c || !c->request) return NULL;
+    for (size_t i=0;i<c->request->vars_len;i++)
+        if (!strcmp(c->request->vars[i].name,name)) return c->request->vars[i].value;
+    return NULL;
+}
+ZEND_BEGIN_ARG_WITH_RETURN_TYPE_MASK_EX(arginfo_server_create_download,0,1,MAY_BE_STRING|MAY_BE_FALSE)
+    ZEND_ARG_TYPE_INFO(0,path,IS_STRING,0)
+    ZEND_ARG_TYPE_INFO(0,options,IS_ARRAY,0)
+ZEND_END_ARG_INFO()
+ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_server_revoke_download,0,1,_IS_BOOL,0)
+    ZEND_ARG_TYPE_INFO(0,url,IS_STRING,0)
+ZEND_END_ARG_INFO()
+PHP_FUNCTION(server_create_download) {
+    char *path;size_t len;HashTable *options=NULL;
+    ZEND_PARSE_PARAMETERS_START(1,2)
+        Z_PARAM_STRING(path,len)
+        Z_PARAM_OPTIONAL
+        Z_PARAM_ARRAY_HT(options)
+    ZEND_PARSE_PARAMETERS_END();
+    pr_context *c=ctx();
+    const char *enabled=pr_request_var(c,"SERVER_GHOST_DOWNLOADS");
+    if (!enabled || strcmp(enabled,"1") || SG(headers_sent)) RETURN_FALSE;
+    zend_long ttl=300,count=1;
+    int resume=1,bind=1,bind_ip=0;
+    if (options) {
+        zend_string *key; zval *value;
+        ZEND_HASH_FOREACH_STR_KEY_VAL(options,key,value) {
+            if (!key) RETURN_FALSE;
+            if (zend_string_equals_literal(key,"ttl") || zend_string_equals_literal(key,"max_downloads")) {
+                if (Z_TYPE_P(value)!=IS_LONG) RETURN_FALSE;
+                if (zend_string_equals_literal(key,"ttl")) ttl=Z_LVAL_P(value);else count=Z_LVAL_P(value);
+            } else {
+                if (Z_TYPE_P(value)!=IS_TRUE && Z_TYPE_P(value)!=IS_FALSE) RETURN_FALSE;
+                int b=Z_TYPE_P(value)==IS_TRUE;
+                if (zend_string_equals_literal(key,"resume")) resume=b;
+                else if (zend_string_equals_literal(key,"bind_session")) bind=b;
+                else if (zend_string_equals_literal(key,"bind_ip")) bind_ip=b;
+                else RETURN_FALSE;
+            }
+        } ZEND_HASH_FOREACH_END();
+    }
+    if (ttl<1 || ttl>86400 || count<1 || count>100 || (resume && count!=1)) RETURN_FALSE;
+    const char *ip=bind_ip ? pr_request_var(c,"REMOTE_ADDR") : NULL;
+    if (bind_ip && !ip) RETURN_FALSE;
+    uint8_t out[86];
+    if (!pr_download_issue((const uint8_t *)path,len,(uint32_t)ttl,(uint32_t)count,resume,bind,(const uint8_t *)ip,ip?strlen(ip):0,out)) RETURN_FALSE;
+    char url[sizeof(DOWNLOAD_PREFIX)+43];
+    int n=snprintf(url,sizeof(url),DOWNLOAD_PREFIX "%.43s",(char *)out);
+    if (n<0 || (size_t)n>=sizeof(url)) {pr_download_revoke(out,43);RETURN_FALSE;}
+    if (bind) {
+        char cookie[512];
+        int m=snprintf(cookie,sizeof(cookie),"Set-Cookie: __Secure-server-download=%.43s; Path=%s; Max-Age=%ld; Secure; HttpOnly; SameSite=Lax",
+            (char *)out+43,url,(long)ttl);
+        if (m<0 || (size_t)m>=sizeof(cookie) || sapi_add_header_ex(cookie,(size_t)m,1,0)==FAILURE) {
+            pr_download_revoke(out,43);RETURN_FALSE;
+        }
+    }
+    const char cache[]="Cache-Control: private, no-store";
+    if (sapi_add_header_ex((char *)cache,sizeof(cache)-1,1,1)==FAILURE) {pr_download_revoke(out,43);RETURN_FALSE;}
+    RETURN_STRINGL(url,(size_t)n);
+}
+PHP_FUNCTION(server_revoke_download) {
+    char *url;size_t len;
+    ZEND_PARSE_PARAMETERS_START(1,1)
+        Z_PARAM_STRING(url,len)
+    ZEND_PARSE_PARAMETERS_END();
+    const char *enabled=pr_request_var(ctx(),"SERVER_GHOST_DOWNLOADS");
+    size_t prefix=sizeof(DOWNLOAD_PREFIX)-1;
+    if (!enabled || strcmp(enabled,"1") || len!=prefix+43 || memcmp(url,DOWNLOAD_PREFIX,prefix)) RETURN_FALSE;
+    RETURN_BOOL(pr_download_revoke((const uint8_t *)url+prefix,43));
+}
+
 static const zend_function_entry pr_classic_functions[] = {
     PHP_FE(saker_cache_clear,arginfo_saker_cache_clear)
     PHP_FE(saker_cache_purge,arginfo_saker_cache_purge)
+    PHP_FE(server_create_download,arginfo_server_create_download)
+    PHP_FE(server_revoke_download,arginfo_server_revoke_download)
     PHP_FE_END
 };
 static const zend_function_entry pr_inline_functions[] = {
     PHP_FE(saker_cache_clear,arginfo_saker_cache_clear)
     PHP_FE(saker_cache_purge,arginfo_saker_cache_purge)
+    PHP_FE(server_create_download,arginfo_server_create_download)
+    PHP_FE(server_revoke_download,arginfo_server_revoke_download)
     PHP_FE(phrunner_run_once,arginfo_phrunner_callback)
     PHP_FE(phrunner_on_request,arginfo_phrunner_callback)
     PHP_FE_END
