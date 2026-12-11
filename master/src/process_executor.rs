@@ -61,6 +61,7 @@ impl Running{
         if let Some(p)=&run.err{nonblocking(p)?;}
         Ok(run)
     }
+    pub fn metrics(&self)->io::Result<serde_json::Value>{self.group.process_metrics()}
     pub fn pid(&self)->u32{self.child.id()}
     pub fn terminate(&mut self)->io::Result<()>{
         if self.reaped{return Ok(())}
