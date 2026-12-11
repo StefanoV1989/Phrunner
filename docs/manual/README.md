@@ -13,6 +13,7 @@ Development candidate; not a production release. This index links the current us
 | [Static HTTP, compression and SPA](static-http.md) | Verified file serving, validators, ranges, gzip/Brotli, custom MIME, indexes, listing and SPA |
 | [HTTP access](access.md) | Verified access, authentication, resource limits, headers/errors, hotlink and bandwidth |
 | [Logging and metrics](logging.md) | Verified asynchronous access/runtime logging, retention, private metrics and master audit |
+| [Reverse proxy HTTP/HTTPS](proxy.md) | Pinned upstream HTTP(S), candidate |
 | [Documentation requirements](../DOCUMENTATION-ROADMAP.md) | Mandatory documentation and macroarea closure gate |
 
 ## Macroarea verification

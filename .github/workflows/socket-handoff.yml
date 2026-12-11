@@ -139,6 +139,8 @@ jobs:
           PHP_CONFIG="$PWD/.build/php/bin/php-config" cargo test --release --bin phrunner bandwidth::tests::
           python3 -u tests/hotlink_bandwidth.py
           python3 -u tests/telemetry.py
+          PHP_CONFIG="$PWD/.build/php/bin/php-config" cargo test --release --bin phrunner reverse_proxy::tests::
+          python3 -u tests/reverse_proxy.py
           PHP_CONFIG="$PWD/.build/php/bin/php-config" cargo test --release --bin phrunner metrics::tests::
           PHP_CONFIG="$PWD/.build/php/bin/php-config" cargo test --release --bin phrunner telemetry::tests::
           PHP_CONFIG="$PWD/.build/php/bin/php-config" cargo test --release --bin phrunner error_pages::tests::

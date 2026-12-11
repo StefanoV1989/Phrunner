@@ -20,6 +20,7 @@ mod http2_limit;
 mod error_pages;
 mod telemetry;
 mod metrics;
+mod reverse_proxy;
 mod sakerfile;
 mod http_cache;
 mod sakerfile_live;
@@ -82,7 +83,7 @@ struct Job {
     _admission: Arc<OwnedSemaphorePermit>,
 }
 struct Script { name:String, filename:String, native:CString }
-struct App { cache:Arc<http_cache::Cache>,rules:sakerfile_live::Snapshot, tx: crossbeam_channel::Sender<Job>, admission: Arc<Semaphore>, public: PathBuf, public_fd: Arc<std::fs::File>, static_policy:Arc<static_http::Policy>, access:Option<access::Policy>, requests:Option<Arc<connection_limit::Limit>>, basic_auth:Option<basic_auth::Policy>, response:Option<Arc<response_policy::Policy>>, hotlink:Option<hotlink::Policy>, bandwidth:Option<u64>, logging:Option<Arc<telemetry::Log>>, scripts:HashMap<String,Arc<Script>>, default_script:Option<Arc<Script>>, forward_authorization:bool, local: SocketAddr, profile:bool, tls:bool, hosts:Vec<String> }
+struct App { cache:Arc<http_cache::Cache>,rules:sakerfile_live::Snapshot, tx: crossbeam_channel::Sender<Job>, admission: Arc<Semaphore>, public: PathBuf, public_fd: Arc<std::fs::File>, static_policy:Arc<static_http::Policy>, access:Option<access::Policy>, requests:Option<Arc<connection_limit::Limit>>, basic_auth:Option<basic_auth::Policy>, response:Option<Arc<response_policy::Policy>>, hotlink:Option<hotlink::Policy>, bandwidth:Option<u64>, logging:Option<Arc<telemetry::Log>>, proxy:Option<reverse_proxy::Policy>, scripts:HashMap<String,Arc<Script>>, default_script:Option<Arc<Script>>, forward_authorization:bool, local: SocketAddr, profile:bool, tls:bool, hosts:Vec<String> }
 fn plain(status: StatusCode, msg: &'static str) -> Reply {
     Response::builder().status(status).header(header::CONTENT_TYPE,"text/plain; charset=utf-8")
         .body(Body::from(msg)).unwrap()
@@ -425,6 +426,22 @@ async fn handle_routed(app:Arc<App>,peer:SocketAddr,local:SocketAddr,tls:bool,ef
     }
     if rewritten_path&&app.hotlink.as_ref().is_some_and(|p|!p.permits(&path,req.headers())){return hotlink_denial()}
     if rewritten_path{restricted|=app.hotlink.as_ref().is_some_and(|p|p.matches(&path));}
+    if let Some(proxy)=&app.proxy{
+        if proxy.matches(&path){
+            let target=if rewritten_path{
+                // Rewritten paths are normalized decoded strings; only allow
+                // unambiguous URI-safe bytes rather than encode twice.
+                if !path.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'/'|b'_'|b'-'|b'.'|b'~')){return plain(StatusCode::BAD_REQUEST,"Invalid proxy rewrite")}
+                let mut target=path.to_string();
+                if let Some(q)=rewritten_query.as_ref().and_then(|q|q.as_ref()){target.push('?');target.push_str(q);}
+                target
+            }else{req.uri().path_and_query().map(|p|p.as_str()).unwrap_or("/").to_owned()};
+            let id=req.extensions().get::<telemetry::Context>().map(|c|c.id.clone());
+            let mut reply=proxy.forward(&path,&target,req,identity.ip,effective_tls,id.as_deref(),forward_authorization).await;
+            if restricted{reply.extensions_mut().insert(hotlink::Restricted);}
+            return reply
+        }
+    }
     // No optional filesystem probes on the disabled PHP route.
     let index_candidate=path.ends_with('/');
     let head=req.method()==Method::HEAD;
@@ -775,7 +792,7 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
     if args.iter().any(|x|x=="--help"||x=="-h"){
         println!("Usage: phrunner serve --config PATH (virtual hosts)\n       phrunner check-sites --config PATH\n       phrunner --config PATH\n       phrunner [application directory] [port] [PHP threads] [max in-flight PHP requests]\nDefault: applications/demo 8080 available CPU threads, max(128, threads*4) in-flight");return Ok(())
     }
-    let config::Config{listen:local,threads,inflight,root,public,entrypoints,ini,locked_ini,required_extensions,extensions,forward_authorization,persistent_bootstrap,persistent: inline_persistent,tls,reject_expired,static_policy,hosts,access,connections,requests,basic_auth,response,hotlink,bandwidth,http2_max_streams,logging}=config::load_mode(&args[1..],public_tls,public_http,pending_tls)?;
+    let config::Config{listen:local,threads,inflight,root,public,entrypoints,ini,locked_ini,required_extensions,extensions,forward_authorization,persistent_bootstrap,persistent: inline_persistent,tls,reject_expired,static_policy,hosts,access,connections,requests,basic_auth,response,hotlink,bandwidth,http2_max_streams,logging,proxy}=config::load_mode(&args[1..],public_tls,public_http,pending_tls)?;
     if handoff_sock.is_some()&&hosts.is_empty(){return Err("experimental handoff requires explicit site hosts".into())}
     let handoff_hosts=hosts.clone();
     let public_fd=Arc::new(std::fs::File::open(&public)?);
@@ -916,7 +933,7 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
     drop(rx);
     let (logging,log_writer,metrics_endpoint)=match logging{Some(settings)=>{let (log,writer,endpoint)=telemetry::start(settings)?;(Some(log),writer,endpoint)},None=>(None,None,None)};
     let shutdown_log=logging.clone();
-    let app=Arc::new(App{cache,rules:rules.snapshot.clone(),tx:tx.clone(),admission,public_fd,public,static_policy:Arc::new(static_policy),access,requests,basic_auth,response,hotlink,bandwidth,logging,scripts,default_script,forward_authorization,local,profile,tls:tls.is_some(),hosts});
+    let app=Arc::new(App{cache,rules:rules.snapshot.clone(),tx:tx.clone(),admission,public_fd,public,static_policy:Arc::new(static_policy),access,requests,basic_auth,response,hotlink,bandwidth,logging,proxy,scripts,default_script,forward_authorization,local,profile,tls:tls.is_some(),hosts});
     let result=rt.block_on(async move{
         if let (Some(endpoint),Some(log))=(metrics_endpoint,app.logging.as_ref()){
             tokio::spawn(endpoint.serve(log.counters.clone(),app.admission.clone(),inflight));
