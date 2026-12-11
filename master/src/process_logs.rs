@@ -1,6 +1,6 @@
 //! Bounded, root-private stdout/stderr capture. Only the supervisor writes
 //! files; children inherit pipes, never log file descriptors or paths.
-use std::{fs::{self,File,OpenOptions},io::{self,Read,Write},os::{fd::AsRawFd,unix::fs::{MetadataExt,OpenOptionsExt}},path::{Path,PathBuf}};
+use std::{fs::{self,File,OpenOptions},io::{self,Read,Seek,SeekFrom,Write},os::{fd::AsRawFd,unix::fs::{MetadataExt,OpenOptionsExt}},path::{Path,PathBuf}};
 const LIMIT:u64=8*1024*1024;
 const KEEP:usize=3;
 const TURN:usize=64*1024;
@@ -64,6 +64,20 @@ impl Log{
 pub struct Logs{out:Log,err:Log}
 impl Logs{
     pub fn open(dir:&Path)->io::Result<Self>{Ok(Self{out:Log::open(dir,"stdout.log")?,err:Log::open(dir,"stderr.log")?})}
+    pub fn tail(&self,stderr:bool,bytes:usize)->io::Result<serde_json::Value>{
+        use base64::Engine;
+        if !(1..=32768).contains(&bytes){return Err(invalid())}
+        let log=if stderr{&self.err}else{&self.out};let mut chunks=Vec::new();let mut remaining=bytes;
+        for i in 0..=KEEP{
+            if remaining==0{break}
+            let Some(mut file)=existing(&Log::path(&log.dir,log.name,i))?else{continue};
+            let len=file.metadata()?.len();let n=len.min(remaining as u64) as usize;
+            file.seek(SeekFrom::End(-(n as i64)))?;let mut chunk=vec![0;n];file.read_exact(&mut chunk)?;
+            remaining-=n;chunks.push(chunk);
+        }
+        let data:Vec<u8>=chunks.into_iter().rev().flatten().collect();
+        Ok(serde_json::json!({"stream":log.name,"encoding":"base64","bytes":data.len(),"data":base64::engine::general_purpose::STANDARD.encode(data)}))
+    }
     pub fn sync(&self)->io::Result<()>{self.out.file.sync_data()?;self.err.file.sync_data()}
     pub fn drain<O:Read,E:Read>(&mut self,out:&mut Option<O>,err:&mut Option<E>)->io::Result<()>{
         pump(out,&mut self.out)?;pump(err,&mut self.err)
