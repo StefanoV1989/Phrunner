@@ -41,12 +41,30 @@ impl Group{
         Self::create_named(parent,&format!("saker-site-{uid}"),limits)
     }
     // Independent process envelope; no impact on HTTP generation groups.
-    pub fn create_process(parent:&Path,uid:u32,name:&str,limits:&Limits)->io::Result<Self>{
-        if uid<1000||uid==65534||uid==u32::MAX||name.is_empty()||name.len()>64||
-            !name.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'_'|b'-')){
+    fn process_name(uid:u32,name:&str,nonce:&str)->io::Result<String>{
+        if uid<1000||uid==65534||uid==u32::MAX||!crate::process_manager::safe_name(name)||
+            nonce.len()!=32||!nonce.bytes().all(|b|b.is_ascii_digit()||matches!(b,b'a'..=b'f')){
             return Err(invalid("invalid process cgroup identity"))
         }
-        Self::create_named(parent,&format!("saker-process-{uid}-{name}"),limits)
+        Ok(format!("saker-process-{uid}-{name}-{nonce}"))
+    }
+    pub fn create_process(parent:&Path,uid:u32,name:&str,nonce:&str,limits:&Limits)->io::Result<Self>{
+        Self::create_named(parent,&Self::process_name(uid,name,nonce)?,limits)
+    }
+    // Called only while holding the matching private process journal lock,
+    // with an unpredictable name recovered from its durable owner record.
+    pub fn recover_process(parent:&Path,uid:u32,name:&str,nonce:&str)->io::Result<()>{
+        let path=parent.join(Self::process_name(uid,name,nonce)?);
+        match fs::symlink_metadata(&path){
+            Ok(m) if m.is_dir()&&m.uid()==0&&m.mode()&0o022==0=>{},
+            Ok(_)=>return Err(invalid("unprotected process recovery group")),
+            Err(e) if e.kind()==io::ErrorKind::NotFound=>return Ok(()),
+            Err(e)=>return Err(e)
+        }
+        let m=fs::symlink_metadata(path.join("cgroup.procs"))?;
+        if !m.is_file()||m.uid()!=0||m.mode()&0o022!=0{return Err(invalid("unprotected process recovery migration interface"))}
+        Self::clear_path(&path)?;
+        fs::remove_dir(path)
     }
     fn create_named(parent:&Path,name:&str,limits:&Limits)->io::Result<Self>{
         limits.validate()?;
@@ -83,11 +101,12 @@ impl Group{
         Ok(g)
     }
     pub fn attach_file(&self)->io::Result<File>{OpenOptions::new().write(true).open(self.path.join("cgroup.procs"))}
-    pub fn clear(&self)->io::Result<()>{
-        write(&self.path.join("cgroup.kill"),"1")?;
+    pub fn clear(&self)->io::Result<()>{Self::clear_path(&self.path)}
+    fn clear_path(path:&Path)->io::Result<()>{
+        write(&path.join("cgroup.kill"),"1")?;
         let deadline=Instant::now()+Duration::from_secs(5);
         loop{
-            let events=fs::read_to_string(self.path.join("cgroup.events"))?;
+            let events=fs::read_to_string(path.join("cgroup.events"))?;
             if events.lines().any(|l|l=="populated 0"){return Ok(())}
             if Instant::now()>=deadline{return Err(io::Error::new(io::ErrorKind::TimedOut,"cgroup still populated"))}
             std::thread::sleep(Duration::from_millis(25));
