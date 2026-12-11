@@ -60,7 +60,9 @@ impl ManagedProcess{
     pub fn name(&self)->&str{&self.def.name}
     pub fn status(&self)->serde_json::Value{
         let now=self.now();
-        serde_json::json!({"name":self.name(),"uid":self.uid,"pid":self.pid(),"faulted":self.faulted,"state":self.state(),"uptime_ms":self.state.started_ms.map(|t|now.saturating_sub(t)),"downtime_ms":self.state.down_since_ms.map(|t|now.saturating_sub(t))})
+        let metrics=self.running.as_ref().map(|r|r.metrics());
+        let metrics_unavailable=metrics.as_ref().is_some_and(|m|m.is_err());
+        serde_json::json!({"name":self.name(),"uid":self.uid,"pid":self.pid(),"faulted":self.faulted,"state":self.state(),"uptime_ms":self.state.started_ms.map(|t|now.saturating_sub(t)),"downtime_ms":self.state.down_since_ms.map(|t|now.saturating_sub(t)),"metrics":metrics.and_then(Result::ok),"metrics_unavailable":metrics_unavailable})
     }
     pub fn state(&self)->&State{&self.state}
     pub fn pid(&self)->Option<u32>{self.running.as_ref().map(Running::pid)}
