@@ -916,6 +916,7 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
     let php_enabled=ini.is_some();
     if php_enabled{phrunner::db_profiles::validate()?;}
     if php_enabled && unsafe{pr_pg_pool_init()}==0{return Err("invalid experimental PostgreSQL pool configuration".into())}
+    if php_enabled{libpq_pool::start_reaper()?;}
     let threads=if php_enabled{threads}else{0};
     let ini_c=ini.as_ref().map(|p|p.to_str().ok_or("non-UTF8 ini path").map(c)).transpose()?;
     // Opt-in managed policy readback, once per generation, before readiness.

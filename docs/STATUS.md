@@ -537,3 +537,8 @@ Verified source [4eeb4ea](https://github.com/StefanoV1989/Phrunner/commit/4eeb4e
 ## Native Database Multi-Pool — batch A (candidate)
 
 Added shared per-satellite indexed environment validation and aggregate configured physical connection budget; new mode rejects mixed legacy settings and unknown indexed keys. Multiple named MySQL profiles use exact numeric loopback endpoint + account + schema selection before password verification; duplicate identities rejected. New pools lazy, per-profile size/idle expiry, shared native service and redacted per-index metrics. Legacy single-profile configuration retains original prewarm/handshake behavior. Nonmatching identities use stock mysqlnd in multi mode; matching failures fail closed. PostgreSQL integration follows; source-only, not compiled, no CI requested.
+
+
+## Native Database Multi-Pool — batch B (candidate)
+
+PostgreSQL registry now has one exclusive Rust-owned state per libpq profile. C validates each DSN, selects exact identity and startup options, rejects duplicate endpoint/user/db identities, fails closed on wrong matching credentials, keeps nonmatching stock libpq path. Profile ID retained across checkout/connect/reuse/reset/discard; signed release ID encodes taint without losing ownership when pointer is destroyed. Idle expiry is configurable, background reaper for new mode, joined before pool shutdown. Shared MySQL+PG static aggregate max applies to sum of physical profile limits including idle and reset. Legacy config still accepted. This is source-only; need real dual-engine integration and fixed-baseline gate.

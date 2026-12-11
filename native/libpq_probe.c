@@ -35,17 +35,18 @@ __attribute__((constructor)) static void init_trace(void) {
 PGconn *__real_PQconnectdb(const char *);
 void __real_PQfinish(PGconn *);
 PQnoticeProcessor __real_PQsetNoticeProcessor(PGconn *,PQnoticeProcessor,void *);
-extern int pr_pg_configure(size_t);
-extern int pr_pg_checkout(uintptr_t *);
-extern void pr_pg_new_done(uintptr_t);
-extern void pr_pg_reused(void);
+extern int pr_pg_configure(size_t,size_t,size_t);
+extern int pr_pg_checkout(size_t,uintptr_t *);
+extern void pr_pg_new_done(size_t,uintptr_t);
+extern void pr_pg_reused(size_t);
 extern void pr_pg_taint(uintptr_t);
 extern int pr_pg_begin_release(uintptr_t);
-extern void pr_pg_return(uintptr_t);
+extern void pr_pg_return(size_t,uintptr_t);
 void pr_pg_close_physical(uintptr_t conn){__real_PQfinish((PGconn *)conn);}
 
 static pthread_once_t pool_once=PTHREAD_ONCE_INIT;
-static PQconninfoOption *pool_options;
+static PQconninfoOption *pool_options[16];
+static size_t pool_count;
 static int pool_config_ok=1;
 static _Atomic(PQnoticeProcessor) original_processor;
 static const char *option(PQconninfoOption *opts,const char *key){
@@ -58,39 +59,74 @@ static int decimal(const char *s,long low,long high){
     errno=0;long n=strtol(s,NULL,10);
     return !errno&&n>=low&&n<=high;
 }
-static void configure_pool(void){
-    const char *dsn=getenv("PHRUNNER_PG_POOL_DSN");
-    const char *size=getenv("PHRUNNER_PG_POOL_SIZE");
-    if(!dsn&&!size)return;
-    pool_config_ok=0;
-    if(!dsn||!*dsn||!decimal(size,1,256))return;
+static int same_option(PQconninfoOption *a,PQconninfoOption *b,const char *key){
+    const char *x=option(a,key),*y=option(b,key);
+    return (!x&&!y)||(x&&y&&!strcmp(x,y));
+}
+static int same_identity(PQconninfoOption *a,PQconninfoOption *b){
+    return same_option(a,b,"host")&&same_option(a,b,"port")&&same_option(a,b,"user")&&same_option(a,b,"dbname");
+}
+static int compatible_environment(void){
+    const char *overrides[]={"PGHOSTADDR","PGSERVICE","PGSERVICEFILE","PGOPTIONS","PGCLIENTENCODING","PGAPPNAME","PGTARGETSESSIONATTRS","PGGSSENCMODE",NULL};
+    for(int i=0;overrides[i];i++)if(getenv(overrides[i]))return 0;
+    return 1;
+}
+static int configure_profile(size_t id,const char *dsn,const char *size,const char *idle){
+    if(!dsn||!*dsn||!decimal(size,1,256)||!decimal(idle,1,3600))return 0;
     PQconninfoOption *opts=PQconninfoParse(dsn,NULL);
-    if(!opts)return;
+    if(!opts)return 0;
     const char *host=option(opts,"host"),*port=option(opts,"port"),*ssl=option(opts,"sslmode"),
         *user=option(opts,"user"),*db=option(opts,"dbname"),*pw=option(opts,"password"),*ct=option(opts,"connect_timeout");
     int valid=host&&(!strcmp(host,"127.0.0.1")||!strcmp(host,"::1"))&&decimal(port,1,65535)&&
         ssl&&!strcmp(ssl,"disable")&&user&&*user&&db&&*db&&pw&&*pw&&decimal(ct,2,10);
-    // Initial experiment deliberately excludes arbitrary startup parameters.
     for(PQconninfoOption *p=opts;p->keyword;p++)if(p->val &&
         strcmp(p->keyword,"host")&&strcmp(p->keyword,"port")&&strcmp(p->keyword,"sslmode")&&
         strcmp(p->keyword,"user")&&strcmp(p->keyword,"dbname")&&strcmp(p->keyword,"password")&&strcmp(p->keyword,"connect_timeout"))valid=0;
-    // Do not share sessions with ambiguous libpq environment overrides.
-    const char *overrides[]={"PGHOSTADDR","PGSERVICE","PGSERVICEFILE","PGOPTIONS","PGCLIENTENCODING","PGAPPNAME","PGTARGETSESSIONATTRS","PGGSSENCMODE",NULL};
-    for(int i=0;overrides[i];i++)if(getenv(overrides[i]))valid=0;
-    if(valid&&pr_pg_configure((size_t)strtol(size,NULL,10))){pool_options=opts;pool_config_ok=1;}
-    else {PQconninfoFree(opts);fprintf(stderr,"POSTGRES_LIBPQ_POOL_CONFIG_REJECTED\n");}
+    if(!compatible_environment())valid=0;
+    for(size_t i=0;i<pool_count;i++)if(same_identity(opts,pool_options[i]))valid=0;
+    if(valid&&pr_pg_configure(id,(size_t)strtol(size,NULL,10),(size_t)strtol(idle,NULL,10))){
+        pool_options[pool_count++]=opts;return 1;
+    }
+    PQconninfoFree(opts);return 0;
+}
+static void configure_pool(void){
+    const char *count=getenv("PHRUNNER_PG_POOL_COUNT");
+    if(count){
+        if(!decimal(count,0,16)){pool_config_ok=0;return;}
+        for(size_t id=1;id<=(size_t)strtol(count,NULL,10);id++){
+            char key[80];snprintf(key,sizeof(key),"PHRUNNER_PG_POOL_%zu_DSN",id);const char *dsn=getenv(key);
+            snprintf(key,sizeof(key),"PHRUNNER_PG_POOL_%zu_MAX",id);const char *size=getenv(key);
+            snprintf(key,sizeof(key),"PHRUNNER_PG_POOL_%zu_IDLE_SECONDS",id);const char *idle=getenv(key);
+            if(!configure_profile(id,dsn,size,idle?idle:"60")){pool_config_ok=0;break;}
+        }
+    }else{
+        const char *dsn=getenv("PHRUNNER_PG_POOL_DSN"),*size=getenv("PHRUNNER_PG_POOL_SIZE");
+        if(dsn||size)pool_config_ok=configure_profile(1,dsn,size,"60");
+    }
+    if(!pool_config_ok)fprintf(stderr,"POSTGRES_LIBPQ_POOL_CONFIG_REJECTED\n");
 }
 int pr_pg_pool_init(void){pthread_once(&pool_once,configure_pool);return pool_config_ok;}
+// Return 0 for an ordinary nonmatching profile, -1 for a matching profile
+// with invalid credentials, otherwise the immutable profile ID.
 static int matches_pool(const char *info){
     pthread_once(&pool_once,configure_pool);
-    if(!pool_options||!info)return 0;
+    if(!pool_count||!info)return 0;
     PQconninfoOption *opts=PQconninfoParse(info,NULL);
     if(!opts)return 0;
-    int equal=1;
-    for(PQconninfoOption *p=opts,*q=pool_options;p->keyword&&q->keyword;p++,q++){
-        if(strcmp(p->keyword,q->keyword)||(!p->val!=!q->val)||(p->val&&strcmp(p->val,q->val))){equal=0;break;}
+    int selected=0;
+    for(size_t i=0;i<pool_count;i++){
+        PQconninfoOption *q=pool_options[i];
+        if(!same_identity(opts,q))continue;
+        int equal=1,password_ok=1;
+        for(PQconninfoOption *p=opts;p->keyword&&q->keyword;p++,q++){
+            if(strcmp(p->keyword,q->keyword)){equal=0;break;}
+            int same=(!p->val&&!q->val)||(p->val&&q->val&&!strcmp(p->val,q->val));
+            if(!strcmp(p->keyword,"password"))password_ok=same;
+            else if(!same){equal=0;break;}
+        }
+        if(equal){selected=password_ok&&compatible_environment()?(int)i+1:-1;break;}
     }
-    PQconninfoFree(opts);return equal;
+    PQconninfoFree(opts);return selected;
 }
 static void quiet_notice(void *arg,const char *msg){(void)arg;(void)msg;}
 static int utf8(PGconn *conn){
@@ -163,30 +199,33 @@ static int reset_session(PGconn *conn){
 }
 PGconn *__wrap_PQconnectdb(const char *info) {
     COUNT(sync_calls);
-    if(!matches_pool(info))return __real_PQconnectdb(info);
+    int selected=matches_pool(info);
+    if(!selected)return __real_PQconnectdb(info);
+    if(selected<0)return __real_PQconnectdb("phrunner_pool_invalid_credentials=1");
+    size_t id=(size_t)selected;
     for(int attempts=0;attempts<257;attempts++){
-        uintptr_t ptr=0;int kind=pr_pg_checkout(&ptr);
+        uintptr_t ptr=0;int kind=pr_pg_checkout(id,&ptr);
         if(!kind)return __real_PQconnectdb("phrunner_pool_saturated=1");
         if(kind==1){
             PGconn *conn=__real_PQconnectdb(info);
-            if(!conn||PQstatus(conn)!=CONNECTION_OK){pr_pg_new_done(0);return conn;}
+            if(!conn||PQstatus(conn)!=CONNECTION_OK){pr_pg_new_done(id,0);return conn;}
             // Never retain a session authenticated through trust or another method
             // that did not actually verify the configured password.
             const char *addr=PQhostaddr(conn);
             if(!addr||(strcmp(addr,"127.0.0.1")&&strcmp(addr,"::1"))||PQsslInUse(conn)||!utf8(conn)||!PQconnectionUsedPassword(conn)){
-                __real_PQfinish(conn);pr_pg_new_done(0);return __real_PQconnectdb("phrunner_pool_unsupported_connection=1");
+                __real_PQfinish(conn);pr_pg_new_done(id,0);return __real_PQconnectdb("phrunner_pool_unsupported_connection=1");
             }
             PQnoticeProcessor previous=__real_PQsetNoticeProcessor(conn,NULL,NULL),empty=NULL;
             atomic_compare_exchange_strong(&original_processor,&empty,previous);
-            pr_pg_new_done((uintptr_t)conn);return conn;
+            pr_pg_new_done(id,(uintptr_t)conn);return conn;
         }
         PGconn *conn=(PGconn *)ptr;
         if(idle_healthy(conn)){
             PQnoticeProcessor original=atomic_load(&original_processor);
             if(original)__real_PQsetNoticeProcessor(conn,original,NULL);
-            pr_pg_reused();return conn;
+            pr_pg_reused(id);return conn;
         }
-        pr_pg_begin_release(ptr);__real_PQfinish(conn);pr_pg_return(0);
+        pr_pg_begin_release(ptr);__real_PQfinish(conn);pr_pg_return(id,0);
     }
     return __real_PQconnectdb("phrunner_pool_unavailable=1");
 }
@@ -207,8 +246,9 @@ void __wrap_PQfinish(PGconn *conn) {
     COUNT(finish_calls);
     int owned=pr_pg_begin_release((uintptr_t)conn);
     if(!owned){__real_PQfinish(conn);return;}
-    if(owned==1&&reset_session(conn)){pr_pg_return((uintptr_t)conn);return;}
-    __real_PQfinish(conn);pr_pg_return(0);
+    size_t id=(size_t)(owned<0?-owned:owned);
+    if(owned>0&&reset_session(conn)){pr_pg_return(id,(uintptr_t)conn);return;}
+    __real_PQfinish(conn);pr_pg_return(id,0);
 }
 void __real_PQreset(PGconn *);
 void __wrap_PQreset(PGconn *conn) {
