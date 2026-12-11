@@ -2,12 +2,14 @@
 """Administrator-pinned upstream; preserve URL and body, sanitize forwarding."""
 import http.client,http.server,json,pathlib,signal,ssl,subprocess,tempfile,threading,time
 ROOT=pathlib.Path(__file__).resolve().parents[1];BIN=ROOT/'target/release/phrunner';PORT=18203
+post_received=threading.Event()
 class Backend(http.server.BaseHTTPRequestHandler):
     protocol_version='HTTP/1.1'
     def do_GET(self):
         body=json.dumps({'path':self.path,'host':self.headers.get('Host'),'ip':self.headers.get('X-Forwarded-For'),'scheme':self.headers.get('X-Forwarded-Proto'),'auth':self.headers.get('Authorization'),'private':self.headers.get('X-Private')}).encode()
         self.send_response(200);self.send_header('Content-Type','application/json');self.send_header('Content-Length',str(len(body)));self.send_header('Connection','close, X-Origin-Private');self.send_header('X-Origin-Private','secret');self.end_headers();self.wfile.write(body)
     def do_POST(self):
+        post_received.set()
         data=self.rfile.read(int(self.headers['Content-Length']))
         self.send_response(201);self.send_header('Content-Length',str(len(data)));self.end_headers();self.wfile.write(data)
     def log_message(self,*args):pass
@@ -48,7 +50,21 @@ with tempfile.TemporaryDirectory(prefix='saker-proxy-') as td:
             assert 'x-origin-private' not in h
             assert get('/secure/a')[0]==200 and get('/badcert/a')[0]==502
             assert get('/api/a',method='POST',body=b'hello')[::2]==(201,b'hello')
-            assert get('/api/a',method='POST',body=b'x'*(1024*1024+1))[0]==413
+            # Known oversize is rejected from headers before reading the body.
+            # Sending the entire payload races the server's intentional close
+            # and can produce BrokenPipeError before http.client reads 413.
+            post_received.clear()
+            c=http.client.HTTPConnection('127.0.0.1',PORT,timeout=5)
+            try:
+                c.putrequest('POST','/api/a')
+                c.putheader('Content-Length',str(1024*1024+1))
+                c.endheaders()
+                res=c.getresponse()
+                assert res.status==413,(res.status,res.read())
+                assert res.read()==b'Proxy request body limit'
+            finally:c.close()
+            assert not post_received.is_set(),'oversize request reached upstream'
+            assert get('/api/a',method='POST',body=b'recovery')[::2]==(201,b'recovery')
             assert get('/api/a',{'Connection':'Host'})[0]==400
             assert get('/api/a',{'Upgrade':'websocket'})[0]==400
             assert get('/api/%2e%2e/private')[0]==404

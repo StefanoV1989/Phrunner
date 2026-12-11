@@ -87,6 +87,16 @@ with tempfile.TemporaryDirectory(prefix='saker-proxy-stream-') as td:
                 assert first_chunk.wait(3),'upstream did not observe partial fixed upload'
                 sock.sendall(b' world')
                 res=http.client.HTTPResponse(sock);res.begin();assert res.status==201 and res.read()==b'hello world'
+            # Exercise the same early rejection with streaming enabled.
+            first_chunk.clear()
+            c=http.client.HTTPConnection('127.0.0.1',PORT,timeout=5)
+            try:
+                c.putrequest('POST','/upload/fixed')
+                c.putheader('Content-Length',str(1024*1024+1))
+                c.endheaders()
+                res=c.getresponse();assert res.status==413;res.read()
+            finally:c.close()
+            assert not first_chunk.is_set(),'oversize upload reached upstream'
             c=http.client.HTTPConnection('127.0.0.1',PORT,timeout=5)
             try:
                 c.request('GET','/events/normal');res=c.getresponse()
