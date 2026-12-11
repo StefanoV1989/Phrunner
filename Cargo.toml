@@ -29,6 +29,9 @@ subtle = "2.6"
 argon2 = "0.5"
 base64 = "0.22"
 http-body = "1"
+quinn = { version = "=0.11.12", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"] }
+h3 = "=0.0.8"
+h3-quinn = "=0.0.10"
 getrandom = "0.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

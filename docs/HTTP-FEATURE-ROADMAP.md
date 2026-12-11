@@ -321,3 +321,13 @@ Operational hardening: per-token successful acquisition budget = max_downloads +
 ## Private & Dynamic File Delivery — automated macroarea CLOSED (2026-12-11)
 
 Verified source [6ecbd30](https://github.com/StefanoV1989/Phrunner/commit/6ecbd308fcd243291ae3a522772a271bfa5f3782); [full regression and benchmark](https://github.com/StefanoV1989/Phrunner/actions/runs/48752435558), [PHP CLI](https://github.com/StefanoV1989/Phrunner/actions/runs/48752435520), [raw paired results](https://github.com/StefanoV1989/Phrunner/actions/runs/48752435558/artifacts/16504352761). Both workflows green; SERVER_PRIVATE_DELIVERY_OK, SERVER_GHOST_DELIVERY_OK, registry/wire/master broker tests and managed post-deploy range/revoke/restart fixture passed. Original fixed baseline 4f446dc7006d7b8d6c10e1817e3bbeecc186c3db: ping C25 RPS -4.168%, p95 -2.103%, p99 -10.088%; ping C100 +1.207%, -0.278%, +0.631%; route C25 -1.554%, +1.776%, +2.812%; all passed. This is direct uncached PHP screening, not feature-enabled download throughput. Consolidated manual and TOML reference below/linked; examples source-reviewed, not all verbatim browser tests. No live cross-site browser/CORS test, multi-host token replication, client disk receipt or production-readiness claim. Dedicated operational soak and final security gate remain. Next HTTP/3 QUIC, optional process/cron, installer/migration/update, production acceptance and final security hardening before release.
+
+
+## HTTP/3 QUIC — batch A (transport foundation candidate)
+
+HTTP/3 is optional and will reuse the existing request pipeline, not a second PHP or static implementation. HTTP/1.1 and HTTP/2 TCP/TLS fallback must remain intact. No public HTTP/3 option or advertisement is available in batch A.
+
+Transport foundation: Quinn 0.11.12, h3 0.0.8, h3-quinn 0.0.10; existing rustls certificate resolver with ALPN h3, TLS 1.3 QUIC configuration, early data and TLS tickets disabled, address validation via Retry, migration disabled, bounded stream/connection windows. Candidate internal limits: 128 connections, 32 bidirectional streams per connection, idle 30s, 32KiB field section, bounded config ranges. Actual connection admission and timeout handling are not connected yet. No UDP socket is opened by normal server startup. Unit tests for bounds and loopback-only helper. No CI requested until grouped gate.
+
+
+Architecture and acceptance plan: [HTTP/3 manual](docs/manual/http3.md) (from repository root). Transport is not yet wired to HTTP or supervisor. No full CI or benchmark requested in this batch; grouped final gate only.

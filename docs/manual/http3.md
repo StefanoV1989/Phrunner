@@ -1,0 +1,16 @@
+# HTTP/3 and QUIC — implementation in progress
+
+[Manual index](README.md)
+
+HTTP/3 is optional and will reuse the existing request pipeline, not a second PHP or static implementation. HTTP/1.1 and HTTP/2 TCP/TLS fallback must remain intact. No public HTTP/3 option or advertisement is available in batch A.
+
+Transport foundation: Quinn 0.11.12, h3 0.0.8, h3-quinn 0.0.10; existing rustls certificate resolver with ALPN h3, TLS 1.3 QUIC configuration, early data and TLS tickets disabled, address validation via Retry, migration disabled, bounded stream/connection windows. Candidate internal limits: 128 connections, 32 bidirectional streams per connection, idle 30s, 32KiB field section, bounded config ranges. Actual connection admission and timeout handling are not connected yet. No UDP socket is opened by normal server startup. Unit tests for bounds and loopback-only helper. No CI requested until grouped gate.
+
+## Implementation order
+
+1. QUIC transport and standalone loopback HTTP/3 adapter: stream requests/responses through existing authorization, PHP, static, private delivery, limits and telemetry; correctly represent authority/scheme/protocol. Reject malformed framing, unsupported extended CONNECT, unsafe early data, and preserve HTTP fallback.
+2. Bounded handshake, connection and request admission, request-body backpressure, timeouts, cancellation and graceful shutdown; real HTTP/3 client fixture (not HTTP/2 fallback).
+3. Managed public UDP: keep TLS keys and PHP in isolated satellites; supervisor owns public UDP ingress and maps datagrams by QUIC connection identity, with explicit collision/unknown/migration policy. Evaluate shared-port SNI initial routing using maintained QUIC implementation versus dedicated per-site endpoint as initial supported topology. No assumption TCP descriptor handoff works for QUIC; no shared SO_REUSEPORT socket without correct connection affinity. Hot deploy and TLS renew behavior tested before claiming managed support.
+4. Alt-Svc only for healthy configured HTTPS sites; disable advertisement or clear it when unavailable, preserve H1/H2, validate SNI/authority and cross-site isolation. No public advertisement before readiness.
+5. Real client tests: static, PHP GET/POST, protected files/range, access rules, proxy/SSE, limits, malformed/denied requests, TLS rotation and multi-site UDP. HTTP/3 WebSocket extended CONNECT and WebTransport not enabled in initial implementation; document fallback rather than pretend support.
+6. Closing full regression and original fixed-baseline paired benchmark; separate enabled-H3 throughput/resource tests; consolidated manual after green. No production claim.

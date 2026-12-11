@@ -2,6 +2,8 @@ mod shutdown;
 mod handoff;
 mod handoff_tls;
 mod tls_expiry;
+#[allow(dead_code)]
+mod quic_transport;
 mod acme_files;
 mod edge;
 mod libpq_pool;

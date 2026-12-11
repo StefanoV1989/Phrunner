@@ -16,6 +16,7 @@ Development candidate; not a production release. This index links the current us
 | [Reverse proxy HTTP/HTTPS](proxy.md) | Verified pinned HTTP(S), streaming, pooling, SSE and WebSocket |
 | [Load balancing](load-balancing.md) | Verified grouped upstreams, weighted round robin and passive health |
 | [Protected delivery](private-delivery.md) | Verified confined attachments, Ghost URLs, generated files, shared registry |
+| [HTTP/3 and QUIC](http3.md) | Implementation in progress; not enabled |
 | [Documentation requirements](../DOCUMENTATION-ROADMAP.md) | Mandatory documentation and macroarea closure gate |
 
 ## Macroarea verification
