@@ -403,6 +403,7 @@ pub fn serve(path:&Path)->Result<()>{
         crate::process_logs::private_dir(dir)?;
     }
     let mut prepared_processes=crate::process_fleet::Prepared::new();
+    let mut process_sites=HashMap::new();
     let quic_relay=if cfg.http3{Some(Relay::start(cfg.listen)?)}else{None};
     let mut http_policies=HashMap::new();
     let mut challenge_dirs=std::collections::HashSet::new();
@@ -508,6 +509,10 @@ pub fn serve(path:&Path)->Result<()>{
         }else{None};
         validate_worker(&site,&site.config,address,uses_tls)?;
         resolve_runtime(&site,&site.config,&runtimes)?;
+        if cfg.process_state_dir.is_some(){
+            let identity=crate::process_control::SiteIdentity{host:site.hosts[0].clone(),uid:site.uid.ok_or("process manager requires site uid")?,gid:site.gid.ok_or("process manager requires site gid")?};
+            for host in &site.hosts{process_sites.insert(host.clone(),identity.clone());}
+        }
         if !site.processes.is_empty(){
             let dir=cfg.process_state_dir.as_ref().ok_or("process manager requires process_state_dir")?;
             let parent=cgroup_parent.as_ref().ok_or("process manager requires cgroups")?;
@@ -554,7 +559,7 @@ pub fn serve(path:&Path)->Result<()>{
     }
     println!("PHRUNNER_MASTER_WORKERS_READY count={}",managed.len());
     let rt=tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
-    let process_fleet=crate::process_fleet::Fleet::start(prepared_processes)?;
+    let process_fleet=crate::process_fleet::Fleet::start(prepared_processes,cfg.process_state_dir.clone(),cgroup_parent.clone(),process_sites)?;
     if let Some(a)=&audit_sink{a.emit("master_ready",None,Some(std::process::id()),None,Some(true));}
     let monitor_audit=audit_sink.clone();
     let stop_worker=stop.clone();
