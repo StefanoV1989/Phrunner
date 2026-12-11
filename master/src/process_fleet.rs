@@ -152,3 +152,76 @@ impl Drop for Fleet{
         if let Some(t)=self.thread.take(){if t.join().is_err(){eprintln!("SAKER_PROCESS_MANAGER_PANICKED");}}
     }
 }
+
+#[cfg(test)]
+mod integration{
+    use super::*;
+    use crate::process_control::exchange;
+    use crate::process_manager::{Policy,Restart};
+    use std::{fs,os::unix::fs::PermissionsExt};
+    struct Fixture{root:PathBuf,parent:PathBuf}
+    impl Drop for Fixture{
+        fn drop(&mut self){
+            if let Err(e)=fs::remove_dir(&self.parent){eprintln!("test cgroup cleanup: {e}")}
+            let _=fs::remove_dir_all(&self.root);
+        }
+    }
+    fn wait(mut condition:impl FnMut()->bool){
+        let end=Instant::now()+Duration::from_secs(20);
+        while Instant::now()<end{
+            if condition(){return}
+            thread::sleep(Duration::from_millis(100));
+        }
+        panic!("process fixture condition timeout")
+    }
+    #[test]
+    #[ignore="requires root and delegated Linux cgroup v2"]
+    fn live_cli_registry_and_restore(){
+        assert_eq!(unsafe{libc::geteuid()},0);
+        let name=format!("saker-process-ci-{}",std::process::id());
+        let root=Path::new("/var/lib").join(&name);
+        let parent=Path::new("/sys/fs/cgroup").join(&name);
+        DirBuilder::new().mode(0o700).create(&root).unwrap();
+        fs::create_dir(&parent).unwrap();
+        let fixture=Fixture{root,parent};
+        fs::write(fixture.parent.join("cgroup.subtree_control"),"+cpu +memory +pids").unwrap();
+        let sites=HashMap::from([("a.test".into(),SiteIdentity{host:"a.test".into(),uid:24501,gid:24501})]);
+        let start=||Fleet::start(Vec::new(),Some(fixture.root.clone()),Some(fixture.parent.clone()),sites.clone()).unwrap().unwrap();
+        let call=|op|{let r=exchange(&fixture.root,op).unwrap();assert!(r.ok,"{:?}",r.data);r.data};
+        let status=||call(Operation::Status{site:"a.test".into(),name:"sync".into()});
+        let fleet=start();
+        let spec=Spec{
+            command:Definition{name:"sync".into(),executable:"/bin/sh".into(),args:vec!["-c".into(),"printf 'fixture stdout\\n'; printf 'fixture stderr\\n' >&2; exec /bin/sleep 60".into()],cwd:"/".into(),env:HashMap::new(),policy:Policy{restart:Restart::Always,initial_delay_ms:100,stop_timeout_ms:1000,..Policy::default()}},
+            limits:Limits{cpu_millis:500,memory_mib:64,pids_max:16},auto_start:true
+        };
+        call(Operation::Register{site:"a.test".into(),spec});
+        wait(||status()["state"]["phase"]=="running");
+        let pid=status()["pid"].as_u64().unwrap();
+        wait(||fs::read_to_string(fixture.root.join("site-24501-sync/stdout.log")).unwrap_or_default().contains("fixture stdout"));
+        let data=call(Operation::Logs{site:"a.test".into(),name:"sync".into(),stderr:true,bytes:4096});
+        use base64::Engine;
+        assert!(String::from_utf8(base64::engine::general_purpose::STANDARD.decode(data["data"].as_str().unwrap()).unwrap()).unwrap().contains("fixture stderr"));
+        assert_eq!(fs::metadata(fixture.root.join("registry.json")).unwrap().permissions().mode()&0o777,0o600);
+        call(Operation::Save);
+        call(Operation::Restart{site:"a.test".into(),name:"sync".into()});
+        wait(||{let s=status();s["state"]["phase"]=="running"&&s["pid"].as_u64().is_some_and(|n|n!=pid)});
+        let page=call(Operation::Events{site:"a.test".into(),name:"sync".into(),after:0});
+        assert!(page["events"].as_array().unwrap().iter().any(|v|v["kind"]=="exited"));
+        assert!(status()["metrics"]["memory_current_bytes"].is_number());
+        drop(fleet);
+        let fleet=start();
+        wait(||status()["state"]["phase"]=="running");
+        call(Operation::Stop{site:"a.test".into(),name:"sync".into()});
+        wait(||status()["state"]["phase"]=="stopped");
+        drop(fleet);
+        let fleet=start();
+        wait(||status()["state"]["phase"]=="stopped");
+        call(Operation::Delete{site:"a.test".into(),name:"sync".into()});
+        assert_eq!(call(Operation::List).as_array().unwrap().len(),0);
+        drop(fleet);
+        let fleet=start();
+        assert_eq!(call(Operation::List).as_array().unwrap().len(),0);
+        drop(fleet);
+        println!("SAKER_PROCESS_FLEET_OK");
+    }
+}
