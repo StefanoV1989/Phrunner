@@ -231,6 +231,16 @@ mod tests{
         let args=["stop","--site","ariel.test","--name","sync","--cpu-millis","500"].map(str::to_owned);
         assert!(parse(&args).is_err());
     }
+    #[test]fn observation_and_mutation_parser(){
+        let args=["watch","--site","ariel.test","--name","sync","--after","17"].map(str::to_owned);
+        assert!(matches!(parse(&args).unwrap().1,Operation::Events{after:17,..}));
+        let args=["logs","--site","ariel.test","--name","sync","--stderr","--bytes","32768"].map(str::to_owned);
+        assert!(matches!(parse(&args).unwrap().1,Operation::Logs{stderr:true,bytes:32768,..}));
+        let args=["logs","--site","ariel.test","--name","sync","--bytes","32769"].map(str::to_owned);
+        assert!(parse(&args).is_err());
+        let args=["delete","--site","ariel.test","--name","sync"].map(str::to_owned);
+        assert!(matches!(parse(&args).unwrap().1,Operation::Delete{..}));
+    }
     #[test]fn save_checkpoint_parser(){
         let args=["save"].map(str::to_owned);
         assert!(matches!(parse(&args).unwrap().1,Operation::Save));
