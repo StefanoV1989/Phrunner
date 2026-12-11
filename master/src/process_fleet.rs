@@ -55,6 +55,32 @@ fn handle(root:&Path,parent:&Path,sites:&HashMap<String,SiteIdentity>,processes:
         Operation::Start{site,name}=>{let p=find_process(processes,find_site(sites,&site)?.uid,&name)?;p.start()?;Ok(p.status())},
         Operation::Stop{site,name}=>{let p=find_process(processes,find_site(sites,&site)?.uid,&name)?;p.stop()?;Ok(p.status())},
         Operation::Restart{site,name}=>{let p=find_process(processes,find_site(sites,&site)?.uid,&name)?;p.restart()?;Ok(p.status())},
+        Operation::Logs{site,name,stderr,bytes}=>find_process(processes,find_site(sites,&site)?.uid,&name)?.log_tail(stderr,bytes),
+        Operation::Events{site,name,after}=>find_process(processes,find_site(sites,&site)?.uid,&name)?.events(after),
+        Operation::Delete{site,name}=>{
+            let uid=find_site(sites,&site)?.uid;
+            let i=registry.iter().position(|e|e.uid==uid&&e.spec.command.name==name).ok_or_else(||invalid("only CLI registrations can be deleted; edit TOML for declarative definitions"))?;
+            let index=processes.iter().position(|(p,_)|p.uid()==uid&&p.name()==name).ok_or_else(||invalid("unknown process"))?;
+            processes[index].0.editable()?;
+            let mut candidate=registry.clone();candidate.remove(i);
+            crate::process_control::save(root,&candidate)?;
+            *registry=candidate;
+            processes.remove(index);
+            Ok(serde_json::json!({"deleted":true,"history_retained":true,"name":name}))
+        },
+        Operation::Update{site,mut spec}=>{
+            let uid=find_site(sites,&site)?.uid;
+            spec.command.validate().map_err(invalid)?;spec.limits.validate()?;
+            let i=registry.iter().position(|e|e.uid==uid&&e.spec.command.name==spec.command.name).ok_or_else(||invalid("only CLI registrations can be updated; edit TOML for declarative definitions"))?;
+            let p=find_process(processes,uid,&spec.command.name)?;
+            p.editable()?;
+            spec.auto_start=false;
+            let mut candidate=registry.clone();candidate[i].spec=spec.clone();
+            crate::process_control::save(root,&candidate)?;
+            *registry=candidate;
+            p.replace_stopped(spec.command,spec.limits);
+            Ok(p.status())
+        },
         Operation::Register{site,spec}=>{
             let site=find_site(sites,&site)?;
             if processes.len()>=MAX_PROCESSES{return Err(invalid("process capacity reached"))}
