@@ -38,6 +38,16 @@ impl ManagedProcess{
     pub fn force_shutdown(&mut self)->io::Result<()>{
         let r=(||{if self.running.is_some(){self.apply(Action::Kill)?;self.poll_inner()?;}Ok(())})();self.guard(r)
     }
+    pub fn editable(&self)->io::Result<()>{
+        if self.faulted||self.running.is_some()||self.state.desired_running||self.intent.read()?!=Some(false){
+            return Err(invalid("stop process and wait for cleanup before update/delete"))
+        }
+        self.owner.recover()
+    }
+    pub fn replace_stopped(&mut self,def:Definition,limits:Limits){
+        // Caller validates and durably commits the replacement first.
+        self.def=def;self.limits=limits;
+    }
     pub fn events(&self,after:u64)->io::Result<serde_json::Value>{self.journal.since(after)}
     pub fn log_tail(&self,stderr:bool,bytes:usize)->io::Result<serde_json::Value>{self.logs.tail(stderr,bytes)}
     pub fn checkpoint(&self)->io::Result<()>{
