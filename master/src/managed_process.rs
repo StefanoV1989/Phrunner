@@ -38,6 +38,8 @@ impl ManagedProcess{
     pub fn force_shutdown(&mut self)->io::Result<()>{
         let r=(||{if self.running.is_some(){self.apply(Action::Kill)?;self.poll_inner()?;}Ok(())})();self.guard(r)
     }
+    pub fn events(&self,after:u64)->io::Result<serde_json::Value>{self.journal.since(after)}
+    pub fn log_tail(&self,stderr:bool,bytes:usize)->io::Result<serde_json::Value>{self.logs.tail(stderr,bytes)}
     pub fn checkpoint(&self)->io::Result<()>{
         // Already durable on every transition. Do not rewrite operator
         // intent from transient runtime state (including shutdown/fault).
