@@ -129,7 +129,7 @@ echo json_encode(['host'=>'b.test','pid'=>getmypid(),'ip'=>$_SERVER['REMOTE_ADDR
                 with ctx.wrap_socket(raw,server_hostname='b.test') as s:
                     extra=''.join(f'{k}: {v}\r\n' for k,v in (headers or {}).items())
                     s.sendall(f'{method} {path} HTTP/1.1\r\nHost: b.test\r\n{extra}Connection: close\r\n\r\n'.encode())
-                    r=http.client.HTTPResponse(s);r.begin()
+                    r=http.client.HTTPResponse(s,method=method);r.begin()
                     return r.status,{k.lower():v for k,v in r.getheaders()},r.read()
         def issue_ghost(path):
             status,h,data=download_request(path,{'Authorization':'Bearer fixture'})
@@ -310,7 +310,8 @@ echo json_encode(['host'=>'b.test','pid'=>getmypid(),'ip'=>$_SERVER['REMOTE_ADDR
                     assert get(host,tls,'/upstream/echo')['upstream']==f'{host}:{proxy_backend.server_port}'
                     assert {get(host,tls,'/balanced/echo')['upstream'] for _ in range(2)}=={f'{host}:{proxy_backend.server_port}',f'{host}:{proxy_second.server_port}'}
                     if GHOST and host=='b.test':
-                        assert download_request(url,proof,'HEAD')[0]==200
+                        status,headers,body=download_request(url,proof,'HEAD')
+                        assert status==200 and int(headers['content-length'])==200000 and body==b'',(status,headers,len(body))
                         s,h,data=download_request(url,{**proof,'Range':'bytes=100000-'})
                         assert s==206 and data==b'0123456789'*10000
                         assert download_request(url,proof)[0]==404
