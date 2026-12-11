@@ -928,6 +928,12 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
     }
     let rules=sakerfile_live::Watcher::start(&root,handoff_sock.is_some(),cache.clone())?;
     let rt=tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
+    if let Some(registry)=private_delivery.as_ref().and_then(|p|p.ghosts.clone()){
+        rt.spawn(async move{
+            let mut interval=tokio::time::interval(Duration::from_secs(15));
+            loop{interval.tick().await;registry.cleanup(Instant::now());}
+        });
+    }
     // Native MySQL transport owns only Rust sockets/tasks. Initialize it before
     // installing mysqlnd hooks; PHP worker threads are still created later.
     if let Some(ini_c)=ini_c.as_ref(){

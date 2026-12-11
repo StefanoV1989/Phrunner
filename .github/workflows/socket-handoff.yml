@@ -147,6 +147,9 @@ jobs:
           python3 -u tests/load_balancing.py
           PHP_CONFIG="$PWD/.build/php/bin/php-config" cargo test --release --bin phrunner private_delivery::tests::
           python3 -u tests/private_delivery.py
+          PHP_CONFIG="$PWD/.build/php/bin/php-config" cargo test --release --bin phrunner download_registry::tests::
+          PHP_CONFIG="$PWD/.build/php/bin/php-config" cargo test --release --bin phrunner ghost_delivery::tests::
+          python3 -u tests/ghost_delivery.py
           PHP_CONFIG="$PWD/.build/php/bin/php-config" cargo test --release --bin phrunner metrics::tests::
           PHP_CONFIG="$PWD/.build/php/bin/php-config" cargo test --release --bin phrunner telemetry::tests::
           PHP_CONFIG="$PWD/.build/php/bin/php-config" cargo test --release --bin phrunner error_pages::tests::
@@ -320,3 +323,46 @@ jobs:
           name: direct-php-performance-gate
           path: performance-gate-results
           if-no-files-found: warn
+
+  private-midpoint:
+    if: ${{ github.event_name == 'push' && contains(github.event.head_commit.message, '[private-midpoint]') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install pinned SDK build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config autoconf bison re2c curl xz-utils libxml2-dev libssl-dev libcurl4-openssl-dev libonig-dev libicu-dev libpq-dev libzip-dev libjpeg-dev libpng-dev libfreetype6-dev libsodium-dev libsqlite3-dev zlib1g-dev openssl
+      - uses: actions/cache/restore@v4
+        id: private-php-cache
+        with:
+          path: .build
+          key: php-embed-zts-ubuntu24-${{ hashFiles('scripts/build-php.sh') }}
+      - run: bash scripts/build-php.sh
+      - uses: actions/cache/save@v4
+        if: steps.private-php-cache.outputs.cache-hit != 'true'
+        with:
+          path: .build
+          key: ${{ steps.private-php-cache.outputs.cache-primary-key }}
+      - uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target/release
+            target/php84
+          key: rust-worker-ubuntu24-${{ hashFiles('Cargo.toml', 'build.rs', 'scripts/build-php.sh') }}
+      - name: Compile native worker and focused Rust tests
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup override set stable
+          export PHP_CONFIG="$PWD/.build/php/bin/php-config"
+          cargo build --release --bin phrunner
+          cargo test --release --bin phrunner private_delivery::tests::
+          cargo test --release --bin phrunner download_registry::tests::
+          cargo test --release --bin phrunner ghost_delivery::tests::
+      - name: Real PHP and HTTPS download integration
+        run: |
+          python3 -u tests/private_delivery.py
+          python3 -u tests/ghost_delivery.py
