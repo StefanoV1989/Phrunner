@@ -368,6 +368,10 @@ async fn handle_access(app:Arc<App>,peer:SocketAddr,local:SocketAddr,tls:bool,ma
         }
         req.headers_mut().remove(header::AUTHORIZATION);
     }
+    let request_lease=request_lease.map(Arc::new);
+    if req.headers().contains_key(header::UPGRADE)&&app.proxy.as_ref().is_some_and(|p|p.has_websocket()){
+        if let Some(lease)=&request_lease{req.extensions_mut().insert(request_limit::RequestLease(lease.clone()));}
+    }
     let authenticated=app.basic_auth.is_some();
     let mut response=handle_routed(app,peer,local,tls,effective_tls,identity,mark_app,req).await;
     if authenticated{
@@ -375,7 +379,7 @@ async fn handle_access(app:Arc<App>,peer:SocketAddr,local:SocketAddr,tls:bool,ma
         response.headers_mut().remove(header::EXPIRES);
     }
     if let Some(lease)=request_lease{
-        response.extensions_mut().insert(request_limit::RequestLease(Arc::new(lease)));
+        response.extensions_mut().insert(request_limit::RequestLease(lease));
     }
     response
 }

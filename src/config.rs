@@ -156,6 +156,7 @@ fn finish(base:&Path, raw:FileConfig, public_tls:bool,public_http:bool,pending_t
     let response=raw.response.compile(base,&root)?.map(std::sync::Arc::new);
     let logging=raw.logging.map(|c|c.compile(base,&root)).transpose()?;
     let proxy=raw.proxy.map(|c|c.compile(base,&root,listen)).transpose()?;
+    if bandwidth.is_some()&&proxy.as_ref().is_some_and(|p|p.has_websocket()){return Err("WebSocket routes cannot use HTTP response bandwidth policy".into())}
     Ok(Config{listen,threads,inflight,root,public,entrypoints:scripts,ini,locked_ini:raw.php.locked_ini,required_extensions:raw.php.required_extensions,extensions:raw.php.extensions,forward_authorization:raw.php.forward_authorization,persistent_bootstrap:raw.php.persistent_bootstrap,persistent:raw.php.persistent,tls,reject_expired,static_policy:raw.static_policy,hosts,access,connections,requests,basic_auth,response,hotlink,bandwidth,http2_max_streams,logging,proxy})
 }
 pub fn load(args:&[String])->Result<Config> {load_mode(args,false,false,false)}

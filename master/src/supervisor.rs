@@ -1892,6 +1892,16 @@ fn validate_worker(site:&Site,config:&Path,master_listen:SocketAddr,tls:bool)->R
                 Err(e)=>return Err(e.into()),
             }
         }
+        if site.uid.is_some(){
+            if let Some(routes)=worker.get("proxy").and_then(|p|p.get("routes")).and_then(|v|v.as_array()){
+                for route in routes{
+                    if let Some(ca)=route.get("ca_file").and_then(|v|v.as_str()){
+                        let path=config.parent().ok_or("missing worker config directory")?.join(ca);
+                        protected(&path,false)?;
+                    }
+                }
+            }
+        }
         let server=worker.get("server").ok_or("worker server required")?;
         let listen:SocketAddr=server.get("listen").and_then(|v|v.as_str()).ok_or("worker listen required")?.parse()?;
         let has_tls=server.get("tls").is_some();

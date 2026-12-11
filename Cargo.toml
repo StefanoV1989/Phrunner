@@ -20,6 +20,7 @@ crossbeam-channel = "0.5"
 futures-util = "0.3"
 libc = "0.2"
 sha2 = "0.10"
+sha1 = "0.10"
 httpdate = "1"
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 brotli = "8"

@@ -15,6 +15,7 @@ fn default_idle_ms()->u64{15000}
 #[serde(deny_unknown_fields)]
 pub struct Config{
     routes:Vec<RouteConfig>,
+    #[serde(default)] allowed_remote:Vec<SocketAddr>,
     #[serde(default="default_slots")] max_inflight:usize,
     #[serde(default="default_connect")] connect_timeout_ms:u64,
     #[serde(default="default_timeout")] timeout_ms:u64,
@@ -33,12 +34,15 @@ struct RouteConfig{
     #[serde(default)] stream_upload:bool,
     sse_max_duration_ms:Option<u64>,
     sse_idle_timeout_ms:Option<u64>,
+    websocket_max_duration_ms:Option<u64>,
+    websocket_idle_timeout_ms:Option<u64>,
+    #[serde(default)] websocket_origins:Vec<String>,
 }
 struct Route{
     prefix:String,address:SocketAddr,host:HeaderValue,
     tls:Option<(Arc<rustls::ClientConfig>,rustls::pki_types::ServerName<'static>)>,
     forward_authorization:bool,
-    stream_upload:bool,pool:Arc<Pool>,sse:Option<(Duration,Duration)>,
+    stream_upload:bool,pool:Arc<Pool>,sse:Option<(Duration,Duration)>,websocket:Option<WebSocket>,
 }
 pub struct Policy{routes:Vec<Route>,slots:Arc<Semaphore>,connect:Duration,total:Duration,upload:usize,download:u64}
 fn valid_prefix(p:&str)->bool{
@@ -47,18 +51,44 @@ fn valid_prefix(p:&str)->bool{
 fn valid_host(s:&str)->bool{
     !s.is_empty()&&s.len()<=253&&s.split('.').all(|p|!p.is_empty()&&p.len()<=63&&!p.starts_with('-')&&!p.ends_with('-')&&p.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'-'))
 }
+fn valid_remote(address:SocketAddr)->bool{
+    if address.port()==0{return false}
+    match address.ip(){
+        IpAddr::V4(ip)=>{let [a,b,_,_]=ip.octets();a!=0&&a!=127&&a<224&&!(a==169&&b==254)},
+        IpAddr::V6(ip)=>{let first=ip.segments()[0];(first&0xe000==0x2000||first&0xfe00==0xfc00)&&matches!(address,SocketAddr::V6(v) if v.scope_id()==0&&v.flowinfo()==0)},
+    }
+}
+struct WebSocket{total:Duration,idle:Duration,origins:Vec<HeaderValue>}
+fn websocket_config(total:Option<u64>,idle:Option<u64>,origins:Vec<String>)->Result<Option<WebSocket>,&'static str>{
+    let Some(total)=total else{if idle.is_some()||!origins.is_empty(){return Err("WebSocket options require websocket_max_duration_ms")}return Ok(None)};
+    let idle=idle.unwrap_or(30000);
+    if !(1000..=86400000).contains(&total)||!(100..=300000).contains(&idle)||idle>total||origins.len()>32{return Err("invalid WebSocket limits")}
+    let mut allowed=Vec::new();
+    for origin in origins{
+        let uri:Uri=origin.parse().map_err(|_|"invalid WebSocket origin")?;
+        if origin.len()>512||!matches!(uri.scheme_str(),Some("http"|"https"))||uri.authority().is_none()||origin.contains('@')||origin.contains('?')||origin.contains('#')||origin.ends_with('/')||uri.path_and_query().is_some_and(|p|p.as_str()!="/"){return Err("invalid WebSocket origin")}
+        let value=HeaderValue::from_str(&origin).map_err(|_|"invalid WebSocket origin")?;
+        if allowed.contains(&value){return Err("duplicate WebSocket origin")}
+        allowed.push(value);
+    }
+    Ok(Some(WebSocket{total:Duration::from_millis(total),idle:Duration::from_millis(idle),origins:allowed}))
+}
 impl Config{
     pub fn compile(self,base:&Path,app:&Path,listen:SocketAddr)->Result<Policy,Box<dyn std::error::Error>>{
         if self.routes.is_empty()||self.routes.len()>32||!(1..=128).contains(&self.max_inflight)||
             !(100..=10000).contains(&self.connect_timeout_ms)||!(1000..=300000).contains(&self.timeout_ms)||
             self.connect_timeout_ms>self.timeout_ms||!(1..=16).contains(&self.max_request_mib)||
             !(1..=1024).contains(&self.max_response_mib)||self.pool_idle_per_route>8||!(1000..=60000).contains(&self.pool_idle_timeout_ms){return Err("invalid proxy limits".into())}
+        let remote:HashSet<_>=self.allowed_remote.iter().copied().collect();
+        if remote.len()!=self.allowed_remote.len()||remote.len()>32||remote.iter().any(|a|!valid_remote(*a)){return Err("invalid remote upstream allowlist".into())}
         let mut seen=HashSet::new();let mut routes=Vec::new();
         for r in self.routes{
-            // The initial upstream boundary deliberately allows only a pinned
-            // local address. No DNS lookup, redirects or arbitrary remote ports.
-            if !valid_prefix(&r.prefix)||!seen.insert(r.prefix.clone())||!r.address.ip().is_loopback()||
-                r.address.port()<1024||r.address.port()==listen.port()||!valid_host(&r.host){return Err("invalid proxy prefix, loopback upstream or host".into())}
+            // Literal endpoints only, no DNS lookup or request-selected target.
+            // Remote addresses require explicit exact allowlist membership and TLS.
+            let local=r.address.ip().is_loopback();
+            let allowed=if local{r.address.port()>=1024}else{r.tls&&remote.contains(&r.address)&&(r.address.port()==443||r.address.port()>=1024)};
+            if !valid_prefix(&r.prefix)||!seen.insert(r.prefix.clone())||!allowed||
+                r.address.port()==listen.port()||!valid_host(&r.host){return Err("invalid proxy prefix, pinned upstream or host".into())}
             let tls=if r.tls{
                 use rustls::pki_types::{CertificateDer,pem::PemObject,ServerName};
                 use std::os::unix::fs::{OpenOptionsExt,MetadataExt};
@@ -88,9 +118,10 @@ impl Config{
                 },
                 (None,Some(_))=>return Err("SSE idle timeout requires sse_max_duration_ms".into()),
             };
+            let websocket=websocket_config(r.websocket_max_duration_ms,r.websocket_idle_timeout_ms,r.websocket_origins)?;
             let default_port=if r.tls{443}else{80};
             let host=if r.address.port()==default_port{r.host.clone()}else{format!("{}:{}",r.host,r.address.port())};
-            routes.push(Route{prefix:r.prefix,address:r.address,host:HeaderValue::from_str(&host)?,tls,forward_authorization:r.forward_authorization,stream_upload:r.stream_upload,sse,pool:Arc::new(Pool{max:self.pool_idle_per_route,idle_for:Duration::from_millis(self.pool_idle_timeout_ms),idle:Mutex::new(Vec::new())})});
+            routes.push(Route{prefix:r.prefix,address:r.address,host:HeaderValue::from_str(&host)?,tls,forward_authorization:r.forward_authorization,stream_upload:r.stream_upload,sse,websocket,pool:Arc::new(Pool{max:self.pool_idle_per_route,idle_for:Duration::from_millis(self.pool_idle_timeout_ms),idle:Mutex::new(Vec::new())})});
         }
         routes.sort_by_key(|r|std::cmp::Reverse(r.prefix.len()));
         Ok(Policy{routes,slots:Arc::new(Semaphore::new(self.max_inflight)),connect:Duration::from_millis(self.connect_timeout_ms),total:Duration::from_millis(self.timeout_ms),upload:self.max_request_mib*1024*1024,download:self.max_response_mib*1024*1024})
@@ -120,7 +151,7 @@ fn request_headers(headers:&HeaderMap,route:&Route,ip:IpAddr,https:bool,id:Optio
         if forbidden(n)||nominated.contains(name)||n=="host"||n=="content-length"||n=="expect"||
             n=="forwarded"||n.starts_with("x-forwarded-")||n.starts_with("cf-")||
             matches!(n,"x-real-ip"|"true-client-ip"|"x-request-id"|"x-accel-redirect"|"x-saker-internal")||
-            (n=="authorization"&&!route.forward_authorization){continue}
+            n.starts_with("sec-websocket-")||(n=="authorization"&&!route.forward_authorization){continue}
         result.append(name.clone(),value.clone());
     }
     result.insert(header::HOST,route.host.clone());
@@ -263,7 +294,114 @@ async fn connect(route:&Route,connect_timeout:Duration,deadline:Instant)->Result
         Ok(Ok(pair))=>pair,Ok(Err(_))=>return Err(failure(StatusCode::BAD_GATEWAY,"Upstream handshake failed")),
         Err(_)=>return Err(failure(StatusCode::GATEWAY_TIMEOUT,"Upstream handshake timeout"))
     };
-    Ok(Connection{sender,_driver:ConnectionGuard(tokio::spawn(async move{let _=connection.await;}))})
+    Ok(Connection{sender,_driver:ConnectionGuard(tokio::spawn(async move{let _=connection.with_upgrades().await;}))})
+}
+fn one<'a>(h:&'a HeaderMap,name:&str)->Option<&'a HeaderValue>{
+    let mut values=h.get_all(name).iter();let value=values.next()?;
+    if values.next().is_some(){None}else{Some(value)}
+}
+fn connection_upgrade(h:&HeaderMap)->bool{
+    h.get_all(header::CONNECTION).iter().any(|v|v.to_str().is_ok_and(|s|s.split(',').any(|n|n.trim().eq_ignore_ascii_case("upgrade"))))
+}
+fn ws_protocols(h:&HeaderMap)->Result<Vec<String>,()>{
+    let mut result=Vec::new();
+    for value in h.get_all("sec-websocket-protocol"){
+        for token in value.to_str().map_err(|_|())?.split(','){
+            let token=token.trim();
+            if token.is_empty()||token.len()>128||HeaderName::from_bytes(token.as_bytes()).is_err()||result.len()>=16||result.iter().any(|v|v==token){return Err(())}
+            result.push(token.to_owned());
+        }
+    }
+    Ok(result)
+}
+fn ws_accept(key:&HeaderValue)->Option<HeaderValue>{
+    use base64::{Engine,engine::general_purpose::STANDARD};
+    use sha1::{Sha1,Digest};
+    let bytes=key.as_bytes();
+    if bytes.len()!=24||STANDARD.decode(bytes).ok()?.len()!=16{return None}
+    let mut hash=Sha1::new();hash.update(bytes);hash.update(b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
+    HeaderValue::from_str(&STANDARD.encode(hash.finalize())).ok()
+}
+async fn pump<R:AsyncRead+Unpin,W:AsyncWrite+Unpin>(mut reader:R,mut writer:W,activity:tokio::sync::watch::Sender<()>)->io::Result<()>{
+    use tokio::io::{AsyncReadExt,AsyncWriteExt};
+    let mut buf=[0u8;8192];
+    loop{
+        let n=reader.read(&mut buf).await?;
+        if n==0{return writer.shutdown().await}
+        activity.send_replace(());
+        writer.write_all(&buf[..n]).await?;
+        activity.send_replace(());
+    }
+}
+async fn tunnel(client:hyper::upgrade::Upgraded,server:hyper::upgrade::Upgraded,idle:Duration,total:Duration){
+    let (cr,cw)=tokio::io::split(TokioIo::new(client));
+    let (sr,sw)=tokio::io::split(TokioIo::new(server));
+    let (activity,mut updates)=tokio::sync::watch::channel(());
+    let activity2=activity.clone();
+    let traffic=async move{let _=tokio::try_join!(pump(cr,sw,activity),pump(sr,cw,activity2));};
+    tokio::pin!(traffic);
+    let watchdog=async move{
+        loop{if !matches!(timeout(idle,updates.changed()).await,Ok(Ok(()))){break}}
+    };
+    let _=timeout(total,async{tokio::select!{_=&mut traffic=>{},_=watchdog=>{}}}).await;
+}
+async fn websocket_forward(route:&Route,ws:&WebSocket,connect_timeout:Duration,deadline:Instant,permit:OwnedSemaphorePermit,uri:Uri,mut headers:HeaderMap,req:&mut Request)->Response<Body>{
+    let h=req.headers();
+    if req.method()!=Method::GET||req.version()!=Version::HTTP_11||
+        !one(h,"upgrade").is_some_and(|v|v.as_bytes().eq_ignore_ascii_case(b"websocket"))||
+        !connection_upgrade(h)||!one(h,"sec-websocket-version").is_some_and(|v|v=="13")||
+        h.contains_key(header::TRANSFER_ENCODING)||req.body().size_hint().exact()!=Some(0)||
+        h.get_all("origin").iter().count()>1{return failure(StatusCode::BAD_REQUEST,"Invalid WebSocket handshake")}
+    let Ok(names)=nominated(h)else{return failure(StatusCode::BAD_REQUEST,"Invalid WebSocket headers")};
+    if names.iter().any(|n|n.as_str().starts_with("sec-websocket-")||n.as_str()=="origin"){return failure(StatusCode::BAD_REQUEST,"Invalid WebSocket nominated headers")}
+    if h.get("origin").is_some_and(|origin|!ws.origins.contains(origin)){return failure(StatusCode::FORBIDDEN,"WebSocket origin denied")}
+    let Some(key)=one(h,"sec-websocket-key").cloned()else{return failure(StatusCode::BAD_REQUEST,"Invalid WebSocket key")};
+    let Some(expected)=ws_accept(&key)else{return failure(StatusCode::BAD_REQUEST,"Invalid WebSocket key")};
+    let Ok(protocols)=ws_protocols(h)else{return failure(StatusCode::BAD_REQUEST,"Invalid WebSocket protocols")};
+    if req.extensions().get::<hyper::upgrade::OnUpgrade>().is_none(){return failure(StatusCode::BAD_REQUEST,"WebSocket upgrade unavailable")}
+    let client=hyper::upgrade::on(&mut *req);
+    let lease=req.extensions().get::<crate::request_limit::RequestLease>().cloned();
+    headers.insert(header::CONNECTION,HeaderValue::from_static("upgrade"));
+    headers.insert(header::UPGRADE,HeaderValue::from_static("websocket"));
+    headers.insert("sec-websocket-key",key);
+    headers.insert("sec-websocket-version",HeaderValue::from_static("13"));
+    if !protocols.is_empty(){headers.insert("sec-websocket-protocol",HeaderValue::from_str(&protocols.join(", ")).expect("validated protocols"));}
+    // Fresh connection only: never upgrade a pooled socket. No extension negotiation.
+    let mut connection=match connect(route,connect_timeout,deadline).await{Ok(c)=>c,Err(r)=>return r};
+    let mut outgoing=Request::new(Body::empty());
+    *outgoing.method_mut()=Method::GET;*outgoing.uri_mut()=uri;*outgoing.version_mut()=Version::HTTP_11;*outgoing.headers_mut()=headers;
+    let mut response=match timeout_at(deadline,connection.sender.send_request(outgoing)).await{
+        Ok(Ok(r))=>r,Ok(Err(_))=>return failure(StatusCode::BAD_GATEWAY,"WebSocket upstream failed"),
+        Err(_)=>return failure(StatusCode::GATEWAY_TIMEOUT,"WebSocket upstream timeout")
+    };
+    let h=response.headers();
+    if response.status()!=StatusCode::SWITCHING_PROTOCOLS||response.version()!=Version::HTTP_11||
+        !one(h,"upgrade").is_some_and(|v|v.as_bytes().eq_ignore_ascii_case(b"websocket"))||!connection_upgrade(h)||
+        one(h,"sec-websocket-accept")!=Some(&expected)||h.contains_key("sec-websocket-extensions")||
+        h.contains_key(header::TRANSFER_ENCODING)||h.contains_key(header::CONTENT_LENGTH){
+        return failure(StatusCode::BAD_GATEWAY,"Invalid WebSocket upstream handshake")
+    }
+    let Ok(selected)=ws_protocols(h)else{return failure(StatusCode::BAD_GATEWAY,"Invalid WebSocket upstream protocol")};
+    if selected.len()>1||selected.first().is_some_and(|v|!protocols.contains(v)){return failure(StatusCode::BAD_GATEWAY,"Invalid WebSocket upstream protocol")}
+    let Ok(names)=nominated(h)else{return failure(StatusCode::BAD_GATEWAY,"Invalid WebSocket upstream headers")};
+    if names.iter().any(|n|n.as_str().starts_with("sec-websocket-")){return failure(StatusCode::BAD_GATEWAY,"Invalid WebSocket upstream headers")}
+    let server=hyper::upgrade::on(&mut response);
+    let (mut parts,_)=response.into_parts();
+    if response_headers(&mut parts.headers).is_err(){return failure(StatusCode::BAD_GATEWAY,"Invalid WebSocket upstream headers")}
+    parts.headers.insert(header::CONNECTION,HeaderValue::from_static("upgrade"));
+    parts.headers.insert(header::UPGRADE,HeaderValue::from_static("websocket"));
+    parts.headers.insert(header::CACHE_CONTROL,HeaderValue::from_static("no-store"));
+    parts.headers.remove(header::EXPIRES);
+    let (idle,total)=(ws.idle,ws.total);
+    tokio::spawn(async move{
+        let (_permit,_lease,_connection)=(permit,lease,connection);
+        if let Ok((Ok(client),Ok(server)))=timeout_at(deadline,async{tokio::join!(client,server)}).await{
+            tunnel(client,server,idle,total).await;
+        }
+    });
+    let mut response=Response::from_parts(parts,Body::empty());
+    response.extensions_mut().insert(crate::response_policy::ApplicationResponse);
+    response
 }
 impl Policy{
     pub fn start_reaper(&self){
@@ -275,10 +413,11 @@ impl Policy{
             if !live{break}
         }});
     }
+    pub fn has_websocket(&self)->bool{self.routes.iter().any(|r|r.websocket.is_some())}
     pub fn matches(&self,path:&str)->bool{self.routes.iter().any(|r|path.starts_with(&r.prefix))}
-    pub async fn forward(&self,path:&str,target:&str,req:Request,ip:IpAddr,https:bool,id:Option<&str>,allow_auth:bool)->Response<Body>{
+    pub async fn forward(&self,path:&str,target:&str,mut req:Request,ip:IpAddr,https:bool,id:Option<&str>,allow_auth:bool)->Response<Body>{
         let Some(route)=self.routes.iter().find(|r|path.starts_with(&r.prefix))else{return failure(StatusCode::NOT_FOUND,"Proxy route not found")};
-        if matches!(*req.method(),Method::CONNECT|Method::TRACE)||req.headers().contains_key(header::UPGRADE)||req.headers().contains_key(header::EXPECT){
+        if matches!(*req.method(),Method::CONNECT|Method::TRACE)||req.headers().contains_key(header::EXPECT){
             return failure(StatusCode::BAD_REQUEST,"Unsupported proxy request")
         }
         let Ok(uri)=target.parse::<Uri>()else{return failure(StatusCode::BAD_REQUEST,"Invalid proxy target")};
@@ -288,6 +427,10 @@ impl Policy{
         let Ok(permit)=self.slots.clone().try_acquire_owned()else{return failure(StatusCode::SERVICE_UNAVAILABLE,"Proxy admission limit")};
         let deadline=Instant::now()+self.total;
         let method=req.method().clone();
+        if req.headers().contains_key(header::UPGRADE){
+            let Some(ws)=&route.websocket else{return failure(StatusCode::BAD_REQUEST,"WebSocket disabled")};
+            return websocket_forward(route,ws,self.connect,deadline,permit,uri,headers,&mut req).await
+        }
         if req.body().size_hint().lower()>self.upload as u64||
             req.headers().get(header::CONTENT_LENGTH).and_then(|v|v.to_str().ok()).and_then(|v|v.parse::<u64>().ok()).is_some_and(|n|n>self.upload as u64){
             return failure(StatusCode::PAYLOAD_TOO_LARGE,"Proxy request body limit")
@@ -350,7 +493,7 @@ impl Policy{
 mod tests{
     use super::*;
     #[test]fn header_boundary(){
-        let route=Route{prefix:"/".into(),address:"127.0.0.1:9000".parse().unwrap(),host:"backend.test:9000".parse().unwrap(),tls:None,forward_authorization:false,stream_upload:false,sse:None,pool:Arc::new(Pool{max:0,idle_for:Duration::from_secs(1),idle:Mutex::new(Vec::new())})};
+        let route=Route{prefix:"/".into(),address:"127.0.0.1:9000".parse().unwrap(),host:"backend.test:9000".parse().unwrap(),tls:None,forward_authorization:false,stream_upload:false,sse:None,websocket:None,pool:Arc::new(Pool{max:0,idle_for:Duration::from_secs(1),idle:Mutex::new(Vec::new())})};
         let mut h=HeaderMap::new();h.insert("connection","x-private".parse().unwrap());h.insert("x-private","secret".parse().unwrap());h.insert("x-forwarded-for","fake".parse().unwrap());h.insert("authorization","Bearer secret".parse().unwrap());
         let out=request_headers(&h,&route,"192.0.2.4".parse().unwrap(),true,None).unwrap();
         assert_eq!(out["x-forwarded-for"],"192.0.2.4");assert_eq!(out["x-forwarded-proto"],"https");assert_eq!(out["host"],"backend.test:9000");
