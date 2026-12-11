@@ -19,17 +19,18 @@ pub fn validate()->io::Result<()>{
     if std::env::vars_os().any(|(k,_)|k.to_str().is_some_and(|k|k.starts_with("PHRUNNER_PROXY_")||matches!(k,"PHRUNNER_NATIVE_MYSQL"|"PHRUNNER_PG_POOL_DSN"|"PHRUNNER_PG_POOL_SIZE"|"PHRUNNER_NATIVE_LEGACY_HANDSHAKE"|"PHRUNNER_EXPERIMENTAL_MYSQL_PROXY"))){return Err(bad())}
     let max=number("PHRUNNER_DB_POOL_MAX_TOTAL",1,256,None)?;
     let mut names=HashSet::new();let mut expected=HashSet::new();let mut total=0;
-    for (engine,limit,fields) in [("MYSQL",64,&["NAME","MAX","IDLE_SECONDS","UPSTREAM","USER","DB","PASSWORD"][..]),("PG",256,&["NAME","MAX","IDLE_SECONDS","DSN"][..])]{
+    for (engine,limit,fields) in [("MYSQL",64,&["NAME","MAX","IDLE_SECONDS","UPSTREAM","USER","DB","PASSWORD","RSA_PUBLIC_KEY"][..]),("PG",256,&["NAME","MAX","IDLE_SECONDS","DSN"][..])]{
         let n=count(engine)?;expected.insert(format!("PHRUNNER_{engine}_POOL_COUNT"));
         for i in 1..=n{
             for field in fields{expected.insert(key(engine,i,field));}
             let name=value(&key(engine,i,"NAME"))?;
             if name.is_empty()||name.len()>48||!name.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'_'||b==b'-')||!names.insert(name){return Err(bad())}
             total+=number(&key(engine,i,"MAX"),1,limit,None)?;idle(engine,i)?;
-            for field in fields.iter().copied().filter(|s|!matches!(*s,"NAME"|"MAX"|"IDLE_SECONDS")){
+            for field in fields.iter().copied().filter(|s|!matches!(*s,"NAME"|"MAX"|"IDLE_SECONDS"|"RSA_PUBLIC_KEY")){
                 let v=value(&key(engine,i,field))?;
                 if v.is_empty()||v.len()>8192{return Err(bad())}
             }
+            if engine=="MYSQL"{if let Some(pem)=optional(&key(engine,i,"RSA_PUBLIC_KEY"))?{if pem.is_empty()||pem.len()>8192{return Err(bad())}}}
         }
     }
     if total==0||total>max{return Err(bad())}

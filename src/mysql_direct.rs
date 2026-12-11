@@ -195,7 +195,7 @@ mod tests{
             (socket,peer,addr)
         });
         let pool=Arc::new(Pool::new(Arc::new(Settings{listen:addr,upstream:addr,user:b"test".to_vec(),db:b"test".to_vec(),
-            password:b"test".to_vec(),upstream_password:b"test".to_vec(),max:1})));
+            password:b"test".to_vec(),upstream_password:b"test".to_vec(),max:1,rsa_key:None})));
         let admission=Arc::new(Semaphore::new(1));
         let slot=pool.slots.clone().try_acquire_owned().unwrap();
         let permit=admission.clone().try_acquire_owned().unwrap();

@@ -4,6 +4,7 @@
 //! the session and destroys its backend socket rather than guessing framing.
 use sha2::{Digest,Sha256};
 use subtle::ConstantTimeEq;
+use rsa::{RsaPublicKey,Oaep,pkcs8::DecodePublicKey,pkcs1::DecodeRsaPublicKey,traits::PublicKeyParts,rand_core::OsRng};
 use std::{io,net::SocketAddr,sync::{Arc,Mutex,atomic::{AtomicU32,AtomicU64,Ordering}},time::{Duration,Instant}};
 use tokio::{io::{AsyncRead,AsyncWrite,AsyncReadExt,AsyncWriteExt,BufReader,ReadBuf},net::{TcpListener,TcpStream},sync::{Semaphore,OwnedSemaphorePermit},task::JoinSet,time::timeout};
 
@@ -105,7 +106,7 @@ fn greeting(id:u32,nonce:&[u8;20])->Vec<u8>{
     b.extend((FRONT as u16).to_le_bytes());b.push(45);b.extend(2u16.to_le_bytes());b.extend(((FRONT>>16)as u16).to_le_bytes());
     b.push(21);b.extend([0;10]);b.extend(&nonce[8..]);b.push(0);b.extend(PLUGIN);b.push(0);b
 }
-struct Settings{listen:SocketAddr,upstream:SocketAddr,user:Vec<u8>,db:Vec<u8>,password:Vec<u8>,upstream_password:Vec<u8>,max:usize}
+struct Settings{listen:SocketAddr,upstream:SocketAddr,user:Vec<u8>,db:Vec<u8>,password:Vec<u8>,upstream_password:Vec<u8>,max:usize,rsa_key:Option<RsaPublicKey>}
 impl Settings{
     fn from_env(native:bool)->Result<Self>{
         if !native && std::env::var("PHRUNNER_EXPERIMENTAL_MYSQL_PROXY").as_deref()!=Ok("1"){return Err(config_error())}
@@ -118,7 +119,7 @@ impl Settings{
         if !listen.ip().is_loopback()||!upstream.ip().is_loopback()||listen.port()==0||upstream.port()==0||(!native&&listen==upstream)||
             !(1..=64).contains(&max)||user.is_empty()||user.len()>64||db.is_empty()||db.len()>64||
             user.contains(&0)||db.contains(&0)||password.is_empty()||password.len()>1024||upstream_password.is_empty()||upstream_password.len()>1024{return Err(config_error())}
-        Ok(Self{listen,upstream,user,db,password,upstream_password,max})
+        Ok(Self{listen,upstream,user,db,password,upstream_password,max,rsa_key:None})
     }
 }
 fn verify_front(p:&[u8],s:&Settings,nonce:&[u8;20])->Result<()>{
@@ -159,10 +160,20 @@ async fn backend_connect(s:&Settings)->Result<Backend>{
     reply.push(45);reply.extend([0;23]);reply.extend(&s.user);reply.push(0);reply.push(32);reply.extend(scramble(&s.upstream_password,&nonce));reply.extend(&s.db);reply.push(0);reply.extend(PLUGIN);reply.push(0);
     send(&mut back,&mut seq,&reply).await?;
     let p=read(&mut back,&mut seq).await?;
-    // Only fast authentication on an already authenticated MySQL account.
-    // Cold cache requires a trusted native client to prime it; never request
-    // an unverified RSA key or transmit plaintext passwords on TCP.
-    if p.body()!=[1,3]{return Err(auth_error())}
+    // Fast authentication or optional administrator-pinned RSA key for
+    // caching_sha2_password full authentication. Never fetch an unverified
+    // public key from the peer, send plaintext password, or replay SQL.
+    match p.body(){
+        [1,3]=>{},
+        [1,4]=>{
+            let key=s.rsa_key.as_ref().ok_or_else(auth_error)?;
+            let mut masked=s.upstream_password.clone();masked.push(0);
+            for (i,b) in masked.iter_mut().enumerate(){*b^=nonce[i%nonce.len()]}
+            let encrypted=key.encrypt(&mut OsRng,Oaep::new::<sha1::Sha1>(),&masked);masked.fill(0);
+            send(&mut back,&mut seq,&encrypted.map_err(|_|auth_error())?).await?;
+        },
+        _=>return Err(auth_error())
+    }
     let p=read(&mut back,&mut seq).await?;meta.status=ok_status(p.body())?;
     Ok(Backend{io:back,meta})
 }
@@ -439,7 +450,11 @@ pub fn start_native_from_env()->Result<()> {
             let max=cfg::number(&key("MAX"),1,64,None)?;
             if !upstream.ip().is_loopback()||upstream.port()==0||user.is_empty()||user.len()>64||db.is_empty()||db.len()>64||password.is_empty()||password.len()>1024{return Err(config_error())}
             if configs.iter().any(|(s,_):&(Arc<Settings>,Option<Duration>)|s.upstream==upstream&&s.user==user&&s.db==db){return Err(config_error())}
-            configs.push((Arc::new(Settings{listen:upstream,upstream,user,db,password:password.clone(),upstream_password:password,max}),Some(cfg::idle("MYSQL",i)?)));
+            let rsa_key=cfg::optional(&key("RSA_PUBLIC_KEY"))?.map(|pem|{
+                let key=RsaPublicKey::from_public_key_pem(&pem).or_else(|_|RsaPublicKey::from_pkcs1_pem(&pem)).map_err(|_|config_error())?;
+                if !(256..=512).contains(&key.size())||password.len()+1>key.size()-42{return Err(config_error())}Ok(key)
+            }).transpose()?;
+            configs.push((Arc::new(Settings{listen:upstream,upstream,user,db,password:password.clone(),upstream_password:password,max,rsa_key}),Some(cfg::idle("MYSQL",i)?)));
         }
     }else{configs.push((Arc::new(Settings::from_env(true)?),None));}
     if configs.is_empty(){return Ok(())}
@@ -536,11 +551,15 @@ pub extern "C" fn pr_mysql_native_direct_enabled()->i32{
 // separately by open_authenticated, so a wrong password cannot bypass a pool.
 #[no_mangle]
 pub unsafe extern "C" fn pr_mysql_native_select(scheme:*const u8,n:usize,user:*const u8,ul:usize,db:*const u8,dl:usize)->usize{
-    if scheme.is_null()||user.is_null()||db.is_null()||n>1024||ul>64||dl>64{return 0}
+    if scheme.is_null()||n>1024{return 0}
     std::panic::catch_unwind(||{
-        let (scheme,u,d)=unsafe{(std::slice::from_raw_parts(scheme,n),std::slice::from_raw_parts(user,ul),std::slice::from_raw_parts(db,dl))};
-        NATIVE.lock().ok().and_then(|g|g.as_ref().and_then(|s|s.pools.iter().position(|(k,p)|k.as_slice()==scheme&&(!s.multi||(p.settings.user.as_slice()==u&&p.settings.db.as_slice()==d))))).map_or(0,|i|i+1)
-    }).unwrap_or(0)
+        let scheme=unsafe{std::slice::from_raw_parts(scheme,n)};
+        let guard=NATIVE.lock().ok()?;let s=guard.as_ref()?;
+        if !s.multi{return s.pools.iter().position(|(k,_)|k.as_slice()==scheme)}
+        if user.is_null()||db.is_null()||ul>64||dl>64{return None}
+        let (u,d)=unsafe{(std::slice::from_raw_parts(user,ul),std::slice::from_raw_parts(db,dl))};
+        s.pools.iter().position(|(k,p)|k.as_slice()==scheme&&p.settings.user.as_slice()==u&&p.settings.db.as_slice()==d)
+    }).ok().flatten().map_or(0,|i|i+1)
 }
 #[no_mangle]
 pub unsafe extern "C" fn pr_mysql_native_open_authenticated(
@@ -763,7 +782,7 @@ mod tests{
             listen:"127.0.0.1:13307".parse().unwrap(),
             upstream:"127.0.0.1:13306".parse().unwrap(),
             user:b"test_user".to_vec(),db:b"test_db".to_vec(),
-            password:b"test-password".to_vec(),upstream_password:b"upstream-test".to_vec(),max:1,
+            password:b"test-password".to_vec(),upstream_password:b"upstream-test".to_vec(),max:1,rsa_key:None,
         };
         let nonce=[7u8;20];
         // PHP 8.5 MYSQLND_CAPABILITIES plus CONNECT_WITH_DB. LOCAL_FILES

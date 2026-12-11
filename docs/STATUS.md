@@ -542,3 +542,8 @@ Added shared per-satellite indexed environment validation and aggregate configur
 ## Native Database Multi-Pool — batch B (candidate)
 
 PostgreSQL registry now has one exclusive Rust-owned state per libpq profile. C validates each DSN, selects exact identity and startup options, rejects duplicate endpoint/user/db identities, fails closed on wrong matching credentials, keeps nonmatching stock libpq path. Profile ID retained across checkout/connect/reuse/reset/discard; signed release ID encodes taint without losing ownership when pointer is destroyed. Idle expiry is configurable, background reaper for new mode, joined before pool shutdown. Shared MySQL+PG static aggregate max applies to sum of physical profile limits including idle and reset. Legacy config still accepted. This is source-only; need real dual-engine integration and fixed-baseline gate.
+
+
+## Native Database Multi-Pool — batch C (candidate)
+
+Optional administrator-pinned MySQL RSA public key per indexed profile enables caching_sha2_password full authentication on cold/restarted backends without relying on a separate client's warmup. Encrypt password XOR fresh challenge using standard RSA-OAEP SHA-1 as required by MySQL; never fetch peer-provided key, never send plaintext, retain trusted loopback-only boundary. Reject invalid key/oversized password at configuration. Without a pinned key, original fast-auth-only contract remains. This is authentication confidentiality against key substitution, not TLS transport integrity; remote TLS pooling stays out of scope. Add real cold-cache acceptance fixture. Uncompiled source candidate.
