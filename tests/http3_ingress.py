@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """Independent aioquic HTTP/3 client, verified TLS, no TCP fallback in H3 tests."""
-import asyncio, json, pathlib, signal, socket, ssl, subprocess, tempfile, time, http.client
+import asyncio, json, pathlib, signal, socket, ssl, subprocess, tempfile, time, http.client, os
 from aioquic.asyncio import connect, QuicConnectionProtocol
 from aioquic.h3.connection import H3Connection, H3_ALPN
 from aioquic.h3.events import HeadersReceived, DataReceived
 from aioquic.quic.configuration import QuicConfiguration
-from aioquic.quic.events import ConnectionTerminated
+from aioquic.quic.events import ConnectionTerminated, ProtocolNegotiated, StreamReset
 ROOT=pathlib.Path(__file__).resolve().parents[1]
 BIN=ROOT/'target/release/phrunner'
 DATA=bytes(range(256))*1024
@@ -13,13 +13,22 @@ DATA=bytes(range(256))*1024
 class Client(QuicConnectionProtocol):
     def __init__(self,*args,**kwargs):
         super().__init__(*args,**kwargs)
-        self.h3=H3Connection(self._quic)
+        self.h3=None
         self.pending={}
     def quic_event_received(self,event):
+        if isinstance(event,ProtocolNegotiated):
+            assert event.alpn_protocol=='h3'
+            self.h3=H3Connection(self._quic)
+            print('CLIENT_HTTP3_NEGOTIATED',flush=True)
+        if isinstance(event,StreamReset):
+            pending=self.pending.pop(event.stream_id,None)
+            if pending and not pending[0].done():pending[0].set_exception(ConnectionError(f'H3 stream reset code={event.error_code}'))
+            return
         if isinstance(event,ConnectionTerminated):
             for future,_,_ in self.pending.values():
                 if not future.done():future.set_exception(ConnectionError('QUIC closed'))
             return
+        if self.h3 is None:return
         for e in self.h3.handle_event(event):
             if not isinstance(e,(HeadersReceived,DataReceived)):continue
             if e.stream_id not in self.pending:continue
@@ -36,7 +45,9 @@ class Client(QuicConnectionProtocol):
         self.h3.send_headers(sid,[(b':method',method.encode()),(b':scheme',b'https'),(b':authority',authority.encode()),(b':path',path.encode()),*headers],end_stream=not data)
         if data:self.h3.send_data(sid,data,end_stream=True)
         self.transmit()
-        h,b=await asyncio.wait_for(future,8)
+        # The request body server timeout is 15s; let the client observe the
+        # resulting rejection rather than masking it with an earlier timeout.
+        h,b=await asyncio.wait_for(future,22)
         return int(h[b':status']),h,b
 
 async def run(port,cert):
@@ -97,7 +108,7 @@ echo json_encode(['protocol'=>$_SERVER['SERVER_PROTOCOL'],'scheme'=>$_SERVER['RE
             return r.status,r.getheader('Alt-Svc'),json.loads(r.read())
         finally:c.close()
     with log.open('wb') as out:
-        p=subprocess.Popen([str(BIN),'--config',str(config)],cwd=ROOT,stdout=out,stderr=subprocess.STDOUT)
+        p=subprocess.Popen([str(BIN),'--config',str(config)],cwd=ROOT,stdout=out,stderr=subprocess.STDOUT,env={**os.environ,'SAKER_HTTP3_TEST_TRACE':'1'})
         try:
             for _ in range(200):
                 if p.poll() is not None:raise RuntimeError(log.read_text())

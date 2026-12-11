@@ -27,7 +27,9 @@ impl Limits{
     }
     pub fn h3(&self)->h3::server::Builder{
         let mut builder=h3::server::builder();
-        builder.max_field_section_size(self.max_header_bytes).enable_extended_connect(false).enable_datagram(false);
+        // Disable optional experimental GREASE emissions in this initial
+        // interoperability profile; still accept unknown peer settings/frames.
+        builder.max_field_section_size(self.max_header_bytes).enable_extended_connect(false).enable_datagram(false).send_grease(false);
         builder
     }
 }
