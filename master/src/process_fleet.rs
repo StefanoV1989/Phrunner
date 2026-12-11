@@ -1,10 +1,12 @@
 //! Optional fleet owned by the native master. No thread or filesystem
 //! access when the feature is disabled. Root provisions the state directory.
 use crate::{cgroup::Limits,managed_process::ManagedProcess,process_manager::Definition,process_logs::private_dir};
-use serde::Deserialize;
+use serde::{Deserialize,Serialize};
+use crate::process_control::{Control,Entry,Operation,Response,SiteIdentity};
+use std::{collections::HashMap,path::PathBuf};
 use std::{collections::HashSet,fs::DirBuilder,io,os::unix::fs::DirBuilderExt,path::Path,sync::{Arc,atomic::{AtomicBool,Ordering}},thread::{self,JoinHandle},time::{Duration,Instant}};
 
-#[derive(Deserialize)]
+#[derive(Clone,Deserialize,Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Spec{
     pub command:Definition,
@@ -35,10 +37,50 @@ pub fn prepare(root:&Path,parent:&Path,uid:u32,gid:u32,specs:Vec<Spec>)->io::Res
     }
     Ok(out)
 }
+fn find_site<'a>(sites:&'a HashMap<String,SiteIdentity>,host:&str)->io::Result<&'a SiteIdentity>{
+    sites.get(&host.to_ascii_lowercase()).ok_or_else(||invalid("unknown managed site"))
+}
+fn find_process<'a>(processes:&'a mut Prepared,uid:u32,name:&str)->io::Result<&'a mut ManagedProcess>{
+    processes.iter_mut().find(|(p,_)|p.uid()==uid&&p.name()==name).map(|(p,_)|p).ok_or_else(||invalid("unknown process"))
+}
+fn handle(root:&Path,parent:&Path,sites:&HashMap<String,SiteIdentity>,processes:&mut Prepared,registry:&mut Vec<Entry>,op:Operation)->io::Result<serde_json::Value>{
+    match op{
+        Operation::List=>Ok(serde_json::json!(processes.iter().map(|(p,_)|p.status()).collect::<Vec<_>>())),
+        Operation::Status{site,name}=>Ok(find_process(processes,find_site(sites,&site)?.uid,&name)?.status()),
+        Operation::Start{site,name}=>{let p=find_process(processes,find_site(sites,&site)?.uid,&name)?;p.start()?;Ok(p.status())},
+        Operation::Stop{site,name}=>{let p=find_process(processes,find_site(sites,&site)?.uid,&name)?;p.stop()?;Ok(p.status())},
+        Operation::Restart{site,name}=>{let p=find_process(processes,find_site(sites,&site)?.uid,&name)?;p.restart()?;Ok(p.status())},
+        Operation::Register{site,spec}=>{
+            let site=find_site(sites,&site)?;
+            if processes.len()>=MAX_PROCESSES{return Err(invalid("process capacity reached"))}
+            if processes.iter().any(|(p,_)|p.uid()==site.uid&&p.name()==spec.command.name){return Err(invalid("process already exists; start it without argv"))}
+            let entry=Entry{host:site.host.clone(),uid:site.uid,gid:site.gid,spec:spec.clone()};
+            let mut p=prepare(root,parent,site.uid,site.gid,vec![spec])?.pop().ok_or_else(||invalid("missing prepared process"))?.0;
+            // Commit definition before execution. Keep it registered even
+            // if launch fails; status will report fault/backoff/failed.
+            registry.push(entry);
+            if let Err(e)=crate::process_control::save(root,registry){registry.pop();return Err(e)}
+            let result=p.start();let status=p.status();
+            processes.push((p,true));
+            result?;Ok(status)
+        }
+    }
+}
 pub struct Fleet{stop:Arc<AtomicBool>,thread:Option<JoinHandle<()>>}
 impl Fleet{
-    pub fn start(mut processes:Prepared)->io::Result<Option<Self>>{
-        if processes.is_empty(){return Ok(None)}
+    pub fn start(mut processes:Prepared,root:Option<PathBuf>,parent:Option<PathBuf>,sites:HashMap<String,SiteIdentity>)->io::Result<Option<Self>>{
+        let Some(root)=root else{if !processes.is_empty(){return Err(invalid("missing process state directory"))}return Ok(None)};
+        let parent=parent.ok_or_else(||invalid("missing process cgroup parent"))?;
+        let control=Control::bind(&root)?;
+        let mut registry=crate::process_control::load(&root)?;
+        for e in &registry{
+            let site=find_site(&sites,&e.host)?;
+            if site.host!=e.host||site.uid!=e.uid||site.gid!=e.gid{return Err(invalid("registered process site identity changed"))}
+            if processes.len()>=MAX_PROCESSES||processes.iter().any(|(p,_)|p.uid()==e.uid&&p.name()==e.spec.command.name){
+                return Err(invalid("duplicate or excess CLI/TOML process definitions"))
+            }
+            processes.extend(prepare(&root,&parent,e.uid,e.gid,vec![e.spec.clone()])?);
+        }
         let stop=Arc::new(AtomicBool::new(false));let signal=stop.clone();
         let thread=thread::Builder::new().name("saker-process-manager".into()).spawn(move||{
             for (p,auto) in &mut processes{
@@ -49,11 +91,20 @@ impl Fleet{
                 for (p,_) in &mut processes{
                     if !p.faulted(){let _=p.poll();}
                 }
+                match control.accept(){
+                    Ok(Some((stream,req)))=>{
+                        let response=match handle(&root,&parent,&sites,&mut processes,&mut registry,req.operation){
+                            Ok(value)=>Response::ok(value),
+                            Err(e)=>Response::error(if e.kind()==io::ErrorKind::InvalidInput{"invalid request, unknown site/process, conflict or process capacity reached"}else{"process operation failed; inspect protected server diagnostics"})
+                        };
+                        let _=Control::reply(stream,&response);
+                    },
+                    Ok(None)=>{},
+                    Err(_)=>eprintln!("SAKER_PROCESS_CONTROL_REQUEST_REJECTED"),
+                }
                 thread::sleep(Duration::from_millis(50));
             }
             for (p,_) in &mut processes{let _=p.shutdown();}
-            // Common shutdown deadline caps the graceful wait. Dropping
-            // remaining handles forcibly cleans the owned cgroups.
             let deadline=Instant::now()+Duration::from_secs(30);
             while Instant::now()<deadline&&processes.iter().any(|(p,_)|p.pid().is_some()){
                 for (p,_) in &mut processes{if !p.faulted(){let _=p.poll();}}
