@@ -9,6 +9,9 @@ SakerPHP — public CLI
   sakerphp run [APP PORT THREADS INFLIGHT | --config PATH]
   sakerphp serve --config PATH
   sakerphp host --config MASTER_TOML
+  sakerphp process [--state-dir PATH] list|save
+  sakerphp process [--state-dir PATH] start --site HOST --name NAME --cwd PATH [OPTIONS] -- EXECUTABLE [ARGS ...]
+  sakerphp process [--state-dir PATH] start|stop|restart|status --site HOST --name NAME
   sakerphp version
   sakerphp versions MASTER_TOML
   sakerphp install MASTER_TOML RUNTIME_ID MANIFEST_TOML STORE_DIR SHA256
@@ -48,6 +51,7 @@ case "$command" in
     run) native "$@" ;;
     serve) native serve "$@" ;;
     host) master "$@" ;;
+    process) master process "$@" ;;
     version) [ "$#" -eq 0 ] || exit 2; native --php-version ;;
     versions) master runtime-list "$@" ;;
     install) master runtime-install "$@" ;;
