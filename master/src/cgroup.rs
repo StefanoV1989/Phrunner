@@ -100,6 +100,15 @@ impl Group{
         OpenOptions::new().write(true).open(g.path.join("cgroup.kill"))?;
         Ok(g)
     }
+    pub fn process_metrics(&self)->io::Result<serde_json::Value>{
+        let number=|file:&str|->io::Result<u64>{fs::read_to_string(self.path.join(file))?.trim().parse().map_err(|_|invalid("invalid cgroup counter"))};
+        let counters=|file:&str|->io::Result<std::collections::BTreeMap<String,u64>>{
+            let data=fs::read_to_string(self.path.join(file))?;let mut result=std::collections::BTreeMap::new();
+            for line in data.lines(){let mut p=line.split_whitespace();let k=p.next().ok_or_else(||invalid("missing counter name"))?;let v=p.next().ok_or_else(||invalid("missing counter value"))?.parse().map_err(|_|invalid("invalid counter value"))?;result.insert(k.to_owned(),v);}
+            Ok(result)
+        };
+        Ok(serde_json::json!({"memory_current_bytes":number("memory.current")?,"pids_current":number("pids.current")?,"cpu_stat":counters("cpu.stat")?,"memory_events":counters("memory.events")?,"pids_events":counters("pids.events")?}))
+    }
     pub fn attach_file(&self)->io::Result<File>{OpenOptions::new().write(true).open(self.path.join("cgroup.procs"))}
     pub fn clear(&self)->io::Result<()>{Self::clear_path(&self.path)}
     fn clear_path(path:&Path)->io::Result<()>{
