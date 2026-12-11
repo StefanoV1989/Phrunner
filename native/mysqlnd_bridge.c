@@ -22,7 +22,8 @@ typedef struct {
     unsigned char version[128];
 } pr_backend_meta;
 extern int pr_mysql_native_direct_enabled(void);
-extern void *pr_mysql_native_open_authenticated(const uint8_t *,size_t,const uint8_t *,size_t,const uint8_t *,size_t,pr_backend_meta *,int *);
+extern size_t pr_mysql_native_select(const uint8_t *,size_t,const uint8_t *,size_t,const uint8_t *,size_t);
+extern void *pr_mysql_native_open_authenticated(size_t,const uint8_t *,size_t,const uint8_t *,size_t,const uint8_t *,size_t,pr_backend_meta *,int *);
 /* Unlike VIO, mysqlnd_conn_data_set_methods retains the pointer, not a
    copy. Both tables must outlive all mysqlnd objects and PHP workers. */
 static MYSQLND_CLASS_METHODS_TYPE(mysqlnd_conn_data) *original_conn;
@@ -105,7 +106,8 @@ static enum_func_status native_handshake(MYSQLND_CONN_DATA *conn,
     const MYSQLND_CSTRING * const password,const MYSQLND_CSTRING * const database,
     const unsigned int flags)
 {
-    if(!pr_mysql_native_matches((const uint8_t *)scheme->s,scheme->l))
+    size_t profile=pr_mysql_native_select((const uint8_t *)scheme->s,scheme->l,(const uint8_t *)username->s,username->l,(const uint8_t *)database->s,database->l);
+    if(!profile)
         return original_conn->connect_handshake(conn,scheme,username,password,database,flags);
     MYSQLND_VIO *vio=conn->vio;
     const MYSQLND_CHARSET *charset=mysqlnd_find_charset_nr(45);
@@ -126,7 +128,7 @@ static enum_func_status native_handshake(MYSQLND_CONN_DATA *conn,
         return FAIL;
     }
     pr_backend_meta meta={0};int err=2002;
-    void *h=pr_mysql_native_open_authenticated(
+    void *h=pr_mysql_native_open_authenticated(profile,
         (const uint8_t *)username->s,username->l,
         (const uint8_t *)password->s,password->l,
         (const uint8_t *)database->s,database->l,&meta,&err);
@@ -161,7 +163,9 @@ void pr_mysqlnd_install(void) {
     if(!pr_mysql_native_enabled()||installed)return;
     original=*mysqlnd_vio_get_methods();
     MYSQLND_CLASS_METHODS_TYPE(mysqlnd_vio) methods=original;
-    methods.open_tcp_or_unix=native_open;
+    /* Direct mode selects the complete identity in the handshake hook.
+       Nonmatching identities must reach the stock transport, not the legacy actor. */
+    if(!pr_mysql_native_direct_enabled())methods.open_tcp_or_unix=native_open;
     methods.post_connect_set_opt=native_post_connect;
     methods.enable_ssl=native_enable_ssl;
     mysqlnd_vio_set_methods(&methods);

@@ -1,0 +1,40 @@
+//! Administrator-owned, per-process native pool configuration. Static
+//! partitioning bounds the SUM of physical limits, including idle/reset.
+use std::{collections::HashSet,io,time::Duration};
+pub const MAX_PROFILES:usize=16;
+pub fn bad()->io::Error{io::Error::new(io::ErrorKind::InvalidInput,"invalid native database pool configuration")}
+pub fn value(key:&str)->io::Result<String>{std::env::var(key).map_err(|_|bad())}
+pub fn optional(key:&str)->io::Result<Option<String>>{match std::env::var(key){Ok(v)=>Ok(Some(v)),Err(std::env::VarError::NotPresent)=>Ok(None),Err(_)=>Err(bad())}}
+pub fn number(key:&str,min:usize,max:usize,default:Option<usize>)->io::Result<usize>{
+    match optional(key)?{Some(v) if !v.is_empty()&&v.bytes().all(|b|b.is_ascii_digit())=>v.parse::<usize>().ok().filter(|v|(min..=max).contains(v)).ok_or_else(bad),None=>default.ok_or_else(bad),_=>Err(bad())}
+}
+pub fn multi()->bool{["PHRUNNER_MYSQL_POOL_COUNT","PHRUNNER_PG_POOL_COUNT","PHRUNNER_DB_POOL_MAX_TOTAL"].iter().any(|k|std::env::var_os(k).is_some())||std::env::vars_os().any(|(k,_)|k.to_str().is_some_and(|k|k.starts_with("PHRUNNER_MYSQL_POOL_")||k.starts_with("PHRUNNER_PG_POOL_")&&k!="PHRUNNER_PG_POOL_DSN"&&k!="PHRUNNER_PG_POOL_SIZE"))}
+pub fn key(engine:&str,i:usize,field:&str)->String{format!("PHRUNNER_{engine}_POOL_{i}_{field}")}
+pub fn count(engine:&str)->io::Result<usize>{number(&format!("PHRUNNER_{engine}_POOL_COUNT"),0,MAX_PROFILES,Some(0))}
+pub fn idle(engine:&str,i:usize)->io::Result<Duration>{Ok(Duration::from_secs(number(&key(engine,i,"IDLE_SECONDS"),1,3600,Some(60))? as u64))}
+pub fn validate()->io::Result<()>{
+    if !multi(){return Ok(())}
+    // A distinct new mode; reject ambiguous mixing instead of silently
+    // allowing old settings to bypass aggregate physical connection budget.
+    if std::env::vars_os().any(|(k,_)|k.to_str().is_some_and(|k|k.starts_with("PHRUNNER_PROXY_")||matches!(k,"PHRUNNER_NATIVE_MYSQL"|"PHRUNNER_PG_POOL_DSN"|"PHRUNNER_PG_POOL_SIZE"|"PHRUNNER_NATIVE_LEGACY_HANDSHAKE"|"PHRUNNER_EXPERIMENTAL_MYSQL_PROXY"))){return Err(bad())}
+    let max=number("PHRUNNER_DB_POOL_MAX_TOTAL",1,256,None)?;
+    let mut names=HashSet::new();let mut expected=HashSet::new();let mut total=0;
+    for (engine,limit,fields) in [("MYSQL",64,&["NAME","MAX","IDLE_SECONDS","UPSTREAM","USER","DB","PASSWORD"][..]),("PG",256,&["NAME","MAX","IDLE_SECONDS","DSN"][..])]{
+        let n=count(engine)?;expected.insert(format!("PHRUNNER_{engine}_POOL_COUNT"));
+        for i in 1..=n{
+            for field in fields{expected.insert(key(engine,i,field));}
+            let name=value(&key(engine,i,"NAME"))?;
+            if name.is_empty()||name.len()>48||!name.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'_'||b==b'-')||!names.insert(name){return Err(bad())}
+            total+=number(&key(engine,i,"MAX"),1,limit,None)?;idle(engine,i)?;
+            for field in fields.iter().copied().filter(|s|!matches!(*s,"NAME"|"MAX"|"IDLE_SECONDS")){
+                let v=value(&key(engine,i,field))?;
+                if v.is_empty()||v.len()>8192{return Err(bad())}
+            }
+        }
+    }
+    if total==0||total>max{return Err(bad())}
+    for (k,_) in std::env::vars_os(){
+        if let Some(k)=k.to_str(){if (k.starts_with("PHRUNNER_MYSQL_POOL_")||k.starts_with("PHRUNNER_PG_POOL_"))&&!expected.contains(k){return Err(bad())}}
+    }
+    Ok(())
+}

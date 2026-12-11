@@ -235,18 +235,22 @@ impl Profile{
 }
 fn mark(p:Option<&Meter>)->Option<Instant>{p.map(|_|Instant::now())}
 fn finish(p:Option<&Meter>,start:Option<Instant>){if let (Some(m),Some(t))=(p,start){m.add(t.elapsed())}}
-struct Pool{profile:Profile,settings:Arc<Settings>,idle:Mutex<Vec<Backend>>,slots:Arc<Semaphore>,created:AtomicU64,reused:AtomicU64,reset:AtomicU64,discarded:AtomicU64,direct_auth:AtomicU64,batch_frames:Option<Vec<u8>>,batch_resets:AtomicU64,ready_leases:AtomicU64,slow_leases:AtomicU64,physical_leases:AtomicU64}
+struct Pool{profile:Profile,settings:Arc<Settings>,idle:Mutex<Vec<(Backend,Instant)>>,idle_timeout:Option<Duration>,expired:AtomicU64,slots:Arc<Semaphore>,created:AtomicU64,reused:AtomicU64,reset:AtomicU64,discarded:AtomicU64,direct_auth:AtomicU64,batch_frames:Option<Vec<u8>>,batch_resets:AtomicU64,ready_leases:AtomicU64,slow_leases:AtomicU64,physical_leases:AtomicU64}
 impl Pool{
     fn new(settings:Arc<Settings>)->Self{Self::with_batch(settings,false)}
     fn with_batch(settings:Arc<Settings>,batch:bool)->Self{
         let batch_frames=batch.then(||maintenance_frames(&settings.db));
-        Self{profile:Profile::new(),slots:Arc::new(Semaphore::new(settings.max)),settings,idle:Mutex::new(Vec::new()),created:0.into(),reused:0.into(),reset:0.into(),discarded:0.into(),direct_auth:0.into(),batch_frames,batch_resets:0.into(),ready_leases:0.into(),slow_leases:0.into(),physical_leases:0.into()}
+        Self{profile:Profile::new(),idle_timeout:None,expired:0.into(),slots:Arc::new(Semaphore::new(settings.max)),settings,idle:Mutex::new(Vec::new()),created:0.into(),reused:0.into(),reset:0.into(),discarded:0.into(),direct_auth:0.into(),batch_frames,batch_resets:0.into(),ready_leases:0.into(),slow_leases:0.into(),physical_leases:0.into()}
     }
     fn take_idle(&self)->Result<Option<Backend>>{
-        let idle=self.idle.lock().map_err(|_|invalid())?.pop();
-        if idle.is_some(){self.reused.fetch_add(1,Ordering::Relaxed);}
-        Ok(idle)
+        let mut idle=self.idle.lock().map_err(|_|invalid())?;
+        while let Some((backend,since))=idle.pop(){
+            if self.idle_timeout.is_some_and(|ttl|since.elapsed()>=ttl){drop(backend);self.expired.fetch_add(1,Ordering::Relaxed);continue}
+            self.reused.fetch_add(1,Ordering::Relaxed);return Ok(Some(backend))
+        }
+        Ok(None)
     }
+    fn expire_idle(&self){if let (Some(ttl),Ok(mut idle))=(self.idle_timeout,self.idle.lock()){let before=idle.len();idle.retain(|(_,since)|since.elapsed()<ttl);self.expired.fetch_add((before-idle.len()) as u64,Ordering::Relaxed);}}
     // A ready slot AND already-clean backend are required for synchronous
     // acquisition. Keep the permit until the actor completes verified reset.
     fn try_ready(&self)->Result<Option<(OwnedSemaphorePermit,Backend)>>{
@@ -290,7 +294,7 @@ impl Pool{
         }).await;
         if matches!(result,Ok(Ok(()))){
             if let Ok(mut idle)=self.idle.lock(){
-                idle.push(s);
+                idle.push((s,Instant::now()));
                 if self.batch_frames.is_some(){self.batch_resets.fetch_add(1,Ordering::Relaxed);}
                 self.reset.fetch_add(1,Ordering::Relaxed);return
             }
@@ -406,10 +410,10 @@ pub async fn run_from_env()->Result<()>{
 // experimental native path; synthetic handshake is explicit legacy mode.
 struct NativeService {
     runtime:tokio::runtime::Runtime,
-    pool:Arc<Pool>,
+    pools:Vec<(Vec<u8>,Arc<Pool>)>,
+    multi:bool,
     admission:Arc<Semaphore>,
     ids:AtomicU32,
-    scheme:Vec<u8>,
     direct_handshake:bool,
     physical:bool,
 }
@@ -422,13 +426,24 @@ struct NativeStream {
     profile:Option<Arc<Pool>>,
 }
 pub fn start_native_from_env()->Result<()> {
-    if std::env::var("PHRUNNER_NATIVE_MYSQL").as_deref()!=Ok("1"){return Ok(())}
-    let settings=Arc::new(Settings::from_env(true)?);
-    // Exact endpoint interception, no credential remapping in this prototype.
-    if !bool::from(settings.password.as_slice().ct_eq(settings.upstream_password.as_slice())) {
-        return Err(config_error());
-    }
-    let scheme=format!("tcp://{}",settings.upstream).into_bytes();
+    use crate::db_profiles as cfg;
+    let multi=cfg::multi();
+    if !multi&&std::env::var("PHRUNNER_NATIVE_MYSQL").as_deref()!=Ok("1"){return Ok(())}
+    let mut configs=Vec::new();
+    if multi{
+        cfg::validate()?;
+        for i in 1..=cfg::count("MYSQL")?{
+            let key=|field|cfg::key("MYSQL",i,field);
+            let upstream:SocketAddr=cfg::value(&key("UPSTREAM"))?.parse().map_err(|_|config_error())?;
+            let user=cfg::value(&key("USER"))?.into_bytes();let db=cfg::value(&key("DB"))?.into_bytes();let password=cfg::value(&key("PASSWORD"))?.into_bytes();
+            let max=cfg::number(&key("MAX"),1,64,None)?;
+            if !upstream.ip().is_loopback()||upstream.port()==0||user.is_empty()||user.len()>64||db.is_empty()||db.len()>64||password.is_empty()||password.len()>1024{return Err(config_error())}
+            if configs.iter().any(|(s,_):&(Arc<Settings>,Option<Duration>)|s.upstream==upstream&&s.user==user&&s.db==db){return Err(config_error())}
+            configs.push((Arc::new(Settings{listen:upstream,upstream,user,db,password:password.clone(),upstream_password:password,max}),Some(cfg::idle("MYSQL",i)?)));
+        }
+    }else{configs.push((Arc::new(Settings::from_env(true)?),None));}
+    if configs.is_empty(){return Ok(())}
+    for (settings,_) in &configs{if !bool::from(settings.password.as_slice().ct_eq(settings.upstream_password.as_slice())){return Err(config_error())}}
     let runtime=tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
     let batch=std::env::var("PHRUNNER_NATIVE_BATCH_RESET").as_deref()==Ok("1");
     let direct_handshake=std::env::var("PHRUNNER_NATIVE_LEGACY_HANDSHAKE").as_deref()!=Ok("1");
@@ -439,8 +454,11 @@ pub fn start_native_from_env()->Result<()> {
         _=>return Err(config_error()),
     };
     if physical&&!direct_handshake{return Err(config_error())}
-    let pool=Arc::new(Pool::with_batch(settings.clone(),batch));
-    runtime.block_on(async{
+    if multi&&!direct_handshake{return Err(config_error())}
+    let mut pools=Vec::new();
+    for (settings,ttl) in configs{
+        let scheme=format!("tcp://{}",settings.upstream).into_bytes();let mut pool=Pool::with_batch(settings.clone(),batch);pool.idle_timeout=ttl;let pool=Arc::new(pool);
+        if !multi{runtime.block_on(async{
         let mut initial=Vec::new();
         for _ in 0..settings.max {
             initial.push(timeout(Duration::from_secs(5),pool.checkout()).await.map_err(|_|timed_out())??);
@@ -448,11 +466,14 @@ pub fn start_native_from_env()->Result<()> {
         for s in initial{pool.recycle(s,None).await;}
         if pool.idle.lock().map_err(|_|invalid())?.len()!=settings.max{return Err(invalid())}
         Ok::<(),io::Error>(())
-    })?;
+        })?;}
+        println!("MYSQL_NATIVE_READY pool={} batch_reset={} physical={}",settings.max,batch,physical);
+        pools.push((scheme,pool));
+    }
+    if multi{let reaper=pools.iter().map(|(_,p)|p.clone()).collect::<Vec<_>>();runtime.spawn(async move{loop{tokio::time::sleep(Duration::from_secs(1)).await;for p in &reaper{p.expire_idle();}}});}
     let mut guard=NATIVE.lock().map_err(|_|invalid())?;
     if guard.is_some(){return Err(config_error())}
-    *guard=Some(NativeService{runtime,pool,admission:Arc::new(Semaphore::new(128)),ids:AtomicU32::new(1),scheme,direct_handshake,physical});
-    println!("MYSQL_NATIVE_READY pool={} batch_reset={} physical={}",settings.max,batch,physical);
+    *guard=Some(NativeService{runtime,pools,multi,admission:Arc::new(Semaphore::new(128)),ids:AtomicU32::new(1),direct_handshake,physical});
     Ok(())
 }
 pub fn stop_native(){
@@ -461,13 +482,16 @@ pub fn stop_native(){
         // Called only after all PHP workers and module shutdown complete.
         // Wait for final acknowledged resets, then destroy all sockets.
         let drained=matches!(s.runtime.block_on(async{timeout(Duration::from_secs(10),s.admission.clone().acquire_many_owned(128)).await}),Ok(Ok(_)));
-        s.pool.profile.report();
-        println!("MYSQL_NATIVE_DIRECT_AUTH authenticated={}",s.pool.direct_auth.load(Ordering::Relaxed));
-        println!("MYSQL_NATIVE_PHYSICAL leases={}",s.pool.physical_leases.load(Ordering::Relaxed));
-        println!("MYSQL_NATIVE_ACQUISITION ready={} slow={} batch_resets={}",s.pool.ready_leases.load(Ordering::Relaxed),s.pool.slow_leases.load(Ordering::Relaxed),s.pool.batch_resets.load(Ordering::Relaxed));
+        for (i,(_,pool)) in s.pools.iter().enumerate(){
+        if s.multi{println!("MYSQL_NATIVE_PROFILE index={} expired={}",i+1,pool.expired.load(Ordering::Relaxed));}
+        pool.profile.report();
+        println!("MYSQL_NATIVE_DIRECT_AUTH authenticated={}",pool.direct_auth.load(Ordering::Relaxed));
+        println!("MYSQL_NATIVE_PHYSICAL leases={}",pool.physical_leases.load(Ordering::Relaxed));
+        println!("MYSQL_NATIVE_ACQUISITION ready={} slow={} batch_resets={}",pool.ready_leases.load(Ordering::Relaxed),pool.slow_leases.load(Ordering::Relaxed),pool.batch_resets.load(Ordering::Relaxed));
         println!("MYSQL_NATIVE_STATS created={} reused={} reset={} discarded={} drained={}",
-            s.pool.created.load(Ordering::Relaxed),s.pool.reused.load(Ordering::Relaxed),
-            s.pool.reset.load(Ordering::Relaxed),s.pool.discarded.load(Ordering::Relaxed),drained);
+            pool.created.load(Ordering::Relaxed),pool.reused.load(Ordering::Relaxed),
+            pool.reset.load(Ordering::Relaxed),pool.discarded.load(Ordering::Relaxed),drained);
+        }
         s.runtime.shutdown_timeout(Duration::from_secs(5));
     }
 }
@@ -482,7 +506,7 @@ pub unsafe extern "C" fn pr_mysql_native_matches(p:*const u8,n:usize)->i32 {
     if p.is_null()||n>1024{return 0}
     std::panic::catch_unwind(||{
         let bytes=unsafe{std::slice::from_raw_parts(p,n)};
-        NATIVE.lock().ok().and_then(|s|s.as_ref().map(|v|i32::from(v.scheme.as_slice()==bytes))).unwrap_or(0)
+        NATIVE.lock().ok().and_then(|s|s.as_ref().map(|v|i32::from(!v.multi&&v.pools.first().is_some_and(|(scheme,_)|scheme.as_slice()==bytes)))).unwrap_or(0)
     }).unwrap_or(0)
 }
 #[no_mangle]
@@ -492,7 +516,7 @@ pub extern "C" fn pr_mysql_native_open()->*mut std::ffi::c_void {
         let s=guard.as_ref()?;
         let permit=s.admission.clone().try_acquire_owned().ok()?;
         let (local,remote)=tokio::io::duplex(64*1024);
-        let pool=s.pool.clone();let id=s.ids.fetch_add(1,Ordering::Relaxed);
+        let pool=s.pools.first()?.1.clone();let id=s.ids.fetch_add(1,Ordering::Relaxed);
         let profile=if pool.profile.enabled&&id%256==0{Some(pool.clone())}else{None};
         s.runtime.spawn(async move{let _permit=permit;let _=client(remote,pool,id).await;});
         let stream=NativeStream{io:NativeIo::Duplex(local),runtime:s.runtime.handle().clone(),failed:false,profile};
@@ -508,9 +532,19 @@ pub extern "C" fn pr_mysql_native_open()->*mut std::ffi::c_void {
 pub extern "C" fn pr_mysql_native_direct_enabled()->i32{
     NATIVE.lock().ok().and_then(|s|s.as_ref().map(|v|i32::from(v.direct_handshake))).unwrap_or(0)
 }
+// Profile selection by endpoint + account + schema; password is checked
+// separately by open_authenticated, so a wrong password cannot bypass a pool.
+#[no_mangle]
+pub unsafe extern "C" fn pr_mysql_native_select(scheme:*const u8,n:usize,user:*const u8,ul:usize,db:*const u8,dl:usize)->usize{
+    if scheme.is_null()||user.is_null()||db.is_null()||n>1024||ul>64||dl>64{return 0}
+    std::panic::catch_unwind(||{
+        let (scheme,u,d)=unsafe{(std::slice::from_raw_parts(scheme,n),std::slice::from_raw_parts(user,ul),std::slice::from_raw_parts(db,dl))};
+        NATIVE.lock().ok().and_then(|g|g.as_ref().and_then(|s|s.pools.iter().position(|(k,p)|k.as_slice()==scheme&&(!s.multi||(p.settings.user.as_slice()==u&&p.settings.db.as_slice()==d))))).map_or(0,|i|i+1)
+    }).unwrap_or(0)
+}
 #[no_mangle]
 pub unsafe extern "C" fn pr_mysql_native_open_authenticated(
-    user:*const u8,user_len:usize,password:*const u8,password_len:usize,
+    profile_id:usize,user:*const u8,user_len:usize,password:*const u8,password_len:usize,
     db:*const u8,db_len:usize,meta:*mut BackendMeta,error:*mut i32,
 )->*mut std::ffi::c_void{
     if error.is_null()||meta.is_null(){return std::ptr::null_mut()}
@@ -524,7 +558,7 @@ pub unsafe extern "C" fn pr_mysql_native_open_authenticated(
             let s=guard.as_ref()?;
             if !s.direct_handshake{return None}
             let permit=s.admission.clone().try_acquire_owned().ok()?;
-            (s.pool.clone(),s.runtime.handle().clone(),permit,s.ids.fetch_add(1,Ordering::Relaxed),s.physical)
+            (s.pools.get(profile_id.checked_sub(1)?)?.1.clone(),s.runtime.handle().clone(),permit,s.ids.fetch_add(1,Ordering::Relaxed),s.physical)
         };
         let sampled=pool.profile.enabled&&id%256==0;
         let start=if sampled{Some(Instant::now())}else{None};
