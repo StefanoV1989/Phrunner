@@ -14,7 +14,7 @@ Each site chooses its INI outside app root; startup does not automatically disco
 
 ## MySQL experimental native pool
 
-Stock PDO/MySQLi remain available. The native mysqlnd interception uses one exact configured loopback endpoint/account/schema per process, physical lease/reset/discard; no application SQL replay. The default native physical path requires direct handshake, legacy actor alternative is explicit. No remote/TLS/native persistent PDO claim. Other profiles use stock mysqlnd; matching unsupported options or acquisition failure fail closed. See [MYSQL-PROTOCOL.md](../MYSQL-PROTOCOL.md) for limitations.
+Stock PDO/MySQLi remain available. The legacy native mysqlnd interception uses one exact configured loopback endpoint/account/schema per process; indexed mode supports multiple profiles (see below), physical lease/reset/discard; no application SQL replay. The default native physical path requires direct handshake, legacy actor alternative is explicit. No remote/TLS/native persistent PDO claim. Other profiles use stock mysqlnd; matching unsupported options or acquisition failure fail closed. See [MYSQL-PROTOCOL.md](../MYSQL-PROTOCOL.md) for limitations.
 
 Example environment (place secrets through administrator-protected configuration, never commit them):
 
@@ -45,7 +45,7 @@ For separate TCP proxy use internal phrunner mysql-proxy and documented proxy se
 
 ## PostgreSQL
 
-Ordinary PDO_PGSQL/pgsql uses libpq, direct connection by default. Optional native Rust-owned libpq session pool for one exact loopback connection profile:
+Ordinary PDO_PGSQL/pgsql uses libpq, direct connection by default. Optional legacy native Rust-owned libpq session pool for one exact loopback connection profile (indexed mode below supports multiple):
 
 ```sh
 export PHRUNNER_PG_POOL_DSN='host=127.0.0.1 port=5432 dbname=shop user=shop password=<secret> sslmode=disable connect_timeout=5'
@@ -73,20 +73,54 @@ PHRUNNER_PROXY_UPSTREAM_PASSWORD = "<secret>"
 PHRUNNER_PROXY_MAX = "16"
 PHRUNNER_PG_POOL_DSN = "host=127.0.0.1 port=5432 dbname=tenant_a user=tenant_a password=<secret> sslmode=disable connect_timeout=5"
 PHRUNNER_PG_POOL_SIZE = "8"
-````
+```
 
-Each site's configuration can enable either, both or neither pool. Credentials and physical sessions are not shared across sites. A replacement generation starts its own pools; overlapping generations can temporarily consume the sum of their connection limits. The existing implementation has exactly one native profile per engine per process. Other DSNs remain direct driver connections; no native multi-profile registry or remote TLS pooling. Database users/roles and grants must enforce access to only the authorized databases; pooling is not an outbound-connection ACL and cannot prevent an application from using additional valid credentials. Keep the master config private; do not delegate root-managed credentials or unrestricted configuration edits to tenants. Per-site network isolation and aggregate connection quotas are distinct hosting controls. Changes to site.env require master configuration restart. Source-reviewed configuration example, not a new integration test or production certification.
+Each site's configuration can enable either, both or neither pool. Credentials and physical sessions are not shared across sites. A replacement generation starts its own pools; overlapping generations can temporarily consume the sum of their connection limits. Legacy mode has one native profile per engine per process; indexed mode supports multiple profiles per engine. Nonmatching DSNs remain direct driver connections; native remote TLS pooling is not supported. Database users/roles and grants must enforce access to only the authorized databases; pooling is not an outbound-connection ACL and cannot prevent an application from using additional valid credentials. Keep the master config private; do not delegate root-managed credentials or unrestricted configuration edits to tenants. Per-site network isolation and aggregate connection quotas are distinct hosting controls. Changes to site.env require master configuration restart. Source-reviewed configuration example, not a new integration test or production certification.
 
 
-## Owner-approved database multi-profile macroarea (2026-12-11)
+## Historical design brief (2026-12-11; superseded by indexed configuration below)
 
 Schedule after HTTP/3/QUIC closure, before optional process/cron and installer/production acceptance. Existing native MySQL and PostgreSQL pools are per satellite and independent, one exact local profile per engine; both can be enabled simultaneously by site.env. Add multiple named native profiles per engine within the same satellite (e.g. two PHP apps/subdirectories using distinct DB users and schemas), including concurrent MySQL + PostgreSQL. Preserve standard PDO/mysqlnd/libpq DSNs and normal direct connections for nonmatching profiles; exact normalized connection identity including credentials and security options, no cross-profile lease reuse, no fallback on matching pool failure, no write replay. Lazy physical connections on demand, bounded per-profile and aggregate satellite connections, configurable idle eviction, acquisition deadlines, reset/discard, safe shutdown/overlapping generation accounting and redacted metrics. Keep legacy single-profile environment compatibility until explicit migration; design root-private config/secret references, validation and safe generation replacement. Verify multiple users/databases per engine, both engines simultaneously, direct unmatched profile, saturation, reset/transaction isolation, cross-site denial, deploy and performance against original baseline. No new syntax committed yet. One optional focused midpoint, full final regression/benchmark and consolidated manual at closure.
 
 Saker Panel separate provisioning scope: database/user/role creation, deletion, grants, quotas per hosting plan (counts, storage, connection budgets), policy enforcement via actual engine privileges and supported storage/quota mechanisms, monitoring, backups and audit. Do not add a database server or commercial hosting quota/provisioning engine to Saker Server. A 1GB per-database quota is not a universal MySQL/PostgreSQL native hard limit; specify enforceable semantics, monitoring and safe over-limit handling, no misleading hard-limit claims. Server enforces native pool resource ceilings, not DB ownership or disk quota. Use DB grants as authorization boundary, not pool selection. Panel integration is a separate roadmap task, not implemented here.
 
 
-## Native Database Multi-Pool — closing candidate
+## Native Database Multi-Pool — automated verification complete
 
 Per-process opt-in indexed profiles under root-private master [sites.env]: PHRUNNER_DB_POOL_MAX_TOTAL (1–256), PHRUNNER_MYSQL_POOL_COUNT / PHRUNNER_PG_POOL_COUNT (0–16 each). Contiguous 1-based profile keys: NAME unique across engines, MAX (MySQL 1–64 / PG 1–256), optional IDLE_SECONDS 1–3600 default60. MySQL UPSTREAM numeric loopback, USER, DB, PASSWORD, optional RSA_PUBLIC_KEY PEM for caching_sha2_password cold auth. PG DSN exact supported libpq fields (explicit loopback, port, dbname, user, password, sslmode=disable, connect_timeout 2–10). Sum of all MAX values must fit aggregate budget; slots include leased, idle and reset/connection creation. New mode lazy; legacy single-profile env still accepted separately, never mixed. Exact matching picks native pool; nonmatching profile uses stock driver; no silent fallback on matching auth/acquisition failures. No DB SQL grants/provisioning in server. Aggregate bound is per generation, not a master-wide shared quota: overlapping old/new generations may temporarily use both budgets; reserve database capacity accordingly. Root-private site.env changes require master restart. DB role grants remain the real authorization boundary. Separate tenants should use separate satellites. Both engines retain original loopback/protocol restrictions; remote TLS, arbitrary DSN options, persistent PDO handles, cross-host pooling remain outside scope.
 
-Final gate adds real MySQL 8.4 and PostgreSQL 17 disposable service tests, legacy MySQL and PG fixtures, multi-pool fixture through isolated master with cold RSA authentication (no priming), simultaneous profiles, direct unmatched profile, wrong password, actual DB grants, per-profile saturation/reset/idle reaping, deployment and shutdown, plus original full regression and fixed PHP benchmark. This is uncompiled source candidate until CI; benchmark remains direct uncached PHP regression, enabled-pool throughput measurement still separate. Saker Panel database provisioning and quotas remain future work.
+Final gate adds real MySQL 8.4 and PostgreSQL 17 disposable service tests, legacy MySQL and PG fixtures, multi-pool fixture through isolated master with cold RSA authentication (no priming), simultaneous profiles, direct unmatched profile, wrong password, actual DB grants, per-profile saturation/reset/idle reaping, deployment and shutdown, plus original full regression and fixed PHP benchmark. Functional regression and unchanged paired benchmark retry passed; benchmark remains direct uncached PHP regression, enabled-pool throughput measurement still separate. Saker Panel database provisioning and quotas remain future work.
+
+### Indexed profiles: configuration example
+
+Use the existing site's root-private `[sites.env]` table. Do not combine these keys with legacy singleton pool settings. Example with two MySQL profiles and one PostgreSQL profile, for pre-provisioned local accounts:
+
+```toml
+[sites.env]
+PHRUNNER_DB_POOL_MAX_TOTAL = "20"
+PHRUNNER_MYSQL_POOL_COUNT = "2"
+PHRUNNER_PG_POOL_COUNT = "1"
+
+PHRUNNER_MYSQL_POOL_1_NAME = "orders"
+PHRUNNER_MYSQL_POOL_1_UPSTREAM = "127.0.0.1:3306"
+PHRUNNER_MYSQL_POOL_1_USER = "orders"
+PHRUNNER_MYSQL_POOL_1_DB = "orders"
+PHRUNNER_MYSQL_POOL_1_PASSWORD = "<secret>"
+PHRUNNER_MYSQL_POOL_1_MAX = "8"
+PHRUNNER_MYSQL_POOL_1_IDLE_SECONDS = "60"
+
+PHRUNNER_MYSQL_POOL_2_NAME = "reporting"
+PHRUNNER_MYSQL_POOL_2_UPSTREAM = "127.0.0.1:3306"
+PHRUNNER_MYSQL_POOL_2_USER = "reporting"
+PHRUNNER_MYSQL_POOL_2_DB = "reporting"
+PHRUNNER_MYSQL_POOL_2_PASSWORD = "<secret>"
+PHRUNNER_MYSQL_POOL_2_MAX = "4"
+
+PHRUNNER_PG_POOL_1_NAME = "analytics"
+PHRUNNER_PG_POOL_1_DSN = "host=127.0.0.1 port=5432 dbname=analytics user=analytics password=<secret> sslmode=disable connect_timeout=5"
+PHRUNNER_PG_POOL_1_MAX = "8"
+```
+
+For MySQL cold caching_sha2_password authentication, add the corresponding `PHRUNNER_MYSQL_POOL_N_RSA_PUBLIC_KEY` as the trusted server's actual PEM public key, represented as a TOML multiline string. Without it, cold full authentication is not guaranteed (fast authentication only). Never obtain the trusted key from an unverified network peer. Use ordinary matching PDO DSNs, e.g. `mysql:host=127.0.0.1;port=3306;dbname=orders;charset=utf8mb4` with the orders credentials. For PostgreSQL use matching host, port, database, credentials and sslmode=disable. No PHP API changes or profile-name DSN syntax. Do not use persistent PDO handles. Unknown/mismatched profiles go direct only when the identity does not match a configured pool; matching authentication or acquisition failures do not bypass the pool. Each profile creates physical connections lazily. The configured maximum includes idle and leased slots; a reload can temporarily double a site's generation budget. Keep actual credentials private, provision engine grants separately, restart the master to apply site.env changes, and reserve database capacity for overlapping generations.
+
+Verified with [real DB acceptance](https://github.com/StefanoV1989/Phrunner/actions/runs/48807389624) and [fixed baseline retry](https://github.com/StefanoV1989/Phrunner/actions/runs/48816590225); production acceptance remains separate. The example is illustrative, not a separately executed fixture.
