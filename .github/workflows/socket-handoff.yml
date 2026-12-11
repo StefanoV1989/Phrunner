@@ -44,6 +44,11 @@ jobs:
           env -u PHP_CONFIG cargo test --release --manifest-path master/Cargo.toml --target-dir target/master
           if ldd target/master/release/phrunner-master | grep -E 'libphp|libpq|libmysql|libmariadb'; then exit 1; fi
           if nm target/master/release/phrunner-master | grep -E ' [Tt] (php_module_startup|zend_execute|pr_init)$'; then exit 1; fi
+      - name: Verify native process fleet lifecycle in delegated cgroups
+        run: |
+          env -u PHP_CONFIG cargo test --release --manifest-path master/Cargo.toml --target-dir target/master --no-run --message-format=json > "$RUNNER_TEMP/process-test-artifacts.json"
+          TEST_BINARY="$(python3 -c 'import json,sys; a=[x["executable"] for l in open(sys.argv[1]) if (x:=json.loads(l)).get("reason")=="compiler-artifact" and x.get("profile",{}).get("test") and x.get("executable")]; assert len(a)==1,a; print(a[0])' "$RUNNER_TEMP/process-test-artifacts.json")"
+          sudo "$TEST_BINARY" --ignored --exact process_fleet::integration::live_cli_registry_and_restore --nocapture
       - name: Save compiled master before integration tests
         if: steps.master-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
@@ -560,4 +565,33 @@ jobs:
           name: direct-php-performance-gate
           path: performance-gate-results
           if-no-files-found: warn
+
+  process-midpoint:
+    # One focused management-plane checkpoint; no PHP SDK or paired benchmark.
+    if: ${{ github.event_name == 'push' && contains(github.event.head_commit.message, '[process-midpoint]') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache/restore@v4
+        with:
+          path: target/master
+          key: master-ubuntu24-v1-${{ hashFiles('master/**', 'src/acme_files.rs', 'scripts/build-master.sh') }}
+          restore-keys: |
+            master-ubuntu24-v1-
+      - name: Verify PHP-free master compilation and process unit tests
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup override set stable
+          bash scripts/build-master.sh
+          env -u PHP_CONFIG cargo test --release --manifest-path master/Cargo.toml --target-dir target/master process_
+          test -x dist/phrunner-master-linux-x86_64/saker-server
+          dist/phrunner-master-linux-x86_64/saker-server --help
+          bash tests/public_php_cli.sh
+          bash tests/cli_conflict_preflight.sh
+      - name: Verify native process fleet lifecycle in delegated cgroups
+        run: |
+          env -u PHP_CONFIG cargo test --release --manifest-path master/Cargo.toml --target-dir target/master --no-run --message-format=json > "$RUNNER_TEMP/process-test-artifacts.json"
+          TEST_BINARY="$(python3 -c 'import json,sys; a=[x["executable"] for l in open(sys.argv[1]) if (x:=json.loads(l)).get("reason")=="compiler-artifact" and x.get("profile",{}).get("test") and x.get("executable")]; assert len(a)==1,a; print(a[0])' "$RUNNER_TEMP/process-test-artifacts.json")"
+          sudo "$TEST_BINARY" --ignored --exact process_fleet::integration::live_cli_registry_and_restore --nocapture
 
