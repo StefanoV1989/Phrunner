@@ -22,7 +22,7 @@ if (parse_url($_SERVER['REQUEST_URI'], PHP_URL_PATH) === '/revoke') {
 $options = ['ttl'=>(int)($_GET['ttl']??300), 'max_downloads'=>(int)($_GET['count']??1),
     'resume'=>($_GET['resume']??'1')==='1', 'bind_session'=>($_GET['bind']??'1')==='1',
     'bind_ip'=>($_GET['ip']??'0')==='1'];
-$url = isset($_GET['dynamic']) ? server_create_download_from_data(str_repeat("a\\0b",(int)$_GET['dynamic']), $_GET['filename']??'generated.pdf',$options)
+$url = isset($_GET['dynamic']) ? server_create_download_from_data(str_repeat("a".chr(0)."b",(int)$_GET['dynamic']), $_GET['filename']??'generated.pdf',$options)
     : server_create_download($_GET['target']??'files/report.pdf',$options);
 echo json_encode(['url'=>$url,
     'enabled'=>$_SERVER['SERVER_GHOST_DOWNLOADS']??null]);

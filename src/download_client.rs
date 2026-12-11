@@ -2,7 +2,8 @@
 //! request executors; failures close the channel permanently (no local fallback).
 use crate::{download_registry::Error,download_wire::{self,Code,FileInfo,Proof,Request,Response}};
 use axum::body::{Body,Bytes};
-use http_body_util::BodyExt;
+use http_body::Body as HttpBody;
+use std::{future::poll_fn,pin::Pin};
 use std::{fs::File,os::{fd::{AsRawFd,FromRawFd,OwnedFd,RawFd},unix::net::UnixStream},sync::{Arc,Mutex,OnceLock},time::Duration,io};
 static CLIENT:OnceLock<Arc<Client>>=OnceLock::new();
 pub struct Client{socket:Mutex<Option<UnixStream>>}
@@ -77,7 +78,7 @@ pub fn tracked(body:Body,lease:RemoteLease,expected:u64)->Body{
         let mut state=state?;
         let fail=||Some((Err::<Bytes,io::Error>(io::Error::other("download unavailable")),None));
         if !state.lease.live().await{return fail()}
-        let next=state.body.frame().await;
+        let next=poll_fn(|cx|Pin::new(&mut state.body).poll_frame(cx)).await;
         let Some(Ok(frame))=next else{return fail()};
         let Ok(data)=frame.into_data()else{return fail()};
         let emitted=state.lease.emitted.saturating_add(data.len() as u64);

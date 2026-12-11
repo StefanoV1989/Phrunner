@@ -91,6 +91,7 @@ impl Policy{
         }
         let Ok(cookie)=proof(headers)else{return reject(StatusCode::NOT_FOUND)};
         let Ok(binding)=Binding::new(cookie.as_deref().map(str::as_bytes),Some(ip))else{return reject(StatusCode::NOT_FOUND)};
+        let Ok(permit)=self.slots.clone().try_acquire_owned()else{return reject(StatusCode::SERVICE_UNAVAILABLE)};
         let remote=download_client::get();
         let proof=download_wire::Proof{credential:cookie,ip:Some(ip)};
         let (value,len)=if let Some(client)=remote.clone(){
@@ -104,7 +105,6 @@ impl Policy{
         }else{
             let Ok(v)=registry.inspect(token,&binding,Instant::now())else{return reject(StatusCode::NOT_FOUND)};v
         };
-        let Ok(permit)=self.slots.clone().try_acquire_owned()else{return reject(StatusCode::SERVICE_UNAVAILABLE)};
         let head=*method==Method::HEAD;
         let mut clean=HeaderMap::new();
         // Ghost links never use conditional cache validators. Single byte ranges only.

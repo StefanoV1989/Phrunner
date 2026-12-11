@@ -54,6 +54,29 @@ try:
         DUAL_ACME=os.environ.get('SAKER_TEST_DUAL_ACME')=='1' or INITIAL
         DUAL=os.environ.get('SAKER_TEST_DUAL_SITE')=='1' or DUAL_ACME
         assert not (POLICY and DUAL)
+        GHOST=not (POLICY or DUAL)
+        if GHOST:
+            # Managed downloads are exercised by the existing base dual-ingress
+            # test. Other modes keep their original cache/ACME fixtures.
+            text=text.replace('transport="https"\n','transport="https"\nshared_downloads=true\n')
+            app=base/'b.test';private=app/'private';private.mkdir()
+            os.chown(private,23302,23302);private.chmod(0o700)
+            source=private/'report.pdf';source.write_bytes(b'0123456789'*20000)
+            os.chown(source,23302,23302);source.chmod(0o600)
+            script=app/'public/index.php'
+            script.write_text("""<?php
+$path=parse_url($_SERVER['REQUEST_URI'],PHP_URL_PATH);
+if ($path==='/issue' || $path==='/dynamic' || $path==='/revoke') {
+    if (($_SERVER['HTTP_AUTHORIZATION']??'')!=='Bearer fixture') {http_response_code(403);return;}
+    header('Content-Type: application/json');
+    if ($path==='/revoke') {echo json_encode(['revoked'=>server_revoke_download($_GET['url']??'')]);return;}
+    $url=$path==='/dynamic' ? server_create_download_from_data(str_repeat('abc',100000),'generated.pdf') : server_create_download('files/report.pdf');
+    echo json_encode(['url'=>$url,'pid'=>getmypid()]);return;
+}
+echo json_encode(['host'=>'b.test','pid'=>getmypid(),'ip'=>$_SERVER['REMOTE_ADDR'],'https'=>$_SERVER['HTTPS']??'off']);
+""")
+            worker=base/'b.test.toml'
+            with worker.open('a') as out:out.write('\n[private_delivery]\nallow_php=true\nghost_links=true\ndynamic_spool_mapping="files"\n[private_delivery.mappings]\nfiles="private"\n')
         if DUAL:
             text=text.replace('transport="https"','transport="both"')
             app=base/'b.test';rules=app/'SakerFile'
@@ -101,6 +124,20 @@ try:
                     return (body,r.getheader('Age')) if cache_probe else body
                 finally:
                     if tls:s.close()
+        def download_request(path,headers=None,method='GET'):
+            with socket.create_connection((ADDRESS,HTTPS),timeout=5) as raw:
+                with ctx.wrap_socket(raw,server_hostname='b.test') as s:
+                    extra=''.join(f'{k}: {v}\r\n' for k,v in (headers or {}).items())
+                    s.sendall(f'{method} {path} HTTP/1.1\r\nHost: b.test\r\n{extra}Connection: close\r\n\r\n'.encode())
+                    r=http.client.HTTPResponse(s);r.begin()
+                    return r.status,{k.lower():v for k,v in r.getheaders()},r.read()
+        def issue_ghost(path):
+            status,h,data=download_request(path,{'Authorization':'Bearer fixture'})
+            obj=json.loads(data)
+            assert status==200 and isinstance(obj['url'],str),obj
+            proof={'Cookie':h['set-cookie'].split(';',1)[0]}
+            assert download_request(obj['url'])[0]==404
+            return obj['url'],proof
         logfile=base/'master.log'
         def wait(fn):
             end=time.monotonic()+30
@@ -259,6 +296,12 @@ try:
                 for host,uid,tls in [('a.test',23301,False),('b.test',23302,True)]:
                     other='b.test' if host=='a.test' else 'a.test'
                     other_tls=not tls;other_before=get(other,other_tls);before=get(host,tls)
+                    if GHOST and host=='b.test':
+                        url,proof=issue_ghost('/issue')
+                        dynamic,dproof=issue_ghost('/dynamic')
+                        revoked,rproof=issue_ghost('/issue')
+                        s,h,data=download_request(url,{**proof,'Range':'bytes=0-99999'})
+                        assert s==206 and data==b'0123456789'*10000
                     revision=base/(host+'.next.toml');shutil.copyfile(base/(base/('.'+host+'.marker.last-good')).read_text().strip(),revision);os.chown(revision,0,uid);revision.chmod(0o640)
                     tmp=base/'publish.tmp';tmp.write_text(revision.name+'\n');tmp.chmod(0o600);tmp.replace(base/(host+'.marker'))
                     state=base/('.'+host+'.marker.last-good')
@@ -266,6 +309,24 @@ try:
                     assert get(other,other_tls)==other_before
                     assert get(host,tls,'/upstream/echo')['upstream']==f'{host}:{proxy_backend.server_port}'
                     assert {get(host,tls,'/balanced/echo')['upstream'] for _ in range(2)}=={f'{host}:{proxy_backend.server_port}',f'{host}:{proxy_second.server_port}'}
+                    if GHOST and host=='b.test':
+                        assert download_request(url,proof,'HEAD')[0]==200
+                        s,h,data=download_request(url,{**proof,'Range':'bytes=100000-'})
+                        assert s==206 and data==b'0123456789'*10000
+                        assert download_request(url,proof)[0]==404
+                        s,h,data=download_request(dynamic,dproof)
+                        assert s==200 and data==b'abc'*100000 and h['content-disposition']=='attachment; filename="generated.pdf"'
+                        assert download_request(dynamic,dproof)[0]==404
+                        import urllib.parse
+                        s,h,data=download_request('/revoke?'+urllib.parse.urlencode({'url':revoked}),{'Authorization':'Bearer fixture'})
+                        assert s==200 and json.loads(data)['revoked'] is True
+                        assert download_request(revoked,rproof)[0]==404
+                        restart_url,restart_proof=issue_ghost('/issue')
+                        old=get(host,True)['pid'];os.kill(old,signal.SIGKILL)
+                        wait(lambda:get(host,True)['pid']!=old)
+                        assert download_request(restart_url,restart_proof)[::2]==(200,b'0123456789'*20000)
+                        assert download_request(restart_url,restart_proof)[0]==404
+                        assert get(other,other_tls)==other_before
                     if DUAL and host=='b.test':
                         assert get(host,False)['pid']==get(host,True)['pid']!=before['pid']
                         if DUAL_ACME:

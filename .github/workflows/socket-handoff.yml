@@ -149,6 +149,7 @@ jobs:
           python3 -u tests/private_delivery.py
           PHP_CONFIG="$PWD/.build/php/bin/php-config" cargo test --release --bin phrunner download_registry::tests::
           PHP_CONFIG="$PWD/.build/php/bin/php-config" cargo test --release --bin phrunner ghost_delivery::tests::
+          PHP_CONFIG="$PWD/.build/php/bin/php-config" cargo test --release --bin phrunner download_wire::tests::
           python3 -u tests/ghost_delivery.py
           PHP_CONFIG="$PWD/.build/php/bin/php-config" cargo test --release --bin phrunner metrics::tests::
           PHP_CONFIG="$PWD/.build/php/bin/php-config" cargo test --release --bin phrunner telemetry::tests::
