@@ -36,4 +36,7 @@ rmdir "$tmp/occupied/sakerphp"
     assert_conflict "$tmp/clean:"
 )
 if /bin/bash "$check" unexpected; then exit 1; fi
+printf 'other tool\n' > "$tmp/occupied/saker-server"
+assert_conflict "$tmp/occupied:$tmp/clean"
+[[ "$(cat "$tmp/occupied/saker-server")" == 'other tool' ]]
 printf '%s\n' 'SAKER_CLI_CONFLICT_PREFLIGHT_OK'
