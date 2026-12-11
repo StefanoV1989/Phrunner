@@ -25,6 +25,8 @@ mod load_balance;
 mod private_delivery;
 mod download_registry;
 mod ghost_delivery;
+#[allow(dead_code)]
+mod download_wire;
 mod sakerfile;
 mod http_cache;
 mod sakerfile_live;

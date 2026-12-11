@@ -25,6 +25,14 @@ mod sakerfile;
 #[path="../../src/http_cache.rs"]
 mod http_cache;
 mod sakerfile_state;
+#[allow(dead_code)]
+#[path="../../src/download_registry.rs"]
+mod download_registry;
+#[allow(dead_code)]
+#[path="../../src/download_wire.rs"]
+mod download_wire;
+#[allow(dead_code)]
+mod download_broker;
 use std::net::SocketAddr;
 fn audited(command:&'static str,args:&[String],run:fn(&[String])->Result<(),Box<dyn std::error::Error>>)->Result<(),Box<dyn std::error::Error>>{
     let enabled=args.first().is_some_and(|path|supervisor::audit_enabled(std::path::Path::new(path)));
