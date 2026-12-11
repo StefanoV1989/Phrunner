@@ -97,6 +97,7 @@ impl Journal{
     // Bounded chronological page, with explicit retention gap reporting.
     pub fn since(&self,after:u64)->io::Result<serde_json::Value>{
         if after>self.sequence{return Err(invalid("event cursor ahead of journal"))}
+        if after==self.sequence{return Ok(serde_json::json!({"events":[],"next":after,"latest":self.sequence,"gap":false}))}
         let mut events=Vec::new();let mut oldest=None;let mut next=after;let mut previous=0;
         'files: for i in (0..=KEEP).rev(){
             let Some(f)=open_existing(&Self::path(&self.dir,i))?else{continue};
