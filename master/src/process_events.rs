@@ -94,6 +94,27 @@ impl Journal{
         }
         File::open(&self.dir)?.sync_all()
     }
+    // Bounded chronological page, with explicit retention gap reporting.
+    pub fn since(&self,after:u64)->io::Result<serde_json::Value>{
+        if after>self.sequence{return Err(invalid("event cursor ahead of journal"))}
+        let mut events=Vec::new();let mut oldest=None;let mut next=after;let mut previous=0;
+        'files: for i in (0..=KEEP).rev(){
+            let Some(f)=open_existing(&Self::path(&self.dir,i))?else{continue};
+            let mut data=Vec::new();f.take(MAX_BYTES+1).read_to_end(&mut data)?;
+            if data.len() as u64>MAX_BYTES||!data.is_empty()&&!data.ends_with(b"\n"){return Err(invalid("invalid event history"))}
+            for line in data.split(|b|*b==b'\n').filter(|l|!l.is_empty()){
+                if line.len()>MAX_LINE{return Err(invalid("oversize process event"))}
+                let seq:Sequence=serde_json::from_slice(line).map_err(io::Error::other)?;
+                if seq.sequence<=previous{return Err(invalid("non-monotonic process events"))}
+                previous=seq.sequence;oldest.get_or_insert(seq.sequence);
+                if seq.sequence>after{
+                    events.push(serde_json::from_slice::<serde_json::Value>(line).map_err(io::Error::other)?);
+                    next=seq.sequence;if events.len()==16{break 'files}
+                }
+            }
+        }
+        Ok(serde_json::json!({"events":events,"next":next,"latest":self.sequence,"gap":oldest.is_some_and(|s|s>after.saturating_add(1))}))
+    }
     pub fn append(&mut self,mut e:Event)->io::Result<u64>{
         e.version=1;
         e.sequence=self.sequence.checked_add(1).ok_or_else(||invalid("process event sequence exhausted"))?;
