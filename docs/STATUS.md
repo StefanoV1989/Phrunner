@@ -586,3 +586,41 @@ Run 48802447672 passed native compile, 9 MySQL unit tests, 800 legacy MySQL requ
 ## Native Database Multi-Pool — automated macroarea CLOSED (2026-12-12)
 
 Verified source [c7a07a1](https://github.com/StefanoV1989/Phrunner/commit/c7a07a1fd6e58643e1440f1322662b86712837e0), [full functional regression](https://github.com/StefanoV1989/Phrunner/actions/runs/48807389624), [PHP CLI](https://github.com/StefanoV1989/Phrunner/actions/runs/48807389893), [isolated benchmark retry](https://github.com/StefanoV1989/Phrunner/actions/runs/48816590225), [passing raw artifact](https://github.com/StefanoV1989/Phrunner/actions/runs/48816590225/artifacts/16540615077). Functional stages all passed, including SERVER_DB_MULTI_POOL_OK. Fixed original baseline 4f446dc7006d7b8d6c10e1817e3bbeecc186c3db: ping C25 RPS -3.287%, p95 -6.446%, p99 -11.365%; ping C100 -2.436%, +2.552%, +2.746%; route C25 -2.682%, +3.707%, +5.000%. All pass unchanged RPS >=95% and p95 <=110% gate. The first full run failed ping C25 p95 (+13.958%; p99 +39.022% diagnostic); retain [failed artifact](https://github.com/StefanoV1989/Phrunner/actions/runs/48807389624/artifacts/16536746328). Retry used the same source revision on a fresh runner, not necessarily identical dependency binaries; variance is plausible but not proven. Benchmark measures uncached ordinary direct PHP, not enabled-pool throughput. Manual/configuration consolidated; examples source-reviewed, not separately executed verbatim. Production soak, enabled-pool throughput, reproducible dependency builds and security review remain release gates. Next macroarea: optional persistent process supervision and cron scheduling; then installer/migration/update, production acceptance, final security hardening and stable release.
+
+
+### Process Manager — batch B execution candidate
+
+Implemented independent per-site process cgroups (root-owned, CPU/RAM/PID limits, distinct from HTTP generation groups), explicit argv and cleared environment, permanent site UID/GID drop with supplementary groups cleared, no-new-privileges, core dumps disabled, cwd checked after credential drop, dedicated process group, parent-death signal, SIGTERM and cgroup.kill escalation. Reap leader and clear owned descendants before restart; never reuse stale groups. Nonblocking stdout/stderr drains, separate root-private files, 8 MiB each plus three rotations (64 MiB combined maximum retained output per process, plus event history), bounded per-poll capture and backpressure; sync on exit/rotation. Lifecycle JSONL journal has exclusive writer lock, bounded rotation and redacted command metadata. Storage/cgroup supervision faults fail closed instead of leaving an untracked running process.
+
+Master supports optional root-level `process_state_dir` (pre-provision canonical root-owned 0700 directory), `[[sites.processes]]` definitions with `auto_start` (false by default), `[sites.processes.command]` (name, absolute executable, argv, cwd, env, policy) and `[sites.processes.limits]` (cpu_millis, memory_mib, pids_max). Isolated root + configured cgroup parent + existing site identity required. Maximum 64 processes per master. Dedicated fleet thread only if configured; no HTTP request hot-path changes. Each process gets its own independent resource ceiling, not a shared site-wide cap across HTTP and CLI processes. Durable `desired.json` atomically saves operator intent, not stale PID; clean shutdown preserves intent, explicit stop and terminal restart-limit/completion persist false. `auto_start` is used only on first initialization. No automatic recovery of groups left by a crashed master; reject stale ownership, require explicit administrator cleanup. Fleet shutdown has shared 30s graceful target followed by cleanup; actual cgroup cleanup can take longer. Lifecycle recovery currently means spawned OS process, not confirmed application readiness. No external PHP runtime selection or native PHP CLI compatibility claim until tested; explicit foreground executable supported by design.
+
+Example candidate:
+
+```toml
+# In root section of existing master config
+process_state_dir = "/var/lib/saker/processes"
+
+# Under an existing isolated [[sites]] entry
+[[sites.processes]]
+auto_start = true
+[sites.processes.command]
+name = "ariel-sync"
+executable = "/usr/bin/php"
+args = ["ariel", "sync:run"]
+cwd = "/srv/ariel"
+[sites.processes.command.env]
+PATH = "/usr/bin:/bin"
+[sites.processes.command.policy]
+restart = "always"
+max_retries = 10
+initial_delay_ms = 1000
+max_delay_ms = 60000
+stable_ms = 30000
+stop_timeout_ms = 15000
+[sites.processes.limits]
+cpu_millis = 1000
+memory_mib = 256
+pids_max = 64
+```
+
+This is source-only; not compiled or functionally verified. Current batch has boot supervision and internal start/stop/restart methods, no exposed CLI or watch socket, no metrics or health checks yet. Next batch C: authorized local control and resumable watch, live status, application health and metrics; then one focused midpoint integration gate as appropriate, no full benchmark until macroarea closure. Final docs after acceptance.
