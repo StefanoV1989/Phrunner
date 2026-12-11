@@ -25,8 +25,8 @@ mod load_balance;
 mod private_delivery;
 mod download_registry;
 mod ghost_delivery;
-#[allow(dead_code)]
 mod download_wire;
+mod download_client;
 mod sakerfile;
 mod http_cache;
 mod sakerfile_live;
@@ -925,6 +925,7 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
     let shutdown_fd=shutdown::reserve()?;
     let cache=Arc::new(http_cache::Cache::new(32*1024*1024,1024,1024*1024));
     SITE_CACHE.set(cache.clone()).map_err(|_|"cache already initialized")?;
+    download_client::install_inherited(handoff_sock.is_some())?;
     if let Some(policy)=private_delivery.as_ref().filter(|p|p.ghosts_enabled()){
         ghost_delivery::install(policy.clone())?;
     }

@@ -1,12 +1,14 @@
 //! Site-scoped registry, deliberately independent of worker generations.
 //! The master never opens a worker-provided pathname or reads file contents.
 use crate::{download_registry::{Binding,Options,Registry,Lease,Error},download_wire::{self,Code,FileInfo,Proof,Request,Response}};
-use std::{collections::HashMap,fs::File,io,os::{fd::{AsRawFd,OwnedFd},unix::{fs::MetadataExt,net::UnixStream}},sync::Arc,time::{Duration,Instant}};
+use std::{collections::HashMap,fs::File,io,os::{fd::{AsRawFd,OwnedFd},unix::{fs::MetadataExt,net::UnixStream}},sync::{Arc,atomic::{AtomicU64,Ordering}},time::{Duration,Instant}};
 const MAX_FILE:u64=16*1024*1024*1024;
 const MAX_LEASES:usize=128;
-struct Stored{file:File,info:FileInfo}
-pub struct SiteBroker{registry:Arc<Registry<Stored>>}
-struct Channel{registry:Arc<Registry<Stored>>,leases:HashMap<u64,(String,Lease<Stored>)>,next:u64}
+struct Budget{used:Arc<AtomicU64>,bytes:u64}
+impl Drop for Budget{fn drop(&mut self){self.used.fetch_sub(self.bytes,Ordering::AcqRel);}}
+struct Stored{file:File,info:FileInfo,_budget:Option<Budget>}
+pub struct SiteBroker{registry:Arc<Registry<Stored>>,memory:Arc<AtomicU64>,disk:Arc<AtomicU64>}
+struct Channel{registry:Arc<Registry<Stored>>,memory:Arc<AtomicU64>,disk:Arc<AtomicU64>,leases:HashMap<u64,(String,Lease<Stored>)>,next:u64}
 impl Drop for Channel{
     fn drop(&mut self){
         // A dead worker cannot establish how many bytes reached Hyper. Do not
@@ -20,24 +22,31 @@ fn binding(p:&Proof)->Result<Binding,Error>{
     Binding::new(p.credential.as_deref().map(str::as_bytes),p.ip)
 }
 fn valid_name(s:&str)->bool{!s.is_empty()&&s.len()<=255&&!s.starts_with('.')&&s.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'_'|b'-'|b'.'))}
-fn stored(fd:OwnedFd,filename:String)->Result<Stored,Error>{
+fn stored(fd:OwnedFd,filename:String,memory:&Arc<AtomicU64>,disk:&Arc<AtomicU64>)->Result<Stored,Error>{
     if !valid_name(&filename){return Err(Error::Invalid)}
     let file=File::from(fd);let flags=unsafe{libc::fcntl(file.as_raw_fd(),libc::F_GETFL)};
     if flags<0||flags&libc::O_PATH!=0||flags&libc::O_ACCMODE==libc::O_WRONLY{return Err(Error::Invalid)}
     let m=file.metadata().map_err(|_|Error::Invalid)?;
     if !m.is_file()||m.nlink()>1||m.len()>MAX_FILE{return Err(Error::Invalid)}
     let info=FileInfo{filename,len:m.len(),dev:m.dev(),ino:m.ino(),mtime:m.mtime(),mtime_ns:m.mtime_nsec(),ctime:m.ctime(),ctime_ns:m.ctime_nsec(),links:m.nlink()};
-    Ok(Stored{file,info})
+    let budget=if m.nlink()==0{
+        if m.len()>64*1024*1024{return Err(Error::Invalid)}
+        let (used,limit)=if m.len()<=1024*1024{(memory,64*1024*1024)}else{(disk,512*1024*1024)};
+        let bytes=m.len().div_ceil(1024).max(1)*1024;
+        used.fetch_update(Ordering::AcqRel,Ordering::Acquire,|v|v.checked_add(bytes).filter(|n|*n<=limit)).map_err(|_|Error::Capacity)?;
+        Some(Budget{used:used.clone(),bytes})
+    }else{None};
+    Ok(Stored{file,info,_budget:budget})
 }
 fn unchanged(s:&Stored)->bool{
     s.file.metadata().is_ok_and(|m|m.is_file()&&m.len()==s.info.len&&m.dev()==s.info.dev&&m.ino()==s.info.ino&&m.mtime()==s.info.mtime&&m.mtime_nsec()==s.info.mtime_ns&&m.ctime()==s.info.ctime&&m.ctime_nsec()==s.info.ctime_ns&&m.nlink()==s.info.links)
 }
 impl SiteBroker{
-    pub fn new(capacity:usize)->Result<Arc<Self>,Error>{Ok(Arc::new(Self{registry:Registry::new(capacity)?}))}
+    pub fn new(capacity:usize)->Result<Arc<Self>,Error>{Ok(Arc::new(Self{registry:Registry::new(capacity)?,memory:Arc::new(AtomicU64::new(0)),disk:Arc::new(AtomicU64::new(0))}))}
     pub fn cleanup(&self)->usize{self.registry.cleanup(Instant::now())}
     pub fn serve(&self,socket:UnixStream)->io::Result<()>{
         socket.set_write_timeout(Some(Duration::from_secs(2)))?;
-        let mut channel=Channel{registry:self.registry.clone(),leases:HashMap::new(),next:1};
+        let mut channel=Channel{registry:self.registry.clone(),memory:self.memory.clone(),disk:self.disk.clone(),leases:HashMap::new(),next:1};
         loop{
             let Some((request,fd))=download_wire::receive::<Request>(&socket)?else{return Ok(())};
             let result=channel.handle(request,fd);
@@ -54,7 +63,7 @@ impl Channel{
         if !matches!(&request,Request::Issue{..})&&fd.is_some(){return Err(Error::Invalid)}
         match request{
             Request::Issue{filename,ttl,count,resume,proof}=>{
-                let value=stored(fd.ok_or(Error::Invalid)?,filename)?;let len=value.info.len;
+                let value=stored(fd.ok_or(Error::Invalid)?,filename,&self.memory,&self.disk)?;let len=value.info.len;
                 let options=Options{ttl:Duration::from_secs(ttl.into()),max_downloads:count,resume,binding:binding(&proof)?};
                 let token=self.registry.issue(value,len,options,now)?;
                 Ok((Response::Issued{token},None))

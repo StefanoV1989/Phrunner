@@ -1,6 +1,6 @@
 //! TLS-only candidate adapter for process-local ghost links.
 //! Cookie proof is independent of the application's JWT/session implementation.
-use crate::{download_registry::{Binding,Options,Lease,Error},private_delivery::{Policy,reject,attachment},routing,static_http,Reply};
+use crate::{download_client,download_wire,download_registry::{Binding,Options,Lease,Error},private_delivery::{Policy,reject,attachment},routing,static_http,Reply};
 use axum::{body::{Body,Bytes},http::{header,HeaderMap,HeaderValue,Method,StatusCode,Response}};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD,Engine};
 use http_body::{Body as HttpBody,Frame,SizeHint};
@@ -74,8 +74,13 @@ impl Policy{
             let mut raw=[0u8;32];getrandom::getrandom(&mut raw).map_err(|_|Error::Entropy)?;
             URL_SAFE_NO_PAD.encode(raw)
         }else{String::new()};
-        let binding=Binding::new(bind.then_some(cookie.as_bytes()),ip)?;
-        let token=registry.issue(value,len,Options{ttl:Duration::from_secs(ttl.into()),max_downloads:count,resume,binding},Instant::now())?;
+        let token=if let Some(client)=download_client::get(){
+            let filename=value.path.rsplit('/').next().ok_or(Error::Invalid)?.to_owned();
+            client.issue(&value.file,filename,ttl,count,resume,download_wire::Proof{credential:bind.then(||cookie.clone()),ip})?
+        }else{
+            let binding=Binding::new(bind.then_some(cookie.as_bytes()),ip)?;
+            registry.issue(value,len,Options{ttl:Duration::from_secs(ttl.into()),max_downloads:count,resume,binding},Instant::now())?
+        };
         Ok((token,cookie))
     }
     pub async fn redeem(&self,path:&str,method:&Method,headers:&HeaderMap,ip:IpAddr)->Reply{
@@ -86,7 +91,19 @@ impl Policy{
         }
         let Ok(cookie)=proof(headers)else{return reject(StatusCode::NOT_FOUND)};
         let Ok(binding)=Binding::new(cookie.as_deref().map(str::as_bytes),Some(ip))else{return reject(StatusCode::NOT_FOUND)};
-        let Ok((value,len))=registry.inspect(token,&binding,Instant::now())else{return reject(StatusCode::NOT_FOUND)};
+        let remote=download_client::get();
+        let proof=download_wire::Proof{credential:cookie,ip:Some(ip)};
+        let (value,len)=if let Some(client)=remote.clone(){
+            let token=token.to_owned();let proof=proof.clone();
+            let result=tokio::task::spawn_blocking(move||client.inspect(token,proof)).await;
+            let Ok(Ok((file,info)))=result else{return reject(StatusCode::NOT_FOUND)};
+            let Ok(meta)=file.metadata()else{return reject(StatusCode::NOT_FOUND)};
+            if !meta.is_file()||meta.len()!=info.len||meta.dev()!=info.dev||meta.ino()!=info.ino||meta.mtime()!=info.mtime||meta.mtime_nsec()!=info.mtime_ns||meta.ctime()!=info.ctime||meta.ctime_nsec()!=info.ctime_ns||meta.nlink()!=info.links||info.len>u64::from(self.static_policy.max_file_mib)*1024*1024{return reject(StatusCode::NOT_FOUND)}
+            let Some(root)=self.roots.values().next().cloned()else{return reject(StatusCode::NOT_FOUND)};
+            (Arc::new(GhostFile{root,path:format!("/{}",info.filename),file,meta,_storage:None}),info.len)
+        }else{
+            let Ok(v)=registry.inspect(token,&binding,Instant::now())else{return reject(StatusCode::NOT_FOUND)};v
+        };
         let Ok(permit)=self.slots.clone().try_acquire_owned()else{return reject(StatusCode::SERVICE_UNAVAILABLE)};
         let head=*method==Method::HEAD;
         let mut clean=HeaderMap::new();
@@ -117,6 +134,21 @@ impl Policy{
                 Some((a.parse::<u64>().ok()?,b.parse::<u64>().ok()?.checked_add(1)?))
             })};
         let Some((start,end))=selected else{return reject(StatusCode::BAD_GATEWAY)};
+        if let Some(client)=remote{
+            let token=token.to_owned();let result=tokio::task::spawn_blocking(move||client.acquire(token,proof,start,end)).await;
+            let lease=match result{
+                Ok(Ok(l))=>l,
+                Ok(Err(Error::Busy))=>return reject(StatusCode::CONFLICT),
+                Ok(Err(Error::Invalid))=>return reject(StatusCode::RANGE_NOT_SATISFIABLE),
+                _=>return reject(StatusCode::NOT_FOUND)
+            };
+            if start==end{
+                if !tokio::task::spawn_blocking(move||lease.finish(0)).await.is_ok_and(|r|r.is_ok()){return reject(StatusCode::NOT_FOUND)}
+                return r
+            }
+            let (parts,body)=r.into_parts();
+            return Response::from_parts(parts,download_client::tracked(body,lease,end-start))
+        }
         let lease=match registry.acquire(token,&binding,start,end,Instant::now()){
             Ok(v)=>v,
             Err(Error::Busy)=>return reject(StatusCode::CONFLICT),
@@ -203,6 +235,7 @@ pub extern "C" fn pr_download_revoke(token:*const u8,len:usize)->i32{
     if token.is_null()||len!=43{return 0}
     std::panic::catch_unwind(||{
         let Ok(token)=std::str::from_utf8(unsafe{std::slice::from_raw_parts(token,len)})else{return 0};
+        if let Some(client)=download_client::get(){return i32::from(client.revoke(token.to_owned()).unwrap_or(false))}
         i32::from(SITE.get().and_then(|p|p.ghosts.as_ref()).is_some_and(|r|r.revoke(token)))
     }).unwrap_or(0)
 }
