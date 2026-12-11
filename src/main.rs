@@ -21,6 +21,7 @@ mod error_pages;
 mod telemetry;
 mod metrics;
 mod reverse_proxy;
+mod load_balance;
 mod sakerfile;
 mod http_cache;
 mod sakerfile_live;

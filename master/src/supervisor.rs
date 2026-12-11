@@ -1895,9 +1895,12 @@ fn validate_worker(site:&Site,config:&Path,master_listen:SocketAddr,tls:bool)->R
         if site.uid.is_some(){
             if let Some(routes)=worker.get("proxy").and_then(|p|p.get("routes")).and_then(|v|v.as_array()){
                 for route in routes{
-                    if let Some(ca)=route.get("ca_file").and_then(|v|v.as_str()){
-                        let path=config.parent().ok_or("missing worker config directory")?.join(ca);
-                        protected(&path,false)?;
+                    let endpoints=route.get("upstreams").and_then(|v|v.as_array()).into_iter().flatten();
+                    for endpoint in std::iter::once(route).chain(endpoints){
+                        if let Some(ca)=endpoint.get("ca_file").and_then(|v|v.as_str()){
+                            let path=config.parent().ok_or("missing worker config directory")?.join(ca);
+                            protected(&path,false)?;
+                        }
                     }
                 }
             }

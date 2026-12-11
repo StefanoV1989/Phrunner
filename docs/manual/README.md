@@ -14,6 +14,7 @@ Development candidate; not a production release. This index links the current us
 | [HTTP access](access.md) | Verified access, authentication, resource limits, headers/errors, hotlink and bandwidth |
 | [Logging and metrics](logging.md) | Verified asynchronous access/runtime logging, retention, private metrics and master audit |
 | [Reverse proxy HTTP/HTTPS](proxy.md) | Verified pinned HTTP(S), streaming, pooling, SSE and WebSocket |
+| [Load balancing](load-balancing.md) | Grouped upstreams and passive health, candidate |
 | [Documentation requirements](../DOCUMENTATION-ROADMAP.md) | Mandatory documentation and macroarea closure gate |
 
 ## Macroarea verification
