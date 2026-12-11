@@ -212,3 +212,8 @@ One command, `sakerphp ...`. Use `sakerphp --help` for the current command list.
 ### Managed certificate rotation (candidate)
 
 See [TLS rotation](docs/TLS-ROTATION.md) for the administrative `sakerphp tls rotate` command. Uses existing isolated hot-deploy generations, not per-request certificate checks. Native ACME issuance and scheduled renewal are implemented candidates; configurable ARI is under CI and real CA lifecycle validation remains open. See [current TLS manual](docs/manual/tls.md).
+
+
+### Native database multi-pool (candidate)
+
+Indexed per-satellite profiles now support multiple MySQL and PostgreSQL pools in the same PHP process, lazy physical connections and bounded aggregate configured capacity. See the [database manual](docs/manual/php-databases.md). Pending full functional and fixed-baseline verification.

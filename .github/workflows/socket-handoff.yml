@@ -119,6 +119,23 @@ jobs:
           test ! -e dist/phrunner-linux-x86_64/saker-master
           dist/phrunner-linux-x86_64/sakerphp config inventory | grep -qx memory_limit
           dist/phrunner-master-linux-x86_64/sakerphp --help
+      - name: Verify real MySQL and PostgreSQL native pools and isolated multi-profile hosting
+        if: ${{ (github.event_name == 'push' && (contains(github.event.head_commit.message, '[checkpoint]') || contains(github.event.head_commit.message, '[benchmark]'))) || (github.event_name == 'workflow_dispatch' && (!inputs.master_only || inputs.benchmark)) }}
+        run: |
+          set -euo pipefail
+          trap 'docker rm -f saker-db-mysql saker-db-postgres >/dev/null 2>&1 || true' EXIT
+          docker run -d --name saker-db-mysql --network host -e MYSQL_ROOT_PASSWORD=fixture-root-only -e MYSQL_DATABASE=phrunner_ci -e MYSQL_USER=phrunner_ci -e MYSQL_PASSWORD=phrunner-ci-test-only mysql:8.4 --bind-address=127.0.0.1 --port=13306 --mysqlx=OFF
+          docker run -d --name saker-db-postgres --network host -e POSTGRES_USER=phrunner_ci -e POSTGRES_PASSWORD=phrunner-ci-test-only -e POSTGRES_DB=phrunner_ci -e 'POSTGRES_INITDB_ARGS=--auth-host=scram-sha-256 --auth-local=trust' postgres:17 -c listen_addresses=127.0.0.1 -c port=15432
+          for i in {1..90}; do
+            if docker exec -e MYSQL_PWD=phrunner-ci-test-only saker-db-mysql mysql --protocol=TCP -h127.0.0.1 -P13306 -uphrunner_ci phrunner_ci -N -e 'SELECT 1' 2>/dev/null | grep -qx 1 && docker exec -e PGPASSWORD=phrunner-ci-test-only saker-db-postgres psql -w -h127.0.0.1 -p15432 -U phrunner_ci -d phrunner_ci -Atc 'SELECT 1' 2>/dev/null | grep -qx 1; then break; fi
+            sleep 2
+          done
+          docker exec -e MYSQL_PWD=phrunner-ci-test-only saker-db-mysql mysql --protocol=TCP -h127.0.0.1 -P13306 -uphrunner_ci phrunner_ci -N -e 'SELECT 1' | grep -qx 1
+          docker exec -e PGPASSWORD=phrunner-ci-test-only saker-db-postgres psql -w -h127.0.0.1 -p15432 -U phrunner_ci -d phrunner_ci -Atc 'SELECT 1' | grep -qx 1
+          PHP_CONFIG="$PWD/.build/php/bin/php-config" cargo test --release --lib mysql_wire::
+          env PHRUNNER_NATIVE_MYSQL=1 PHRUNNER_PROXY_UPSTREAM=127.0.0.1:13306 PHRUNNER_PROXY_USER=phrunner_ci PHRUNNER_PROXY_DB=phrunner_ci PHRUNNER_PROXY_PASSWORD=phrunner-ci-test-only PHRUNNER_PROXY_UPSTREAM_PASSWORD=phrunner-ci-test-only PHRUNNER_PROXY_MAX=4 PHRUNNER_BENCH_DSN='mysql:host=127.0.0.1;port=13306;dbname=phrunner_ci;charset=utf8mb4' PHRUNNER_BENCH_USER=phrunner_ci PHRUNNER_BENCH_PASSWORD=phrunner-ci-test-only python3 -u tests/mysql_native.py
+          python3 -u tests/postgres_native_pdo.py
+          sudo python3 -u tests/db_multi_pool.py
       - name: Verify static HTTP validators and byte ranges
         if: ${{ (github.event_name == 'push' && (contains(github.event.head_commit.message, '[checkpoint]') || contains(github.event.head_commit.message, '[benchmark]'))) || (github.event_name == 'workflow_dispatch' && (!inputs.master_only || inputs.benchmark)) }}
         run: |
