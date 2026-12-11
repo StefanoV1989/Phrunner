@@ -21,11 +21,11 @@ pub struct Running{
     reaped:bool,
 }
 impl Running{
-    pub fn launch(def:&Definition,uid:u32,gid:u32,parent:&Path,limits:&Limits)->io::Result<Self>{
+    pub fn launch(def:&Definition,uid:u32,gid:u32,parent:&Path,limits:&Limits,nonce:&str)->io::Result<Self>{
         identity(uid,gid)?;
         def.validate().map_err(invalid)?;
         let cwd=CString::new(def.cwd.as_os_str().as_bytes()).map_err(|_|invalid("invalid working directory"))?;
-        let group=Group::create_process(parent,uid,&def.name,limits)?;
+        let group=Group::create_process(parent,uid,&def.name,nonce,limits)?;
         let attach=group.attach_file()?;
         let owner=unsafe{libc::getpid()};
         let mut cmd=Command::new(&def.executable);
