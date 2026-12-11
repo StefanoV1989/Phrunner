@@ -12,7 +12,7 @@ Development candidate; not a production release. This index links the current us
 | [TLS and ACME](tls.md) | Manual TLS, issuance, renewal, ARI, failover and notification delivery |
 | [Static HTTP, compression and SPA](static-http.md) | Verified file serving, validators, ranges, gzip/Brotli, custom MIME, indexes, listing and SPA |
 | [HTTP access](access.md) | Verified access, authentication, resource limits, headers/errors, hotlink and bandwidth |
-| [Logging and metrics](logging.md) | Structured access events and request IDs (candidate) |
+| [Logging and metrics](logging.md) | Verified asynchronous access/runtime logging, retention, private metrics and master audit |
 | [Documentation requirements](../DOCUMENTATION-ROADMAP.md) | Mandatory documentation and macroarea closure gate |
 
 ## Macroarea verification
@@ -22,6 +22,8 @@ Development candidate; not a production release. This index links the current us
 | HTTPS / TLS / ACME | [f8319e8](https://github.com/StefanoV1989/Phrunner/commit/f8319e8fc296571286b8b71e31abb971421cb965), [CI](https://github.com/StefanoV1989/Phrunner/actions/runs/48482360097) | TLS chapter written; automated tests passed; operational acceptance outstanding |
 | Static HTTP / compression | [72ac727](https://github.com/StefanoV1989/Phrunner/commit/72ac727f1009447b08ce58e02f03d8a21c56ffcd), [CI](https://github.com/StefanoV1989/Phrunner/actions/runs/48510100156) | Consolidated user manual and configuration reference; automated suites passed |
 | HTTP access | [1df1382](https://github.com/StefanoV1989/Phrunner/commit/1df1382d81e01fcbc0d1c850e55e2c8a7f137b56), [CI](https://github.com/StefanoV1989/Phrunner/actions/runs/48528011462) | Consolidated manual and configuration reference; automated suites and benchmark passed |
+
+| Logging and metrics | [b1bba37](https://github.com/StefanoV1989/Phrunner/commit/b1bba37d9350904089614b6f02e933f1285f6145), [CI](https://github.com/StefanoV1989/Phrunner/actions/runs/48669949931) | Consolidated manual, configuration and benchmark passed; tail latency follow-up |
 
 Conventions: `sakerphp` is the public command; `phrunner` and `phrunner-master` are internal executables. `SakerFile` is case-sensitive, without extension. Examples use illustrative paths, users, domains and placeholders; provision actual files, permissions and DNS before running them. Do not copy placeholders as secrets or assume global installation. Never expose experimental builds as production-ready.
 

@@ -167,3 +167,13 @@ C–E passed [full regression](https://github.com/StefanoV1989/Phrunner/actions/
 ### Closing gate correction — master redirect ownership
 
 The first closing gate [48584067450](https://github.com/StefanoV1989/Phrunner/actions/runs/48584067450) failed during the PHP-free master build with Rust E0382: the port-443 branch moved the classified host String before the new audit event borrowed it. Public CLI [48584067461](https://github.com/StefanoV1989/Phrunner/actions/runs/48584067461) passed. The benchmark never ran. Build redirect Location from borrowed host/path, preserving exact standard/nonstandard port and query behavior, and add a focused master unit test for both ports and host availability after formatting. Re-request the full closing gate against unchanged original baseline 4f446dc7006d7b8d6c10e1817e3bbeecc186c3db; no scope reduction or threshold changes. Macroarea remains open until regression/benchmark and consolidated manual sign-off pass.
+
+
+## Logging and Metrics — macroarea CLOSED (2026-12-11)
+
+- [x] Implementation
+- [x] Full functional/security/compatibility regression
+- [x] Fixed original benchmark
+- [x] Post-benchmark documentation sign-off
+
+Verified source [b1bba37](https://github.com/StefanoV1989/Phrunner/commit/b1bba37d9350904089614b6f02e933f1285f6145), [regression + original baseline](https://github.com/StefanoV1989/Phrunner/actions/runs/48669949931), [CLI](https://github.com/StefanoV1989/Phrunner/actions/runs/48669949796), [artifact](https://github.com/StefanoV1989/Phrunner/actions/runs/48669949931/artifacts/16467910682). SAKER_TELEMETRY_OK, metric labels, bounded queue, cancellation/completion, rotation, redirect ownership, managed dual ingress and CLI passed. Original baseline 4f446dc7006d7b8d6c10e1817e3bbeecc186c3db: ping C25 RPS -2.340%, p95 +9.188%, p99 +14.439%; ping C100 -2.220%, +1.537%, -1.464%; route C25 -2.541%, +2.292%, +1.652%. All screens green; C25 tail latency watch next paired benchmark. [Manual](https://github.com/StefanoV1989/Phrunner/blob/feat/static-http-semantics/docs/manual/logging.md), [configuration](https://github.com/StefanoV1989/Phrunner/blob/feat/static-http-semantics/docs/manual/configuration.md), [index](https://github.com/StefanoV1989/Phrunner/blob/feat/static-http-semantics/docs/manual/README.md) consolidated, source-reviewed examples (not executed verbatim); no extra native CI for docs-only closure. Feature-on soak, privacy/retention/collector deployment and final release audit remain. Next: HTTP(S) reverse proxy. No stable release claim.
