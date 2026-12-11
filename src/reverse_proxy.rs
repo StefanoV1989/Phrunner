@@ -415,7 +415,14 @@ impl Policy{
     }
     pub fn has_websocket(&self)->bool{self.routes.iter().any(|r|r.websocket.is_some())}
     pub fn matches(&self,path:&str)->bool{self.routes.iter().any(|r|path.starts_with(&r.prefix))}
-    pub async fn forward(&self,path:&str,target:&str,mut req:Request,ip:IpAddr,https:bool,id:Option<&str>,allow_auth:bool)->Response<Body>{
+    // Keep the opt-in proxy's substantial async state (TLS, upload, pooling,
+    // upgrade) out of the common router future. Allocation happens only after
+    // a proxy route matches; PHP/static requests never construct this future.
+    #[inline(never)]
+    pub fn forward<'a>(&'a self,path:&'a str,target:&'a str,req:Request,ip:IpAddr,https:bool,id:Option<&'a str>,allow_auth:bool)->Pin<Box<dyn Future<Output=Response<Body>>+Send+'a>>{
+        Box::pin(self.forward_inner(path,target,req,ip,https,id,allow_auth))
+    }
+    async fn forward_inner(&self,path:&str,target:&str,mut req:Request,ip:IpAddr,https:bool,id:Option<&str>,allow_auth:bool)->Response<Body>{
         let Some(route)=self.routes.iter().find(|r|path.starts_with(&r.prefix))else{return failure(StatusCode::NOT_FOUND,"Proxy route not found")};
         if matches!(*req.method(),Method::CONNECT|Method::TRACE)||req.headers().contains_key(header::EXPECT){
             return failure(StatusCode::BAD_REQUEST,"Unsupported proxy request")
@@ -506,6 +513,11 @@ mod tests{
         assert!(websocket_config(Some(1000),Some(500),vec!["https://example.test/".into()]).is_err());
         let mut h=HeaderMap::new();
         h.insert("sec-websocket-protocol",HeaderValue::from_static("chat, chat"));assert!(ws_protocols(&h).is_err());
+    }
+    #[test]fn proxy_future_is_indirect(){
+        let policy=Policy{routes:Vec::new(),slots:Arc::new(Semaphore::new(1)),connect:Duration::from_secs(1),total:Duration::from_secs(1),upload:1024,download:1024};
+        let future=policy.forward("/","/",Request::new(Body::empty()),"127.0.0.1".parse().unwrap(),false,None,false);
+        assert_eq!(std::mem::size_of_val(&future),2*std::mem::size_of::<usize>());
     }
     #[test]fn header_boundary(){
         let route=Route{prefix:"/".into(),address:"127.0.0.1:9000".parse().unwrap(),host:"backend.test:9000".parse().unwrap(),tls:None,forward_authorization:false,stream_upload:false,sse:None,websocket:None,pool:Arc::new(Pool{max:0,idle_for:Duration::from_secs(1),idle:Mutex::new(Vec::new())})};
