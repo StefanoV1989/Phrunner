@@ -42,7 +42,7 @@ fn verify_extension(e:&Extension)->Result<()>{
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Config{#[serde(default)] http3:bool,#[serde(default)] audit_log:bool,tls_notifications:Option<crate::tls_notifications::Policy>,#[serde(default)] acme_renewal:crate::acme_policy::Policy,listen:SocketAddr,http_listen:Option<SocketAddr>,sites:Vec<Site>,#[serde(default)] tls:bool,#[serde(default)] public_tls:bool,#[serde(default)] public_http:bool,#[serde(default)] isolate_users:bool,#[serde(default)] restart_workers:bool,cgroup_parent:Option<PathBuf>,#[serde(default)] runtimes:HashMap<String,Runtime>,catalog_marker:Option<PathBuf>}
+struct Config{process_state_dir:Option<PathBuf>,#[serde(default)] http3:bool,#[serde(default)] audit_log:bool,tls_notifications:Option<crate::tls_notifications::Policy>,#[serde(default)] acme_renewal:crate::acme_policy::Policy,listen:SocketAddr,http_listen:Option<SocketAddr>,sites:Vec<Site>,#[serde(default)] tls:bool,#[serde(default)] public_tls:bool,#[serde(default)] public_http:bool,#[serde(default)] isolate_users:bool,#[serde(default)] restart_workers:bool,cgroup_parent:Option<PathBuf>,#[serde(default)] runtimes:HashMap<String,Runtime>,catalog_marker:Option<PathBuf>}
 #[derive(Deserialize,Serialize,Clone,PartialEq,Eq)]
 #[serde(deny_unknown_fields)]
 struct Runtime{binary:PathBuf,php_version:String,#[serde(default,skip_serializing_if="Option::is_none")] package:Option<RuntimePackagePin>,#[serde(default)] extensions:HashMap<String,Extension>}
@@ -249,7 +249,7 @@ pub fn check_runtime_package(args:&[String])->Result<()>{
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Site{#[serde(skip)] quic_relay:Option<Arc<Relay>>,#[serde(skip)] quic_site:u32,hosts:Vec<String>,transport:Option<String>,#[serde(default)] initial_tls:bool,#[serde(default)] redirect_https:bool,acme_webroot:Option<PathBuf>,acme_email:Option<String>,acme_fallback:Option<crate::tls_failover::Policy>,#[serde(default)] acme_renewal:crate::acme_policy::Policy,#[serde(skip)] active_listener:Option<SocketAddr>,#[serde(skip)] secondary_http:Option<SocketAddr>,#[serde(default)] runtime:PathBuf,runtime_id:Option<String>,#[serde(skip)] expected_php:Option<String>,#[serde(skip)] public_tls:bool,#[serde(skip)] public_http:bool,config:PathBuf,#[serde(default)] env:HashMap<String,String>,uid:Option<u32>,gid:Option<u32>,limits:Option<cgroup::Limits>,deploy:Option<observer::DeployConfig>,#[serde(default)] persist_sakerfile:bool,#[serde(default)] shared_downloads:bool,#[serde(default)] validate_portable_ini:bool}
+struct Site{#[serde(default)] processes:Vec<crate::process_fleet::Spec>,#[serde(skip)] quic_relay:Option<Arc<Relay>>,#[serde(skip)] quic_site:u32,hosts:Vec<String>,transport:Option<String>,#[serde(default)] initial_tls:bool,#[serde(default)] redirect_https:bool,acme_webroot:Option<PathBuf>,acme_email:Option<String>,acme_fallback:Option<crate::tls_failover::Policy>,#[serde(default)] acme_renewal:crate::acme_policy::Policy,#[serde(skip)] active_listener:Option<SocketAddr>,#[serde(skip)] secondary_http:Option<SocketAddr>,#[serde(default)] runtime:PathBuf,runtime_id:Option<String>,#[serde(skip)] expected_php:Option<String>,#[serde(skip)] public_tls:bool,#[serde(skip)] public_http:bool,config:PathBuf,#[serde(default)] env:HashMap<String,String>,uid:Option<u32>,gid:Option<u32>,limits:Option<cgroup::Limits>,deploy:Option<observer::DeployConfig>,#[serde(default)] persist_sakerfile:bool,#[serde(default)] shared_downloads:bool,#[serde(default)] validate_portable_ini:bool}
 fn site_endpoint(site:&Site,listen:SocketAddr,tls:bool,http_listen:Option<SocketAddr>)->Result<(SocketAddr,bool)>{
     if site.initial_tls&&(!tls||http_listen.is_none()||site.transport.as_deref()!=Some("both")||site.acme_webroot.is_none()||site.redirect_https){return Err("initial_tls requires dual application transport with protected ACME webroot".into())}
     match (http_listen,site.transport.as_deref()){
@@ -398,6 +398,11 @@ pub fn serve(path:&Path)->Result<()>{
         }
     }
     if cfg.http3&&(!cfg.public_tls||!cfg.tls||!cfg.isolate_users||cgroup_parent.is_none()||cfg.listen.ip().is_unspecified()){return Err("HTTP/3 requires isolated public TLS and concrete listen IP".into())}
+    if let Some(dir)=cfg.process_state_dir.as_ref(){
+        if !cfg.isolate_users||cgroup_parent.is_none(){return Err("process manager requires isolated root launcher and cgroups".into())}
+        crate::process_logs::private_dir(dir)?;
+    }
+    let mut prepared_processes=crate::process_fleet::Prepared::new();
     let quic_relay=if cfg.http3{Some(Relay::start(cfg.listen)?)}else{None};
     let mut http_policies=HashMap::new();
     let mut challenge_dirs=std::collections::HashSet::new();
@@ -503,6 +508,14 @@ pub fn serve(path:&Path)->Result<()>{
         }else{None};
         validate_worker(&site,&site.config,address,uses_tls)?;
         resolve_runtime(&site,&site.config,&runtimes)?;
+        if !site.processes.is_empty(){
+            let dir=cfg.process_state_dir.as_ref().ok_or("process manager requires process_state_dir")?;
+            let parent=cgroup_parent.as_ref().ok_or("process manager requires cgroups")?;
+            let uid=site.uid.ok_or("process manager requires site uid")?;
+            let gid=site.gid.ok_or("process manager requires site gid")?;
+            if prepared_processes.len()+site.processes.len()>crate::process_fleet::MAX_PROCESSES{return Err("too many supervised processes per master".into())}
+            prepared_processes.extend(crate::process_fleet::prepare(dir,parent,uid,gid,std::mem::take(&mut site.processes))?);
+        }
         sites.push((site,watch));
 
     }
@@ -541,6 +554,7 @@ pub fn serve(path:&Path)->Result<()>{
     }
     println!("PHRUNNER_MASTER_WORKERS_READY count={}",managed.len());
     let rt=tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
+    let process_fleet=crate::process_fleet::Fleet::start(prepared_processes)?;
     if let Some(a)=&audit_sink{a.emit("master_ready",None,Some(std::process::id()),None,Some(true));}
     let monitor_audit=audit_sink.clone();
     let stop_worker=stop.clone();
@@ -652,6 +666,7 @@ pub fn serve(path:&Path)->Result<()>{
         }
     });
     stop.store(true,Ordering::Release);
+    drop(process_fleet);
     monitor.join().map_err(|_|"supervisor panicked")?;
     if let Some(a)=&audit_sink{a.emit("master_stopped",None,Some(std::process::id()),None,Some(result.is_ok()));}
     drop(rt);drop(audit_sink);drop(audit);
