@@ -493,3 +493,71 @@ jobs:
           python3 -u tests/postgres_native_pdo.py
           sudo python3 -u tests/db_multi_pool.py
 
+  benchmark-retry:
+    # Diagnostic repeat only. Does not replace functional acceptance on changed source.
+    if: ${{ github.event_name == 'push' && contains(github.event.head_commit.message, '[benchmark-retry]') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          # Exact revision that passed full functional regression.
+          ref: c7a07a1fd6e58643e1440f1322662b86712837e0
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config autoconf bison re2c curl xz-utils libxml2-dev libssl-dev libcurl4-openssl-dev libonig-dev libicu-dev libpq-dev libzip-dev libjpeg-dev libpng-dev libfreetype6-dev libsodium-dev libsqlite3-dev zlib1g-dev wrk gdb pgbouncer brotli
+      - uses: actions/cache/restore@v4
+        with:
+          path: .build
+          key: php-embed-zts-ubuntu24-${{ hashFiles('scripts/build-php.sh') }}
+      - run: bash scripts/build-php.sh
+      - uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target/release
+          key: rust-worker-ubuntu24-${{ hashFiles('Cargo.toml', 'build.rs', 'scripts/build-php.sh') }}
+          restore-keys: |
+            rust-worker-ubuntu24-
+      - name: Compile exact candidate
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup override set stable
+          PHP_CONFIG="$PWD/.build/php/bin/php-config" cargo build --release
+      - name: Build exact prior native baseline and run paired uncached screen
+        run: |
+          set -euo pipefail
+          # Fixed original paired-screen baseline; NEVER advance with candidate.
+          BASELINE=4f446dc7006d7b8d6c10e1817e3bbeecc186c3db
+          git diff --exit-code "$BASELINE" -- applications/benchmark benchmarks/metrics.lua php.ini
+          mkdir -p "$RUNNER_TEMP/saker-perf" performance-gate-results
+          cp target/release/phrunner "$RUNNER_TEMP/saker-perf/candidate"
+          git worktree add --detach "$RUNNER_TEMP/saker-baseline" "$BASELINE"
+          test "$(git -C "$RUNNER_TEMP/saker-baseline" rev-parse HEAD)" = "$BASELINE"
+          PHP_CONFIG="$PWD/.build/php/bin/php-config" CARGO_TARGET_DIR="$PWD/target" cargo build --release --manifest-path "$RUNNER_TEMP/saker-baseline/Cargo.toml"
+          cp target/release/phrunner "$RUNNER_TEMP/saker-perf/baseline"
+          cp "$RUNNER_TEMP/saker-perf/candidate" target/release/phrunner
+          {
+            printf 'baseline_commit=%s\ncandidate_commit=%s\n' "$BASELINE" "$(git rev-parse HEAD)"
+            sha256sum "$RUNNER_TEMP/saker-perf/baseline" "$RUNNER_TEMP/saker-perf/candidate"
+            printf 'php_version=%s\n' "$(target/release/phrunner --php-version)"
+            rustc --version
+            uname -a
+            lscpu
+            printf 'baseline_dependency_lock:\n'
+            sha256sum "$RUNNER_TEMP/saker-baseline/Cargo.lock"
+            printf 'candidate_dependency_lock:\n'
+            sha256sum Cargo.lock
+          } > performance-gate-results/provenance.txt
+          python3 -u benchmarks/performance_gate.py --baseline "$RUNNER_TEMP/saker-perf/baseline" --candidate "$RUNNER_TEMP/saker-perf/candidate" --output performance-gate-results
+      - name: Archive paired performance screening data
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: direct-php-performance-gate
+          path: performance-gate-results
+          if-no-files-found: warn
+
