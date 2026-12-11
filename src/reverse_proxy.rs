@@ -492,6 +492,21 @@ impl Policy{
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]fn pinned_remote_boundary(){
+        for a in ["169.254.169.254:443","0.0.0.0:443","127.0.0.1:443","224.1.1.1:443","255.255.255.255:443","[::ffff:169.254.169.254]:443","[fe80::1]:443","[::]:443","[::1]:443"]{
+            assert!(!valid_remote(a.parse().unwrap()),"{a}");
+        }
+        for a in ["192.0.2.1:443","10.0.0.1:8443","[2001:db8::1]:443","[fd00::1]:8443"]{assert!(valid_remote(a.parse().unwrap()),"{a}");}
+    }
+    #[test]fn websocket_handshake_validation(){
+        assert_eq!(ws_accept(&HeaderValue::from_static("dGhlIHNhbXBsZSBub25jZQ==")).unwrap(),"s3pPLMBiTxaQ9kYGzzhZRbK+xOo=");
+        assert!(ws_accept(&HeaderValue::from_static("bad")).is_none());
+        assert!(websocket_config(Some(1000),Some(1001),vec![]).is_err());
+        assert!(websocket_config(None,None,vec!["https://example.test".into()]).is_err());
+        assert!(websocket_config(Some(1000),Some(500),vec!["https://example.test/".into()]).is_err());
+        let mut h=HeaderMap::new();
+        h.insert("sec-websocket-protocol",HeaderValue::from_static("chat, chat"));assert!(ws_protocols(&h).is_err());
+    }
     #[test]fn header_boundary(){
         let route=Route{prefix:"/".into(),address:"127.0.0.1:9000".parse().unwrap(),host:"backend.test:9000".parse().unwrap(),tls:None,forward_authorization:false,stream_upload:false,sse:None,websocket:None,pool:Arc::new(Pool{max:0,idle_for:Duration::from_secs(1),idle:Mutex::new(Vec::new())})};
         let mut h=HeaderMap::new();h.insert("connection","x-private".parse().unwrap());h.insert("x-private","secret".parse().unwrap());h.insert("x-forwarded-for","fake".parse().unwrap());h.insert("authorization","Bearer secret".parse().unwrap());

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """One master, distinct public HTTP and TLS sites, independent generation swap."""
-import http.client,json,os,pathlib,shutil,signal,socket,ssl,subprocess,tempfile,time
+import http.client,http.server,json,os,pathlib,shutil,signal,socket,ssl,subprocess,tempfile,threading,time
 ROOT=pathlib.Path(__file__).resolve().parents[1]
 MASTER=ROOT/'target/master/release/phrunner-master'
 HTTP=18183
@@ -21,6 +21,13 @@ try:
         subprocess.run(['openssl','req','-x509','-newkey','rsa:2048','-nodes','-days','2','-subj','/CN=b.test','-addext','subjectAltName=DNS:b.test','-keyout',str(key),'-out',str(cert)],check=True,capture_output=True)
         os.chown(key,0,23302);key.chmod(0o640)
         text=f'listen="0.0.0.0:{HTTPS}"\nhttp_listen="0.0.0.0:{HTTP}"\ntls=true\npublic_tls=true\nisolate_users=true\nrestart_workers=true\naudit_log=true\ncgroup_parent={json.dumps(str(parent))}\n[runtimes.php85]\nbinary={json.dumps(str(runtime))}\nphp_version="8.5.13"\n'
+        class ProxyBackend(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                body=json.dumps({'upstream':self.headers.get('Host'),'ip':self.headers.get('X-Forwarded-For'),'scheme':self.headers.get('X-Forwarded-Proto')}).encode()
+                self.send_response(200);self.send_header('Content-Length',str(len(body)));self.end_headers();self.wfile.write(body)
+            def log_message(self,*args):pass
+        proxy_backend=http.server.ThreadingHTTPServer(('127.0.0.1',0),ProxyBackend)
+        threading.Thread(target=proxy_backend.serve_forever,daemon=True).start()
         for host,uid,port,transport in [('a.test',23301,HTTP,'http'),('b.test',23302,HTTPS,'https')]:
             app=base/host;(app/'public').mkdir(parents=True)
             script=app/'public/index.php'
@@ -32,6 +39,8 @@ try:
             if transport=='https':
                 worker_text+=f'[server.tls]\ncertificate={json.dumps(str(cert))}\nprivate_key={json.dumps(str(key))}\n'
             worker.write_text(worker_text+f'[application]\nroot={json.dumps(str(app))}\n[php]\nini={json.dumps(str(ini))}\n')
+            with worker.open('a') as out:
+                out.write(f'\n[[proxy.routes]]\nprefix="/upstream/"\naddress="127.0.0.1:{proxy_backend.server_port}"\nhost="{host}"\n')
             os.chown(worker,0,uid);worker.chmod(0o640)
             marker=base/(host+'.marker');marker.write_text(worker.name+'\n');marker.chmod(0o600)
             text+=f'[[sites]]\nhosts=["{host}"]\ntransport="{transport}"\nruntime_id="php85"\nconfig={json.dumps(str(worker))}\nuid={uid}\ngid={uid}\n[sites.limits]\ncpu_millis=2000\nmemory_mib=1024\npids_max=128\n[sites.deploy]\nmarker={json.dumps(str(marker))}\ngeneration_memory_mib=512\ngeneration_pids_max=64\n'
@@ -128,6 +137,8 @@ try:
                 b=get('b.test',True)
                 assert a['host']=='a.test' and a['https']=='off' and b['host']=='b.test' and b['https']=='on'
                 assert a['ip']==b['ip']==ADDRESS
+                for host,tls in [('a.test',False),('b.test',True)]:
+                    assert get(host,tls,'/upstream/echo')=={'upstream':f'{host}:{proxy_backend.server_port}','ip':ADDRESS,'scheme':'https' if tls else 'http'}
                 for host,tls in ([('a.test',True)] if POLICY or DUAL else [('a.test',True),('b.test',False)]):
                     try:get(host,tls);raise AssertionError('wrong transport routed')
                     except (OSError,http.client.HTTPException):pass
@@ -247,6 +258,7 @@ try:
                     state=base/('.'+host+'.marker.last-good')
                     wait(lambda:state.read_text().strip()==revision.name and get(host,tls)['pid']!=before['pid'])
                     assert get(other,other_tls)==other_before
+                    assert get(host,tls,'/upstream/echo')['upstream']==f'{host}:{proxy_backend.server_port}'
                     if DUAL and host=='b.test':
                         assert get(host,False)['pid']==get(host,True)['pid']!=before['pid']
                         if DUAL_ACME:
@@ -268,6 +280,7 @@ try:
                 assert {('https_redirect',308),('acme_challenge',200),('acme_challenge',404)}<={(e['event'],e['status']) for e in ingress},ingress
                 assert all(e['site']=='b.test' and e['peer_ip'] and e['duration_us']>=0 for e in ingress)
                 assert all('token' not in e and 'path' not in e and 'query' not in e for e in ingress)
+        proxy_backend.shutdown();proxy_backend.server_close()
     print('SAKER_DUAL_PUBLIC_INGRESS_OK simultaneous protocol-specific listeners and isolated site deployments',flush=True)
 finally:
     for group in parent.glob('saker-site-*'):

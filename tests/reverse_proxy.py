@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Administrator-pinned upstream; preserve URL and body, sanitize forwarding."""
-import http.client,http.server,json,pathlib,signal,ssl,subprocess,tempfile,threading,time
+import http.client,http.server,json,pathlib,signal,socket,ssl,subprocess,tempfile,threading,time
 ROOT=pathlib.Path(__file__).resolve().parents[1];BIN=ROOT/'target/release/phrunner';PORT=18203
 post_received=threading.Event()
 class Backend(http.server.BaseHTTPRequestHandler):
@@ -16,7 +16,10 @@ class Backend(http.server.BaseHTTPRequestHandler):
 with tempfile.TemporaryDirectory(prefix='saker-proxy-') as td:
     base=pathlib.Path(td);app=base/'app';pub=app/'public';pub.mkdir(parents=True);(pub/'index.html').write_text('static')
     upstream=http.server.ThreadingHTTPServer(('127.0.0.1',0),Backend)
-    tlsup=http.server.ThreadingHTTPServer(('127.0.0.1',0),Backend)
+    tlsup=http.server.ThreadingHTTPServer(('0.0.0.0',0),Backend)
+    with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as probe:
+        probe.connect(('192.0.2.1',80));remote=probe.getsockname()[0]
+    assert not remote.startswith('127.')
     ca=base/'ca.pem';cakey=base/'ca.key';cert=base/'leaf.pem';key=base/'leaf.key';csr=base/'leaf.csr';ext=base/'leaf.ext'
     ext.write_text('subjectAltName=DNS:backend.test\nbasicConstraints=CA:FALSE\nextendedKeyUsage=serverAuth\n')
     def openssl(*args):subprocess.run(['openssl',*map(str,args)],check=True,capture_output=True)
@@ -27,7 +30,11 @@ with tempfile.TemporaryDirectory(prefix='saker-proxy-') as td:
     for server in (upstream,tlsup):threading.Thread(target=server.serve_forever,daemon=True).start()
     cfg=base/'site.toml';orig=f'[server]\nlisten="127.0.0.1:{PORT}"\n[application]\nroot={json.dumps(str(app))}\n[php]\nentrypoints=[]\n'
     proxy=f'[proxy]\nmax_inflight=4\nmax_request_mib=1\n[[proxy.routes]]\nprefix="/api/"\naddress="127.0.0.1:{upstream.server_port}"\nhost="backend.test"\n[[proxy.routes]]\nprefix="/secure/"\naddress="127.0.0.1:{tlsup.server_port}"\nhost="backend.test"\ntls=true\nca_file={json.dumps(str(ca))}\n[[proxy.routes]]\nprefix="/badcert/"\naddress="127.0.0.1:{tlsup.server_port}"\nhost="wrong.test"\ntls=true\nca_file={json.dumps(str(ca))}\n'
+    remote_addr=f'{remote}:{tlsup.server_port}'
+    proxy=proxy.replace('[proxy]\n',f'[proxy]\nallowed_remote=[{json.dumps(remote_addr)}]\n')+f'[[proxy.routes]]\nprefix="/remote/"\naddress={json.dumps(remote_addr)}\nhost="backend.test"\ntls=true\nca_file={json.dumps(str(ca))}\n'
     cfg.write_text(orig+proxy)
+    valid=subprocess.run([str(BIN),'--check-config',str(cfg)],capture_output=True,timeout=10)
+    assert valid.returncode==0,(valid.stdout,valid.stderr)
     def get(path,headers=None,method='GET',body=None):
         c=http.client.HTTPConnection('127.0.0.1',PORT,timeout=5)
         try:
@@ -49,6 +56,7 @@ with tempfile.TemporaryDirectory(prefix='saker-proxy-') as td:
             d=json.loads(b);assert s==200 and d=={'path':'/api/item%20one?q=a%2Fb','host':f'backend.test:{upstream.server_port}','ip':'127.0.0.1','scheme':'http','auth':None,'private':None},d
             assert 'x-origin-private' not in h
             assert get('/secure/a')[0]==200 and get('/badcert/a')[0]==502
+            assert get('/remote/a')[0]==200
             assert get('/api/a',method='POST',body=b'hello')[::2]==(201,b'hello')
             # Known oversize is rejected from headers before reading the body.
             # Sending the entire payload races the server's intentional close
@@ -73,7 +81,16 @@ with tempfile.TemporaryDirectory(prefix='saker-proxy-') as td:
             if p.poll() is None:p.send_signal(signal.SIGTERM)
             p.wait(timeout=15)
         assert p.returncode==0,log.read_text()
-    cfg.write_text(orig+proxy.replace('127.0.0.1:'+str(upstream.server_port),'169.254.169.254:8080'))
-    assert subprocess.run([str(BIN),'--check-config',str(cfg)],capture_output=True,timeout=10).returncode!=0
+    bad_configs=[
+        proxy.replace('127.0.0.1:'+str(upstream.server_port),'169.254.169.254:8080'),
+        proxy.replace(f'allowed_remote=[{json.dumps(remote_addr)}]','allowed_remote=[]'),
+        proxy.replace(f'allowed_remote=[{json.dumps(remote_addr)}]','allowed_remote=["169.254.169.254:443"]'),
+        proxy.replace(f'address={json.dumps(remote_addr)}\nhost="backend.test"\ntls=true\nca_file={json.dumps(str(ca))}',f'address={json.dumps(remote_addr)}\nhost="backend.test"'),
+    ]
+    for bad in bad_configs:
+        assert bad!=proxy
+        cfg.write_text(orig+bad)
+        denied=subprocess.run([str(BIN),'--check-config',str(cfg)],capture_output=True,timeout=10)
+        assert denied.returncode!=0,(denied.stdout,denied.stderr)
     for server in (upstream,tlsup):server.shutdown();server.server_close()
 print('SAKER_REVERSE_PROXY_OK',flush=True)
