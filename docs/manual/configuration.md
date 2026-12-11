@@ -355,3 +355,8 @@ See [protected delivery](private-delivery.md) for exact PHP signatures and examp
 ### HTTP/3 standalone (unverified candidate)
 
 Optional server.http3 table; absent disables. Requires TLS and explicit DNS hosts, standalone loopback only. See [HTTP/3](http3.md) for ranges/defaults, security and limitations. No Alt-Svc or managed support yet.
+
+
+## HTTP/3 batch D4 — supervisor and worker integration (candidate)
+
+Master top-level `http3 = true` enables shared UDP on the concrete public TLS `listen` address (isolated UID/cgroup required; wildcard binding deliberately rejected until pktinfo/multi-address support). Each TLS site's optional `[server.http3]` enables only that satellite. Private inherited generation channel, bootstrap keys, reserved CLOEXEC FD, config agreement; Quinn virtual UDP socket and master Retry validation. Publish after readiness and accepted revision, retain old channel through bounded drain; disable/crash removes routing. Alt-Svc on successful actual TLS responses only, not cleartext dual ingress. No tenant TLS keys in master. Source candidate, not compiled; managed integration tests and closing gate remain.

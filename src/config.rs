@@ -84,8 +84,8 @@ fn finish(base:&Path, raw:FileConfig, public_tls:bool,public_http:bool,pending_t
     let http3=raw.server.http3;
     if let Some(limits)=&http3{
         limits.validate()?;
-        if raw.server.tls.is_none()||public_tls||public_http||pending_tls||hosts.is_empty()||hosts.iter().any(|h|h.parse::<std::net::IpAddr>().is_ok()){
-            return Err("HTTP/3 candidate requires standalone TLS and explicit DNS hosts".into())
+        if raw.server.tls.is_none()||public_http||pending_tls||hosts.is_empty()||hosts.iter().any(|h|h.parse::<std::net::IpAddr>().is_ok()){
+            return Err("HTTP/3 requires active TLS and explicit DNS hosts".into())
         }
     }
     if http2_max_streams.is_some_and(|n|!(1..=1024).contains(&n)){return Err("server.http2_max_streams must be 1..1024".into())}

@@ -1,5 +1,5 @@
 //! Trusted loopback-only prototype supervisor. Optional distinct Linux UID/GID, no public bind or hot reload yet.
-use crate::{handoff,cgroup,observer,sakerfile_state,download_broker::SiteBroker};
+use crate::{handoff,cgroup,observer,sakerfile_state,download_broker::SiteBroker,quic_relay::{Relay,GenerationHandle}};
 use serde::{Deserialize,Serialize};
 use std::{collections::HashMap,io,net::SocketAddr,os::{fd::AsRawFd,unix::{fs::MetadataExt,net::{UnixDatagram,UnixStream},process::CommandExt}},path::{Path,PathBuf},process::{Child,Command},sync::{Arc,RwLock,atomic::{AtomicBool,Ordering}},time::{Duration,Instant}};
 type Result<T>=std::result::Result<T,Box<dyn std::error::Error>>;
@@ -42,7 +42,7 @@ fn verify_extension(e:&Extension)->Result<()>{
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Config{#[serde(default)] audit_log:bool,tls_notifications:Option<crate::tls_notifications::Policy>,#[serde(default)] acme_renewal:crate::acme_policy::Policy,listen:SocketAddr,http_listen:Option<SocketAddr>,sites:Vec<Site>,#[serde(default)] tls:bool,#[serde(default)] public_tls:bool,#[serde(default)] public_http:bool,#[serde(default)] isolate_users:bool,#[serde(default)] restart_workers:bool,cgroup_parent:Option<PathBuf>,#[serde(default)] runtimes:HashMap<String,Runtime>,catalog_marker:Option<PathBuf>}
+struct Config{#[serde(default)] http3:bool,#[serde(default)] audit_log:bool,tls_notifications:Option<crate::tls_notifications::Policy>,#[serde(default)] acme_renewal:crate::acme_policy::Policy,listen:SocketAddr,http_listen:Option<SocketAddr>,sites:Vec<Site>,#[serde(default)] tls:bool,#[serde(default)] public_tls:bool,#[serde(default)] public_http:bool,#[serde(default)] isolate_users:bool,#[serde(default)] restart_workers:bool,cgroup_parent:Option<PathBuf>,#[serde(default)] runtimes:HashMap<String,Runtime>,catalog_marker:Option<PathBuf>}
 #[derive(Deserialize,Serialize,Clone,PartialEq,Eq)]
 #[serde(deny_unknown_fields)]
 struct Runtime{binary:PathBuf,php_version:String,#[serde(default,skip_serializing_if="Option::is_none")] package:Option<RuntimePackagePin>,#[serde(default)] extensions:HashMap<String,Extension>}
@@ -249,7 +249,7 @@ pub fn check_runtime_package(args:&[String])->Result<()>{
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Site{hosts:Vec<String>,transport:Option<String>,#[serde(default)] initial_tls:bool,#[serde(default)] redirect_https:bool,acme_webroot:Option<PathBuf>,acme_email:Option<String>,acme_fallback:Option<crate::tls_failover::Policy>,#[serde(default)] acme_renewal:crate::acme_policy::Policy,#[serde(skip)] active_listener:Option<SocketAddr>,#[serde(skip)] secondary_http:Option<SocketAddr>,#[serde(default)] runtime:PathBuf,runtime_id:Option<String>,#[serde(skip)] expected_php:Option<String>,#[serde(skip)] public_tls:bool,#[serde(skip)] public_http:bool,config:PathBuf,#[serde(default)] env:HashMap<String,String>,uid:Option<u32>,gid:Option<u32>,limits:Option<cgroup::Limits>,deploy:Option<observer::DeployConfig>,#[serde(default)] persist_sakerfile:bool,#[serde(default)] shared_downloads:bool,#[serde(default)] validate_portable_ini:bool}
+struct Site{#[serde(skip)] quic_relay:Option<Arc<Relay>>,#[serde(skip)] quic_site:u32,hosts:Vec<String>,transport:Option<String>,#[serde(default)] initial_tls:bool,#[serde(default)] redirect_https:bool,acme_webroot:Option<PathBuf>,acme_email:Option<String>,acme_fallback:Option<crate::tls_failover::Policy>,#[serde(default)] acme_renewal:crate::acme_policy::Policy,#[serde(skip)] active_listener:Option<SocketAddr>,#[serde(skip)] secondary_http:Option<SocketAddr>,#[serde(default)] runtime:PathBuf,runtime_id:Option<String>,#[serde(skip)] expected_php:Option<String>,#[serde(skip)] public_tls:bool,#[serde(skip)] public_http:bool,config:PathBuf,#[serde(default)] env:HashMap<String,String>,uid:Option<u32>,gid:Option<u32>,limits:Option<cgroup::Limits>,deploy:Option<observer::DeployConfig>,#[serde(default)] persist_sakerfile:bool,#[serde(default)] shared_downloads:bool,#[serde(default)] validate_portable_ini:bool}
 fn site_endpoint(site:&Site,listen:SocketAddr,tls:bool,http_listen:Option<SocketAddr>)->Result<(SocketAddr,bool)>{
     if site.initial_tls&&(!tls||http_listen.is_none()||site.transport.as_deref()!=Some("both")||site.acme_webroot.is_none()||site.redirect_https){return Err("initial_tls requires dual application transport with protected ACME webroot".into())}
     match (http_listen,site.transport.as_deref()){
@@ -261,9 +261,9 @@ fn site_endpoint(site:&Site,listen:SocketAddr,tls:bool,http_listen:Option<Socket
 }
 struct Managed {
     site:Site, slot:handoff::RouteSlot, child:Option<Child>,generation:Option<cgroup::Group>,retired:Option<Retired>,group:Option<cgroup::Group>,watch:Option<observer::Observer>,sequence:u64,
-    started:Instant, retry_at:Instant, attempts:u32, downloads:Option<Arc<SiteBroker>>, download_cleanup:Instant,
+    quic:Option<GenerationHandle>,started:Instant, retry_at:Instant, attempts:u32, downloads:Option<Arc<SiteBroker>>, download_cleanup:Instant,
 }
-struct Retired{child:Child,group:Option<cgroup::Group>,deadline:Instant}
+struct Retired{child:Child,group:Option<cgroup::Group>,deadline:Instant,_quic:Option<GenerationHandle>}
 impl Drop for Retired{fn drop(&mut self){terminate(&mut self.child);self.group.take();}}
 fn terminate(child:&mut Child){
     if matches!(child.try_wait(),Ok(None)){
@@ -397,6 +397,8 @@ pub fn serve(path:&Path)->Result<()>{
             return Err("dual ingress requires TLS sites and at least one HTTP application or policy".into())
         }
     }
+    if cfg.http3&&(!cfg.public_tls||!cfg.tls||!cfg.isolate_users||cgroup_parent.is_none()||cfg.listen.ip().is_unspecified()){return Err("HTTP/3 requires isolated public TLS and concrete listen IP".into())}
+    let quic_relay=if cfg.http3{Some(Relay::start(cfg.listen)?)}else{None};
     let mut http_policies=HashMap::new();
     let mut challenge_dirs=std::collections::HashSet::new();
     let mut known=std::collections::HashSet::new();
@@ -421,6 +423,7 @@ pub fn serve(path:&Path)->Result<()>{
     }
     // Validate the entire configuration before starting any worker.
     for mut site in cfg.sites{
+        site.quic_relay=quic_relay.clone();site.quic_site=sites.len() as u32+1;
         let (address,uses_tls)=site_endpoint(&site,cfg.listen,cfg.tls,cfg.http_listen)?;
         site.active_listener=Some(address);
         if site.transport.as_deref()==Some("both"){site.secondary_http=cfg.http_listen;}
@@ -482,7 +485,7 @@ pub fn serve(path:&Path)->Result<()>{
         }
         if site.shared_downloads&&(!cfg.isolate_users||cgroup_parent.is_none()){return Err("shared downloads require isolated cgroups".into())}
         if site.persist_sakerfile&&(!cfg.isolate_users||cgroup_parent.is_none()){return Err("protected SakerFile persistence requires isolated cgroups".into())}
-        if site.env.keys().any(|k|!k.starts_with("PHRUNNER_")||matches!(k.as_str(),"PHRUNNER_HANDOFF_READY_ACK"|"PHRUNNER_PUBLIC_TLS_HANDOFF"|"PHRUNNER_PUBLIC_HTTP_HANDOFF"|"PHRUNNER_DUAL_HTTP_HANDOFF"|"PHRUNNER_DUAL_ACME_WEBROOT"|"PHRUNNER_INITIAL_TLS_PENDING"|"PHRUNNER_SAKERFILE_STATE_FD"|"PHRUNNER_EXPECTED_PHP_VERSION"|"PHRUNNER_MANAGED_EXTENSIONS"|"PHRUNNER_VERIFY_LOCKED_INI"|"PHRUNNER_DOWNLOAD_BROKER_FD")){return Err("invalid worker env key".into())}
+        if site.env.keys().any(|k|!k.starts_with("PHRUNNER_")||matches!(k.as_str(),"PHRUNNER_HANDOFF_READY_ACK"|"PHRUNNER_PUBLIC_TLS_HANDOFF"|"PHRUNNER_PUBLIC_HTTP_HANDOFF"|"PHRUNNER_DUAL_HTTP_HANDOFF"|"PHRUNNER_DUAL_ACME_WEBROOT"|"PHRUNNER_INITIAL_TLS_PENDING"|"PHRUNNER_SAKERFILE_STATE_FD"|"PHRUNNER_EXPECTED_PHP_VERSION"|"PHRUNNER_MANAGED_EXTENSIONS"|"PHRUNNER_VERIFY_LOCKED_INI"|"PHRUNNER_DOWNLOAD_BROKER_FD"|"PHRUNNER_QUIC_RELAY_FD")){return Err("invalid worker env key".into())}
         site.hosts.sort();
         let watch=if let Some(d)=site.deploy.as_mut(){
             let lim=site.limits.as_ref().ok_or("hot deploy requires cgroup limits")?;
@@ -524,16 +527,17 @@ pub fn serve(path:&Path)->Result<()>{
             Some(parent.generation(0,d.generation_memory_mib,d.generation_pids_max)?)
         }else{None};
         let downloads=if site.shared_downloads{Some(SiteBroker::new(256).map_err(|_|"download broker initialization")?)}else{None};
-        let (mut child,channel)=launch(&site,&site.config,&runtimes,&stop,generation.as_ref().or(group.as_ref()),downloads.as_ref())?;
+        let (mut child,channel,quic)=launch(&site,&site.config,&runtimes,&stop,generation.as_ref().or(group.as_ref()),downloads.as_ref())?;
         if let Some(w)=watch.as_ref(){
             if let Err(e)=w.commit(&site.config){terminate(&mut child);return Err(e.into())}
         }
         *slot.write().map_err(|_|"route lock poisoned")?=Some(channel);
+        if let Some(q)=&quic{q.publish();}
         let table=if cfg.http_listen.is_some()&&site.public_http{&mut http_routes}else{&mut routes};
         for h in &site.hosts{table.insert(h.clone(),slot.clone());}
         if site.secondary_http.is_some(){for h in &site.hosts{http_routes.insert(h.clone(),slot.clone());}}
         if let Some(a)=&audit_sink{a.emit("worker_started",Some(&site.hosts[0]),Some(child.id()),Some(0),Some(true));}
-        managed.push(Managed{site,slot,child:Some(child),generation,retired:None,group,watch,sequence:0,started:Instant::now(),retry_at:Instant::now(),attempts:0,downloads,download_cleanup:Instant::now()});
+        managed.push(Managed{site,slot,child:Some(child),generation,retired:None,group,watch,sequence:0,quic,started:Instant::now(),retry_at:Instant::now(),attempts:0,downloads,download_cleanup:Instant::now()});
     }
     println!("PHRUNNER_MASTER_WORKERS_READY count={}",managed.len());
     let rt=tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
@@ -590,7 +594,7 @@ pub fn serve(path:&Path)->Result<()>{
                             if let Some(a)=&monitor_audit{a.emit("worker_exit",Some(&m.site.hosts[0]),Some(child.id()),Some(m.sequence),None);}
                             eprintln!("PHRUNNER_WORKER_EXIT pid={} (other sites remain active)",child.id());
                             if let Ok(mut slot)=m.slot.write(){*slot=None;}
-                            m.child.take();
+                            m.child.take();m.quic.take();
                             if let Some(g)=m.generation.as_ref().or(m.group.as_ref()){
                                 if let Err(e)=g.clear(){eprintln!("PHRUNNER_CGROUP_CLEAR_FAILED: {e}");}
                             }
@@ -603,9 +607,10 @@ pub fn serve(path:&Path)->Result<()>{
                 if !restart||m.attempts>=5||Instant::now()<m.retry_at{continue}
                 m.attempts+=1;
                 match launch(&m.site,&m.site.config,&runtimes,&stop_worker,m.generation.as_ref().or(m.group.as_ref()),m.downloads.as_ref()){
-                    Ok((child,channel))=>{
+                    Ok((child,channel,quic))=>{
                         let pid=child.id();m.child=Some(child);m.started=Instant::now();
                         if let Ok(mut slot)=m.slot.write(){*slot=Some(channel);}
+                         if let Some(q)=&quic{q.publish();}m.quic=quic;
                         if let Some(a)=&monitor_audit{a.emit("worker_restarted",Some(&m.site.hosts[0]),Some(pid),Some(m.sequence),Some(true));}
                         println!("PHRUNNER_WORKER_RESTART pid={pid} attempt={}",m.attempts);
                     }
@@ -621,6 +626,7 @@ pub fn serve(path:&Path)->Result<()>{
         // Signal all live children before bounded cleanup.
         for m in &mut managed{
             if let Ok(mut slot)=m.slot.write(){*slot=None;}
+            if let Some(relay)=&m.site.quic_relay{relay.deactivate(m.site.quic_site);}
             if let Some(c)=m.child.as_mut(){if matches!(c.try_wait(),Ok(None)){unsafe{libc::kill(c.id() as i32,libc::SIGTERM);}}}
         }
         // A shared deadline prevents shutdown duration growing per site.
@@ -694,9 +700,14 @@ fn worker_has_tls(config:&Path)->Result<bool>{
     let worker:toml::Value=toml::from_str(&read_toml(config)?)?;
     Ok(worker.get("server").ok_or("missing worker server")?.get("tls").is_some())
 }
-fn launch(site:&Site,config:&Path,catalog:&Catalog,stop:&AtomicBool,group:Option<&cgroup::Group>,downloads:Option<&Arc<SiteBroker>>)->Result<(Child,Arc<UnixDatagram>)>{
+fn launch(site:&Site,config:&Path,catalog:&Catalog,stop:&AtomicBool,group:Option<&cgroup::Group>,downloads:Option<&Arc<SiteBroker>>)->Result<(Child,Arc<UnixDatagram>,Option<GenerationHandle>)>{
     let pending_tls=site.initial_tls&&!worker_has_tls(config)?;
     if pending_tls&&(!site.public_tls||site.secondary_http.is_none()||site.acme_webroot.is_none()){return Err("invalid initial TLS worker mode".into())}
+    let worker:toml::Value=toml::from_str(&read_toml(config)?)?;
+    let h3_enabled=worker.get("server").and_then(|v|v.get("http3")).is_some();
+    if h3_enabled&&(!site.public_tls||pending_tls||site.uid.is_none()||group.is_none()||site.quic_relay.is_none()){return Err("HTTP/3 requires enabled master UDP relay and isolated TLS worker".into())}
+    let quic=if h3_enabled{Some(site.quic_relay.as_ref().unwrap().prepare(site.quic_site,&site.hosts)?)}else{None};
+    let quic_fd=quic.as_ref().map(|(_,s)|s.as_raw_fd());
     let parent=std::process::id() as i32;
     if stop.load(Ordering::Acquire){return Err("shutdown requested".into())}
     // All descendants of the old generation must be gone before a replacement
@@ -730,6 +741,7 @@ fn launch(site:&Site,config:&Path,catalog:&Catalog,stop:&AtomicBool,group:Option
             if let Some(webroot)=site.acme_webroot.as_ref(){crate::acme_http01::challenge_dir(webroot)?;cmd.env("PHRUNNER_DUAL_ACME_WEBROOT",webroot);}
         }
         if let Some(fd)=download_fd{cmd.env("PHRUNNER_DOWNLOAD_BROKER_FD",fd.to_string());}
+        if let Some(fd)=quic_fd{cmd.env("PHRUNNER_QUIC_RELAY_FD",fd.to_string());}
         if let Some(state_fd)=state_fd{cmd.env("PHRUNNER_SAKERFILE_STATE_FD",state_fd.to_string());}
         if let Some(version)=&expected_php{cmd.env("PHRUNNER_EXPECTED_PHP_VERSION",version);}
         if !managed_extensions.is_empty(){cmd.env("PHRUNNER_MANAGED_EXTENSIONS",managed_extensions);}
@@ -763,9 +775,11 @@ fn launch(site:&Site,config:&Path,catalog:&Catalog,stop:&AtomicBool,group:Option
             if libc::fcntl(fd,libc::F_SETFD,0)<0{return Err(io::Error::last_os_error())}
             if let Some(state_fd)=state_fd{if libc::fcntl(state_fd,libc::F_SETFD,0)<0{return Err(io::Error::last_os_error())}}
             if let Some(fd)=download_fd{if libc::fcntl(fd,libc::F_SETFD,0)<0{return Err(io::Error::last_os_error())}}
+             if let Some(fd)=quic_fd{if libc::fcntl(fd,libc::F_SETFD,0)<0{return Err(io::Error::last_os_error())}}
             Ok(())
         });}
         let mut child=cmd.spawn()?;
+         let quic=quic.map(|(handle,client)|{drop(client);handle});
         if let Some((server,client))=download_channel{
             drop(client);
             let broker=downloads.expect("paired download channel").clone();
@@ -805,7 +819,7 @@ fn launch(site:&Site,config:&Path,catalog:&Catalog,stop:&AtomicBool,group:Option
         master.set_nonblocking(true)?;
         Ok(())})();
         if let Err(e)=ready{terminate(&mut child);if let Some(g)=group{g.clear()?;}return Err(e)}
-    Ok((child,Arc::new(master)))
+    Ok((child,Arc::new(master),quic))
 }
 
 // Opt-in management guard, before spawning a new generation, never on dispatch.
@@ -1954,7 +1968,7 @@ fn deploy(m:&mut Managed,next:PathBuf,catalog:&Catalog,stop:&AtomicBool,listen:S
     let parent=m.group.as_ref().ok_or("missing site cgroup")?;
     m.sequence=m.sequence.checked_add(1).ok_or("generation overflow")?;
     let leaf=parent.generation(m.sequence,d.generation_memory_mib,d.generation_pids_max)?;
-    let (mut child,channel)=launch(&m.site,&next,catalog,stop,Some(&leaf),m.downloads.as_ref())?;
+    let (mut child,channel,quic)=launch(&m.site,&next,catalog,stop,Some(&leaf),m.downloads.as_ref())?;
     if stop.load(Ordering::Acquire)||!matches!(child.try_wait(),Ok(None)){terminate(&mut child);return Err("candidate exited or shutdown".into())}
     let pid=child.id();
     if let Some(w)=m.watch.as_ref(){
@@ -1966,12 +1980,14 @@ fn deploy(m:&mut Managed,next:PathBuf,catalog:&Catalog,stop:&AtomicBool,listen:S
         let mut slot=match m.slot.write(){Ok(s)=>s,Err(_)=>{terminate(&mut child);return Err("route lock poisoned".into())}};
         *slot=Some(channel);
     }
+    if let Some(q)=&quic{q.publish();}else if let Some(relay)=&m.site.quic_relay{relay.deactivate(m.site.quic_site);}
+    let old_quic=std::mem::replace(&mut m.quic,quic);
     let old=m.child.replace(child).ok_or("missing previous worker")?;
     let old_group=m.generation.replace(leaf);
     m.site.config=next;
     m.started=Instant::now();m.attempts=0;
     unsafe{libc::kill(old.id() as i32,libc::SIGTERM);}
-    m.retired=Some(Retired{child:old,group:old_group,deadline:Instant::now()+Duration::from_secs(10)});
+    m.retired=Some(Retired{child:old,group:old_group,deadline:Instant::now()+Duration::from_secs(10),_quic:old_quic});
     println!("PHRUNNER_DEPLOY_ACTIVATED host={} pid={pid} generation={} php={}",m.site.hosts[0],m.sequence,version.as_deref().unwrap_or("unregistered"));
     Ok(())
 }

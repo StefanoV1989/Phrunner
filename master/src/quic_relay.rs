@@ -49,7 +49,7 @@ fn varint(data:&[u8])->Option<(usize,usize)>{
     for b in data.get(1..n)?{v=(v<<8)|*b as u64}
     Some((usize::try_from(v).ok()?,n))
 }
-fn initial_token(h:&Header<'_>)->Option<&[u8]>{
+fn initial_token<'a>(h:&Header<'a>)->Option<&'a [u8]>{
     if h.kind!=0{return None}
     let (size,n)=varint(h.tail)?;h.tail.get(n..n.checked_add(size)?)
 }

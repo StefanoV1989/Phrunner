@@ -7,6 +7,7 @@ mod quic_transport;
 mod quic_identity;
 #[allow(dead_code)]
 mod quic_datagram;
+mod quic_socket;
 mod http3_ingress;
 mod acme_files;
 mod edge;
@@ -791,6 +792,17 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
         Some(_)=>return Err("public TLS requires managed handoff".into())
     };
     std::env::remove_var("PHRUNNER_PUBLIC_TLS_HANDOFF");
+    let quic_relay=match std::env::var_os("PHRUNNER_QUIC_RELAY_FD"){
+        None=>None,
+        Some(fd) if public_tls&&handoff_sock.is_some()=>{
+            let fd=fd.to_str().ok_or("invalid QUIC relay fd")?.parse::<std::os::fd::RawFd>()?;
+            use std::os::fd::AsRawFd;
+            if handoff_sock.as_ref().is_some_and(|s|s.as_raw_fd()==fd){return Err("duplicate QUIC relay descriptor".into())}
+            Some(quic_socket::bootstrap(handoff::inherited(fd)?)?)
+        },
+        Some(_)=>return Err("QUIC relay requires managed public TLS handoff".into())
+    };
+    std::env::remove_var("PHRUNNER_QUIC_RELAY_FD");
     let public_http=match std::env::var_os("PHRUNNER_PUBLIC_HTTP_HANDOFF"){
         None=>false,
         Some(flag) if flag=="1"&&handoff_sock.is_some()&&!public_tls&&std::env::var("PHRUNNER_HANDOFF_READY_ACK").as_deref()==Ok("1")=>true,
@@ -855,7 +867,7 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
         println!("Usage: phrunner serve --config PATH (virtual hosts)\n       phrunner check-sites --config PATH\n       phrunner --config PATH\n       phrunner [application directory] [port] [PHP threads] [max in-flight PHP requests]\nDefault: applications/demo 8080 available CPU threads, max(128, threads*4) in-flight");return Ok(())
     }
     let config::Config{listen:local,threads,inflight,root,public,entrypoints,ini,locked_ini,required_extensions,extensions,forward_authorization,persistent_bootstrap,persistent: inline_persistent,tls,reject_expired,static_policy,hosts,access,connections,requests,basic_auth,response,hotlink,bandwidth,http2_max_streams,http3,logging,proxy,private_delivery}=config::load_mode(&args[1..],public_tls,public_http,pending_tls)?;
-    if handoff_sock.is_some()&&http3.is_some(){return Err("HTTP/3 managed UDP ingress not yet supported".into())}
+    if handoff_sock.is_some()&&(http3.is_some()!=quic_relay.is_some()){return Err("HTTP/3 managed configuration and inherited relay must agree".into())}
     if handoff_sock.is_some()&&hosts.is_empty(){return Err("experimental handoff requires explicit site hosts".into())}
     let handoff_hosts=hosts.clone();
     let public_fd=Arc::new(std::fs::File::open(&public)?);
@@ -1045,18 +1057,22 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
                 let mut config=(*config.get_inner()).clone();
                 config.alpn_protocols=vec![b"h2".to_vec(),b"http/1.1".to_vec()];
                 config.max_early_data_size=0;
+                if let (Some(limits),Some((socket,identity)))=(http3,quic_relay){
+                    let endpoint=quic_socket::endpoint(socket,identity,local,&config,&limits)?;
+                    http3_guard=Some(http3_ingress::start_endpoint(app.clone(),local,endpoint,limits,connections.clone(),true)?);
+                }
                 // Readiness acknowledgement follows successful TLS config load.
                 if let Some(http)=dual_http{
                     let inner=handoff::HandoffListener::new_dual(sock,local,http,dual_acme.is_some())?;
                     let listener=handoff_tls::DualHandoffListener::new(connection_limit::LimitedListener::new(inner,connections.clone()),Arc::new(config),handoff_hosts,http);
                     println!("SAKER_DUAL_HANDOFF_WORKER_READY {local} {http}");
                     let router=if let Some(dir)=dual_acme{Router::new().fallback(handle_dual_acme).layer(axum::Extension(dir))}else{Router::new().fallback(handle_dual)};
-                    return serve_worker!(listener,router.with_state(app),handoff_tls::DualPeer,|p|p)
+                    return serve_worker!(listener,http3_ingress::tcp_router(router.with_state(app),http3_guard.as_ref().map(|_|local.port())),handoff_tls::DualPeer,|p|p)
                 }
                 let inner=handoff::HandoffListener::new_mode(sock,local,public_tls)?;
                 let listener=handoff_tls::TlsHandoffListener::new(connection_limit::LimitedListener::new(inner,connections.clone()),Arc::new(config),handoff_hosts);
                 println!("PHRUNNER_HANDOFF_TLS_WORKER_READY {local}");
-                return serve_worker!(listener,Router::new().fallback(handle_handoff).with_state(app),handoff::HandoffPeer,handoff::HandoffPeer)
+                return serve_worker!(listener,http3_ingress::tcp_router(Router::new().fallback(handle_handoff).with_state(app),http3_guard.as_ref().map(|_|local.port())),handoff::HandoffPeer,handoff::HandoffPeer)
             }
             let listener=handoff::HandoffListener::new_public_mode(sock,local,false,public_http)?;
             let listener=connection_limit::LimitedListener::new(listener,connections.clone());

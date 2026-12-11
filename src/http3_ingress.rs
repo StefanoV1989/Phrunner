@@ -21,8 +21,9 @@ pub fn tcp_router(router:Router,port:Option<u16>)->Router{
     let value=HeaderValue::from_str(&format!("h3=\":{port}\"; ma=60")).expect("valid Alt-Svc");
     router.layer(middleware::from_fn(move|req:Request,next:Next|{
         let value=value.clone();async move{
+            let tls=req.extensions().get::<axum::extract::ConnectInfo<crate::handoff_tls::DualPeer>>().is_none_or(|p|p.0.tls);
             let mut response=next.run(req).await;
-            if response.status().is_success(){response.headers_mut().insert(header::ALT_SVC,value);}
+            if tls&&response.status().is_success(){response.headers_mut().insert(header::ALT_SVC,value);}
             response
         }
     }))
@@ -42,9 +43,9 @@ impl Drop for Running{
 }
 pub fn start(app:Arc<App>,local:SocketAddr,tls:&rustls::ServerConfig,limits:Limits,access:Option<Arc<connection_limit::Limit>>)->io::Result<Running>{
     let endpoint=quic_transport::endpoint(quic_transport::bind_loopback(local)?,quic_transport::server_config(tls,&limits)?)?;
-    start_endpoint(app,local,endpoint,limits,access)
+    start_endpoint(app,local,endpoint,limits,access,false)
 }
-pub fn start_endpoint(app:Arc<App>,local:SocketAddr,endpoint:quinn::Endpoint,limits:Limits,access:Option<Arc<connection_limit::Limit>>)->io::Result<Running>{
+pub fn start_endpoint(app:Arc<App>,local:SocketAddr,endpoint:quinn::Endpoint,limits:Limits,access:Option<Arc<connection_limit::Limit>>,managed:bool)->io::Result<Running>{
     let worker=endpoint.clone();
     let (drain,mut draining)=watch::channel(false);
     let diagnostics=std::env::var_os("SAKER_HTTP3_TEST_TRACE").as_deref()==Some(std::ffi::OsStr::new("1"));
@@ -59,7 +60,9 @@ pub fn start_endpoint(app:Arc<App>,local:SocketAddr,endpoint:quinn::Endpoint,lim
                 incoming=worker.accept()=>{
                     let Some(incoming)=incoming else{break};
                     phase(diagnostics,"incoming");
-                    let Some(incoming)=quic_transport::validate_peer(incoming)else{phase(diagnostics,"address_retry");continue};
+                    let incoming=if managed{if !incoming.remote_address_validated(){incoming.refuse();continue}incoming}else{
+                        let Some(incoming)=quic_transport::validate_peer(incoming)else{phase(diagnostics,"address_retry");continue};incoming
+                    };
                     let Ok(permit)=slots.clone().try_acquire_owned()else{incoming.refuse();continue};
                     let peer=incoming.remote_address();
                     let ip_lease=match &access{Some(l)=>match l.acquire(peer){Some(p)=>Some(p),None=>{incoming.refuse();continue}},None=>None};
