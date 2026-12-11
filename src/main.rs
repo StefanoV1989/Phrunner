@@ -174,7 +174,7 @@ fn cache_response_safe(raw:&[u8])->bool{
     raw.split(|b|*b==b'\n').filter(|l|!l.is_empty()).all(|line|{
         let Some(i)=line.iter().position(|b|*b==b':')else{return false};
         let Ok(n)=HeaderName::from_bytes(&line[..i])else{return false};
-        !hop_by_hop(n.as_str())&&!matches!(n.as_str(),private_delivery::DIRECTIVE|private_delivery::LEGACY)&&HeaderValue::from_bytes(&line[i+1..]).is_ok()
+        !hop_by_hop(n.as_str())&&!private_delivery::is_control(n.as_str())&&HeaderValue::from_bytes(&line[i+1..]).is_ok()
     })
 }
 struct CachedBody{value:Arc<http_cache::Value>,_permit:OwnedSemaphorePermit}
@@ -593,6 +593,8 @@ async fn handle_routed(app:Arc<App>,peer:SocketAddr,local:SocketAddr,tls:bool,ef
         ("REQUEST_SCHEME".into(),if effective_tls{"https"}else{"http"}.into()),("HTTP_HOST".into(),authority.as_ref().map(|a|a.as_str().to_owned()).unwrap_or_default()),("CONTENT_TYPE".into(),content_type.clone()),
         ("HTTP_COOKIE".into(),cookie.clone()),
     ];
+    // These CGI values are generated locally, never taken from client headers.
+    vars.push(("SERVER_PRIVATE_DELIVERY".into(), if app.private_delivery.as_ref().is_some_and(|p|p.allow_php) {"1"}else{"0"}.into()));
     if effective_tls{vars.push(("HTTPS".into(),"on".into()));}
     if app.logging.is_some(){if let Some(context)=req.extensions().get::<telemetry::Context>(){vars.push(("SAKER_REQUEST_ID".into(),context.id.to_string()));}}
     if forward_authorization&&!authorization.is_empty(){vars.push(("HTTP_AUTHORIZATION".into(),authorization.clone()));}
@@ -602,7 +604,7 @@ async fn handle_routed(app:Arc<App>,peer:SocketAddr,local:SocketAddr,tls:bool,ef
     for name in req.headers().keys(){
         let n=name.as_str();
         if n.contains('_') || hop_by_hop(n) || nominated.contains(name) || (app.access.is_some()&&access::forwarding_header(n)) ||
-            matches!(n,"host"|"cookie"|"authorization"|"content-type"|"proxy"|private_delivery::DIRECTIVE|private_delivery::LEGACY){continue}
+            matches!(n,"host"|"cookie"|"authorization"|"content-type"|"proxy" ) || private_delivery::is_control(n){continue}
         let mut values=req.headers().get_all(name).iter().filter_map(|v|v.to_str().ok());
         if let Some(first)=values.next(){
             let mut combined=first.to_owned();

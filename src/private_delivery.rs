@@ -3,8 +3,11 @@ use axum::{body::Body,http::{header,HeaderMap,HeaderValue,Method,StatusCode,Resp
 use std::{collections::BTreeMap,fs::File,os::unix::fs::MetadataExt,path::Path,sync::Arc};
 use tokio::sync::Semaphore;
 use crate::{routing,static_http,Reply};
-pub const DIRECTIVE:&str="x-saker-internal";
-pub const LEGACY:&str="x-accel-redirect";
+pub const DIRECTIVE:&str="x-server-internal";
+const OLD_DIRECTIVE:&str="x-saker-internal";
+const LEGACY:&str="x-accel-redirect";
+// Reserved at every trust boundary, including unsupported legacy names.
+pub fn is_control(name:&str)->bool{matches!(name,DIRECTIVE|OLD_DIRECTIVE|LEGACY|"x-sendfile") }
 fn default_max()->u32{1024}
 fn default_timeout()->u32{900}
 fn default_slots()->usize{16}
@@ -56,7 +59,9 @@ pub fn take(headers:&mut HeaderMap)->Option<Directive>{
     let first=iter.next().cloned();
     let duplicate=iter.next().is_some();
     drop(iter);
-    headers.remove(DIRECTIVE);headers.remove(LEGACY);
+    let obsolete=headers.contains_key(OLD_DIRECTIVE);
+    headers.remove(DIRECTIVE);headers.remove(OLD_DIRECTIVE);headers.remove(LEGACY);headers.remove("x-sendfile");
+    if obsolete{return Some(Directive(None))}
     first.map(|v|Directive(if duplicate{None}else{Some(v)}))
 }
 pub fn reject(status:StatusCode)->Reply{
@@ -102,6 +107,15 @@ impl Policy{
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]fn neutral_control_and_legacy_rejection(){
+        let mut h=HeaderMap::new();h.insert(DIRECTIVE,HeaderValue::from_static("files/a.pdf"));
+        assert_eq!(take(&mut h).unwrap().0.unwrap(),"files/a.pdf");assert!(h.is_empty());
+        h.insert(OLD_DIRECTIVE,HeaderValue::from_static("files/a.pdf"));h.insert(DIRECTIVE,HeaderValue::from_static("files/b.pdf"));
+        assert!(take(&mut h).unwrap().0.is_none());assert!(h.is_empty());
+        h.insert("x-sendfile",HeaderValue::from_static("/secret"));h.insert(LEGACY,HeaderValue::from_static("/private"));
+        assert!(take(&mut h).is_none());assert!(h.is_empty());
+        assert!(is_control(DIRECTIVE)&&is_control(OLD_DIRECTIVE)&&is_control(LEGACY)&&is_control("x-sendfile"));
+    }
     #[test]fn relative_path_and_directive(){
         for path in ["","/absolute","a//b","a/../b",".secret","a/%2e%2e","a\\b","a?b","a#b"]{assert!(!safe_relative(path),"{path}");}
         assert!(safe_relative("reports/2026-12.pdf"));

@@ -186,7 +186,7 @@ fn request_headers(headers:&HeaderMap,route:&Route,ip:IpAddr,https:bool,id:Optio
         let n=name.as_str();
         if forbidden(n)||nominated.contains(name)||n=="host"||n=="content-length"||n=="expect"||
             n=="forwarded"||n.starts_with("x-forwarded-")||n.starts_with("cf-")||
-            matches!(n,"x-real-ip"|"true-client-ip"|"x-request-id"|"x-accel-redirect"|"x-saker-internal")||
+            matches!(n,"x-real-ip"|"true-client-ip"|"x-request-id")||crate::private_delivery::is_control(n)||
             n.starts_with("sec-websocket-")||(n=="authorization"&&!route.forward_authorization){continue}
         result.append(name.clone(),value.clone());
     }
@@ -200,7 +200,7 @@ fn request_headers(headers:&HeaderMap,route:&Route,ip:IpAddr,https:bool,id:Optio
 fn response_headers(headers:&mut HeaderMap)->Result<(),()>{
     let names=nominated(headers)?;
     for name in names{headers.remove(name);}
-    let remove:Vec<_>=headers.keys().filter(|name|forbidden(name.as_str())||matches!(name.as_str(),"x-accel-redirect"|"x-saker-internal")).cloned().collect();
+    let remove:Vec<_>=headers.keys().filter(|name|forbidden(name.as_str())||crate::private_delivery::is_control(name.as_str())).cloned().collect();
     for name in remove{headers.remove(name);}
     Ok(())
 }
