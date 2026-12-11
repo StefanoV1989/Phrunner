@@ -1,12 +1,12 @@
 //! Supervises one administrator-approved process. The outer manager serializes
 //! control requests and calls poll regularly on a dedicated management thread.
-use crate::{cgroup::Limits,process_events::{Event,Journal,Kind},process_executor::Running,process_logs::Logs,process_manager::{Action,Definition,Outcome,Phase,State}};
+use crate::{cgroup::Limits,process_events::{Event,Journal,Kind},process_executor::Running,process_logs::Logs,process_intent::Intent,process_manager::{Action,Definition,Outcome,Phase,State}};
 use std::{io,path::{Path,PathBuf},time::{Instant,SystemTime,UNIX_EPOCH}};
 pub struct ManagedProcess{
     def:Definition,
     uid:u32,gid:u32,
     parent:PathBuf,limits:Limits,
-    journal:Journal,logs:Logs,
+    journal:Journal,logs:Logs,intent:Intent,
     state:State,running:Option<Running>,
     clock:Instant,
     faulted:bool,
@@ -19,8 +19,18 @@ impl ManagedProcess{
         if unsafe{libc::geteuid()}!=0||uid<1000||gid<1000||uid==65534||gid==65534||uid==u32::MAX||gid==u32::MAX{return Err(invalid("invalid process manager identity"))}
         let parent=crate::cgroup::parent(parent)?;
         // Lock the per-process history before opening writable output files.
-        let journal=Journal::open(dir)?;let logs=Logs::open(dir)?;
-        Ok(Self{def,uid,gid,parent,limits,journal,logs,state:State::default(),running:None,clock:Instant::now(),faulted:false})
+        let journal=Journal::open(dir)?;let logs=Logs::open(dir)?;let intent=Intent::open(dir)?;
+        let _=intent.read()?;
+        Ok(Self{def,uid,gid,parent,limits,journal,logs,intent,state:State::default(),running:None,clock:Instant::now(),faulted:false})
+    }
+    pub fn boot(&mut self,auto_start:bool)->io::Result<()>{
+        if self.intent.read()?.unwrap_or(auto_start){self.start()}else{self.intent.write(false)}
+    }
+    pub fn shutdown(&mut self)->io::Result<()>{
+        // Do not replace the saved operator intent on a master shutdown.
+        if self.faulted{return Ok(())}
+        let now=self.now();let a=self.state.stop(now,&self.def.policy);
+        let r=(||{self.record(Kind::StopRequested,self.pid(),None)?;self.apply(a)})();self.guard(r)
     }
     pub fn state(&self)->&State{&self.state}
     pub fn pid(&self)->Option<u32>{self.running.as_ref().map(Running::pid)}
@@ -45,20 +55,20 @@ impl ManagedProcess{
     pub fn start(&mut self)->io::Result<()>{
         if self.faulted{return Err(invalid("process supervision fault; administrator recovery required"))}
         let now=self.now();let a=self.state.start(now);
-        let r=(||{if a==Action::Spawn{self.record(Kind::StartRequested,None,None)?;self.apply(a)?;}Ok(())})();
+        let r=(||{if a==Action::Spawn{self.intent.write(true)?;self.record(Kind::StartRequested,None,None)?;self.apply(a)?;}Ok(())})();
         self.guard(r)
     }
     pub fn stop(&mut self)->io::Result<()>{
         if self.faulted{return Err(invalid("process supervision fault; administrator recovery required"))}
         let now=self.now();let a=self.state.stop(now,&self.def.policy);
-        let r=(||{self.record(Kind::StopRequested,self.pid(),None)?;self.apply(a)?;
+        let r=(||{self.intent.write(false)?;self.record(Kind::StopRequested,self.pid(),None)?;self.apply(a)?;
             if self.state.phase==Phase::Stopped{self.record(Kind::Stopped,None,None)?;}Ok(())})();
         self.guard(r)
     }
     pub fn restart(&mut self)->io::Result<()>{
         if self.faulted{return Err(invalid("process supervision fault; administrator recovery required"))}
         let now=self.now();let a=self.state.restart(now,&self.def.policy);
-        let r=(||{self.record(if a==Action::Spawn{Kind::StartRequested}else{Kind::StopRequested},self.pid(),None)?;self.apply(a)})();
+        let r=(||{self.intent.write(true)?;self.record(if a==Action::Spawn{Kind::StartRequested}else{Kind::StopRequested},self.pid(),None)?;self.apply(a)})();
         self.guard(r)
     }
     fn apply(&mut self,action:Action)->io::Result<()>{
@@ -90,6 +100,7 @@ impl ManagedProcess{
         }
     }
     fn after_exit(&mut self,a:Action)->io::Result<()>{
+        if matches!(self.state.phase,Phase::Failed|Phase::Completed){self.intent.write(false)?;}
         match self.state.phase{
             Phase::Backoff=>self.record(Kind::RestartScheduled,None,self.state.last_outcome)?,
             Phase::Failed if self.state.consecutive_failures>self.def.policy.max_retries=>self.record(Kind::RestartLimit,None,self.state.last_outcome)?,
