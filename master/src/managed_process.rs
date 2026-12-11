@@ -36,6 +36,12 @@ impl ManagedProcess{
     pub fn force_shutdown(&mut self)->io::Result<()>{
         let r=(||{if self.running.is_some(){self.apply(Action::Kill)?;self.poll_inner()?;}Ok(())})();self.guard(r)
     }
+    pub fn checkpoint(&self)->io::Result<()>{
+        // Already durable on every transition. Do not rewrite operator
+        // intent from transient runtime state (including shutdown/fault).
+        if self.intent.read()?.is_none(){return Err(invalid("missing process intent"))}
+        self.logs.sync()
+    }
     pub fn uid(&self)->u32{self.uid}
     pub fn name(&self)->&str{&self.def.name}
     pub fn status(&self)->serde_json::Value{
