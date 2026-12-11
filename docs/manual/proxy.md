@@ -1,64 +1,125 @@
-# Reverse proxy HTTP/HTTPS (candidate)
+# Reverse proxy HTTP/HTTPS, SSE and WebSocket
 
-[Manual index](README.md)
+[Manual index](README.md) · [Configuration](configuration.md)
 
+Verified source [effdaf6](https://github.com/StefanoV1989/Phrunner/commit/effdaf6400a153ad8d131f9521265b0779a5b807), [full regression and paired benchmark](https://github.com/StefanoV1989/Phrunner/actions/runs/48729861944), [public CLI](https://github.com/StefanoV1989/Phrunner/actions/runs/48729861925), [raw results](https://github.com/StefanoV1989/Phrunner/actions/runs/48729861944/artifacts/16494790895).
 
-## Reverse proxy batch A/B — pinned HTTP/HTTPS upstream (candidate)
+Optional worker configuration; omit [proxy] entirely to retain the normal PHP/static path. Up to 32 routes per worker. Restart or activate a protected approved worker revision to change config; old and new generations have independent admission and connection pools. This is a native HTTP reverse proxy, not a forward proxy, FastCGI gateway, Node runtime, load balancer (separate roadmap) or WAF.
 
-Optional `[proxy]` with `[[proxy.routes]]`, longest canonical slash-terminated normalized prefix after SakerFile and hotlink checks, before static/PHP/cache. Up to 32 routes. Required `address` literal loopback SocketAddr, port >=1024 and not worker listen port, `host` DNS/IPv4 name; no client-selected target, DNS resolution, redirect following, CONNECT, TRACE, Upgrade or automatic retry. Local upstream trust and firewall/tenant network isolation remain administrator responsibility; broader remote upstream allowlist to be designed separately. `tls` bool false; true requires `ca_file` protected explicit PEM trust store outside app (max 256 KiB/64 certificates); verified hostname/SNI, no insecure option. HTTP/1.1 upstream, one connection per request initially. Original encoded path/query preserved; rewrites only canonical URI-safe bytes, no prefix stripping. Inbound forwarding, Cloudflare, request ID and hop-by-hop/nominated headers stripped, outbound Host fixed, X-Forwarded-For/Proto rebuilt from validated identity/scheme, request ID from telemetry when enabled. Authorization default false per route, additionally existing PHP/SakerFile forwarding veto; Basic Auth consumes it upstream of proxy. Cookies/ordinary application headers preserved. Internal delivery headers stripped on both sides pending dedicated feature. Upstream response body streaming, no PHP response cache, no recompression, response status/body preserved, custom errors only server-generated. Bounded buffered upload initially (not yet streaming), max_request_mib 1..16 default 8; max_response_mib 1..1024 default 256; max_inflight 1..128 default 32; connect_timeout_ms 100..10000 default 3000; timeout_ms 1000..300000 default 30000 absolute from body receive through response, >= connect timeout. 413 upload limit, 408 upload deadline, 503 admission, 502 upstream failure/known body limit, 504 upstream deadline; after headers body limit/deadline aborts body rather than rewriting status. Permit and connection follow response body/drop. PHP entrypoints=[] enables PHP-free upstream/static site without Zend/DB pools initialized. Tests real local HTTP and TLS CA/hostname rejection, encoded path, headers, POST, upload cap and invalid remote address. Candidate checkpoint only; no benchmark yet. Remaining: streaming upload, upstream connection pooling, SSE with bounded idle/total lifetime, WebSocket, further request-smuggling/timeout/cancellation tests, remote pinned upstream policy, managed validation and final benchmark/manual sign-off. Load balancing and protected internal delivery remain separate milestones.
+| Key in [proxy] | Default | Range / meaning |
+|---|---|---|
+| allowed_remote | [] | Up to 32 unique explicit nonloopback IP:port endpoints; TLS required |
+| max_inflight | 32 | 1–128 concurrent proxy requests/tunnels per generation |
+| connect_timeout_ms | 3000 | 100–10000; includes TCP and TLS |
+| timeout_ms | 30000 | 1000–300000; >= connect timeout |
+| max_request_mib | 8 | 1–16 MiB |
+| max_response_mib | 256 | 1–1024 MiB |
+| pool_idle_per_route | 0 | 0–8 idle HTTP/1.1 connections per route |
+| pool_idle_timeout_ms | 15000 | 1000–60000; reap about once per second |
+
+| Key in [[proxy.routes]] | Default | Range / meaning |
+|---|---|---|
+| prefix | required | Unique normalized slash-terminated ASCII prefix, <=512 bytes |
+| address | required | Literal IP:port; bracket IPv6; see endpoint restrictions |
+| host | required | DNS/IPv4 name, <=253 bytes, each label <=63 bytes |
+| tls | false | Verified upstream TLS when true |
+| ca_file | absent | Required with TLS; protected PEM trust roots |
+| forward_authorization | false | Also subject to PHP/SakerFile forwarding policy |
+| stream_upload | false | Opt-in bounded streaming, otherwise buffered |
+| sse_max_duration_ms | absent | 1000–3600000, opt-in extended SSE lifetime |
+| sse_idle_timeout_ms | 15000 when enabled | 100–120000, <= SSE lifetime |
+| websocket_max_duration_ms | absent | 1000–86400000, opt-in HTTP/1.1 upgrade |
+| websocket_idle_timeout_ms | 30000 when enabled | 100–300000, <= WebSocket lifetime |
+| websocket_origins | [] | Up to 32 unique exact HTTP(S) origins, <=512 bytes each |
+
+## Local application and hybrid site
 
 ```toml
+[server]
+listen = "127.0.0.1:8080"
+
+[application]
+root = "/var/www/example"
+
 [php]
 entrypoints = []
+
 [proxy]
 max_inflight = 32
+pool_idle_per_route = 4
+
 [[proxy.routes]]
-prefix = "/api/"
-address = "127.0.0.1:9000"
+prefix = "/"
+address = "127.0.0.1:3000"
 host = "backend.example"
+stream_upload = true
 ```
 
+Create the application root and public directory, provision the upstream independently and use actual site listener/Host configuration. For managed sites retain the supervisor's approved listener, tenant and transport settings. An empty PHP entrypoints list starts without Zend or native database pools. For a mixed PHP/static site keep approved PHP entrypoints and choose e.g. /api/ for proxy traffic. Longest matching prefix wins; /api/ does not match /api or /apix/. Matching uses the normalized path after SakerFile and hotlink checks. Original encoded path and query forwarded unless rewritten; rewrites accept unambiguous ASCII URI-safe paths and explicit rewritten query, never client authority. No prefix stripping, URL redirect following or automatic retry. Upstream ordinary responses bypass the PHP response cache and are not recompressed.
 
-### Reverse proxy A/B checkpoint correction
+## Remote TLS
 
-[Regression 48681395942](https://github.com/StefanoV1989/Phrunner/actions/runs/48681395942) stopped during worker release compilation (E0505: normalized Cow path borrows request URI while forwarding transfers request ownership). [Public CLI 48681396004](https://github.com/StefanoV1989/Phrunner/actions/runs/48681396004) passed. Own the normalized path only inside the matched proxy branch before moving the request; existing encoded target and original routing/security checks unchanged, no additional allocation on unmatched or disabled PHP/static paths. Re-run the same functional checkpoint, no benchmark or scope/threshold change. A/B remains candidate until the integration tests actually execute successfully.
+```toml
+[proxy]
+allowed_remote = ["192.0.2.10:443"]
 
+[[proxy.routes]]
+prefix = "/remote/"
+address = "192.0.2.10:443"
+host = "backend.example"
+tls = true
+ca_file = "/etc/saker/upstream-ca.pem"
+```
 
-## Reverse proxy batch C — streaming upload and bounded upstream keepalive (candidate)
+192.0.2.10 is a documentation address, not a real service. Only administrator-pinned literal destinations, never DNS resolution, inbound Host or arbitrary URLs. Loopback ports >=1024; nonloopback exact allowlist with TLS, port 443 or >=1024; no endpoint using worker listener port. Reject IPv4 unspecified, loopback as remote, link-local and >=224 first octet; IPv6 only global-unicast prefix 2000::/3 or ULA fc00::/7 without scope/flow. IPv4-mapped IPv6 not accepted as remote. Private networks can be deliberately approved, so deploy tenant network isolation and firewall egress rules as defense in depth; do not assume this is a host-wide SSRF firewall. No client-selected destination, DNS rebinding or redirect follow. Host configured independently of IP, used as TLS server identity and upstream HTTP Host with nondefault port. TLS uses only explicit PEM roots (max 256 KiB, 64 certificates), no insecure mode or automatic public trust store. CA outside app root, regular non-group/world-writable file owned by root or worker, isolated master requires protected root-owned CA and ancestors. Certificate/hostname verification remains mandatory.
 
-A/B passed [regression](https://github.com/StefanoV1989/Phrunner/actions/runs/48687952017) and [CLI](https://github.com/StefanoV1989/Phrunner/actions/runs/48687952123), with SAKER_REVERSE_PROXY_OK and header_boundary confirmed. New per-route `stream_upload=true` (default false) streams body frames under same request cap/deadline, no full-body allocation, known oversize rejected before connection; chunked/unknown-length overflow or timeout can occur after partial delivery, never retry or promise rollback. Buffered default retained. Upstream early response may precede complete upload; incomplete connection discarded. `pool_idle_per_route` 0..8 default 0, `pool_idle_timeout_ms` 1000..60000 default 15000; pool private to route/site/generation, <=32*8 idle plus <=128 admitted requests, no cross-route sharing, no lock across await, expiry reaped about every second, sender readiness checked before reuse. Only fully consumed HTTP/1.1 responses without close and completed upload return connection; cancellation, body limit, protocol errors and deadlines close it. Stale sender can be replaced only before sending; never retry after send_request (including safe methods). Pool disabled sends Connection: close. Both optional features independent. Ordinary push; next grouped checkpoint includes tests and SSE. No benchmark until macroarea closure.
+## Headers, authorization and admission
 
+Site access, trusted identity, rate/request limits, Basic Auth, SakerFile and hotlink run before proxy. Strip incoming hop-by-hop and Connection-nominated headers, Forwarded/X-Forwarded-*, CF-*, X-Real-IP, True-Client-IP, X-Request-ID and internal delivery headers; reconstruct Host, X-Forwarded-For/Proto from validated identity/scheme, optional generated telemetry request ID. Strip ordinary Sec-WebSocket-* unless valid dedicated handshake. Reject malformed nominated headers or nominations of Host, Content-Length, Transfer-Encoding, Authorization or Cookie. Authorization only when route opts in AND existing forwarding policy permits; Basic Auth consumes credentials. Ordinary cookies/headers forwarded; upstream must be trusted for these data. Response hop-by-hop/nominated/internal delivery headers removed; preserve ordinary status, application body, duplicate Set-Cookie. Existing response policy/custom server errors apply; application error bodies not replaced. No arbitrary CONNECT, TRACE or Expect; unsupported upgrades rejected. Proxy admission is nonblocking and separate from PHP admission. Existing site request lease follows response; upgraded tunnel retains lease as well. HTTP response bandwidth and WebSocket configuration cannot coexist (validation rejects), because tunnel traffic is not HTTP body pacing.
 
-## Reverse proxy batch D — live SSE and streaming/keepalive integration (candidate)
+## Body streaming and pooling
 
-Per-route optional `sse_max_duration_ms` 1000..3600000, with `sse_idle_timeout_ms` 100..120000 default 15000 and <= total. Only GET 200 with upstream Content-Type text/event-stream (case-insensitive, optional parameters) receives extended lifetime after headers; initial connect/upload/header deadline unchanged. Stream frames immediately; reset idle deadline on nonempty data, keep max_response_mib cap, no-store, no server cache or SSE connection reuse. Other responses retain ordinary absolute deadline. Timeout/limit after headers aborts body, not a fabricated second status. No automatic reconnection; application/client owns Last-Event-ID/retry behavior. Demand-driven timers include slow downstream backpressure; no unbounded buffering. Tests exercise separate actual upstream TCP connection IDs, reuse and idle expiry, cross-route isolation, partial chunked/fixed upload before client finishes, finite SSE and idle abort/recovery. Combined C/D checkpoint requested, no benchmark. Still to implement WebSocket, pinned authorized remote upstreams, more abuse and managed deployment tests, final benchmark and documentation sign-off.
+Known oversized Content-Length/size hint rejected before upstream connection (413; client writing concurrently may see connection close). Buffered default reads at most configured MiB; stream_upload forwards bounded body frames with backpressure, no full-body buffering, discards trailers. Streaming unknown-length overflow may deliver a partial body before rejection; never promise rollback. Early upstream response may precede full upload; incomplete connections not reused. Admission 503; upload timeout 408 when detected in upload, upstream failure 502, connection/header deadline 504; timeout/error or byte limit after headers aborts response stream rather than sending another status. Ordinary absolute deadline covers body, connect, headers and download. Body sizes are application bytes, not network framing. HTTP/1.1 upstream, fresh TCP/TLS by default. Optional idle pool isolated by route, site and generation, <=32*8 idle plus <=128 admitted requests; only complete HTTP/1.1 request/response without Connection: close is returned. Cancel/error/deadline drops connection, expired/closed sender replaced only before sending. Never replay after send_request, even GET. Idle reaper runs roughly every second. No automatic retries or redirect following.
 
+## SSE
 
-### C/D checkpoint correction — deterministic early upload rejection
+```toml
+[[proxy.routes]]
+prefix = "/events/"
+address = "127.0.0.1:3000"
+host = "backend.example"
+sse_max_duration_ms = 3600000
+sse_idle_timeout_ms = 30000
+```
 
-[Regression 48692161323](https://github.com/StefanoV1989/Phrunner/actions/runs/48692161323) compiled successfully but stopped in tests/reverse_proxy.py: Python http.client attempted to send a known oversized body after the proxy intentionally rejected its Content-Length before reading/uploading, resulting in BrokenPipeError during sendall. [CLI 48692161331](https://github.com/StefanoV1989/Phrunner/actions/runs/48692161331) passed. Correct the test to send only headers and read/require HTTP 413 and its body, assert the upstream POST handler was not reached and verify a subsequent legal upload succeeds. Add the analogous streaming-mode header rejection test. No production code changes or weakening of the upload cap, no swallowing BrokenPipe as success. Retry same functional checkpoint; streaming/pool/SSE tests still require actual execution. No benchmark yet.
+Only GET 200 text/event-stream (including parameters) receives extended response lifetime after headers, initial header/connect deadline unchanged. Stream immediately, no-store, remove Expires, no pooled connection reuse; response byte cap still applies. Reset idle timer on nonempty data; slow downstream/backpressure can count toward deadline. Client/app manages Last-Event-ID and reconnect; no buffering full stream.
 
+## WebSocket
 
-### Cross-macroarea correction — atomic master audit framing
+```toml
+[[proxy.routes]]
+prefix = "/ws/"
+address = "127.0.0.1:3000"
+host = "backend.example"
+websocket_max_duration_ms = 3600000
+websocket_idle_timeout_ms = 30000
+websocket_origins = ["https://example.com"]
+```
 
-[Regression 48693185670](https://github.com/StefanoV1989/Phrunner/actions/runs/48693185670) compiled and passed SAKER_REVERSE_PROXY_OK, SAKER_REVERSE_PROXY_STREAM_OK and the proxy header unit test, then failed in simultaneous public HTTP/HTTPS routing when a SAKER_AUDIT line could not be parsed as JSON (JSONDecodeError). The raw malformed line was not captured; source review found a concrete framing race: writeln! may issue separate writes for prefix, JSON and newline, and stderr locks only serialize threads within one process, not inherited descriptors or merged stdout. Construct a complete bounded record <= Linux PIPE_BUF and use a single libc write (retry EINTR only; count short/error writes as dropped); same framing for drop summary. Add concurrent pipe stress with 800 records and oversize rejection; retain strict existing integration audit assertions. This removes split audit writes, not a guarantee against external collectors or arbitrary third-party partial diagnostic writes, disk failure or loss. CLI passed. Re-run full functional checkpoint because the failure was managed integration; no benchmark and no new proxy feature in this correction. Prior Logging sign-off remains historical; this correction is documented and requires verification.
+HTTP/1.1 GET version-13 upgrade only, no body, verify key, exact upstream 101/Upgrade/Connection/accept and selected offered protocol; no extension negotiation (offers stripped, unsolicited extensions rejected). Present Origin must exactly match configured serialized origin, no trailing slash; empty list rejects any present Origin, missing allowed for nonbrowser clients. Origin is not authentication. Dedicated fresh HTTP or TLS upstream connection, never pool or retry. Opaque bidirectional bounded 8 KiB buffers, activity watchdog and absolute lifetime, retain proxy permit and site request lease until tunnel exit. Non-101 upstream handshake becomes 502; client reconnects on idle/total deadline or deployment/shutdown. No frame-level enforcement, compression, HTTP/2 extended CONNECT, tunnel bandwidth pacing or guarantee of WebSocket session migration. Logging measures HTTP 101 handshake, not full upgraded tunnel traffic.
 
+## Verify, troubleshoot and rollback
 
-## Reverse proxy batch E — pinned remote TLS and WebSocket tunnel (candidate)
+Use the deployed internal runtime's --check-config with approved config before activation. Test local upstream and CA/hostname first; check route prefix, listener conflict, allowlist, worker UID, egress, origin and deadlines. Verify new revision before removing old; restore previously accepted config if needed. Do not disable TLS verification to resolve 502. Server-generated errors intentionally omit raw upstream details. Relevant sources [proxy](../../src/reverse_proxy.rs), [routing](../../src/main.rs), [config](../../src/config.rs), [master](../../master/src/supervisor.rs). Automated tests [HTTP and remote TLS](../../tests/reverse_proxy.py), [streaming/pool/SSE](../../tests/reverse_proxy_stream.py), [WebSocket](../../tests/reverse_proxy_websocket.py), [managed dual ingress](../../tests/dual_public_ingress.py). All passed, including negative handshake and absolute lifetime, isolated deployments and real pinned nonloopback TLS on runner. Examples source-reviewed, not executed verbatim. Managed HTTP(S) proxy exercised; managed WebSocket-specific soak/acceptance and feature-on throughput remain release work.
 
-C/D plus master audit correction passed [full regression](https://github.com/StefanoV1989/Phrunner/actions/runs/48695444170) and [CLI](https://github.com/StefanoV1989/Phrunner/actions/runs/48695444168). Optional `proxy.allowed_remote` exact literal SocketAddr array (<=32 unique entries); remote requires verified TLS and explicit address membership, port 443 or >=1024, no DNS, no redirects, no client destination. Reject unspecified/loopback as remote, IPv4 link-local/multicast/reserved high ranges, IPv6 outside global/ULA or with scope/flow, and listener port. Loopback existing rule unchanged. Remote cleartext deliberately not supported initially; operator must additionally restrict egress and trust chosen service. Isolated master verifies upstream CA and ancestors are root-owned protected paths. Per-route `websocket_max_duration_ms` 1000..86400000 opt-in, `websocket_idle_timeout_ms` 100..300000 default 30000 <= total, `websocket_origins` exact serialized HTTP(S) origins <=32 (browser Origin present must match; missing Origin allowed for nonbrowser, not authentication). HTTP/1.1 GET upgrade only, version 13, single valid 16-byte base64 key, no request body, verify upstream status/Upgrade/Connection/accept hash/selected subprotocol, reject unsolicited extensions and malformed/nominated handshake metadata; no extension negotiation. Fresh pinned HTTP/TLS connection, never reuse or retry upgraded connection, opaque bidirectional tunnel bounded 8KiB per direction, shared inactivity and absolute lifetime, hold proxy and configured request admission until task exit; worker shutdown drops tunnel, client reconnect responsibility. HTTP response bandwidth policy incompatible with WebSocket routes (reject config rather than silently bypass pacing). HTTP/2 extended CONNECT and frame-level enforcement/compression not implemented. Non-101 upstream handshake maps to 502, no automatic fallback. Ordinary batch push; focused integration tests next. No benchmark yet.
+## Closing benchmark
 
+Fixed original commit 4f446dc7006d7b8d6c10e1817e3bbeecc186c3db, unchanged fixtures, paired screen. Earlier candidate 09ee2dc failed ping C25; proxy future was isolated behind a boxed future created only on matching route, Upgrade lookup avoided when not needed. Current exact candidate:
 
-## Reverse proxy batch F — real WebSocket, remote TLS and managed deployment coverage (candidate)
+| Workload | RPS | p95 | p99 |
+|---|---:|---:|---:|
+| /ping C25 | -0.559% | -3.977% | -13.028% |
+| /ping C100 | -0.491% | +0.809% | +0.855% |
+| /route/172/999999 C25 | -0.696% | +0.736% | +1.646% |
 
-Added real upgrade/echo/ping/close tests for HTTP and TLS upstreams using worker HTTP/1.1 upgrade path with H2 SETTINGS cap enabled, bad Origin/key/accept/subprotocol/extensions, extension stripping, request-admission lease through tunnel and idle release. Tests remote TLS via runner nonloopback local interface with explicit allowlist, wrong/unlisted/metadata/cleartext destinations rejected, positive --check-config control, unit address and handshake boundaries. Existing isolated dual-ingress suites now route both sites to local approved HTTP upstream, validate real effective IP/scheme and fixed per-site Host, and recheck after generation swaps. No native benchmark yet. This is a grouped functional checkpoint before closing benchmark; production behavior still candidate until CI confirms all tests. Follow-up: inspect remaining managed TLS/WS variants, resource/lifetime and HTTP failure behavior, then benchmark and mandatory post-benchmark manual consolidation. Load balancing and protected internal delivery remain separate areas.
-
-
-## Reverse proxy closing candidate — WebSocket TLS fixture and final gate
-
-[Checkpoint 48699283694](https://github.com/StefanoV1989/Phrunner/actions/runs/48699283694) compiled and passed three proxy unit tests, SAKER_REVERSE_PROXY_OK (including real nonloopback pinned TLS and rejection cases), SAKER_REVERSE_PROXY_STREAM_OK; [CLI 48699283695](https://github.com/StefanoV1989/Phrunner/actions/runs/48699283695) passed. WebSocket integration stopped on 502 instead of 101, content-length 20 consistent with 'Upstream unavailable'; the previous assertion omitted path/body, so exact TLS error not captured. Source review found self-signed req -x509 fixture could be CA:TRUE used as server end entity, correctly rejected by Rustls. Replace with explicit CA and distinct CA:FALSE SAN leaf, verify sslserver purpose/hostname using openssl before test, trust only CA. Add wrong-host WSS negative control, explicit path/response-body diagnostics, positive config validation, absolute WebSocket lifetime under continuous ping and existing idle/admission/echo checks. Keep TLS verification and all runtime security checks unchanged. Improve strict audit framing failure diagnostics without ignoring malformed records. No new routine intermediate checkpoint: request closing full regression and original immutable paired benchmark against 4f446dc7006d7b8d6c10e1817e3bbeecc186c3db. Master/satellite proxy integration has not yet executed on this candidate; final gate must pass all tests before manual sign-off. Remaining scope limitations: HTTP/1.1 WebSocket upgrade only, no extended CONNECT, no frame inspection or negotiated extensions; remote TLS only with explicit literal endpoint/CA; feature-on throughput and soak remain release acceptance. Load balancing is separate and cannot start until verified documentation closure.
-
-
-## Reverse Proxy — closing performance screen failed; isolate opt-in async state
-
-Exact candidate 09ee2dce6ed7e6282637c0da7f68813509bd2cc0 [closing run 48700251626](https://github.com/StefanoV1989/Phrunner/actions/runs/48700251626) passed the entire functional/security/compatibility regression, including SAKER_REVERSE_PROXY_OK, SAKER_REVERSE_PROXY_STREAM_OK, SAKER_REVERSE_PROXY_WEBSOCKET_OK, both ws/wss upgrades and five managed dual-ingress/deploy variants. [CLI](https://github.com/StefanoV1989/Phrunner/actions/runs/48700251649) green. Paired original baseline 4f446dc7006d7b8d6c10e1817e3bbeecc186c3db [failed artifact](https://github.com/StefanoV1989/Phrunner/actions/runs/48700251626/artifacts/16480333703): ping C25 RPS -5.506%, p95 +22.963%, p99 +28.755% (fail; existing thresholds RPS >= 0.95 and p95 <= 1.10); ping C100 -2.444%, +3.354%, +3.703% (pass); route C25 -2.391%, +3.428%, +4.112% (pass). Previous logging closing gate already showed increased C25 tail latency. Source comparison with last verified logging candidate identified two avoidable common-path changes: the large nested proxy async future occupies the shared router future even when not selected, and an unconditional Upgrade header lookup runs for all requests. Isolate proxy state behind a non-inlined boxed dynamic future allocated only for matched routes; test returned future representation is two pointer words. Check for configured request lease and WebSocket support before inspecting Upgrade. No changes to PHP execution, routing semantics, proxy controls, fixture, thresholds, sample count, or original baseline. This is a targeted overhead hypothesis, not measured causation; runner variability remains possible. Re-run the mandatory closing gate, retaining failed evidence; do not promote until verified and complete separate consolidated manual. No extra intermediate full regression.
+All automated gates passed (RPS >=95%, p95 <=110%; p99 recorded). This is the feature-off direct uncached PHP screen, not a proxy load test or proof of causation for prior variation. [Previous failed results](https://github.com/StefanoV1989/Phrunner/actions/runs/48700251626/artifacts/16480333703) retained. No production readiness claim.
