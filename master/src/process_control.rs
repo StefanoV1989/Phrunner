@@ -2,7 +2,7 @@
 //! The daemon resolves site identities; requests never specify UID/GID.
 use crate::{process_fleet::Spec,process_logs::private_dir,process_manager::{Definition,Policy,Restart,safe_name},cgroup::Limits};
 use serde::{Deserialize,Serialize};
-use std::{collections::HashMap,fs::{self,File,OpenOptions},io::{self,Read,Write},os::{fd::AsRawFd,unix::{fs::{MetadataExt,OpenOptionsExt,PermissionsExt},net::{UnixListener,UnixStream}}},path::{Path,PathBuf},time::Duration};
+use std::{collections::HashMap,fs::{self,File,OpenOptions},io::{self,Read,Write},os::{fd::AsRawFd,unix::{fs::{FileTypeExt,MetadataExt,OpenOptionsExt,PermissionsExt},net::{UnixListener,UnixStream}}},path::{Path,PathBuf},time::Duration};
 const MAX:usize=128*1024;
 const REGISTRY_MAX:u64=8*1024*1024;
 pub const SOCKET:&str="control.sock";
@@ -92,7 +92,20 @@ impl Control{
         checked(&lock,1024)?;
         if unsafe{libc::flock(lock.as_raw_fd(),libc::LOCK_EX|libc::LOCK_NB)}!=0{return Err(io::Error::last_os_error())}
         let path=root.join(SOCKET);
-        // Never unlink a stale socket automatically; explicit admin recovery.
+        // The exclusive manager lock is held, and the directory is root
+        // private. Reclaim only a dead, root-owned socket, never a live one
+        // or an unexpected filesystem entry.
+        match fs::symlink_metadata(&path){
+            Ok(m)=>{
+                if !m.file_type().is_socket()||m.uid()!=0||m.mode()&0o077!=0{return Err(invalid("invalid existing control socket"))}
+                match UnixStream::connect(&path){
+                    Err(e) if e.raw_os_error()==Some(libc::ECONNREFUSED)=>fs::remove_file(&path)?,
+                    _=>return Err(invalid("existing process control socket may be active"))
+                }
+            },
+            Err(e) if e.kind()==io::ErrorKind::NotFound=>{},
+            Err(e)=>return Err(e)
+        }
         let listener=UnixListener::bind(&path)?;
         let control=Self{listener,path,_lock:lock};
         fs::set_permissions(&control.path,fs::Permissions::from_mode(0o600))?;
