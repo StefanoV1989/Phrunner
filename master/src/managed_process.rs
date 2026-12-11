@@ -1,12 +1,12 @@
 //! Supervises one administrator-approved process. The outer manager serializes
 //! control requests and calls poll regularly on a dedicated management thread.
-use crate::{cgroup::Limits,process_events::{Event,Journal,Kind},process_executor::Running,process_logs::Logs,process_intent::Intent,process_manager::{Action,Definition,Outcome,Phase,State}};
+use crate::{cgroup::Limits,process_events::{Event,Journal,Kind},process_executor::Running,process_logs::Logs,process_intent::Intent,process_owner::Owner,process_manager::{Action,Definition,Outcome,Phase,State}};
 use std::{io,path::{Path,PathBuf},time::{Instant,SystemTime,UNIX_EPOCH}};
 pub struct ManagedProcess{
     def:Definition,
     uid:u32,gid:u32,
     parent:PathBuf,limits:Limits,
-    journal:Journal,logs:Logs,intent:Intent,
+    journal:Journal,logs:Logs,intent:Intent,owner:Owner,
     state:State,running:Option<Running>,
     clock:Instant,
     faulted:bool,
@@ -21,7 +21,9 @@ impl ManagedProcess{
         // Lock the per-process history before opening writable output files.
         let journal=Journal::open(dir)?;let logs=Logs::open(dir)?;let intent=Intent::open(dir)?;
         let _=intent.read()?;
-        Ok(Self{def,uid,gid,parent,limits,journal,logs,intent,state:State::default(),running:None,clock:Instant::now(),faulted:false})
+        let owner=Owner::open(dir,&parent,uid,&def.name)?;
+        owner.recover()?;
+        Ok(Self{def,uid,gid,parent,limits,journal,logs,intent,owner,state:State::default(),running:None,clock:Instant::now(),faulted:false})
     }
     pub fn boot(&mut self,auto_start:bool)->io::Result<()>{
         let result=(||{if self.intent.read()?.unwrap_or(auto_start){self.start()}else{self.intent.write(false)}})();
@@ -92,7 +94,8 @@ impl ManagedProcess{
             Action::None=>Ok(()),
             Action::Spawn=>{
                 if self.running.is_some(){return Err(invalid("process already running"))}
-                match Running::launch(&self.def,self.uid,self.gid,&self.parent,&self.limits){
+                let nonce=self.owner.reserve()?;
+                match Running::launch(&self.def,self.uid,self.gid,&self.parent,&self.limits,&nonce){
                     Ok(run)=>{
                         let pid=run.pid();let recovered=self.state.last_outcome.is_some()&&self.state.down_since_ms.is_some();
                         self.running=Some(run);self.state.spawned(self.now()).map_err(invalid)?;
