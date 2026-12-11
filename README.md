@@ -1,20 +1,26 @@
 <div align="center">
-  <img src="branding/saker-mark.svg" width="112" height="112" alt="SakerPHP falcon logo">
+  <img src="branding/saker-mark.svg" width="112" height="112" alt="Saker Server falcon logo">
 
-  <h1>SakerPHP</h1>
-  <strong>The Rust-powered PHP web server.</strong>
+  <h1>Saker Server</h1>
+  <strong>Built for everything. Optimized for PHP.</strong>
 
-  Native PHP. Rust performance. No recompilation.
+  Universal by design. Faster by nature.
 
   [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
   [Releases](https://github.com/StefanoV1989/Phrunner/releases) · [Builds and tests](https://github.com/StefanoV1989/Phrunner/actions) · [Roadmap](ROADMAP.md)
 </div>
 
-> **Project status: active development / release candidate.** SakerPHP is the new public name of PHrunner. Existing preview releases and internal command names still use `phrunner`. No production-ready claim: public hosting, security audit and packaging migration are not complete. The managed Rust master and native PHP satellites, socket handoff, TLS/SNI, HTTP/2 and Linux UID isolation are experimental features validated in separate development branches, not features of the current default-branch binary. See [development CI](https://github.com/StefanoV1989/Phrunner/actions).
+> **Project status: active development / release candidate.** Saker Server is the public product name, succeeding SakerPHP (formerly PHrunner). Existing preview releases and internal command names still use `phrunner`. No production-ready claim: public hosting, security audit and packaging migration are not complete. The managed Rust master and native PHP satellites, socket handoff, TLS/SNI, HTTP/2 and Linux UID isolation are experimental features validated in separate development branches, not features of the current default-branch binary. See [development CI](https://github.com/StefanoV1989/Phrunner/actions).
 
-## About SakerPHP
+## About Saker Server
 
-SakerPHP is developed extensively with AI-assisted coding under project-owner direction. Build and integration tests, benchmark fixtures and raw CI results are available for inspection. Human supervision is not a substitute for independent code review or security audit; no such completed independent audit is claimed.
+**Universal by design. Faster by nature.**
+
+Saker Server is being developed as a high-performance, general-purpose web server and reverse proxy built in Rust, designed to serve applications regardless of their programming language or technology stack. Native PHP execution is its distinguishing advantage: the project aims to accelerate existing PHP applications through an embedded Zend runtime, integrated runtime management and advanced performance optimizations, without requiring a framework switch.
+
+The universal reverse-proxy capability and production-grade hosting are roadmap objectives, not claims about the current release. Performance comparisons must be supported by reproducible, equivalent-workload benchmarks.
+
+Saker Server is developed extensively with AI-assisted coding under project-owner direction. Build and integration tests, benchmark fixtures and raw CI results are available for inspection. Human supervision is not a substitute for independent code review or security audit; no such completed independent audit is claimed.
 
 PHrunner embeds PHP 8.5 ZTS (Zend Engine) in a Rust/Tokio/Axum HTTP server. Run existing PHP applications in classic request mode without PHP-FPM, or explicitly opt into a persistent application adapter. PHP code still executes in Zend; it is not translated into Rust.
 
