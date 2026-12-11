@@ -330,6 +330,12 @@ async fn handle_transport_inner(app:Arc<App>,peer:SocketAddr,local:SocketAddr,tl
             reply=if authorized{Box::pin(delivery.deliver(directive,prepared)).await}else{private_delivery::reject(StatusCode::BAD_GATEWAY)};
             if let Some(lease)=lease{reply.extensions_mut().insert(lease);}
             if let Some(restricted)=restricted{reply.extensions_mut().insert(restricted);}
+        }else{
+            let lease=reply.extensions_mut().remove::<request_limit::RequestLease>();
+            let restricted=reply.extensions_mut().remove::<hotlink::Restricted>();
+            reply=private_delivery::reject(StatusCode::BAD_GATEWAY);
+            if let Some(lease)=lease{reply.extensions_mut().insert(lease);}
+            if let Some(restricted)=restricted{reply.extensions_mut().insert(restricted);}
         }
     }
     if let (Some(policy),Some(path))=(policy,path){policy.apply(&path,tls,head,&mut reply);}
@@ -594,7 +600,7 @@ async fn handle_routed(app:Arc<App>,peer:SocketAddr,local:SocketAddr,tls:bool,ef
         ("HTTP_COOKIE".into(),cookie.clone()),
     ];
     // These CGI values are generated locally, never taken from client headers.
-    vars.push(("SERVER_PRIVATE_DELIVERY".into(), if app.private_delivery.as_ref().is_some_and(|p|p.allow_php) {"1"}else{"0"}.into()));
+    vars.push(("SERVER_PRIVATE_DELIVERY".into(), String::from(if app.private_delivery.as_ref().is_some_and(|p|p.allow_php) {"1"}else{"0"})));
     if effective_tls{vars.push(("HTTPS".into(),"on".into()));}
     if app.logging.is_some(){if let Some(context)=req.extensions().get::<telemetry::Context>(){vars.push(("SAKER_REQUEST_ID".into(),context.id.to_string()));}}
     if forward_authorization&&!authorization.is_empty(){vars.push(("HTTP_AUTHORIZATION".into(),authorization.clone()));}

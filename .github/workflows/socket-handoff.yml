@@ -145,6 +145,8 @@ jobs:
           python3 -u tests/reverse_proxy_websocket.py
           PHP_CONFIG="$PWD/.build/php/bin/php-config" cargo test --release --bin phrunner load_balance::tests::
           python3 -u tests/load_balancing.py
+          PHP_CONFIG="$PWD/.build/php/bin/php-config" cargo test --release --bin phrunner private_delivery::tests::
+          python3 -u tests/private_delivery.py
           PHP_CONFIG="$PWD/.build/php/bin/php-config" cargo test --release --bin phrunner metrics::tests::
           PHP_CONFIG="$PWD/.build/php/bin/php-config" cargo test --release --bin phrunner telemetry::tests::
           PHP_CONFIG="$PWD/.build/php/bin/php-config" cargo test --release --bin phrunner error_pages::tests::
