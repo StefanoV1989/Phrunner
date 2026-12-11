@@ -33,6 +33,7 @@ impl Group{
 }
 impl Selection{
     pub fn index(&self)->usize{self.index}
+    pub fn is_probe(&self)->bool{self.probe}
     fn finish(&mut self,result:Option<bool>){
         if self.settled{return}
         self.settled=true;

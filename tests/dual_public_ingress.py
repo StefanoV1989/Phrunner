@@ -28,6 +28,8 @@ try:
             def log_message(self,*args):pass
         proxy_backend=http.server.ThreadingHTTPServer(('127.0.0.1',0),ProxyBackend)
         threading.Thread(target=proxy_backend.serve_forever,daemon=True).start()
+        proxy_second=http.server.ThreadingHTTPServer(('127.0.0.1',0),ProxyBackend)
+        threading.Thread(target=proxy_second.serve_forever,daemon=True).start()
         for host,uid,port,transport in [('a.test',23301,HTTP,'http'),('b.test',23302,HTTPS,'https')]:
             app=base/host;(app/'public').mkdir(parents=True)
             script=app/'public/index.php'
@@ -41,6 +43,9 @@ try:
             worker.write_text(worker_text+f'[application]\nroot={json.dumps(str(app))}\n[php]\nini={json.dumps(str(ini))}\n')
             with worker.open('a') as out:
                 out.write(f'\n[[proxy.routes]]\nprefix="/upstream/"\naddress="127.0.0.1:{proxy_backend.server_port}"\nhost="{host}"\n')
+                out.write('\n[[proxy.routes]]\nprefix="/balanced/"\n')
+                for endpoint in (proxy_backend,proxy_second):
+                    out.write(f'[[proxy.routes.upstreams]]\naddress="127.0.0.1:{endpoint.server_port}"\nhost="{host}"\n')
             os.chown(worker,0,uid);worker.chmod(0o640)
             marker=base/(host+'.marker');marker.write_text(worker.name+'\n');marker.chmod(0o600)
             text+=f'[[sites]]\nhosts=["{host}"]\ntransport="{transport}"\nruntime_id="php85"\nconfig={json.dumps(str(worker))}\nuid={uid}\ngid={uid}\n[sites.limits]\ncpu_millis=2000\nmemory_mib=1024\npids_max=128\n[sites.deploy]\nmarker={json.dumps(str(marker))}\ngeneration_memory_mib=512\ngeneration_pids_max=64\n'
@@ -139,6 +144,7 @@ try:
                 assert a['ip']==b['ip']==ADDRESS
                 for host,tls in [('a.test',False),('b.test',True)]:
                     assert get(host,tls,'/upstream/echo')=={'upstream':f'{host}:{proxy_backend.server_port}','ip':ADDRESS,'scheme':'https' if tls else 'http'}
+                    assert {get(host,tls,'/balanced/echo')['upstream'] for _ in range(2)}=={f'{host}:{proxy_backend.server_port}',f'{host}:{proxy_second.server_port}'}
                 for host,tls in ([('a.test',True)] if POLICY or DUAL else [('a.test',True),('b.test',False)]):
                     try:get(host,tls);raise AssertionError('wrong transport routed')
                     except (OSError,http.client.HTTPException):pass
@@ -259,6 +265,7 @@ try:
                     wait(lambda:state.read_text().strip()==revision.name and get(host,tls)['pid']!=before['pid'])
                     assert get(other,other_tls)==other_before
                     assert get(host,tls,'/upstream/echo')['upstream']==f'{host}:{proxy_backend.server_port}'
+                    assert {get(host,tls,'/balanced/echo')['upstream'] for _ in range(2)}=={f'{host}:{proxy_backend.server_port}',f'{host}:{proxy_second.server_port}'}
                     if DUAL and host=='b.test':
                         assert get(host,False)['pid']==get(host,True)['pid']!=before['pid']
                         if DUAL_ACME:
@@ -285,6 +292,7 @@ try:
                 assert all(e['site']=='b.test' and e['peer_ip'] and e['duration_us']>=0 for e in ingress)
                 assert all('token' not in e and 'path' not in e and 'query' not in e for e in ingress)
         proxy_backend.shutdown();proxy_backend.server_close()
+        proxy_second.shutdown();proxy_second.server_close()
     print('SAKER_DUAL_PUBLIC_INGRESS_OK simultaneous protocol-specific listeners and isolated site deployments',flush=True)
 finally:
     for group in parent.glob('saker-site-*'):

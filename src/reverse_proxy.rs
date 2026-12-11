@@ -220,6 +220,7 @@ impl Pool{
     fn prune(&self){
         if let Ok(mut idle)=self.idle.lock(){let now=Instant::now();idle.retain(|e|e.expires>now&&!e.connection.sender.is_closed());}
     }
+    fn clear(&self){if let Ok(mut idle)=self.idle.lock(){idle.clear();}}
     fn take(&self)->Option<Connection>{
         let mut idle=self.idle.lock().ok()?;
         while let Some(e)=idle.pop(){
@@ -383,7 +384,7 @@ async fn tunnel(client:hyper::upgrade::Upgraded,server:hyper::upgrade::Upgraded,
     };
     let _=timeout(total,async{tokio::select!{_=&mut traffic=>{},_=watchdog=>{}}}).await;
 }
-async fn websocket_forward(route:&Route,ws:&WebSocket,connect_timeout:Duration,deadline:Instant,permit:OwnedSemaphorePermit,uri:Uri,mut headers:HeaderMap,req:&mut Request,selected:&mut Option<Selection>)->Response<Body>{
+async fn websocket_forward(route:&Route,ws:&WebSocket,connect_timeout:Duration,deadline:Instant,permit:OwnedSemaphorePermit,uri:Uri,mut headers:HeaderMap,req:&mut Request,selected:&mut Option<Selection>,failure_statuses:&[u16])->Response<Body>{
     let h=req.headers();
     if req.method()!=Method::GET||req.version()!=Version::HTTP_11||
         !one(h,"upgrade").is_some_and(|v|v.as_bytes().eq_ignore_ascii_case(b"websocket"))||
@@ -418,16 +419,16 @@ async fn websocket_forward(route:&Route,ws:&WebSocket,connect_timeout:Duration,d
         one(h,"sec-websocket-accept")!=Some(&expected)||h.contains_key("sec-websocket-extensions")||
         h.contains_key(header::TRANSFER_ENCODING)||h.contains_key(header::CONTENT_LENGTH){
         // Valid HTTP refusal is application policy, not necessarily a failed member.
-        if response.status()==StatusCode::SWITCHING_PROTOCOLS{mark_failure(selected)}
+        if response.status()==StatusCode::SWITCHING_PROTOCOLS||failure_statuses.contains(&response.status().as_u16()){mark_failure(selected)}else{mark_success(selected)}
         return failure(StatusCode::BAD_GATEWAY,"Invalid WebSocket upstream handshake")
     }
-    let Ok(selected)=ws_protocols(h)else{return failure(StatusCode::BAD_GATEWAY,"Invalid WebSocket upstream protocol")};
-    if selected.len()>1||selected.first().is_some_and(|v|!protocols.contains(v)){return failure(StatusCode::BAD_GATEWAY,"Invalid WebSocket upstream protocol")}
-    let Ok(names)=nominated(h)else{return failure(StatusCode::BAD_GATEWAY,"Invalid WebSocket upstream headers")};
-    if names.iter().any(|n|n.as_str().starts_with("sec-websocket-")){return failure(StatusCode::BAD_GATEWAY,"Invalid WebSocket upstream headers")}
+    let Ok(protocol)=ws_protocols(h)else{mark_failure(selected);return failure(StatusCode::BAD_GATEWAY,"Invalid WebSocket upstream protocol")};
+    if protocol.len()>1||protocol.first().is_some_and(|v|!protocols.contains(v)){mark_failure(selected);return failure(StatusCode::BAD_GATEWAY,"Invalid WebSocket upstream protocol")}
+    let Ok(names)=nominated(h)else{mark_failure(selected);return failure(StatusCode::BAD_GATEWAY,"Invalid WebSocket upstream headers")};
+    if names.iter().any(|n|n.as_str().starts_with("sec-websocket-")){mark_failure(selected);return failure(StatusCode::BAD_GATEWAY,"Invalid WebSocket upstream headers")}
     let server=hyper::upgrade::on(&mut response);
     let (mut parts,_)=response.into_parts();
-    if response_headers(&mut parts.headers).is_err(){return failure(StatusCode::BAD_GATEWAY,"Invalid WebSocket upstream headers")}
+    if response_headers(&mut parts.headers).is_err(){mark_failure(selected);return failure(StatusCode::BAD_GATEWAY,"Invalid WebSocket upstream headers")}
     parts.headers.insert(header::CONNECTION,HeaderValue::from_static("upgrade"));
     parts.headers.insert(header::UPGRADE,HeaderValue::from_static("websocket"));
     parts.headers.insert(header::CACHE_CONTROL,HeaderValue::from_static("no-store"));
@@ -482,7 +483,7 @@ impl Policy{
         let method=req.method().clone();
         if req.headers().contains_key(header::UPGRADE){
             let Some(ws)=&route.websocket else{return failure(StatusCode::BAD_REQUEST,"WebSocket disabled")};
-            return websocket_forward(route,ws,self.connect,deadline,permit,uri,headers,&mut req,&mut selected).await
+            return websocket_forward(route,ws,self.connect,deadline,permit,uri,headers,&mut req,&mut selected,&group.failure_statuses).await
         }
         if req.body().size_hint().lower()>self.upload as u64||
             req.headers().get(header::CONTENT_LENGTH).and_then(|v|v.to_str().ok()).and_then(|v|v.parse::<u64>().ok()).is_some_and(|n|n>self.upload as u64){
@@ -503,8 +504,10 @@ impl Policy{
         };
         // A stale pooled sender may be replaced ONLY before send_request.
         // Never replay once any request may have reached the upstream.
+        let probe=selected.as_ref().is_some_and(Selection::is_probe);
+        if probe{route.pool.clear();}
         let mut connection=loop{
-            if let Some(mut c)=route.pool.take(){
+            if let Some(mut c)=if probe{None}else{route.pool.take()}{
                 match timeout_at(deadline,c.sender.ready()).await{
                     Ok(Ok(()))=>break c,
                     Ok(Err(_))=>continue,
@@ -524,12 +527,13 @@ impl Policy{
         let (mut parts,inner)=response.into_parts();
         let close=parts.headers.get_all(header::CONNECTION).iter().any(|v|v.to_str().map_or(true,|s|s.split(',').any(|n|n.trim().eq_ignore_ascii_case("close"))));
         let sse=if method==Method::GET&&parts.status==StatusCode::OK&&parts.headers.get(header::CONTENT_TYPE).and_then(|v|v.to_str().ok()).is_some_and(|v|v.split(';').next().is_some_and(|s|s.trim().eq_ignore_ascii_case("text/event-stream"))){route.sse}else{None};
-        let reusable=route.pool.max!=0&&parts.version==Version::HTTP_11&&!close&&sse.is_none();
+        let failed_status=group.failure_statuses.contains(&parts.status.as_u16());
+        let reusable=route.pool.max!=0&&parts.version==Version::HTTP_11&&!close&&sse.is_none()&&!failed_status;
         if parts.status.is_informational()||response_headers(&mut parts.headers).is_err(){mark_failure(&mut selected);return failure(StatusCode::BAD_GATEWAY,"Invalid upstream response")}
         if sse.is_some(){parts.headers.insert(header::CACHE_CONTROL,HeaderValue::from_static("no-store"));parts.headers.remove(header::EXPIRES);}
         let bodyless=method==Method::HEAD||matches!(parts.status.as_u16(),204|304);
         if !bodyless&&inner.size_hint().upper().is_some_and(|n|n>self.download){return failure(StatusCode::BAD_GATEWAY,"Upstream body limit")}
-        if group.failure_statuses.contains(&parts.status.as_u16()){mark_failure(&mut selected)}else{mark_success(&mut selected)}
+        if failed_status{route.pool.clear();mark_failure(&mut selected)}else{mark_success(&mut selected)}
         let body=if bodyless||inner.is_end_stream(){
             if reusable&&inner.is_end_stream()&&upload.load(Ordering::Acquire)==UP_COMPLETE{route.pool.put(connection)}
             Body::empty()
