@@ -22,7 +22,9 @@ if (parse_url($_SERVER['REQUEST_URI'], PHP_URL_PATH) === '/revoke') {
 $options = ['ttl'=>(int)($_GET['ttl']??300), 'max_downloads'=>(int)($_GET['count']??1),
     'resume'=>($_GET['resume']??'1')==='1', 'bind_session'=>($_GET['bind']??'1')==='1',
     'bind_ip'=>($_GET['ip']??'0')==='1'];
-echo json_encode(['url'=>server_create_download($_GET['target']??'files/report.pdf',$options),
+$url = isset($_GET['dynamic']) ? server_create_download_from_data(str_repeat("a\\0b",(int)$_GET['dynamic']), $_GET['filename']??'generated.pdf',$options)
+    : server_create_download($_GET['target']??'files/report.pdf',$options);
+echo json_encode(['url'=>$url,
     'enabled'=>$_SERVER['SERVER_GHOST_DOWNLOADS']??null]);
 """)
     cert=base/'cert.pem';key=base/'key.pem'
@@ -32,7 +34,7 @@ echo json_encode(['url'=>server_create_download($_GET['target']??'files/report.p
     with socket.socket() as s:
         s.bind(('127.0.0.1',0));port=s.getsockname()[1]
     cfg=base/'site.toml'
-    cfg.write_text(f'[server]\nlisten="127.0.0.1:{port}"\nphp_threads=2\nmax_inflight=16\n[server.tls]\ncertificate={json.dumps(str(cert))}\nprivate_key={json.dumps(str(key))}\n[application]\nroot={json.dumps(str(app))}\n[php]\nini={json.dumps(str(ROOT/"php.ini"))}\n[private_delivery]\nallow_php=true\nghost_links=true\n[private_delivery.mappings]\nfiles="private/downloads"\n')
+    cfg.write_text(f'[server]\nlisten="127.0.0.1:{port}"\nphp_threads=2\nmax_inflight=16\n[server.tls]\ncertificate={json.dumps(str(cert))}\nprivate_key={json.dumps(str(key))}\n[application]\nroot={json.dumps(str(app))}\n[php]\nini={json.dumps(str(ROOT/"php.ini"))}\n[private_delivery]\nallow_php=true\nghost_links=true\ndynamic_spool_mapping="files"\n[private_delivery.mappings]\nfiles="private/downloads"\n')
     def call(path,headers=None,method='GET'):
         c=http.client.HTTPSConnection('127.0.0.1',port,context=ctx,timeout=5)
         try:
@@ -91,6 +93,14 @@ echo json_encode(['url'=>server_create_download($_GET['target']??'files/report.p
             for target in ('files/../report.pdf','files/symlink.pdf','files/missing.pdf'):
                 s,h,b=call('/issue?'+urllib.parse.urlencode({'target':target}),AUTH)
                 assert s==200 and json.loads(b)['url'] is False and 'set-cookie' not in h,(target,b)
+            for n in (0,1024,400000):
+                url,proof=issue('?dynamic='+str(n))
+                s,h,b=call(url,proof)
+                assert s==200 and b==b'a\x00b'*n and h['content-disposition']=='attachment; filename="generated.pdf"',(n,s)
+                assert call(url,proof)[0]==404
+            s,h,b=call('/issue?dynamic=2&filename=..%2Fbad',AUTH)
+            assert s==200 and json.loads(b)['url'] is False
+            assert sorted(p.name for p in private.iterdir())==['changed.pdf','report.pdf','symlink.pdf']
             url,proof=issue('?bind=0');assert not proof
             assert call(url)[::2]==(200,DATA)
             assert call(url)[0]==404

@@ -16,6 +16,7 @@ fn default_slots()->usize{16}
 pub struct Config{
     #[serde(default)] allow_php:bool,
     #[serde(default)] ghost_links:bool,
+    #[serde(default)] dynamic_spool_mapping:Option<String>,
     mappings:BTreeMap<String,String>,
     #[serde(default="default_max")] max_file_mib:u32,
     #[serde(default="default_timeout")] stream_timeout_seconds:u32,
@@ -26,6 +27,9 @@ pub struct Policy{
     pub(crate) roots:BTreeMap<String,Arc<File>>,
     pub(crate) static_policy:static_http::Policy,
     pub(crate) slots:Arc<Semaphore>,
+    pub(crate) dynamic_spool:Option<Arc<File>>,
+    pub(crate) dynamic_memory:Arc<Semaphore>,
+    pub(crate) dynamic_disk:Arc<Semaphore>,
     pub(crate) ghosts:Option<Arc<crate::download_registry::Registry<crate::ghost_delivery::GhostFile>>>,
 }
 fn identifier(s:&str)->bool{
@@ -51,8 +55,10 @@ impl Config{
             if !dir.metadata()?.is_dir(){return Err("private mapping must be a directory".into())}
             paths.push(absolute);roots.insert(id,Arc::new(dir));
         }
+        if self.dynamic_spool_mapping.is_some()&&!self.ghost_links{return Err("dynamic spool requires ghost_links".into())}
+        let dynamic_spool=self.dynamic_spool_mapping.as_ref().map(|name|roots.get(name).cloned().ok_or("unknown dynamic spool mapping")).transpose()?;
         let ghosts=if self.ghost_links{Some(crate::download_registry::Registry::new(256).map_err(|_|"ghost registry limits")?)}else{None};
-        Ok(Arc::new(Policy{allow_php:self.allow_php,roots,static_policy,slots:Arc::new(Semaphore::new(self.max_inflight)),ghosts}))
+        Ok(Arc::new(Policy{allow_php:self.allow_php,roots,static_policy,slots:Arc::new(Semaphore::new(self.max_inflight)),dynamic_spool,dynamic_memory:Arc::new(Semaphore::new(64*1024)),dynamic_disk:Arc::new(Semaphore::new(512*1024)),ghosts}))
     }
 }
 #[derive(Clone)]

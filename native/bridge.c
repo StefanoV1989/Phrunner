@@ -190,6 +190,7 @@ PHP_FUNCTION(saker_cache_purge) {
     RETURN_BOOL(ctx() && pr_cache_purge((const uint8_t *)path,len));
 }
 extern int pr_download_issue(const uint8_t *,size_t,uint32_t,uint32_t,int,int,const uint8_t *,size_t,uint8_t *);
+extern int pr_download_issue_data(const uint8_t *,size_t,const uint8_t *,size_t,uint32_t,uint32_t,int,int,const uint8_t *,size_t,uint8_t *);
 extern int pr_download_revoke(const uint8_t *,size_t);
 #define DOWNLOAD_PREFIX "/_server/download/"
 static const char *pr_request_var(pr_context *c,const char *name) {
@@ -202,16 +203,15 @@ ZEND_BEGIN_ARG_WITH_RETURN_TYPE_MASK_EX(arginfo_server_create_download,0,1,MAY_B
     ZEND_ARG_TYPE_INFO(0,path,IS_STRING,0)
     ZEND_ARG_TYPE_INFO(0,options,IS_ARRAY,0)
 ZEND_END_ARG_INFO()
+ZEND_BEGIN_ARG_WITH_RETURN_TYPE_MASK_EX(arginfo_server_create_download_from_data,0,2,MAY_BE_STRING|MAY_BE_FALSE)
+    ZEND_ARG_TYPE_INFO(0,data,IS_STRING,0)
+    ZEND_ARG_TYPE_INFO(0,filename,IS_STRING,0)
+    ZEND_ARG_TYPE_INFO(0,options,IS_ARRAY,0)
+ZEND_END_ARG_INFO()
 ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_server_revoke_download,0,1,_IS_BOOL,0)
     ZEND_ARG_TYPE_INFO(0,url,IS_STRING,0)
 ZEND_END_ARG_INFO()
-PHP_FUNCTION(server_create_download) {
-    char *path;size_t len;HashTable *options=NULL;
-    ZEND_PARSE_PARAMETERS_START(1,2)
-        Z_PARAM_STRING(path,len)
-        Z_PARAM_OPTIONAL
-        Z_PARAM_ARRAY_HT(options)
-    ZEND_PARSE_PARAMETERS_END();
+static void pr_create_download_impl(INTERNAL_FUNCTION_PARAMETERS,char *path,size_t len,char *filename,size_t name_len,HashTable *options) {
     pr_context *c=ctx();
     const char *enabled=pr_request_var(c,"SERVER_GHOST_DOWNLOADS");
     if (!enabled || strcmp(enabled,"1") || SG(headers_sent)) RETURN_FALSE;
@@ -238,7 +238,9 @@ PHP_FUNCTION(server_create_download) {
     const char *ip=bind_ip ? pr_request_var(c,"REMOTE_ADDR") : NULL;
     if (bind_ip && !ip) RETURN_FALSE;
     uint8_t out[86];
-    if (!pr_download_issue((const uint8_t *)path,len,(uint32_t)ttl,(uint32_t)count,resume,bind,(const uint8_t *)ip,ip?strlen(ip):0,out)) RETURN_FALSE;
+    int ok=filename ? pr_download_issue_data((const uint8_t *)path,len,(const uint8_t *)filename,name_len,(uint32_t)ttl,(uint32_t)count,resume,bind,(const uint8_t *)ip,ip?strlen(ip):0,out)
+        : pr_download_issue((const uint8_t *)path,len,(uint32_t)ttl,(uint32_t)count,resume,bind,(const uint8_t *)ip,ip?strlen(ip):0,out);
+    if (!ok) RETURN_FALSE;
     char url[sizeof(DOWNLOAD_PREFIX)+43];
     int n=snprintf(url,sizeof(url),DOWNLOAD_PREFIX "%.43s",(char *)out);
     if (n<0 || (size_t)n>=sizeof(url)) {pr_download_revoke(out,43);RETURN_FALSE;}
@@ -253,6 +255,25 @@ PHP_FUNCTION(server_create_download) {
     const char cache[]="Cache-Control: private, no-store";
     if (sapi_add_header_ex((char *)cache,sizeof(cache)-1,1,1)==FAILURE) {pr_download_revoke(out,43);RETURN_FALSE;}
     RETURN_STRINGL(url,(size_t)n);
+}
+PHP_FUNCTION(server_create_download) {
+    char *path;size_t len;HashTable *options=NULL;
+    ZEND_PARSE_PARAMETERS_START(1,2)
+        Z_PARAM_STRING(path,len)
+        Z_PARAM_OPTIONAL
+        Z_PARAM_ARRAY_HT(options)
+    ZEND_PARSE_PARAMETERS_END();
+    pr_create_download_impl(INTERNAL_FUNCTION_PARAM_PASSTHRU,path,len,NULL,0,options);
+}
+PHP_FUNCTION(server_create_download_from_data) {
+    char *data,*filename;size_t len,name_len;HashTable *options=NULL;
+    ZEND_PARSE_PARAMETERS_START(2,3)
+        Z_PARAM_STRING(data,len)
+        Z_PARAM_STRING(filename,name_len)
+        Z_PARAM_OPTIONAL
+        Z_PARAM_ARRAY_HT(options)
+    ZEND_PARSE_PARAMETERS_END();
+    pr_create_download_impl(INTERNAL_FUNCTION_PARAM_PASSTHRU,data,len,filename,name_len,options);
 }
 PHP_FUNCTION(server_revoke_download) {
     char *url;size_t len;
@@ -269,6 +290,7 @@ static const zend_function_entry pr_classic_functions[] = {
     PHP_FE(saker_cache_clear,arginfo_saker_cache_clear)
     PHP_FE(saker_cache_purge,arginfo_saker_cache_purge)
     PHP_FE(server_create_download,arginfo_server_create_download)
+    PHP_FE(server_create_download_from_data,arginfo_server_create_download_from_data)
     PHP_FE(server_revoke_download,arginfo_server_revoke_download)
     PHP_FE_END
 };
@@ -276,6 +298,7 @@ static const zend_function_entry pr_inline_functions[] = {
     PHP_FE(saker_cache_clear,arginfo_saker_cache_clear)
     PHP_FE(saker_cache_purge,arginfo_saker_cache_purge)
     PHP_FE(server_create_download,arginfo_server_create_download)
+    PHP_FE(server_create_download_from_data,arginfo_server_create_download_from_data)
     PHP_FE(server_revoke_download,arginfo_server_revoke_download)
     PHP_FE(phrunner_run_once,arginfo_phrunner_callback)
     PHP_FE(phrunner_on_request,arginfo_phrunner_callback)
