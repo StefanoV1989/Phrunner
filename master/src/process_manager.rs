@@ -14,7 +14,7 @@ fn default_stop()->u64{15000}
 #[serde(rename_all="snake_case")]
 pub enum Restart { Never, #[default] OnFailure, Always }
 
-#[derive(Deserialize)]
+#[derive(Clone,Deserialize,Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Policy {
     #[serde(default)] pub restart:Restart,
@@ -45,7 +45,7 @@ impl Policy {
 // Administrator-owned definition. Never deserialize this from an untrusted
 // tenant request. Site identity, selected PHP runtime, cgroup and cwd
 // authorization are resolved by the executor, not by these syntax checks.
-#[derive(Deserialize)]
+#[derive(Clone,Deserialize,Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Definition {
     pub name:String,
@@ -55,7 +55,7 @@ pub struct Definition {
     #[serde(default)] pub env:HashMap<String,String>,
     #[serde(default)] pub policy:Policy,
 }
-fn safe_name(s:&str)->bool{
+pub fn safe_name(s:&str)->bool{
     !s.is_empty() && s.len()<=64 && s.as_bytes()[0].is_ascii_alphanumeric()
         && s.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'_'|b'-'))
 }
