@@ -13,7 +13,10 @@ Saker Server — public CLI
   sakerphp host --config MASTER_TOML
   sakerphp process [--state-dir PATH] list|save
   sakerphp process [--state-dir PATH] start --site HOST --name NAME --cwd PATH [OPTIONS] -- EXECUTABLE [ARGS ...]
-  sakerphp process [--state-dir PATH] start|stop|restart|status --site HOST --name NAME
+  sakerphp process [--state-dir PATH] start|stop|restart|status|delete --site HOST --name NAME
+  sakerphp process [--state-dir PATH] update --site HOST --name NAME --cwd PATH [OPTIONS] -- EXECUTABLE [ARGS ...]
+  sakerphp process [--state-dir PATH] logs --site HOST --name NAME [--stderr] [--bytes N]
+  sakerphp process [--state-dir PATH] watch|events --site HOST --name NAME [--after SEQUENCE]
   sakerphp version
   sakerphp versions MASTER_TOML
   sakerphp install MASTER_TOML RUNTIME_ID MANIFEST_TOML STORE_DIR SHA256
