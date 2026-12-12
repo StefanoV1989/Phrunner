@@ -21,6 +21,7 @@ mod process_control;
 mod process_owner;
 mod process_health;
 mod process_alerts;
+mod installer;
 mod audit;
 mod acme_http01;
 mod acme_client;
@@ -70,6 +71,9 @@ fn audited(command:&'static str,args:&[String],run:fn(&[String])->Result<(),Box<
 }
 fn main()->Result<(),Box<dyn std::error::Error>>{
     let args:Vec<String>=std::env::args().collect();
+    if args.get(1).map(String::as_str)==Some("installer"){
+        return installer::cli(&args[2..])
+    }
     if args.get(1).map(String::as_str)==Some("process"){
         return process_control::cli(&args[2..])
     }
