@@ -154,6 +154,7 @@ fn parse(args:&[String])->io::Result<(PathBuf,Operation)>{
     let mut policy=Policy{restart:Restart::Always,..Policy::default()};
     let mut env=HashMap::from([("PATH".into(),"/usr/bin:/bin".into())]);
     let mut custom=false;let mut command=None;
+    let mut logs=crate::process_logs::Policy::default();
     let mut health_tcp=None;let mut health_restart=false;
     let mut health_interval=5000u64;let mut health_timeout=1000u64;let mut health_grace=15000u64;let mut health_failures=3u32;let mut health_custom=false;
     let mut stderr=false;let mut bytes=8192usize;let mut after=0u64;let mut read_options=false;
@@ -170,6 +171,8 @@ fn parse(args:&[String])->io::Result<(PathBuf,Operation)>{
             "--health-timeout-ms"=>{health_timeout=take_flag(args,&mut i)?.parse().map_err(io::Error::other)?;custom=true;health_custom=true;},
             "--health-grace-ms"=>{health_grace=take_flag(args,&mut i)?.parse().map_err(io::Error::other)?;custom=true;health_custom=true;},
             "--health-failures"=>{health_failures=take_flag(args,&mut i)?.parse().map_err(io::Error::other)?;custom=true;health_custom=true;},
+            "--log-max-mib"=>{logs.max_mib=take_flag(args,&mut i)?.parse().map_err(io::Error::other)?;custom=true;},
+            "--log-rotations"=>{logs.rotations=take_flag(args,&mut i)?.parse().map_err(io::Error::other)?;custom=true;},
             "--site" if site.is_none()=>site=Some(take_flag(args,&mut i)?),
             "--name" if name.is_none()=>name=Some(take_flag(args,&mut i)?),
             "--cwd" if cwd.is_none()=>{cwd=Some(PathBuf::from(take_flag(args,&mut i)?));custom=true;},
@@ -191,7 +194,7 @@ fn parse(args:&[String])->io::Result<(PathBuf,Operation)>{
             let executable=if executable=="php"{PathBuf::from("/usr/bin/php")}else{PathBuf::from(executable)};
             if (health_restart||health_custom)&&health_tcp.is_none(){return Err(invalid("--health-restart requires --health-tcp"))}
             let health=health_tcp.map(|tcp|crate::process_health::Config{tcp,interval_ms:health_interval,timeout_ms:health_timeout,startup_grace_ms:health_grace,failure_threshold:health_failures,restart_on_unhealthy:health_restart});
-            let spec=Spec{command:Definition{name,executable,args:argv[1..].to_vec(),cwd:cwd.ok_or_else(||invalid("--cwd required when registering"))?,env,policy,health},limits,auto_start:true};
+            let spec=Spec{command:Definition{name,executable,args:argv[1..].to_vec(),cwd:cwd.ok_or_else(||invalid("--cwd required when registering"))?,env,policy,health,logs},limits,auto_start:true};
             spec.command.validate().map_err(invalid)?;spec.limits.validate()?;
             if op=="update"{Operation::Update{site,spec}}else{Operation::Register{site,spec}}
         }
