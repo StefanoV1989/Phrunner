@@ -73,7 +73,7 @@ jobs:
         if: ${{ (github.event_name == 'push' && (contains(github.event.head_commit.message, '[checkpoint]') || contains(github.event.head_commit.message, '[benchmark]'))) || (github.event_name == 'workflow_dispatch' && (!inputs.master_only || inputs.benchmark)) }}
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential pkg-config autoconf bison re2c curl xz-utils libxml2-dev libssl-dev libcurl4-openssl-dev libonig-dev libicu-dev libpq-dev libzip-dev libjpeg-dev libpng-dev libfreetype6-dev libsodium-dev libsqlite3-dev zlib1g-dev wrk gdb pgbouncer brotli
+          sudo apt-get install -y build-essential pkg-config autoconf bison re2c curl xz-utils libxml2-dev libssl-dev libcurl4-openssl-dev libonig-dev libicu-dev libpq-dev libzip-dev libjpeg-dev libpng-dev libfreetype6-dev libsodium-dev libsqlite3-dev zlib1g-dev wrk gdb pgbouncer brotli dpkg-dev apt-utils gnupg
       - name: Restore PHP SDK
         if: ${{ (github.event_name == 'push' && (contains(github.event.head_commit.message, '[checkpoint]') || contains(github.event.head_commit.message, '[benchmark]'))) || (github.event_name == 'workflow_dispatch' && (!inputs.master_only || inputs.benchmark)) }}
         id: php-cache
@@ -140,6 +140,25 @@ jobs:
           "$release_dir/sakerserver" installer plan "$release_dir" "$release_sha" | python3 -c 'import json,sys; r=json.load(sys.stdin); assert r["verified"] and not r["applied"]'
           "$release_dir/sakerserver" installer inventory | python3 -c 'import json,sys; assert not json.load(sys.stdin)["activation_performed"]'
           sudo python3 -u tests/installer_stage.py
+      - name: Build native Debian packages and test signed APT lifecycle
+
+        if: ${{ (github.event_name == 'push' && (contains(github.event.head_commit.message, '[checkpoint]') || contains(github.event.head_commit.message, '[benchmark]'))) || (github.event_name == 'workflow_dispatch' && (!inputs.master_only || inputs.benchmark)) }}
+        run: |
+          set -euo pipefail
+          release_sha="$(sha256sum dist/phrunner-linux-x86_64/release-manifest.json | cut -d' ' -f1)"
+          bash scripts/package-deb.sh 0.0.1 "$release_sha"
+          bash scripts/package-deb.sh 0.0.2 "$release_sha"
+          export GNUPGHOME="$(mktemp -d "$RUNNER_TEMP/saker-sign.XXXXXXXX")"
+          chmod 0700 "$GNUPGHOME"
+          trap 'rm -rf -- "$GNUPGHOME"' EXIT
+          gpg --batch --passphrase '' --quick-generate-key 'Saker CI fixture <fixture@invalid.example>' rsa2048 sign 1d
+          fingerprint="$(gpg --batch --with-colons --list-secret-keys | awk -F: '$1=="fpr"{print $10; exit}')"
+          bash scripts/package-apt-repository.sh "$PWD/dist/apt-ci" noble "$fingerprint" "$PWD/dist/sakerserver_0.0.1_amd64.deb" "$PWD/dist/sakerserver_0.0.2_amd64.deb"
+          docker run --rm -v "$PWD/dist/apt-ci:/test-repo:ro" -v "$PWD/tests/apt_lifecycle.sh:/test.sh:ro" ubuntu:24.04 /bin/bash /test.sh
+      - name: Verify native package systemd activation and upgrade
+
+        if: ${{ (github.event_name == 'push' && (contains(github.event.head_commit.message, '[checkpoint]') || contains(github.event.head_commit.message, '[benchmark]'))) || (github.event_name == 'workflow_dispatch' && (!inputs.master_only || inputs.benchmark)) }}
+        run: sudo env SAKER_DISPOSABLE_CI=1 python3 -u tests/apt_systemd.py
       - name: Verify real MySQL and PostgreSQL native pools and isolated multi-profile hosting
         if: ${{ (github.event_name == 'push' && (contains(github.event.head_commit.message, '[checkpoint]') || contains(github.event.head_commit.message, '[benchmark]'))) || (github.event_name == 'workflow_dispatch' && (!inputs.master_only || inputs.benchmark)) }}
         run: |
