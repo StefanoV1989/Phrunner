@@ -10,7 +10,11 @@ paths=[pathlib.Path(x) for x in ("/etc/saker","/var/lib/saker","/opt/saker-apt",
     "/usr/lib/systemd/system/sakerserver.service","/etc/systemd/system/sakerserver.service")]
 assert not any(os.path.lexists(p) for p in paths), "nonempty host; refuse fixture"
 def run(*args):
-    return subprocess.run(list(map(str,args)),check=True,text=True,capture_output=True,timeout=400).stdout.strip()
+    result=subprocess.run(list(map(str,args)),text=True,capture_output=True,timeout=400)
+    if result.returncode!=0:
+        print(f"FAILED {args}: {result.returncode}\n{result.stdout}\n{result.stderr}",flush=True)
+        result.check_returncode()
+    return result.stdout.strip()
 def systemctl(*args): return run("/usr/bin/systemctl",*args)
 def get():
     c=http.client.HTTPConnection("127.0.0.1",18243,timeout=3)
@@ -27,7 +31,7 @@ installed=False
 with tempfile.TemporaryDirectory(prefix="saker-apt-ci-",dir="/var/lib") as td:
     base=pathlib.Path(td);base.chmod(0o755)
     try:
-        run("dpkg","-i",deb1);installed=True
+        run("apt-get","install","-y",deb1);installed=True
         config=pathlib.Path("/etc/saker")
         state=pathlib.Path("/var/lib/saker")
         sha=hashlib.sha256(pathlib.Path("/usr/lib/sakerserver/release-manifest.json").read_bytes()).hexdigest()
@@ -50,9 +54,12 @@ isolate_users=true
 restart_workers=true
 cgroup_parent="/sys/fs/cgroup/system.slice/sakerserver.service/sites"
 process_state_dir="/var/lib/saker/processes"
+[runtimes.php85]
+binary={json.dumps(str(release/"phrunner"))}
+php_version="8.5.13"
 [[sites]]
 hosts=["fixture.test"]
-runtime={json.dumps(str(release/"phrunner"))}
+runtime_id="php85"
 config={json.dumps(str(worker))}
 uid={uid}
 gid={uid}
@@ -68,7 +75,7 @@ pids_max=64
         assert pathlib.Path("/sys/fs/cgroup/system.slice/sakerserver.service/supervisor/cgroup.procs").read_text().strip()==str(first)
         (state/"processes/fixture-state").write_text("preserve")
         before=cfg.read_bytes()
-        run("dpkg","-i",deb2)
+        run("apt-get","install","-y",deb2)
         second=ready()
         assert first!=second and get()["version"]=="8.5.13"
         assert cfg.read_bytes()==before and (state/"processes/fixture-state").read_text()=="preserve"
@@ -84,7 +91,7 @@ pids_max=64
         raise
     finally:
         # Only on the preflight-clean disposable VM. Never use this in production.
-        if installed:subprocess.run(["dpkg","-r","sakerserver"],check=False)
+        if installed or pathlib.Path("/usr/lib/sakerserver").exists():subprocess.run(["dpkg","-r","sakerserver"],check=False)
         subprocess.run(["systemctl","stop","sakerserver.service"],check=False)
         subprocess.run(["systemctl","disable","sakerserver.service"],check=False)
         for path in ("/etc/saker","/var/lib/saker","/opt/saker-apt"):
