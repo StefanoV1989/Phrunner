@@ -33,4 +33,30 @@ with tempfile.TemporaryDirectory(prefix='saker-package-',dir='/var/lib') as td:
         assert run().returncode!=0
         runtime.chmod(0o555)
         assert run().returncode==0
-print('SAKER_RUNTIME_PACKAGE_OK exact binary, PHP version, architecture, defaults, integrity and immutable mode',flush=True)
+    # Verify actual build-generated schema-2 artifacts under protected paths.
+    for version,wrong_version in [('8.4.28','8.5.13'),('8.5.13','8.4.28')]:
+        source=ROOT/f'dist/runtime-php-{version}-linux-x86_64'
+        directory=base/f'v2-{version}';shutil.copytree(source,directory)
+        directory.chmod(0o755)
+        manifest=directory/'manifest.toml';manifest.chmod(0o644)
+        cli=directory/'php-cli'
+        original=manifest.read_text()
+        def check():
+            return subprocess.run([str(MASTER),'runtime-package-check',str(manifest),sha(manifest)],capture_output=True,text=True,timeout=30)
+        r=check();assert r.returncode==0 and 'cli=true' in r.stdout,(r.stdout,r.stderr)
+        original_cli=sha(cli)
+        # A digest-correct CLI from the wrong PHP version must be rejected
+        # by native unprivileged startup verification, not just checksum.
+        cli.chmod(0o755)
+        shutil.copyfile(ROOT/f'dist/runtime-php-{wrong_version}-linux-x86_64/php-cli',cli)
+        cli.chmod(0o555)
+        manifest.write_text(original.replace(original_cli,sha(cli)))
+        r=check();assert r.returncode!=0 and 'PHP CLI version' in r.stderr,r.stderr
+        manifest.write_text(original)
+        r=check();assert r.returncode!=0 and 'binary checksum mismatch' in r.stderr,r.stderr
+        manifest.write_text(original.replace('schema=2','schema=1'))
+        assert check().returncode!=0
+        cli.unlink()
+        manifest.write_text(original)
+        assert check().returncode!=0
+print('SAKER_RUNTIME_PACKAGE_OK exact binary, PHP version, architecture, defaults, CLI companion integrity and immutable mode',flush=True)
