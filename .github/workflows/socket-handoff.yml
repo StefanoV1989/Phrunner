@@ -137,6 +137,7 @@ jobs:
           "$release_dir/sakerserver" installer check "$release_dir" "$release_sha" | python3 -c 'import json,sys; r=json.load(sys.stdin); assert r["verified"] and not r["payload_executed"]'
           "$release_dir/sakerserver" installer plan "$release_dir" "$release_sha" | python3 -c 'import json,sys; r=json.load(sys.stdin); assert r["verified"] and not r["applied"]'
           "$release_dir/sakerserver" installer inventory | python3 -c 'import json,sys; assert not json.load(sys.stdin)["activation_performed"]'
+          sudo python3 -u tests/installer_stage.py
       - name: Verify real MySQL and PostgreSQL native pools and isolated multi-profile hosting
         if: ${{ (github.event_name == 'push' && (contains(github.event.head_commit.message, '[checkpoint]') || contains(github.event.head_commit.message, '[benchmark]'))) || (github.event_name == 'workflow_dispatch' && (!inputs.master_only || inputs.benchmark)) }}
         run: |
