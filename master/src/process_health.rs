@@ -94,6 +94,23 @@ mod tests{
         assert_eq!(m.observe(3000,&p,true),None);
         assert_eq!(m.snapshot(3000)["last_unhealthy_ms"],1000);
     }
+    #[test]fn real_local_socket_health_transition(){
+        let listener=std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut p=policy();p.tcp=listener.local_addr().unwrap();p.startup_grace_ms=0;
+        p.failure_threshold=1;
+        let mut m=Monitor::new(0,&p);let clock=std::time::Instant::now();
+        let wait=|monitor:&mut Monitor,expected:Change|{
+            let end=std::time::Instant::now()+Duration::from_secs(4);
+            while std::time::Instant::now()<end{
+                if monitor.tick(clock.elapsed().as_millis() as u64,&p).unwrap()==Some(expected){return}
+                thread::sleep(Duration::from_millis(10));
+            }
+            panic!("local health transition timeout");
+        };
+        wait(&mut m,Change::Healthy);
+        drop(listener);
+        wait(&mut m,Change::Unhealthy);
+    }
     #[test]fn rejects_remote_and_bad_timeout(){
         let mut p=policy();assert!(p.validate().is_ok());
         p.tcp="192.0.2.1:8080".parse().unwrap();assert!(p.validate().is_err());
