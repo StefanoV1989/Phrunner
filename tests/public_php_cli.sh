@@ -67,6 +67,9 @@ assert $'phrunner-master\ninstaller\ninventory' installer inventory
 assert $'phrunner-master\ninstaller\ncheck\npackage\nabc' installer check package abc
 assert $'phrunner-master\ninstaller\nplan\npackage\nabc' installer plan package abc
 assert $'phrunner-master\ninstaller\nstage\npackage\nabc\nstore' installer stage package abc store
+assert $'phrunner-master\ninstaller\ninit\n/opt/saker' installer init /opt/saker
+assert $'phrunner-master\ninstaller\nstatus\n/opt/saker' installer status /opt/saker
+assert $'phrunner-master\ninstaller\nselect-initial\n/opt/saker\nabc' installer select-initial /opt/saker abc
 if "$s" installer make-manifest package dev; then exit 1; fi
 if "$s" installer apply package abc; then exit 1; fi
 echo SAKER_PUBLIC_PHP_CLI_OK
