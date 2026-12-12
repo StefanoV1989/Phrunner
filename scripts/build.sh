@@ -24,5 +24,10 @@ cp .build/php-8.5.13/LICENSE dist/phrunner-linux-x86_64/licenses/PHP-LICENSE
 cp LICENSE dist/phrunner-linux-x86_64/licenses/PHrunner-LICENSE
 # Record dynamic system dependencies; only Zend/PHP itself is statically linked.
 ldd target/release/phrunner > dist/phrunner-linux-x86_64/system-libraries.txt
+release_dir="$PWD/dist/phrunner-linux-x86_64"
+rm -f "$release_dir/release-manifest.json" "$release_dir/release-manifest.sha256"
+release_id="$(git rev-parse --verify HEAD)"
+target/master/release/phrunner-master installer make-manifest "$release_dir" "$release_id"
+(cd "$release_dir" && sha256sum release-manifest.json > release-manifest.sha256)
 tar -C dist -czf dist/phrunner-linux-x86_64.tar.gz phrunner-linux-x86_64
 (cd dist && sha256sum phrunner-linux-x86_64.tar.gz > phrunner-linux-x86_64.tar.gz.sha256)
