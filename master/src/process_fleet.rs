@@ -191,7 +191,7 @@ mod integration{
         let status=||call(Operation::Status{site:"a.test".into(),name:"sync".into()});
         let fleet=start();
         let spec=Spec{
-            command:Definition{name:"sync".into(),executable:"/bin/sh".into(),args:vec!["-c".into(),"printf 'fixture stdout\\n'; printf 'fixture stderr\\n' >&2; exec /bin/sleep 60".into()],cwd:"/".into(),env:HashMap::new(),policy:Policy{restart:Restart::Always,initial_delay_ms:100,stop_timeout_ms:1000,..Policy::default()}},
+            command:Definition{name:"sync".into(),executable:"/bin/sh".into(),args:vec!["-c".into(),"printf 'fixture stdout\\n'; printf 'fixture stderr\\n' >&2; exec /bin/sleep 60".into()],cwd:"/".into(),env:HashMap::new(),policy:Policy{restart:Restart::Always,initial_delay_ms:100,stop_timeout_ms:1000,..Policy::default()},health:None},
             limits:Limits{cpu_millis:500,memory_mib:64,pids_max:16},auto_start:true
         };
         call(Operation::Register{site:"a.test".into(),spec});
