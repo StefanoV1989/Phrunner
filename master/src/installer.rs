@@ -617,6 +617,72 @@ mod tests{
         assert!(UNIT.contains("Type=notify")&&UNIT.contains("NotifyAccess=main"));
         println!("SAKER_INSTALLER_LAYOUT_OK");
     }
+    #[test]
+    #[ignore = "requires root and disposable protected /var/lib subtree"]
+    fn transactional_update_and_recovery(){
+        struct Mock{running:bool,executable:PathBuf,prefix:PathBuf,fail_candidate:Option<String>,fail_stop:bool}
+        impl Service for Mock{
+            fn stop(&mut self)->io::Result<()>{
+                if self.fail_stop{return Err(invalid("simulated stop failure"))}
+                self.running=false;Ok(())
+            }
+            fn start(&mut self)->io::Result<()>{
+                let current=raw_selection(&self.prefix)?;
+                if self.fail_candidate.as_ref()==Some(&current){return Err(invalid("simulated startup failure"))}
+                self.executable=self.prefix.join("releases").join(current).join("phrunner-master");
+                self.running=true;Ok(())
+            }
+            fn healthy(&mut self,expected:&Path)->io::Result<()>{
+                if !self.running||self.executable!=expected{return Err(invalid("simulated not ready"))}
+                Ok(())
+            }
+        }
+        require_root().unwrap();
+        let mut n=[0u8;16];getrandom::getrandom(&mut n).unwrap();
+        let base=Path::new("/var/lib").join(format!("saker-update-ci-{:032x}",u128::from_le_bytes(n)));
+        fs::create_dir(&base).unwrap();
+        let _fixture=Fixture(base.clone());
+        let prefix=base.join("installation");init_prefix(&prefix).unwrap();
+        let make=|id:&str|->String{
+            let source=fixture();
+            let manifest=make_manifest(&source.0,id).unwrap();
+            let digest=publish(&source.0,&manifest);
+            stage(&source.0,&digest,&prefix.join("releases")).unwrap();digest
+        };
+        let old=make("old");let new=make("new");let bad=make("bad");
+        select_initial(&prefix,&old).unwrap();
+        let config=base.join("master.toml");fs::write(&config,"keep").unwrap();
+        let mut service=Mock{running:false,executable:PathBuf::new(),prefix:prefix.clone(),fail_candidate:None,fail_stop:false};
+        service.start().unwrap();
+        // Serialize writers without changing the selected release.
+        let lock=transaction_lock(&prefix).unwrap();
+        assert!(update(&prefix,&new,&mut service).is_err());drop(lock);
+        update(&prefix,&new,&mut service).unwrap();
+        assert_eq!(selected(&prefix).unwrap(),Some(new.clone()));
+        assert!(pending(&prefix).unwrap().is_none());
+        service.fail_candidate=Some(bad.clone());
+        let err=update(&prefix,&bad,&mut service).unwrap_err();
+        assert!(err.to_string().contains("previous release restored"));
+        assert_eq!(selected(&prefix).unwrap(),Some(new.clone()));
+        assert!(service.running&&pending(&prefix).unwrap().is_none());
+        // Interruption after publishing the journal and switching the link.
+        let p=Pending{schema:1,previous:new.clone(),candidate:bad.clone()};
+        publish_file(&prefix.join(PENDING),&serde_json::to_vec(&p).unwrap(),0o600).unwrap();
+        service.stop().unwrap();switch_selection(&prefix,&new,&bad).unwrap();
+        assert!(update(&prefix,&old,&mut service).is_err());
+        service.fail_stop=true;
+        assert!(recover(&prefix,&mut service).is_err());
+        assert_eq!(pending(&prefix).unwrap(),Some(p));
+        service.fail_stop=false;
+        recover(&prefix,&mut service).unwrap();
+        assert_eq!(selected(&prefix).unwrap(),Some(new.clone()));
+        assert!(service.running&&pending(&prefix).unwrap().is_none());
+        // Explicit rollback uses the same health-gated transaction.
+        update(&prefix,&old,&mut service).unwrap();
+        assert_eq!(selected(&prefix).unwrap(),Some(old));
+        assert_eq!(fs::read_to_string(config).unwrap(),"keep");
+        println!("SAKER_INSTALLER_UPDATE_OK");
+    }
     #[test]fn collision_dangling_symlink(){
         let f=fixture();let p=f.0.join("sakerserver");fs::remove_file(&p).unwrap();symlink("missing",&p).unwrap();
         assert_eq!(presence(&p).unwrap()["occupied"],true);assert_eq!(presence(&p).unwrap()["kind"],"symlink");
