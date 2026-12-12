@@ -11,7 +11,7 @@ conflict=0
 check_dir() {
     local dir="$1" name path
     [[ -n "$dir" ]] || dir=.
-    for name in saker-server sakerphp; do
+    for name in saker saker-server sakerphp; do
         path="$dir/$name"
         if [[ -n "${seen[$path]+x}" ]]; then continue; fi
         seen["$path"]=1
@@ -36,4 +36,4 @@ if ((conflict)); then
     printf '%s\n' 'Refusing automatic global CLI installation. Inspect ownership and choose an isolated installation path or an explicitly approved alternate command.' >&2
     exit 1
 fi
-printf '%s\n' 'No existing saker-server or sakerphp file detected in PATH or standard installation locations.'
+printf '%s\n' 'No existing saker, saker-server or sakerphp file detected in PATH or standard installation locations.'
