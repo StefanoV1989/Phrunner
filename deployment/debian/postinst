@@ -1,0 +1,58 @@
+#!/bin/sh
+set -eu
+umask 077
+[ "$1" = configure ] || exit 0
+fail() { echo "sakerserver: $*" >&2; exit 1; }
+exists() { [ -e "$1" ] || [ -L "$1" ]; }
+protected_dir() {
+    [ -d "$1" ] && [ ! -L "$1" ] && [ "$(stat -c '%u:%a' "$1")" = "0:$2" ] || fail "unsafe directory: $1"
+}
+owner=/var/lib/saker/.apt-owner
+if ! exists "$owner"; then
+    for p in /etc/saker /var/lib/saker /opt/saker-apt; do
+        if exists "$p"; then fail "unowned layout; inspect interrupted install"; fi
+    done
+    install -d -m 0755 /etc/saker /opt/saker-apt /opt/saker-apt/releases
+    install -d -m 0700 /var/lib/saker /var/lib/saker/processes
+    (set -C; printf '%s\n' 'saker-server:apt:v1' > "$owner")
+    sync -f /var/lib/saker
+fi
+protected_dir /etc/saker 755
+protected_dir /var/lib/saker 700
+protected_dir /var/lib/saker/processes 700
+protected_dir /opt/saker-apt 755
+protected_dir /opt/saker-apt/releases 755
+[ ! -L "$owner" ] && [ -f "$owner" ] && [ "$(stat -c '%u:%a:%h' "$owner")" = 0:600:1 ] &&
+    [ "$(cat "$owner")" = 'saker-server:apt:v1' ] || fail "unowned layout"
+# Preserve immutable native runtime copies across dpkg upgrades. Existing site
+# runtime pins remain valid until a separate explicit PHP migration.
+package=/usr/lib/sakerserver
+sha="$(sha256sum "$package/release-manifest.json" | cut -d ' ' -f 1)"
+release=/opt/saker-apt/releases/$sha
+if exists "$release"; then
+    protected_dir "$release" 755
+    "$package/phrunner-master" installer check "$release" "$sha" >/dev/null
+    for f in phrunner phrunner-master php-cli sakerserver; do
+        [ "$(stat -c '%u:%a:%h' "$release/$f")" = 0:555:1 ] || fail "unsafe retained executable"
+    done
+else
+    "$package/phrunner-master" installer stage "$package" "$sha" /opt/saker-apt/releases >/dev/null
+fi
+# No first-install listener, generated public site, or boot enable.
+# Resume an existing active service only after package configuration succeeds.
+marker=/var/lib/saker/.apt-restart-needed
+if [ -d /run/systemd/system ]; then
+    systemctl daemon-reload
+    if exists "$marker"; then
+        [ ! -L "$marker" ] && [ -f "$marker" ] && [ "$(stat -c '%u:%a:%h' "$marker")" = 0:600:1 ] || fail "invalid restart marker"
+        [ "$(systemctl show -p FragmentPath --value sakerserver.service)" = /usr/lib/systemd/system/sakerserver.service ] || fail "unexpected unit"
+        [ "$(systemctl show -p DropInPaths --value sakerserver.service)" = "" ] || fail "unreviewed systemd override"
+        systemctl start sakerserver.service
+        systemctl is-active --quiet sakerserver.service || fail "service not ready; retain restart marker"
+        pid="$(systemctl show -p MainPID --value sakerserver.service)"
+        [ "$pid" -gt 1 ] && [ "$(readlink "/proc/$pid/exe")" = /usr/lib/sakerserver/phrunner-master ] || fail "unexpected executable"
+        rm "$marker"
+        sync -f /var/lib/saker
+    fi
+fi
+printf '%s\n' "Saker Server native runtime: $release"
