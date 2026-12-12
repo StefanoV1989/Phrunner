@@ -9,7 +9,8 @@ cp target/master/release/phrunner-master LICENSE dist/phrunner-master-linux-x86_
 # Management-only archive uses the same public command, no saker-master alias.
 rm -f dist/phrunner-master-linux-x86_64/saker-master dist/phrunner-master-linux-x86_64/saker dist/phrunner-master-linux-x86_64/sakerphp
 rm -f dist/phrunner-master-linux-x86_64/saker-server
-install -m 0755 scripts/saker dist/phrunner-master-linux-x86_64/saker
+rm -f dist/phrunner-master-linux-x86_64/sakerserver
+install -m 0755 scripts/sakerserver dist/phrunner-master-linux-x86_64/sakerserver
 
 
 tar -C dist -czf dist/phrunner-master-linux-x86_64.tar.gz phrunner-master-linux-x86_64
