@@ -379,3 +379,7 @@ Per-process opt-in indexed profiles under root-private master [sites.env]: PHRUN
 Final gate adds real MySQL 8.4 and PostgreSQL 17 disposable service tests, legacy MySQL and PG fixtures, multi-pool fixture through isolated master with cold RSA authentication (no priming), simultaneous profiles, direct unmatched profile, wrong password, actual DB grants, per-profile saturation/reset/idle reaping, deployment and shutdown, plus original full regression and fixed PHP benchmark. Functional regression and unchanged paired benchmark retry passed; benchmark remains direct uncached PHP regression, enabled-pool throughput measurement still separate. Saker Panel database provisioning and quotas remain future work.
 
 See the [indexed configuration example and PDO contract](php-databases.md#indexed-profiles-configuration-example) for exact keys, trusted RSA PEM, migration and limits.
+
+## Optional native Process Manager (verified)
+
+Master top-level process_state_dir: absent disables; absolute canonical root-owned 0700 existing directory, isolated root master and dedicated cgroup v2 parent required. runtimes.ID.cli: optional table, binary and sha256 required, checksum-pinned protected native CLI companion. sites.processes: array of tables, default empty; command and limits required; auto_start defaults false. See [Process Manager](process-manager.md) for complete declarative TOML, health/log/restart policy ranges and defaults, CLI and limitations.
