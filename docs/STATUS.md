@@ -646,3 +646,7 @@ New CLI examples:
 - `sudo saker-server process save`
 
 Added focused Linux root/cgroup fixture: real isolated foreground process, CLI-protocol dynamic register, output, events, restart, metrics, clean fleet restore, operator stopped restore and delete persistence; public launcher and collision tests cover new name. Request one focused PHP-free midpoint now; full suite and benchmark remain at macroarea closure. Fixture does not yet establish full master SIGKILL/reboot recovery, native PHP CLI or app-health compatibility. Next: application-level health probes, lifecycle robustness, log retention configuration, Panel event taxonomy and cron scheduler. Do not claim verified behavior until CI passes.
+
+### Process midpoint recovery
+
+Run [48828568479](https://github.com/StefanoV1989/Phrunner/actions/runs/48828568479), job 150136416251: native master release compilation succeeded; process unit suite 11 passed, 0 failed, 1 privileged integration ignored pending its dedicated step. The package exposed the canonical saker-server help successfully. The launcher fixture failed before privileged integration due to malformed Bash assertions (bare assert, unbound positional argument). Corrected three fixture lines in 02ec2a6194843a19fd85507dca7ad3a4a2e4a534 without changing runtime source, test expectations, or benchmark thresholds. Repeat focused midpoint only; privileged integration remains unverified.
