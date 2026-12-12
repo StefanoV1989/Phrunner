@@ -45,10 +45,13 @@ fn verify_extension(e:&Extension)->Result<()>{
 struct Config{process_state_dir:Option<PathBuf>,#[serde(default)] http3:bool,#[serde(default)] audit_log:bool,tls_notifications:Option<crate::tls_notifications::Policy>,#[serde(default)] acme_renewal:crate::acme_policy::Policy,listen:SocketAddr,http_listen:Option<SocketAddr>,sites:Vec<Site>,#[serde(default)] tls:bool,#[serde(default)] public_tls:bool,#[serde(default)] public_http:bool,#[serde(default)] isolate_users:bool,#[serde(default)] restart_workers:bool,cgroup_parent:Option<PathBuf>,#[serde(default)] runtimes:HashMap<String,Runtime>,catalog_marker:Option<PathBuf>}
 #[derive(Deserialize,Serialize,Clone,PartialEq,Eq)]
 #[serde(deny_unknown_fields)]
-struct Runtime{binary:PathBuf,php_version:String,#[serde(default,skip_serializing_if="Option::is_none")] package:Option<RuntimePackagePin>,#[serde(default)] extensions:HashMap<String,Extension>}
+struct Runtime{binary:PathBuf,php_version:String,#[serde(default,skip_serializing_if="Option::is_none")] cli:Option<CliPin>,#[serde(default,skip_serializing_if="Option::is_none")] package:Option<RuntimePackagePin>,#[serde(default)] extensions:HashMap<String,Extension>}
 #[derive(Deserialize,Serialize,Clone,PartialEq,Eq)]
 #[serde(deny_unknown_fields)]
 struct RuntimePackagePin{manifest:PathBuf,sha256:String}
+#[derive(Deserialize,Serialize,Clone,PartialEq,Eq)]
+#[serde(deny_unknown_fields)]
+struct CliPin{binary:PathBuf,sha256:String}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RuntimePackageManifest{schema:u32,php_version:String,architecture:String,binary_sha256:String,defaults_sha256:String}
@@ -202,7 +205,7 @@ pub fn install_runtime_package(args:&[String])->Result<()>{
     let installed=RuntimePackagePin{manifest:destination.join("manifest.toml"),sha256:source.sha256};
     let (verified,binary,defaults)=read_runtime_package(&installed)?;
     if verified.php_version!=package.php_version{return Err("runtime package copy version mismatch".into())}
-    let runtime=Runtime{binary,php_version:verified.php_version,package:Some(installed),extensions:HashMap::new()};
+    let runtime=Runtime{binary,php_version:verified.php_version,package:Some(installed),cli:None,extensions:HashMap::new()};
     // Native startup probe under the reserved unprivileged identity; also
     // rejects defaults for directives absent from this exact build.
     let names=crate::php_ini_migration::catalog(&discover_ini_inventory(&runtime,"")?)?;
@@ -240,7 +243,7 @@ pub fn check_runtime_package(args:&[String])->Result<()>{
     if unsafe{libc::geteuid()}!=0||args.len()!=2{return Err("usage (root): sakerphp package check MANIFEST_TOML MANIFEST_SHA256".into())}
     let pin=RuntimePackagePin{manifest:PathBuf::from(&args[0]),sha256:args[1].clone()};
     let (package,binary,defaults)=read_runtime_package(&pin)?;
-    let runtime=Runtime{binary,php_version:package.php_version,package:Some(pin),extensions:HashMap::new()};
+    let runtime=Runtime{binary,php_version:package.php_version,package:Some(pin),cli:None,extensions:HashMap::new()};
     let names=crate::php_ini_migration::catalog(&discover_ini_inventory(&runtime,"")?)?;
     let values=crate::ini_portable::parse(&read_toml(&defaults)?)?;
     if values.keys().any(|k|!names.contains(k)){return Err("runtime package defaults contain unregistered directives".into())}
@@ -314,6 +317,12 @@ fn validate_catalog(entries:Catalog,base:&Path,isolated:bool)->Result<Catalog>{
         if !binary.is_file()||std::fs::metadata(&binary)?.mode()&0o111==0{return Err("invalid registered runtime executable".into())}
         if isolated{protected(&binary,false)?;}
         entry.binary=binary;
+        if let Some(cli)=entry.cli.as_mut(){
+            if !isolated||!digest_valid(&cli.sha256){return Err("PHP CLI companion requires isolated catalog and SHA256".into())}
+            let path=base.join(&cli.binary);protected(&path,false)?;
+            cli.binary=std::fs::canonicalize(path)?;verify_runtime_binary(&cli.binary,&cli.sha256)?;
+            if cli.binary==entry.binary{return Err("CLI companion must be a separate PHP CLI executable".into())}
+        }
         if entry.package.is_some(){
             if !isolated{return Err("pinned runtime packages require isolated administrator mode".into())}
             pinned_defaults(&entry)?;
@@ -341,6 +350,7 @@ fn load_catalog_revision(path:&Path,base:&Catalog)->Result<Catalog>{
     for (id,entry) in additions{
         if let Some(old)=combined.get_mut(&id){
             if old.binary!=entry.binary||old.php_version!=entry.php_version||old.package!=entry.package{return Err("catalog runtime identity cannot change".into())}
+            if let Some(cli)=entry.cli{if old.cli.as_ref().is_some_and(|c|c!=&cli){return Err("catalog CLI identity cannot change".into())}old.cli=Some(cli);}
             for (name,module) in entry.extensions{
                 if old.extensions.get(&name).is_some_and(|existing|existing!=&module){return Err("catalog extension identity cannot change".into())}
                 old.extensions.insert(name,module);
@@ -355,7 +365,7 @@ fn load_catalog_revision(path:&Path,base:&Catalog)->Result<Catalog>{
 // Additive-only revisions: old runtime/extension identities are retained
 // so committed site revisions can always restart and roll back.
 fn retains_catalog(old:&Catalog,new:&Catalog)->bool{
-    old.iter().all(|(id,e)|new.get(id).is_some_and(|n|n.binary==e.binary&&n.php_version==e.php_version&&n.package==e.package&&e.extensions.iter().all(|(name,x)|n.extensions.get(name)==Some(x))))
+    old.iter().all(|(id,e)|new.get(id).is_some_and(|n|n.binary==e.binary&&n.php_version==e.php_version&&n.package==e.package&&e.cli.as_ref().is_none_or(|cli|n.cli.as_ref()==Some(cli))&&e.extensions.iter().all(|(name,x)|n.extensions.get(name)==Some(x))))
 }
 pub fn audit_enabled(path:&Path)->bool{
     let result=(||->Result<bool>{
@@ -513,7 +523,7 @@ pub fn serve(path:&Path)->Result<()>{
         validate_worker(&site,&site.config,address,uses_tls)?;
         resolve_runtime(&site,&site.config,&runtimes)?;
         if cfg.process_state_dir.is_some(){
-            let identity=crate::process_control::SiteIdentity{host:site.hosts[0].clone(),uid:site.uid.ok_or("process manager requires site uid")?,gid:site.gid.ok_or("process manager requires site gid")?};
+            let identity=crate::process_control::SiteIdentity{host:site.hosts[0].clone(),uid:site.uid.ok_or("process manager requires site uid")?,gid:site.gid.ok_or("process manager requires site gid")?,php_cli:process_php_cli(&site,&runtimes)?};
             for host in &site.hosts{process_sites.insert(host.clone(),identity.clone());}
         }
         if !site.processes.is_empty(){
@@ -522,7 +532,8 @@ pub fn serve(path:&Path)->Result<()>{
             let uid=site.uid.ok_or("process manager requires site uid")?;
             let gid=site.gid.ok_or("process manager requires site gid")?;
             if prepared_processes.len()+site.processes.len()>crate::process_fleet::MAX_PROCESSES{return Err("too many supervised processes per master".into())}
-            prepared_processes.extend(crate::process_fleet::prepare(dir,parent,uid,gid,std::mem::take(&mut site.processes))?);
+            let identity=process_sites.get(&site.hosts[0]).ok_or("missing process site identity")?;
+            prepared_processes.extend(crate::process_fleet::prepare(dir,parent,uid,gid,identity.php_cli.as_ref(),std::mem::take(&mut site.processes))?);
         }
         sites.push((site,watch));
 
@@ -703,6 +714,22 @@ fn resolve_runtime(site:&Site,config:&Path,catalog:&Catalog)->Result<(PathBuf,Op
     if let Some(e)=entry{pinned_defaults(e)?;}
     let selected=selected_extensions(entry,php)?;
     Ok((binary,version,selected))
+}
+fn process_php_cli(site:&Site,catalog:&Catalog)->Result<Option<crate::process_control::PhpCli>>{
+    let worker:toml::Value=toml::from_str(&read_toml(&site.config)?)?;
+    let php=worker.get("php");
+    let id=php.and_then(|p|p.get("runtime_id")).and_then(|v|v.as_str()).or(site.runtime_id.as_deref());
+    let Some(entry)=id.and_then(|id|catalog.get(id))else{return Ok(None)};
+    let Some(cli)=&entry.cli else{return Ok(None)};
+    let ini=site.config.parent().ok_or("missing worker config directory")?.join(php.and_then(|p|p.get("ini")).and_then(|v|v.as_str()).unwrap_or("php.ini"));
+    // A static-only site without a PHP ini remains valid. Reject managed
+    // CLI requests later instead of falling back to the system ini.
+    if !ini.exists(){return Ok(None)}
+    protected(&ini,false)?;
+    let extensions=selected_extensions(Some(entry),php)?;
+    let mut args=vec!["-c".to_owned(),ini.to_str().ok_or("invalid CLI ini path")?.to_owned()];
+    for line in extensions.lines(){let path=line.split('\t').nth(2).ok_or("invalid CLI extension selection")?;args.push("-d".into());args.push(format!("extension={path}"));}
+    Ok(Some(crate::process_control::PhpCli{binary:cli.binary.clone(),version:entry.php_version.clone(),args}))
 }
 fn selected_extensions(entry:Option<&Runtime>,php:Option<&toml::Value>)->Result<String>{
     let mut selected=String::new();
@@ -2215,7 +2242,7 @@ fn probe_extension(runtime:&Runtime,name:&str)->Result<()>{
 mod extension_dependency_tests{
     use super::*;
     fn runtime(graph:&[(&str,&[&str])])->Runtime{
-        Runtime{binary:PathBuf::from("/runtime"),php_version:"8.4.28".into(),package:None,extensions:graph.iter().map(|(name,deps)|((*name).to_owned(),Extension{path:PathBuf::from("/module.so"),version:"1.0".into(),sha256:"0".repeat(64),requires:deps.iter().map(|x|(*x).to_owned()).collect()})).collect()}
+        Runtime{binary:PathBuf::from("/runtime"),php_version:"8.4.28".into(),package:None,cli:None,extensions:graph.iter().map(|(name,deps)|((*name).to_owned(),Extension{path:PathBuf::from("/module.so"),version:"1.0".into(),sha256:"0".repeat(64),requires:deps.iter().map(|x|(*x).to_owned()).collect()})).collect()}
     }
     #[test]
     fn dependency_order_deduplicates_shared_transitive_requirements(){
