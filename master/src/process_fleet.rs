@@ -219,6 +219,9 @@ mod integration{
         wait(||{let s=status();s["state"]["phase"]=="running"&&s["pid"].as_u64().is_some_and(|n|n!=pid)});
         let page=call(Operation::Events{site:"a.test".into(),name:"sync".into(),after:0});
         assert!(page["events"].as_array().unwrap().iter().any(|v|v["kind"]=="exited"));
+        assert_eq!(page["site"],"a.test");
+        assert!(!page["events"].as_array().unwrap().iter().any(|v|v["kind"]=="unexpected_exit"||v["kind"]=="recovered"));
+
         assert!(status()["metrics"]["memory_current_bytes"].is_number());
         drop(fleet);
         let fleet=start();
@@ -233,6 +236,25 @@ mod integration{
         drop(fleet);
         let fleet=start();
         assert_eq!(call(Operation::List).as_array().unwrap().len(),0);
+        drop(fleet);
+        let fleet=start();
+        let spec=Spec{
+            command:Definition{name:"fails".into(),executable:"/bin/false".into(),args:Vec::new(),cwd:"/".into(),env:HashMap::new(),policy:Policy{restart:Restart::OnFailure,max_retries:1,initial_delay_ms:200,downtime_alert_ms:50,..Policy::default()},health:None,logs:Default::default()},
+            limits:Limits{cpu_millis:500,memory_mib:64,pids_max:16},auto_start:true
+        };
+        call(Operation::Register{site:"a.test".into(),spec});
+        let failed=||call(Operation::Status{site:"a.test".into(),name:"fails".into()});
+        wait(||failed()["state"]["phase"]=="failed");
+        let events=call(Operation::Events{site:"a.test".into(),name:"fails".into(),after:0});
+        let records=events["events"].as_array().unwrap();
+        assert!(records.iter().any(|v|v["kind"]=="unexpected_exit"));
+        assert!(records.iter().any(|v|v["kind"]=="restart_limit"));
+        assert!(records.iter().any(|v|v["kind"]=="downtime_exceeded"));
+        drop(fleet);
+        let fleet=start();
+        wait(||failed()["state"]["phase"]=="failed");
+        assert_eq!(failed()["state"]["consecutive_failures"],2);
+        assert!(failed()["pid"].is_null());
         drop(fleet);
         println!("SAKER_PROCESS_FLEET_OK");
     }
