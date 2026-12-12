@@ -14,6 +14,7 @@ pub struct ManagedProcess{
     incident:crate::process_alerts::Incident,
     resources:crate::process_alerts::Resources,
     next_metrics_ms:u64,
+    php_cli_version:Option<String>,
 }
 fn invalid(msg:&str)->io::Error{io::Error::new(io::ErrorKind::InvalidInput,msg)}
 impl ManagedProcess{
@@ -27,7 +28,7 @@ impl ManagedProcess{
         let _=intent.read()?;
         let owner=Owner::open(dir,&parent,uid,&def.name)?;
         owner.recover()?;
-        Ok(Self{def,uid,gid,parent,limits,journal,logs,intent,owner,state:State::default(),running:None,clock:Instant::now(),faulted:false,health:None,incident:Default::default(),resources:Default::default(),next_metrics_ms:0})
+        Ok(Self{def,uid,gid,parent,limits,journal,logs,intent,owner,state:State::default(),running:None,clock:Instant::now(),faulted:false,health:None,incident:Default::default(),resources:Default::default(),next_metrics_ms:0,php_cli_version:None})
     }
     pub fn boot(&mut self,auto_start:bool)->io::Result<()>{
         let result=(||{
@@ -46,6 +47,7 @@ impl ManagedProcess{
     pub fn shutdown(&mut self)->io::Result<()>{
         // Do not replace the saved operator intent on a master shutdown.
         if self.faulted||self.pid().is_none()&&self.state.phase!=Phase::Backoff{return Ok(())}
+        self.incident.clear();
         let now=self.now();let a=self.state.stop(now,&self.def.policy);
         let r=(||{self.record(Kind::StopRequested,self.pid(),None)?;self.apply(a)})();self.guard(r)
     }
@@ -71,13 +73,14 @@ impl ManagedProcess{
         if self.intent.read()?.is_none(){return Err(invalid("missing process intent"))}
         self.logs.sync()
     }
+    pub fn set_php_cli_version(&mut self,version:Option<String>){self.php_cli_version=version;}
     pub fn uid(&self)->u32{self.uid}
     pub fn name(&self)->&str{&self.def.name}
     pub fn status(&self)->serde_json::Value{
         let now=self.now();
         let metrics=self.running.as_ref().map(|r|r.metrics());
         let metrics_unavailable=metrics.as_ref().is_some_and(|m|m.is_err());
-        serde_json::json!({"name":self.name(),"uid":self.uid,"pid":self.pid(),"faulted":self.faulted,"state":self.state(),"uptime_ms":self.state.started_ms.map(|t|now.saturating_sub(t)),"downtime_ms":self.state.down_since_ms.map(|t|now.saturating_sub(t)),"metrics":metrics.and_then(Result::ok),"metrics_unavailable":metrics_unavailable,"health":self.health.as_ref().map(|h|h.snapshot(now)),"incident_downtime_ms":self.incident.duration(now),"event_cursor":self.journal.latest()})
+        serde_json::json!({"name":self.name(),"uid":self.uid,"pid":self.pid(),"faulted":self.faulted,"state":self.state(),"uptime_ms":self.state.started_ms.map(|t|now.saturating_sub(t)),"downtime_ms":self.state.down_since_ms.map(|t|now.saturating_sub(t)),"metrics":metrics.and_then(Result::ok),"metrics_unavailable":metrics_unavailable,"health":self.health.as_ref().map(|h|h.snapshot(now)),"incident_downtime_ms":self.incident.duration(now),"event_cursor":self.journal.latest(),"php_cli_version":self.php_cli_version})
     }
     pub fn state(&self)->&State{&self.state}
     pub fn pid(&self)->Option<u32>{self.running.as_ref().map(Running::pid)}
