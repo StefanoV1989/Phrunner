@@ -75,6 +75,20 @@ impl Journal{
             .custom_flags(libc::O_NOFOLLOW|libc::O_NONBLOCK).open(dir.join(".history.lock"))?;
         checked(&lock)?;
         if unsafe{libc::flock(lock.as_raw_fd(),libc::LOCK_EX|libc::LOCK_NB)}!=0{return Err(io::Error::last_os_error())}
+        // SIGKILL/power loss may interrupt the final append. Repair only
+        // the unfinished tail of the active file under the exclusive lock;
+        // malformed complete records and rotated files still fail closed.
+        let active=Self::path(dir,0);
+        if let Some(f)=open_existing(&active)?{
+            let mut data=Vec::new();f.take(MAX_BYTES+1).read_to_end(&mut data)?;
+            if data.len() as u64>MAX_BYTES{return Err(invalid("oversize process history"))}
+            if !data.is_empty()&&!data.ends_with(b'\n'){
+                let len=data.iter().rposition(|b|*b==b'\n').map_or(0,|p|p+1);
+                let f=OpenOptions::new().write(true).custom_flags(libc::O_NOFOLLOW|libc::O_NONBLOCK).open(&active)?;
+                checked(&f)?;f.set_len(len as u64)?;f.sync_data()?;File::open(dir)?.sync_all()?;
+                eprintln!("SAKER_PROCESS_HISTORY_INCOMPLETE_TAIL_RECOVERED");
+            }
+        }
         let mut sequence=0;
         for i in 0..=KEEP{
             if let Some(f)=open_existing(&Self::path(dir,i))?{sequence=sequence.max(scan(f)?);}
