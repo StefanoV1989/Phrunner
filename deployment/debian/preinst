@@ -17,7 +17,7 @@ owned_layout() {
         [ "$(cat /var/lib/saker/.apt-owner)" = 'saker-server:apt:v1' ] || fail "unowned retained installation"
 }
 case "$1" in install|upgrade) ;; *) exit 0 ;; esac
-for p in /opt/saker /usr/local/bin/sakerserver /etc/systemd/system/sakerserver.service /run/systemd/system/sakerserver.service /usr/local/lib/systemd/system/sakerserver.service; do
+for p in /opt/saker /usr/local/bin/sakerserver /usr/local/sbin/sakerserver /usr/sbin/sakerserver /etc/systemd/system/sakerserver.service /run/systemd/system/sakerserver.service /usr/local/lib/systemd/system/sakerserver.service /etc/systemd/system/sakerserver.service.d /run/systemd/system/sakerserver.service.d /usr/local/lib/systemd/system/sakerserver.service.d /usr/lib/systemd/system/sakerserver.service.d; do
     if exists "$p"; then fail "conflicting standalone or external path: $p"; fi
 done
 if exists /var/lib/saker/.apt-owner; then
@@ -31,6 +31,7 @@ fi
 # files may survive. Refuse unrelated preexisting executable/unit paths.
 for p in /usr/bin/sakerserver /usr/lib/sakerserver /usr/lib/systemd/system/sakerserver.service; do
     if exists "$p"; then
+        exists /var/lib/saker/.apt-owner || fail "existing package path without retained ownership: $p"
         owner="$(dpkg-query -S "$p" 2>/dev/null || true)"
         [ "$owner" = "sakerserver: $p" ] || [ "$owner" = "sakerserver:amd64: $p" ] || fail "unowned package path: $p"
     fi
