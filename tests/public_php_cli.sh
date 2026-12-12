@@ -58,11 +58,8 @@ if "$s" version; then exit 1; fi
 assert $'phrunner-master\nruntime-list\nmaster.toml' versions master.toml
 ln -s "$tmp/package/sakerphp" "$tmp/bin/saker-server"
 s="$tmp/bin/saker-server"
-assert 
-phrunner-master\nprocess\nlist' process list
-assert 
-phrunner-master\nprocess\nsave' process save
-assert 
-phrunner-master\nprocess\nstart\n--site\nexample.com\n--name\nsync\n--cwd\n/srv/app\n--\nphp\nariel\nsync:run' process start --site example.com --name sync --cwd /srv/app -- php ariel sync:run
+assert $'phrunner-master\nprocess\nlist' process list
+assert $'phrunner-master\nprocess\nsave' process save
+assert $'phrunner-master\nprocess\nstart\n--site\nexample.com\n--name\nsync\n--cwd\n/srv/app\n--\nphp\nariel\nsync:run' process start --site example.com --name sync --cwd /srv/app -- php ariel sync:run
 "$s" --help | grep -q "saker-server process"
 echo SAKER_PUBLIC_PHP_CLI_OK
