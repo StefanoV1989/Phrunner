@@ -27,7 +27,17 @@ impl ManagedProcess{
         Ok(Self{def,uid,gid,parent,limits,journal,logs,intent,owner,state:State::default(),running:None,clock:Instant::now(),faulted:false,health:None})
     }
     pub fn boot(&mut self,auto_start:bool)->io::Result<()>{
-        let result=(||{if self.intent.read()?.unwrap_or(auto_start){self.start()}else{self.intent.write(false)}})();
+        let result=(||{
+            match self.intent.snapshot()?{
+                Some(saved)=>{
+                    let now=self.now();let a=self.state.restore(now,saved.desired_running,saved.terminal,saved.consecutive_failures,saved.last_outcome,&self.def.policy);
+                    if a==Action::Spawn{self.record(Kind::StartRequested,None,None)?;self.apply(a)?;}
+                    else if saved.desired_running{self.persist_state()?;}
+                    Ok(())
+                },
+                None if auto_start=>self.start(),None=>self.intent.write(false)
+            }
+        })();
         self.guard(result)
     }
     pub fn shutdown(&mut self)->io::Result<()>{
@@ -122,6 +132,7 @@ impl ManagedProcess{
                         // Never put argv, env, cwd or command error text into
                         // externally consumable lifecycle events.
                         let a=self.state.exited(self.now(),Outcome::SpawnFailed,&self.def.policy).map_err(invalid)?;
+                        if matches!(self.state.phase,Phase::Failed|Phase::Completed|Phase::Backoff){self.persist_state()?;}
                         self.record(Kind::SpawnFailed,None,Some(Outcome::SpawnFailed))?;
                         self.after_exit(a)
                     }
@@ -134,8 +145,14 @@ impl ManagedProcess{
             }
         }
     }
+    fn persist_state(&self)->io::Result<()>{
+        let terminal=if matches!(self.state.phase,Phase::Stopped|Phase::Failed|Phase::Completed){Some(self.state.phase)}else{None};
+        self.intent.persist(self.state.desired_running,terminal,self.state.consecutive_failures,self.state.last_outcome)
+    }
     fn after_exit(&mut self,a:Action)->io::Result<()>{
-        if matches!(self.state.phase,Phase::Failed|Phase::Completed){self.intent.write(false)?;}
+        // Shutdown leaves operator intent unchanged; terminal and backoff
+        // transitions from unexpected exits are durable before relaunch.
+        if matches!(self.state.phase,Phase::Failed|Phase::Completed|Phase::Backoff){self.persist_state()?;}
         match self.state.phase{
             Phase::Backoff=>self.record(Kind::RestartScheduled,None,self.state.last_outcome)?,
             Phase::Failed if self.state.consecutive_failures>self.def.policy.max_retries=>self.record(Kind::RestartLimit,None,self.state.last_outcome)?,
@@ -155,6 +172,7 @@ impl ManagedProcess{
                 // Drop the old owned cgroup before attempting another launch.
                 self.running.take();self.health=None;
                 let now=self.now();let a=self.state.exited(now,outcome,&self.def.policy).map_err(invalid)?;
+                if matches!(self.state.phase,Phase::Failed|Phase::Completed|Phase::Backoff){self.persist_state()?;}
                 self.record(Kind::Exited,Some(pid),Some(outcome))?;
                 self.after_exit(a)?;
             }
