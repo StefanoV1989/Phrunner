@@ -404,6 +404,38 @@ mod tests{
         fs::remove_file(root.join("php.ini")).unwrap();symlink("phrunner",root.join("php.ini")).unwrap();assert!(make_manifest(root,"dev").is_err());
         assert!(make_manifest(root,"../bad").is_err());
     }
+    #[test]
+    #[ignore = "requires root and disposable protected /var/lib subtree"]
+    fn protected_layout_and_publication(){
+        require_root().unwrap();
+        let mut n=[0u8;16];getrandom::getrandom(&mut n).unwrap();
+        let root=Path::new("/var/lib").join(format!("saker-layout-ci-{:032x}",u128::from_le_bytes(n)));
+        fs::create_dir(&root).unwrap();
+        let _fixture=Fixture(root.clone());
+        let prefix=root.join("installation");
+        init_prefix(&prefix).unwrap();
+        let config=root.join("config");let state=root.join("state");
+        fs::create_dir(&state).unwrap();
+        fs::write(state.join("foreign"),"preserve").unwrap();
+        assert!(provision_layout(&prefix,&config,&state).is_err());
+        assert!(!config.exists());assert_eq!(fs::read_to_string(state.join("foreign")).unwrap(),"preserve");
+        fs::remove_file(state.join("foreign")).unwrap();fs::remove_dir(&state).unwrap();
+        provision_layout(&prefix,&config,&state).unwrap();
+        fs::write(config.join("master.toml"),"administrator configuration").unwrap();
+        fs::write(state.join("processes").join("state.json"),"persistent").unwrap();
+        provision_layout(&prefix,&config,&state).unwrap();
+        assert_eq!(fs::read_to_string(config.join("master.toml")).unwrap(),"administrator configuration");
+        assert_eq!(fs::read_to_string(state.join("processes/state.json")).unwrap(),"persistent");
+        let unit=root.join("unit");
+        publish_file(&unit,UNIT.as_bytes(),0o644).unwrap();
+        assert!(publish_file(&unit,b"replacement",0o644).is_err());
+        assert_eq!(fs::read_to_string(&unit).unwrap(),UNIT);
+        let dangling=root.join("dangling");symlink("missing",&dangling).unwrap();
+        assert!(publish_file(&dangling,b"replacement",0o644).is_err());
+        assert!(dangling.is_symlink());
+        assert!(UNIT.contains("Type=notify")&&UNIT.contains("NotifyAccess=main"));
+        println!("SAKER_INSTALLER_LAYOUT_OK");
+    }
     #[test]fn collision_dangling_symlink(){
         let f=fixture();let p=f.0.join("sakerserver");fs::remove_file(&p).unwrap();symlink("missing",&p).unwrap();
         assert_eq!(presence(&p).unwrap()["occupied"],true);assert_eq!(presence(&p).unwrap()["kind"],"symlink");
