@@ -376,6 +376,17 @@ pub fn audit_enabled(path:&Path)->bool{
     })();
     result.unwrap_or(false)
 }
+pub fn serve_systemd(path:&Path)->Result<()>{
+    // Reject an unconfigured or unrelated service before modifying cgroups.
+    let path=std::fs::canonicalize(path)?;
+    protected(&path,true)?;
+    let cfg:Config=toml::from_str(&read_toml(&path)?)?;
+    if !cfg.isolate_users||cfg.sites.is_empty()||cfg.cgroup_parent.as_ref()!=Some(&crate::cgroup::service_parent()){
+        return Err("systemd host requires isolated sites and the dedicated service sites cgroup".into())
+    }
+    crate::cgroup::prepare_service()?;
+    serve(&path)
+}
 pub fn serve(path:&Path)->Result<()>{
     let path=std::fs::canonicalize(path)?;
     let base=path.parent().ok_or("missing config directory")?;
