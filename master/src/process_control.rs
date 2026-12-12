@@ -8,7 +8,22 @@ const REGISTRY_MAX:u64=8*1024*1024;
 pub const SOCKET:&str="control.sock";
 fn invalid(s:&str)->io::Error{io::Error::new(io::ErrorKind::InvalidInput,s)}
 #[derive(Clone)]
-pub struct SiteIdentity{pub host:String,pub uid:u32,pub gid:u32}
+pub struct SiteIdentity{pub host:String,pub uid:u32,pub gid:u32,pub php_cli:Option<PhpCli>}
+#[derive(Clone)]
+pub struct PhpCli{pub binary:PathBuf,pub version:String,pub args:Vec<String>}
+impl PhpCli{
+    pub fn resolve(def:&Definition,cli:Option<&Self>)->io::Result<Definition>{
+        let mut resolved=def.clone();
+        if def.executable!=Path::new("php"){return Ok(resolved)}
+        let cli=cli.ok_or_else(||invalid("site has no approved PHP CLI companion"))?;
+        // Administrator-controlled runtime, never the system PATH. Disable
+        // implicit system ini scan; use the accepted site's ini and extensions.
+        resolved.executable=cli.binary.clone();
+        resolved.args=cli.args.iter().chain(&def.args).cloned().collect();
+        resolved.env.remove("PHPRC");resolved.env.insert("PHP_INI_SCAN_DIR".into(),String::new());
+        resolved.validate().map_err(invalid)?;Ok(resolved)
+    }
+}
 #[derive(Clone,Deserialize,Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Entry{pub host:String,pub uid:u32,pub gid:u32,pub spec:Spec}
@@ -192,7 +207,7 @@ fn parse(args:&[String])->io::Result<(PathBuf,Operation)>{
     let operation=match (op,command){
         ("start"|"update",Some(argv)) if !read_options=>{
             let executable=argv.first().ok_or_else(||invalid("missing executable after --"))?;
-            let executable=if executable=="php"{PathBuf::from("/usr/bin/php")}else{PathBuf::from(executable)};
+            let executable=PathBuf::from(executable);
             if (health_restart||health_custom)&&health_tcp.is_none(){return Err(invalid("--health-restart requires --health-tcp"))}
             let health=health_tcp.map(|tcp|crate::process_health::Config{tcp,interval_ms:health_interval,timeout_ms:health_timeout,startup_grace_ms:health_grace,failure_threshold:health_failures,restart_on_unhealthy:health_restart});
             let spec=Spec{command:Definition{name,executable,args:argv[1..].to_vec(),cwd:cwd.ok_or_else(||invalid("--cwd required when registering"))?,env,policy,health,logs},limits,auto_start:true};
@@ -249,7 +264,7 @@ mod tests{
     #[test]fn cli_register_and_existing_start(){
         let args=["start","--site","ariel.test","--name","sync","--cwd","/srv/ariel","--","php","ariel","sync:run"].map(str::to_owned);
         let(_,op)=parse(&args).unwrap();
-        match op{Operation::Register{site,spec}=>{assert_eq!(site,"ariel.test");assert_eq!(spec.command.executable,PathBuf::from("/usr/bin/php"));assert_eq!(spec.command.args,vec!["ariel","sync:run"]);},_=>panic!("wrong operation")}
+        match op{Operation::Register{site,spec}=>{assert_eq!(site,"ariel.test");assert_eq!(spec.command.executable,PathBuf::from("php"));assert_eq!(spec.command.args,vec!["ariel","sync:run"]);},_=>panic!("wrong operation")}
         let args=["start","--site","ariel.test","--name","sync"].map(str::to_owned);
         assert!(matches!(parse(&args).unwrap().1,Operation::Start{..}));
         let args=["stop","--site","ariel.test","--name","sync","--cpu-millis","500"].map(str::to_owned);
