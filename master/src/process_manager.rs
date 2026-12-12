@@ -55,6 +55,7 @@ pub struct Definition {
     #[serde(default)] pub env:HashMap<String,String>,
     #[serde(default)] pub policy:Policy,
     #[serde(default,skip_serializing_if="Option::is_none")] pub health:Option<crate::process_health::Config>,
+    #[serde(default)] pub logs:crate::process_logs::Policy,
 }
 pub fn safe_name(s:&str)->bool{
     !s.is_empty() && s.len()<=64 && s.as_bytes()[0].is_ascii_alphanumeric()
@@ -66,7 +67,7 @@ fn safe_path(p:&Path)->bool{
 }
 impl Definition {
     pub fn validate(&self)->Result<(), &'static str>{
-        self.policy.validate()?;
+        self.policy.validate()?;self.logs.validate()?;
         if let Some(health)=&self.health{health.validate()?;if health.restart_on_unhealthy&&self.policy.restart==Restart::Never{return Err("health restart requires restart policy")}}
         if !safe_name(&self.name)||!safe_path(&self.executable)||!safe_path(&self.cwd)
             ||self.args.len()>128||self.env.len()>128{return Err("invalid process definition")}
