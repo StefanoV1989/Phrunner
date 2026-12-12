@@ -69,7 +69,7 @@ impl Monitor{
         self.last_checked_ms=Some(now);
         if ok{
             self.consecutive_failures=0;
-            self.last_unhealthy_ms=self.unhealthy_since_ms.take().map(|t|now.saturating_sub(t));
+            if let Some(t)=self.unhealthy_since_ms.take(){self.last_unhealthy_ms=Some(now.saturating_sub(t));}
             if self.status!=Status::Healthy{self.status=Status::Healthy;return Some(Change::Healthy)}
         }else{
             self.consecutive_failures=self.consecutive_failures.saturating_add(1);
@@ -92,6 +92,7 @@ mod tests{
         assert_eq!(m.observe(2500,&p,true),Some(Change::Healthy));
         assert_eq!(m.snapshot(2500)["last_unhealthy_ms"],1000);
         assert_eq!(m.observe(3000,&p,true),None);
+        assert_eq!(m.snapshot(3000)["last_unhealthy_ms"],1000);
     }
     #[test]fn rejects_remote_and_bad_timeout(){
         let mut p=policy();assert!(p.validate().is_ok());
