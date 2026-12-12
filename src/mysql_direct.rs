@@ -209,7 +209,7 @@ mod tests{
             else if !payload.is_empty(){peer.write_all(&payload).await.unwrap();}
             // Dropping the peer simulates EOF, including mid-frame.
         });
-        let back=Backend{io:BufReader::new(socket),meta:BackendMeta{thread_id:1,status:2,version:[0;128]}};
+        let back=Backend{io:BufReader::new(socket),meta:BackendMeta{thread_id:1,status:2,version:[0;128]},last_probe:None};
         (Lease::new(back,pool.clone(),slot,permit,false),pool,admission,actor)
     }
 

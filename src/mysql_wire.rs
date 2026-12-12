@@ -63,7 +63,7 @@ pub struct BackendMeta {
     status:u16,
     version:[u8;128],
 }
-struct Backend{io:BufReader<TcpStream>,meta:BackendMeta}
+struct Backend{io:BufReader<TcpStream>,meta:BackendMeta,last_probe:Option<Instant>}
 impl Backend {
     // A reset idle MySQL session has no legitimate unsolicited bytes.
     // Never consume pending data or send a network probe on PHP checkout.
@@ -185,7 +185,7 @@ async fn backend_connect(s:&Settings)->Result<Backend>{
         _=>return Err(auth_error())
     }
     let p=read(&mut back,&mut seq).await?;meta.status=ok_status(p.body())?;
-    Ok(Backend{io:back,meta})
+    Ok(Backend{io:back,meta,last_probe:None})
 }
 async fn backend_ok(s:&mut Backend,command:&[u8],scratch:&mut Packet)->Result<()>{
     let mut seq=0;
@@ -256,23 +256,84 @@ impl Profile{
 }
 fn mark(p:Option<&Meter>)->Option<Instant>{p.map(|_|Instant::now())}
 fn finish(p:Option<&Meter>,start:Option<Instant>){if let (Some(m),Some(t))=(p,start){m.add(t.elapsed())}}
-struct Pool{profile:Profile,settings:Arc<Settings>,idle:Mutex<Vec<(Backend,Instant)>>,idle_timeout:Option<Duration>,expired:AtomicU64,idle_dead:AtomicU64,slots:Arc<Semaphore>,created:AtomicU64,reused:AtomicU64,reset:AtomicU64,discarded:AtomicU64,direct_auth:AtomicU64,batch_frames:Option<Vec<u8>>,batch_resets:AtomicU64,ready_leases:AtomicU64,slow_leases:AtomicU64,physical_leases:AtomicU64}
+struct Pool{profile:Profile,settings:Arc<Settings>,idle:Mutex<Vec<(Backend,Instant)>>,idle_timeout:Option<Duration>,keepalive:Option<crate::db_profiles::KeepAlive>,probe_ok:AtomicU64,probe_failed:AtomicU64,probe_reconnected:AtomicU64,expired:AtomicU64,idle_dead:AtomicU64,slots:Arc<Semaphore>,created:AtomicU64,reused:AtomicU64,reset:AtomicU64,discarded:AtomicU64,direct_auth:AtomicU64,batch_frames:Option<Vec<u8>>,batch_resets:AtomicU64,ready_leases:AtomicU64,slow_leases:AtomicU64,physical_leases:AtomicU64}
 impl Pool{
     fn new(settings:Arc<Settings>)->Self{Self::with_batch(settings,false)}
     fn with_batch(settings:Arc<Settings>,batch:bool)->Self{
         let batch_frames=batch.then(||maintenance_frames(&settings.db));
-        Self{profile:Profile::new(),idle_timeout:None,expired:0.into(),idle_dead:0.into(),slots:Arc::new(Semaphore::new(settings.max)),settings,idle:Mutex::new(Vec::new()),created:0.into(),reused:0.into(),reset:0.into(),discarded:0.into(),direct_auth:0.into(),batch_frames,batch_resets:0.into(),ready_leases:0.into(),slow_leases:0.into(),physical_leases:0.into()}
+        Self{profile:Profile::new(),idle_timeout:None,keepalive:None,probe_ok:0.into(),probe_failed:0.into(),probe_reconnected:0.into(),expired:0.into(),idle_dead:0.into(),slots:Arc::new(Semaphore::new(settings.max)),settings,idle:Mutex::new(Vec::new()),created:0.into(),reused:0.into(),reset:0.into(),discarded:0.into(),direct_auth:0.into(),batch_frames,batch_resets:0.into(),ready_leases:0.into(),slow_leases:0.into(),physical_leases:0.into()}
     }
     fn take_idle(&self)->Result<Option<Backend>>{
         let mut idle=self.idle.lock().map_err(|_|invalid())?;
         while let Some((backend,since))=idle.pop(){
-            if self.idle_timeout.is_some_and(|ttl|since.elapsed()>=ttl){drop(backend);self.expired.fetch_add(1,Ordering::Relaxed);continue}
+            if self.idle_timeout.is_some_and(|ttl|since.elapsed()>=ttl)&&idle.len()>=self.keepalive.map_or(0,|p|p.warm){drop(backend);self.expired.fetch_add(1,Ordering::Relaxed);continue}
             if !backend.idle_healthy(){drop(backend);self.idle_dead.fetch_add(1,Ordering::Relaxed);continue}
             self.reused.fetch_add(1,Ordering::Relaxed);return Ok(Some(backend))
         }
         Ok(None)
     }
-    fn expire_idle(&self){if let (Some(ttl),Ok(mut idle))=(self.idle_timeout,self.idle.lock()){let before=idle.len();idle.retain(|(_,since)|since.elapsed()<ttl);self.expired.fetch_add((before-idle.len()) as u64,Ordering::Relaxed);}}
+    fn expire_idle(&self){
+        if let (Some(ttl),Ok(mut idle))=(self.idle_timeout,self.idle.lock()){
+            let before=idle.len();let warm=self.keepalive.map_or(0,|p|p.warm);
+            // Preserve newest warm entries; probes never refresh application age.
+            idle.sort_by_key(|(_,since)|*since);
+            let mut surplus=before.saturating_sub(warm);
+            idle.retain(|(_,since)|{if surplus>0&&since.elapsed()>=ttl{surplus-=1;false}else{true}});
+            self.expired.fetch_add((before-idle.len()) as u64,Ordering::Relaxed);
+        }
+    }
+    async fn keepalive_tick(&self,policy:crate::db_profiles::KeepAlive){
+        self.expire_idle();
+        let tick=Instant::now();
+        // Bound the whole sweep, not just individual commands. Never queue for a lease.
+        let until=tokio::time::Instant::now()+policy.deadline;
+        for _ in 0..self.settings.max{
+            let Ok(slot)=self.slots.clone().try_acquire_owned() else{break};
+            let candidate={
+                let Ok(mut idle)=self.idle.lock() else{return};
+                let index=idle.iter().position(|(back,since)|*since<=tick&&back.last_probe.is_none_or(|p|p<tick));
+                index.map(|i|idle.remove(i))
+            };
+            let Some((mut back,since))=candidate else{drop(slot);break};
+            let result=tokio::time::timeout_at(until,async{
+                if !back.idle_healthy(){return Err(invalid())}
+                let mut scratch=Packet(Vec::with_capacity(32));
+                backend_ok(&mut back,&[0x0e],&mut scratch).await?;
+                if back.meta.status&1!=0||!back.idle_healthy(){return Err(invalid())}
+                Ok::<(),io::Error>(())
+            }).await;
+            if matches!(result,Ok(Ok(()))){
+                back.last_probe=Some(Instant::now());
+                if let Ok(mut idle)=self.idle.lock(){idle.push((back,since));self.probe_ok.fetch_add(1,Ordering::Relaxed);}
+            }else{self.probe_failed.fetch_add(1,Ordering::Relaxed);drop(back);}
+            drop(slot);
+            if tokio::time::Instant::now()>=until{break}
+        }
+        // Lazy startup: only replenish after actual previous use. Reserve a
+        // spare physical slot under the same lock as checkout; no SQL replay.
+        // At most one replacement per interval, including on failed authentication.
+        if policy.warm==0||self.created.load(Ordering::Relaxed)==0||tokio::time::Instant::now()>=until{return}
+        let Ok(_slot)=self.slots.clone().try_acquire_owned() else{return};
+        let need=self.idle.lock().map(|idle|idle.len()<policy.warm&&idle.len()<=self.slots.available_permits()).unwrap_or(false);
+        if !need{return}
+        let result=tokio::time::timeout_at(until,async{
+            let mut back=self.connect_new().await?;
+            restore(&mut back,&self.settings.db,None).await?;
+            if back.meta.status&1!=0||!back.idle_healthy(){return Err(invalid())}
+            back.last_probe=Some(Instant::now());
+            Ok::<Backend,io::Error>(back)
+        }).await;
+        if let Ok(Ok(back))=result{
+            // A newly authenticated replacement has no application use.
+            // Its age begins at creation; subsequent probes never refresh it.
+            if let Ok(mut idle)=self.idle.lock(){idle.push((back,Instant::now()));self.probe_reconnected.fetch_add(1,Ordering::Relaxed);}
+        }
+    }
+    async fn keepalive_loop(self:Arc<Self>,policy:crate::db_profiles::KeepAlive){
+        let mut interval=tokio::time::interval_at(tokio::time::Instant::now()+policy.interval,policy.interval);
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop{interval.tick().await;self.keepalive_tick(policy).await;}
+    }
     // A ready slot AND already-clean backend are required for synchronous
     // acquisition. Keep the permit until the actor completes verified reset.
     fn try_ready(&self)->Result<Option<(OwnedSemaphorePermit,Backend)>>{
@@ -316,7 +377,7 @@ impl Pool{
         }).await;
         if matches!(result,Ok(Ok(()))){
             if let Ok(mut idle)=self.idle.lock(){
-                idle.push((s,Instant::now()));
+                s.last_probe=None;idle.push((s,Instant::now()));
                 if self.batch_frames.is_some(){self.batch_resets.fetch_add(1,Ordering::Relaxed);}
                 self.reset.fetch_add(1,Ordering::Relaxed);return
             }
@@ -438,6 +499,7 @@ struct NativeService {
     ids:AtomicU32,
     direct_handshake:bool,
     physical:bool,
+    keepalive_tasks:Vec<tokio::task::JoinHandle<()>>,
 }
 static NATIVE:Mutex<Option<NativeService>>=Mutex::new(None);
 enum NativeIo { Duplex(tokio::io::DuplexStream), Physical(direct::Lease) }
@@ -460,16 +522,16 @@ pub fn start_native_from_env()->Result<()> {
             let user=cfg::value(&key("USER"))?.into_bytes();let db=cfg::value(&key("DB"))?.into_bytes();let password=cfg::value(&key("PASSWORD"))?.into_bytes();
             let max=cfg::number(&key("MAX"),1,64,None)?;
             if !upstream.ip().is_loopback()||upstream.port()==0||user.is_empty()||user.len()>64||db.is_empty()||db.len()>64||password.is_empty()||password.len()>1024{return Err(config_error())}
-            if configs.iter().any(|(s,_):&(Arc<Settings>,Option<Duration>)|s.upstream==upstream&&s.user==user&&s.db==db){return Err(cfg::bad())}
+            if configs.iter().any(|(s,_,_):&(Arc<Settings>,Option<Duration>,Option<cfg::KeepAlive>)|s.upstream==upstream&&s.user==user&&s.db==db){return Err(cfg::bad())}
             let rsa_key=cfg::optional(&key("RSA_PUBLIC_KEY"))?.map(|pem|{
                 let key=RsaPublicKey::from_public_key_pem(&pem).or_else(|_|RsaPublicKey::from_pkcs1_pem(&pem)).map_err(|_|config_error())?;
                 if !(256..=512).contains(&key.size())||password.len()+1>key.size()-42{return Err(config_error())}Ok(key)
             }).transpose()?;
-            configs.push((Arc::new(Settings{listen:upstream,upstream,user,db,password:password.clone(),upstream_password:password,max,rsa_key}),Some(cfg::idle("MYSQL",i)?)));
+            configs.push((Arc::new(Settings{listen:upstream,upstream,user,db,password:password.clone(),upstream_password:password,max,rsa_key}),Some(cfg::idle("MYSQL",i)?),cfg::mysql_keepalive(Some(i),max)?));
         }
-    }else{configs.push((Arc::new(Settings::from_env(true)?),None));}
+    }else{let settings=Arc::new(Settings::from_env(true)?);let keepalive=cfg::mysql_keepalive(None,settings.max)?;configs.push((settings,None,keepalive));}
     if configs.is_empty(){return Ok(())}
-    for (settings,_) in &configs{if !bool::from(settings.password.as_slice().ct_eq(settings.upstream_password.as_slice())){return Err(config_error())}}
+    for (settings,_,_) in &configs{if !bool::from(settings.password.as_slice().ct_eq(settings.upstream_password.as_slice())){return Err(config_error())}}
     let runtime=tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
     let batch=std::env::var("PHRUNNER_NATIVE_BATCH_RESET").as_deref()==Ok("1");
     let direct_handshake=std::env::var("PHRUNNER_NATIVE_LEGACY_HANDSHAKE").as_deref()!=Ok("1");
@@ -482,8 +544,9 @@ pub fn start_native_from_env()->Result<()> {
     if physical&&!direct_handshake{return Err(config_error())}
     if multi&&!direct_handshake{return Err(config_error())}
     let mut pools=Vec::new();
-    for (settings,ttl) in configs{
-        let scheme=format!("tcp://{}",settings.upstream).into_bytes();let mut pool=Pool::with_batch(settings.clone(),batch);pool.idle_timeout=ttl;let pool=Arc::new(pool);
+    let mut keepalive_tasks=Vec::new();
+    for (settings,ttl,keepalive) in configs{
+        let scheme=format!("tcp://{}",settings.upstream).into_bytes();let mut pool=Pool::with_batch(settings.clone(),batch);pool.idle_timeout=ttl;pool.keepalive=keepalive;let pool=Arc::new(pool);
         if !multi{runtime.block_on(async{
         let mut initial=Vec::new();
         for _ in 0..settings.max {
@@ -494,23 +557,27 @@ pub fn start_native_from_env()->Result<()> {
         Ok::<(),io::Error>(())
         })?;}
         println!("MYSQL_NATIVE_READY pool={} batch_reset={} physical={}",settings.max,batch,physical);
+        if let Some(policy)=keepalive{keepalive_tasks.push(runtime.spawn(pool.clone().keepalive_loop(policy)));}
         pools.push((scheme,pool));
     }
     if multi{let reaper=pools.iter().map(|(_,p)|p.clone()).collect::<Vec<_>>();runtime.spawn(async move{loop{tokio::time::sleep(Duration::from_secs(1)).await;for p in &reaper{p.expire_idle();}}});}
     let mut guard=NATIVE.lock().map_err(|_|invalid())?;
     if guard.is_some(){return Err(config_error())}
-    *guard=Some(NativeService{runtime,pools,multi,admission:Arc::new(Semaphore::new(128)),ids:AtomicU32::new(1),direct_handshake,physical});
+    *guard=Some(NativeService{runtime,pools,multi,admission:Arc::new(Semaphore::new(128)),ids:AtomicU32::new(1),direct_handshake,physical,keepalive_tasks});
     Ok(())
 }
 pub fn stop_native(){
     let service=NATIVE.lock().ok().and_then(|mut s|s.take());
     if let Some(s)=service {
+        for task in &s.keepalive_tasks{task.abort();}
+        s.runtime.block_on(async{for task in s.keepalive_tasks{let _=task.await;}});
         // Called only after all PHP workers and module shutdown complete.
         // Wait for final acknowledged resets, then destroy all sockets.
         let drained=matches!(s.runtime.block_on(async{timeout(Duration::from_secs(10),s.admission.clone().acquire_many_owned(128)).await}),Ok(Ok(_)));
         for (i,(_,pool)) in s.pools.iter().enumerate(){
         if s.multi{println!("MYSQL_NATIVE_PROFILE index={} expired={}",i+1,pool.expired.load(Ordering::Relaxed));}
         println!("MYSQL_NATIVE_IDLE_DEAD index={} discarded={}",i+1,pool.idle_dead.load(Ordering::Relaxed));
+        println!("MYSQL_NATIVE_KEEPALIVE index={} ok={} failed={} reconnected={}",i+1,pool.probe_ok.load(Ordering::Relaxed),pool.probe_failed.load(Ordering::Relaxed),pool.probe_reconnected.load(Ordering::Relaxed));
         pool.profile.report();
         println!("MYSQL_NATIVE_DIRECT_AUTH authenticated={}",pool.direct_auth.load(Ordering::Relaxed));
         println!("MYSQL_NATIVE_PHYSICAL leases={}",pool.physical_leases.load(Ordering::Relaxed));
@@ -739,7 +806,7 @@ mod tests{
         for fault in [0,1,2]{
             let socket=TcpStream::connect(addr).await.unwrap();
             let (mut peer,_)=listener.accept().await.unwrap();
-            let backend=Backend{io:BufReader::new(socket),meta:BackendMeta{thread_id:1,status:2,version:[0;128]}};
+            let backend=Backend{io:BufReader::new(socket),meta:BackendMeta{thread_id:1,status:2,version:[0;128]},last_probe:None};
             match fault{
                 1=>{peer.shutdown().await.unwrap();},
                 2=>{peer.write_all(b"unsolicited bytes").await.unwrap();},
@@ -757,6 +824,52 @@ mod tests{
         }
         assert_eq!(pool.reused.load(Ordering::Relaxed),1);
         assert_eq!(pool.idle_dead.load(Ordering::Relaxed),2);
+    }
+    #[tokio::test]
+    async fn scheduled_ping_preserves_idle_age_and_never_touches_leased_socket(){
+        let listener=TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr=listener.local_addr().unwrap();
+        let policy=crate::db_profiles::KeepAlive{interval:Duration::from_millis(20),deadline:Duration::from_millis(200),warm:1};
+        let mut pool=Pool::new(Arc::new(Settings{listen:addr,upstream:addr,user:b"test".to_vec(),db:b"test".to_vec(),
+            password:b"test".to_vec(),upstream_password:b"test".to_vec(),max:1,rsa_key:None}));
+        pool.keepalive=Some(policy);pool.idle_timeout=Some(Duration::from_secs(1));
+        let pool=Arc::new(pool);
+        let socket=TcpStream::connect(addr).await.unwrap();
+        let (mut peer,_)=listener.accept().await.unwrap();
+        let since=Instant::now()-Duration::from_secs(2);
+        pool.idle.lock().unwrap().push((Backend{io:BufReader::new(socket),meta:BackendMeta{thread_id:1,status:2,version:[0;128]},last_probe:None},since));
+        let task=tokio::spawn(pool.clone().keepalive_loop(policy));
+        let mut seq=0;
+        let cmd=timeout(Duration::from_secs(2),read(&mut peer,&mut seq)).await.unwrap().unwrap();
+        assert_eq!(cmd.body(),&[0x0e]);
+        send(&mut peer,&mut seq,generic_ok()).await.unwrap();
+        timeout(Duration::from_secs(2),async{while pool.probe_ok.load(Ordering::Relaxed)==0{tokio::task::yield_now().await;}}).await.unwrap();
+        task.abort();let _=task.await;
+        assert_eq!(pool.idle.lock().unwrap()[0].1,since);
+        let lease=pool.try_ready().unwrap().unwrap();
+        pool.keepalive_tick(policy).await;
+        assert_eq!(pool.probe_ok.load(Ordering::Relaxed),1);
+        assert_eq!(pool.slots.available_permits(),0);
+        assert!(timeout(Duration::from_millis(30),peer.readable()).await.is_err());
+        drop(lease);
+    }
+    #[tokio::test]
+    async fn failed_idle_ping_discards_socket_and_releases_slot(){
+        let listener=TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr=listener.local_addr().unwrap();
+        let pool=Pool::new(Arc::new(Settings{listen:addr,upstream:addr,user:b"test".to_vec(),db:b"test".to_vec(),
+            password:b"test".to_vec(),upstream_password:b"test".to_vec(),max:1,rsa_key:None}));
+        let socket=TcpStream::connect(addr).await.unwrap();
+        let (mut peer,_)=listener.accept().await.unwrap();
+        pool.idle.lock().unwrap().push((Backend{io:BufReader::new(socket),meta:BackendMeta{thread_id:1,status:2,version:[0;128]},last_probe:None},Instant::now()));
+        let policy=crate::db_profiles::KeepAlive{interval:Duration::from_secs(1),deadline:Duration::from_millis(50),warm:0};
+        let ((),())=tokio::join!(pool.keepalive_tick(policy),async{
+            let mut seq=0;assert_eq!(read(&mut peer,&mut seq).await.unwrap().body(),&[0x0e]);
+            // Do not acknowledge: the entire probe sweep has a bounded deadline.
+        });
+        assert_eq!(pool.probe_failed.load(Ordering::Relaxed),1);
+        assert!(pool.idle.lock().unwrap().is_empty());
+        assert_eq!(pool.slots.available_permits(),1);
     }
     #[tokio::test]
     async fn reusable_packet_and_duplex_probe(){
