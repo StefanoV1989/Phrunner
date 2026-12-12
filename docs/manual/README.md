@@ -18,6 +18,7 @@ Development candidate; not a production release. This index links the current us
 | [Protected delivery](private-delivery.md) | Verified confined attachments, Ghost URLs, generated files, shared registry |
 | [HTTP/3 and QUIC](http3.md) | Verified opt-in standalone and managed shared-port QUIC; operational limits |
 | [Process Manager](process-manager.md) | Native foreground services, managed PHP CLI, persistence, health, logs and events |
+| [Installer and updates](installer.md) | Native Linux APT package, signed repository, systemd, runtime retention and upgrade |
 | [Documentation requirements](../DOCUMENTATION-ROADMAP.md) | Mandatory documentation and macroarea closure gate |
 
 ## Macroarea verification
@@ -42,3 +43,4 @@ Examples may use illustrative paths/domains. Individual tests verify supported s
 | Native Database Multi-Pool | [c7a07a1](https://github.com/StefanoV1989/Phrunner/commit/c7a07a1fd6e58643e1440f1322662b86712837e0), [functional CI](https://github.com/StefanoV1989/Phrunner/actions/runs/48807389624), [benchmark retry](https://github.com/StefanoV1989/Phrunner/actions/runs/48816590225) | Consolidated manual/configuration, functional pass and fixed-baseline retry passed; first performance failure retained |
 
 | Native Process Manager | [806364a](https://github.com/StefanoV1989/Phrunner/commit/806364a3efe0079d23a61dd5f855fdc928e8a59e), [CI](https://github.com/StefanoV1989/Phrunner/actions/runs/48930371322) | Consolidated manual/configuration; full functional regression and fixed-original benchmark passed |
+| Installer & Update | [b4d34cd](https://github.com/StefanoV1989/Phrunner/commit/b4d34cddb8a8fd8cc39f554b72fba7d0ee245295), [CI](https://github.com/StefanoV1989/Phrunner/actions/runs/48995938368) | Consolidated installer manual; full functional and fixed-original benchmark passed |
