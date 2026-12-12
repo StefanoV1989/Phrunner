@@ -45,7 +45,11 @@ fn find_process<'a>(processes:&'a mut Prepared,uid:u32,name:&str)->io::Result<&'
 }
 fn handle(root:&Path,parent:&Path,sites:&HashMap<String,SiteIdentity>,processes:&mut Prepared,registry:&mut Vec<Entry>,op:Operation)->io::Result<serde_json::Value>{
     match op{
-        Operation::List=>Ok(serde_json::json!(processes.iter().map(|(p,_)|p.status()).collect::<Vec<_>>())),
+        Operation::List=>Ok(serde_json::json!(processes.iter().map(|(p,_)|{
+            let mut status=p.status();
+            status["site"]=serde_json::json!(sites.values().find(|s|s.uid==p.uid()).map(|s|s.host.as_str()));
+            status
+        }).collect::<Vec<_>>())),
         Operation::Save=>{
             for (p,_) in processes.iter(){p.checkpoint()?;}
             crate::process_control::save(root,registry)?;
@@ -56,7 +60,15 @@ fn handle(root:&Path,parent:&Path,sites:&HashMap<String,SiteIdentity>,processes:
         Operation::Stop{site,name}=>{let p=find_process(processes,find_site(sites,&site)?.uid,&name)?;p.stop()?;Ok(p.status())},
         Operation::Restart{site,name}=>{let p=find_process(processes,find_site(sites,&site)?.uid,&name)?;p.restart()?;Ok(p.status())},
         Operation::Logs{site,name,stderr,bytes}=>find_process(processes,find_site(sites,&site)?.uid,&name)?.log_tail(stderr,bytes),
-        Operation::Events{site,name,after}=>find_process(processes,find_site(sites,&site)?.uid,&name)?.events(after),
+        Operation::Events{site,name,after}=>{
+            let identity=find_site(sites,&site)?;
+            let mut page=find_process(processes,identity.uid,&name)?.events(after)?;
+            page["version"]=serde_json::json!(1);
+            page["site"]=serde_json::json!(identity.host);
+            page["uid"]=serde_json::json!(identity.uid);
+            page["process"]=serde_json::json!(name);
+            Ok(page)
+        },
         Operation::Delete{site,name}=>{
             let uid=find_site(sites,&site)?.uid;
             let i=registry.iter().position(|e|e.uid==uid&&e.spec.command.name==name).ok_or_else(||invalid("only CLI registrations can be deleted; edit TOML for declarative definitions"))?;
