@@ -10,7 +10,7 @@ const KEEP:usize=4;
 
 #[derive(Clone,Copy,Debug,Serialize)]
 #[serde(rename_all="snake_case")]
-pub enum Kind{StartRequested,Started,SpawnFailed,Exited,RestartScheduled,RestartLimit,StopRequested,KillRequested,Stopped,Recovered}
+pub enum Kind{StartRequested,Started,SpawnFailed,Exited,RestartScheduled,RestartLimit,StopRequested,KillRequested,Stopped,Recovered,HealthHealthy,HealthUnhealthy}
 
 #[derive(Debug,Serialize)]
 pub struct Event{
