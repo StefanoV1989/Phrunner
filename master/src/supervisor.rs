@@ -54,7 +54,10 @@ struct RuntimePackagePin{manifest:PathBuf,sha256:String}
 struct CliPin{binary:PathBuf,sha256:String}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct RuntimePackageManifest{schema:u32,php_version:String,architecture:String,binary_sha256:String,defaults_sha256:String}
+struct RuntimePackageManifest{schema:u32,php_version:String,architecture:String,binary_sha256:String,defaults_sha256:String,#[serde(default)] cli_sha256:Option<String>}
+impl RuntimePackageManifest{
+    fn cli_pin(&self,manifest:&Path)->Option<CliPin>{self.cli_sha256.as_ref().map(|sha256|CliPin{binary:manifest.with_file_name("php-cli"),sha256:sha256.clone()})}
+}
 fn digest_valid(s:&str)->bool{s.len()==64&&s.bytes().all(|b|b.is_ascii_digit()||matches!(b,b'a'..=b'f'))}
 fn verify_runtime_binary(path:&Path,digest:&str)->Result<()>{
     use sha2::{Digest,Sha256};
@@ -87,7 +90,7 @@ fn read_runtime_package(pin:&RuntimePackagePin)->Result<(RuntimePackageManifest,
     if text.len()>65536||stage_digest(&text)!=pin.sha256{return Err("runtime package manifest checksum mismatch".into())}
     let package:RuntimePackageManifest=toml::from_str(&text)?;
     let parts:Vec<_>=package.php_version.split('.').collect();
-    if package.schema!=1||package.architecture!=std::env::consts::ARCH||parts.len()!=3||
+    if !matches!((package.schema,package.cli_sha256.as_deref()),(1,None)|(2,Some(_)))||package.architecture!=std::env::consts::ARCH||parts.len()!=3||
         parts.iter().any(|p|p.is_empty()||p.len()>3||!p.bytes().all(|b|b.is_ascii_digit()))||
         !digest_valid(&package.binary_sha256)||!digest_valid(&package.defaults_sha256){
         return Err("unsupported runtime package schema, version, architecture or digest".into())
@@ -95,6 +98,10 @@ fn read_runtime_package(pin:&RuntimePackagePin)->Result<(RuntimePackageManifest,
     let binary=pin.manifest.with_file_name("runtime");
     let defaults=pin.manifest.with_file_name("defaults.ini");
     verify_runtime_binary(&binary,&package.binary_sha256)?;
+    if let Some(cli)=package.cli_pin(&pin.manifest){
+        if !digest_valid(&cli.sha256)||cli.sha256==package.binary_sha256{return Err("invalid runtime CLI companion digest".into())}
+        verify_runtime_binary(&cli.binary,&cli.sha256)?;
+    }
     if protected_digest(&defaults,false)?!=package.defaults_sha256{return Err("runtime package defaults checksum mismatch".into())}
     let values=crate::ini_portable::parse(&read_toml(&defaults)?)?;
     if values.is_empty()||values.keys().any(|k|matches!(k.as_str(),"extension"|"zend_extension"|"extension_dir"))||
@@ -106,7 +113,8 @@ fn read_runtime_package(pin:&RuntimePackagePin)->Result<(RuntimePackageManifest,
 fn pinned_defaults(runtime:&Runtime)->Result<Option<PathBuf>>{
     let Some(pin)=runtime.package.as_ref()else{return Ok(None)};
     let (package,binary,defaults)=read_runtime_package(pin)?;
-    if package.php_version!=runtime.php_version||binary!=runtime.binary{
+    if package.php_version!=runtime.php_version||binary!=runtime.binary||
+        (package.schema==2&&package.cli_pin(&pin.manifest)!=runtime.cli){
         return Err("catalog runtime does not match pinned package".into())
     }
     Ok(Some(defaults))
@@ -193,6 +201,7 @@ pub fn install_runtime_package(args:&[String])->Result<()>{
                 output.sync_all()?;Ok(())
             }
             copy_new(&source_binary,&destination.join("runtime"),512*1024*1024,0o555)?;
+            if let Some(cli)=package.cli_pin(&source.manifest){copy_new(&cli.binary,&destination.join("php-cli"),512*1024*1024,0o555)?;}
             copy_new(&source_defaults,&destination.join("defaults.ini"),1024*1024,0o444)?;
             copy_new(&source.manifest,&destination.join("manifest.toml"),65536,0o444)?;
             File::open(&destination)?.sync_all()?;
@@ -205,7 +214,9 @@ pub fn install_runtime_package(args:&[String])->Result<()>{
     let installed=RuntimePackagePin{manifest:destination.join("manifest.toml"),sha256:source.sha256};
     let (verified,binary,defaults)=read_runtime_package(&installed)?;
     if verified.php_version!=package.php_version{return Err("runtime package copy version mismatch".into())}
-    let runtime=Runtime{binary,php_version:verified.php_version,package:Some(installed),cli:None,extensions:HashMap::new()};
+    let cli=verified.cli_pin(&installed.manifest);
+    if let Some(pin)=&cli{verify_php_cli_version(&pin.binary,&verified.php_version,65534,65534)?;}
+    let runtime=Runtime{binary,php_version:verified.php_version,package:Some(installed),cli,extensions:HashMap::new()};
     // Native startup probe under the reserved unprivileged identity; also
     // rejects defaults for directives absent from this exact build.
     let names=crate::php_ini_migration::catalog(&discover_ini_inventory(&runtime,"")?)?;
@@ -243,11 +254,13 @@ pub fn check_runtime_package(args:&[String])->Result<()>{
     if unsafe{libc::geteuid()}!=0||args.len()!=2{return Err("usage (root): sakerphp package check MANIFEST_TOML MANIFEST_SHA256".into())}
     let pin=RuntimePackagePin{manifest:PathBuf::from(&args[0]),sha256:args[1].clone()};
     let (package,binary,defaults)=read_runtime_package(&pin)?;
-    let runtime=Runtime{binary,php_version:package.php_version,package:Some(pin),cli:None,extensions:HashMap::new()};
+    let cli=package.cli_pin(&pin.manifest);
+    if let Some(companion)=&cli{verify_php_cli_version(&companion.binary,&package.php_version,65534,65534)?;}
+    let runtime=Runtime{binary,php_version:package.php_version,package:Some(pin),cli,extensions:HashMap::new()};
     let names=crate::php_ini_migration::catalog(&discover_ini_inventory(&runtime,"")?)?;
     let values=crate::ini_portable::parse(&read_toml(&defaults)?)?;
     if values.keys().any(|k|!names.contains(k)){return Err("runtime package defaults contain unregistered directives".into())}
-    println!("SAKER_RUNTIME_PACKAGE_VERIFIED php={}",runtime.php_version);
+    println!("SAKER_RUNTIME_PACKAGE_VERIFIED php={} cli={}",runtime.php_version,runtime.cli.is_some());
     Ok(())
 }
 #[derive(Deserialize)]
