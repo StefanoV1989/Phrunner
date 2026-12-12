@@ -10,6 +10,7 @@ pub struct ManagedProcess{
     state:State,running:Option<Running>,
     clock:Instant,
     faulted:bool,
+    health:Option<crate::process_health::Monitor>,
 }
 fn invalid(msg:&str)->io::Error{io::Error::new(io::ErrorKind::InvalidInput,msg)}
 impl ManagedProcess{
@@ -23,7 +24,7 @@ impl ManagedProcess{
         let _=intent.read()?;
         let owner=Owner::open(dir,&parent,uid,&def.name)?;
         owner.recover()?;
-        Ok(Self{def,uid,gid,parent,limits,journal,logs,intent,owner,state:State::default(),running:None,clock:Instant::now(),faulted:false})
+        Ok(Self{def,uid,gid,parent,limits,journal,logs,intent,owner,state:State::default(),running:None,clock:Instant::now(),faulted:false,health:None})
     }
     pub fn boot(&mut self,auto_start:bool)->io::Result<()>{
         let result=(||{if self.intent.read()?.unwrap_or(auto_start){self.start()}else{self.intent.write(false)}})();
@@ -46,7 +47,7 @@ impl ManagedProcess{
     }
     pub fn replace_stopped(&mut self,def:Definition,limits:Limits){
         // Caller validates and durably commits the replacement first.
-        self.def=def;self.limits=limits;
+        self.def=def;self.limits=limits;self.health=None;
     }
     pub fn events(&self,after:u64)->io::Result<serde_json::Value>{self.journal.since(after)}
     pub fn log_tail(&self,stderr:bool,bytes:usize)->io::Result<serde_json::Value>{self.logs.tail(stderr,bytes)}
@@ -62,7 +63,7 @@ impl ManagedProcess{
         let now=self.now();
         let metrics=self.running.as_ref().map(|r|r.metrics());
         let metrics_unavailable=metrics.as_ref().is_some_and(|m|m.is_err());
-        serde_json::json!({"name":self.name(),"uid":self.uid,"pid":self.pid(),"faulted":self.faulted,"state":self.state(),"uptime_ms":self.state.started_ms.map(|t|now.saturating_sub(t)),"downtime_ms":self.state.down_since_ms.map(|t|now.saturating_sub(t)),"metrics":metrics.and_then(Result::ok),"metrics_unavailable":metrics_unavailable})
+        serde_json::json!({"name":self.name(),"uid":self.uid,"pid":self.pid(),"faulted":self.faulted,"state":self.state(),"uptime_ms":self.state.started_ms.map(|t|now.saturating_sub(t)),"downtime_ms":self.state.down_since_ms.map(|t|now.saturating_sub(t)),"metrics":metrics.and_then(Result::ok),"metrics_unavailable":metrics_unavailable,"health":self.health.as_ref().map(|h|h.snapshot(now))})
     }
     pub fn state(&self)->&State{&self.state}
     pub fn pid(&self)->Option<u32>{self.running.as_ref().map(Running::pid)}
@@ -79,7 +80,7 @@ impl ManagedProcess{
         if result.is_err(){
             // Fail closed rather than silently run an unobservable child or
             // start a new generation after a cgroup/log persistence fault.
-            self.faulted=true;self.running.take();
+            self.faulted=true;self.running.take();self.health=None;
             eprintln!("SAKER_PROCESS_SUPERVISION_FAULT uid={} process={}",self.uid,self.def.name);
         }
         result
@@ -113,6 +114,7 @@ impl ManagedProcess{
                     Ok(run)=>{
                         let pid=run.pid();let recovered=self.state.last_outcome.is_some()&&self.state.down_since_ms.is_some();
                         self.running=Some(run);self.state.spawned(self.now()).map_err(invalid)?;
+                        self.health=self.def.health.as_ref().map(|p|crate::process_health::Monitor::new(self.now(),p));
                         self.record(Kind::Started,Some(pid),None)?;
                         if recovered{self.record(Kind::Recovered,Some(pid),None)?;}Ok(())
                     }
@@ -151,12 +153,25 @@ impl ManagedProcess{
             let pid=run.pid();
             if let Some(outcome)=run.poll(&mut self.logs)?{
                 // Drop the old owned cgroup before attempting another launch.
-                self.running.take();
+                self.running.take();self.health=None;
                 let now=self.now();let a=self.state.exited(now,outcome,&self.def.policy).map_err(invalid)?;
                 self.record(Kind::Exited,Some(pid),Some(outcome))?;
                 self.after_exit(a)?;
             }
         }
-        let now=self.now();let a=self.state.tick(now);self.apply(a)
+        let now=self.now();
+        if self.state.phase==Phase::Running{
+            if let (Some(m),Some(p))=(&mut self.health,&self.def.health){
+                let change=m.tick(now,p)?;let restart=p.restart_on_unhealthy;
+                match change{
+                    Some(crate::process_health::Change::Healthy)=>self.record(Kind::HealthHealthy,self.pid(),None)?,
+                    Some(crate::process_health::Change::Unhealthy)=>{
+                        self.record(Kind::HealthUnhealthy,self.pid(),None)?;
+                        if restart{let a=self.state.unhealthy(now,&self.def.policy);self.apply(a)?;}
+                    },None=>{}
+                }
+            }
+        }
+        let a=self.state.tick(now);self.apply(a)
     }
 }
