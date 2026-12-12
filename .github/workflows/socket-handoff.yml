@@ -115,15 +115,15 @@ jobs:
         run: |
           bash tests/public_php_cli.sh
           bash tests/cli_conflict_preflight.sh
-          test "$(dist/phrunner-linux-x86_64/sakerphp version)" = 8.5.13
+          test "$(dist/phrunner-linux-x86_64/saker server version)" = 8.5.13
           test -x dist/phrunner-linux-x86_64/phrunner-master
-          test -x dist/phrunner-master-linux-x86_64/sakerphp
+          test -x dist/phrunner-master-linux-x86_64/saker
           test ! -e dist/phrunner-master-linux-x86_64/saker-master
           test ! -e dist/phrunner-master-linux-x86_64/saker
           test ! -e dist/phrunner-linux-x86_64/saker
           test ! -e dist/phrunner-linux-x86_64/saker-master
-          dist/phrunner-linux-x86_64/sakerphp config inventory | grep -qx memory_limit
-          dist/phrunner-master-linux-x86_64/sakerphp --help
+          dist/phrunner-linux-x86_64/saker server config inventory | grep -qx memory_limit
+          dist/phrunner-master-linux-x86_64/saker server --help
       - name: Verify real MySQL and PostgreSQL native pools and isolated multi-profile hosting
         if: ${{ (github.event_name == 'push' && (contains(github.event.head_commit.message, '[checkpoint]') || contains(github.event.head_commit.message, '[benchmark]'))) || (github.event_name == 'workflow_dispatch' && (!inputs.master_only || inputs.benchmark)) }}
         run: |
@@ -197,6 +197,7 @@ jobs:
           sudo python3 -u tests/hosting_uid.py
           sudo python3 -u tests/hosting_cgroups.py
           sudo python3 -u tests/hot_deploy.py
+          sudo python3 -u tests/process_master_crash.py
           sudo python3 -u tests/sakerfile_state.py
           python3 -u tests/vhost_edge.py
           python3 -u tests/direct_buffer_admission.py
