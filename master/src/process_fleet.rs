@@ -16,7 +16,7 @@ pub struct Spec{
 pub const MAX_PROCESSES:usize=64;
 pub type Prepared=Vec<(ManagedProcess,bool)>;
 fn invalid(s:&str)->io::Error{io::Error::new(io::ErrorKind::InvalidInput,s)}
-pub fn prepare(root:&Path,parent:&Path,uid:u32,gid:u32,specs:Vec<Spec>)->io::Result<Prepared>{
+pub fn prepare(root:&Path,parent:&Path,uid:u32,gid:u32,php_cli:Option<&crate::process_control::PhpCli>,specs:Vec<Spec>)->io::Result<Prepared>{
     private_dir(root)?;
     if specs.len()>MAX_PROCESSES{return Err(invalid("too many site processes"))}
     let mut names=HashSet::new();
@@ -32,7 +32,8 @@ pub fn prepare(root:&Path,parent:&Path,uid:u32,gid:u32,specs:Vec<Spec>)->io::Res
             Ok(())=>{std::fs::File::open(root)?.sync_all()?;},Err(e) if e.kind()==io::ErrorKind::AlreadyExists=>{},Err(e)=>return Err(e)
         }
         private_dir(&dir)?;
-        let p=ManagedProcess::new(s.command,uid,gid,parent,s.limits,&dir)?;
+        let command=crate::process_control::PhpCli::resolve(&s.command,php_cli)?;
+        let p=ManagedProcess::new(command,uid,gid,parent,s.limits,&dir)?;
         out.push((p,s.auto_start));
     }
     Ok(out)
@@ -81,7 +82,8 @@ fn handle(root:&Path,parent:&Path,sites:&HashMap<String,SiteIdentity>,processes:
             Ok(serde_json::json!({"deleted":true,"history_retained":true,"name":name}))
         },
         Operation::Update{site,mut spec}=>{
-            let uid=find_site(sites,&site)?.uid;
+            let identity=find_site(sites,&site)?;let uid=identity.uid;
+            let command=crate::process_control::PhpCli::resolve(&spec.command,identity.php_cli.as_ref())?;
             spec.command.validate().map_err(invalid)?;spec.limits.validate()?;
             let i=registry.iter().position(|e|e.uid==uid&&e.spec.command.name==spec.command.name).ok_or_else(||invalid("only CLI registrations can be updated; edit TOML for declarative definitions"))?;
             let p=find_process(processes,uid,&spec.command.name)?;
@@ -90,7 +92,7 @@ fn handle(root:&Path,parent:&Path,sites:&HashMap<String,SiteIdentity>,processes:
             let mut candidate=registry.clone();candidate[i].spec=spec.clone();
             crate::process_control::save(root,&candidate)?;
             *registry=candidate;
-            p.replace_stopped(spec.command,spec.limits)?;
+            p.replace_stopped(command,spec.limits)?;
             Ok(p.status())
         },
         Operation::Register{site,spec}=>{
@@ -98,7 +100,7 @@ fn handle(root:&Path,parent:&Path,sites:&HashMap<String,SiteIdentity>,processes:
             if processes.len()>=MAX_PROCESSES{return Err(invalid("process capacity reached"))}
             if processes.iter().any(|(p,_)|p.uid()==site.uid&&p.name()==spec.command.name){return Err(invalid("process already exists; start it without argv"))}
             let entry=Entry{host:site.host.clone(),uid:site.uid,gid:site.gid,spec:spec.clone()};
-            let mut p=prepare(root,parent,site.uid,site.gid,vec![spec])?.pop().ok_or_else(||invalid("missing prepared process"))?.0;
+            let mut p=prepare(root,parent,site.uid,site.gid,site.php_cli.as_ref(),vec![spec])?.pop().ok_or_else(||invalid("missing prepared process"))?.0;
             // Commit definition before execution. Keep it registered even
             // if launch fails; status will report fault/backoff/failed.
             registry.push(entry);
@@ -122,7 +124,7 @@ impl Fleet{
             if processes.len()>=MAX_PROCESSES||processes.iter().any(|(p,_)|p.uid()==e.uid&&p.name()==e.spec.command.name){
                 return Err(invalid("duplicate or excess CLI/TOML process definitions"))
             }
-            processes.extend(prepare(&root,&parent,e.uid,e.gid,vec![e.spec.clone()])?);
+            processes.extend(prepare(&root,&parent,e.uid,e.gid,site.php_cli.as_ref(),vec![e.spec.clone()])?);
         }
         let stop=Arc::new(AtomicBool::new(false));let signal=stop.clone();
         let thread=thread::Builder::new().name("saker-process-manager".into()).spawn(move||{
@@ -197,7 +199,7 @@ mod integration{
         fs::create_dir(&parent).unwrap();
         let fixture=Fixture{root,parent};
         fs::write(fixture.parent.join("cgroup.subtree_control"),"+cpu +memory +pids").unwrap();
-        let sites=HashMap::from([("a.test".into(),SiteIdentity{host:"a.test".into(),uid:24501,gid:24501})]);
+        let sites=HashMap::from([("a.test".into(),SiteIdentity{host:"a.test".into(),uid:24501,gid:24501,php_cli:None})]);
         let start=||Fleet::start(Vec::new(),Some(fixture.root.clone()),Some(fixture.parent.clone()),sites.clone()).unwrap().unwrap();
         let call=|op|{let r=exchange(&fixture.root,op).unwrap();assert!(r.ok,"{:?}",r.data);r.data};
         let status=||call(Operation::Status{site:"a.test".into(),name:"sync".into()});
