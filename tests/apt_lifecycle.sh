@@ -9,9 +9,11 @@ apt-get update
 # Fail closed on foreign config without touching it.
 mkdir /etc/saker
 echo keep > /etc/saker/sentinel
-if DEBIAN_FRONTEND=noninteractive apt-get install -y sakerserver=0.0.1; then
+if DEBIAN_FRONTEND=noninteractive apt-get install -y sakerserver=0.0.1 > /tmp/saker-collision.log 2>&1; then
     echo "unexpected collision acceptance" >&2; exit 1
 fi
+cat /tmp/saker-collision.log
+grep -F "sakerserver: existing unowned path: /etc/saker" /tmp/saker-collision.log
 test "$(cat /etc/saker/sentinel)" = keep
 rm /etc/saker/sentinel
 rmdir /etc/saker
