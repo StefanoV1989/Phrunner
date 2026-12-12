@@ -72,6 +72,9 @@ assert $'phrunner-master\ninstaller\nstatus\n/opt/saker' installer status /opt/s
 assert $'phrunner-master\ninstaller\nselect-initial\n/opt/saker\nabc' installer select-initial /opt/saker abc
 assert $'phrunner-master\ninstaller\nprovision' installer provision
 assert $'phrunner-master\ninstaller\npublish-host' installer publish-host
+assert $'phrunner-master\ninstaller\nupdate\nabc' installer update abc
+assert $'phrunner-master\ninstaller\nrollback\nabc' installer rollback abc
+assert $'phrunner-master\ninstaller\nrecover' installer recover
 if "$s" installer make-manifest package dev; then exit 1; fi
 if "$s" installer apply package abc; then exit 1; fi
 echo SAKER_PUBLIC_PHP_CLI_OK
