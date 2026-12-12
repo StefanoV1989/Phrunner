@@ -5,7 +5,7 @@ assert os.geteuid()==0 and os.environ.get("SAKER_DISPOSABLE_CI")=="1"
 ROOT=pathlib.Path(__file__).resolve().parents[1]
 deb1=ROOT/"dist/sakerserver_0.0.1_amd64.deb"
 deb2=ROOT/"dist/sakerserver_0.0.2_amd64.deb"
-paths=[pathlib.Path(x) for x in ("/etc/saker","/var/lib/saker","/opt/saker-apt","/opt/saker",
+paths=[pathlib.Path(x) for x in ("/etc/saker","/var/lib/saker","/var/lib/saker-runtime","/opt/saker",
     "/usr/bin/sakerserver","/usr/local/bin/sakerserver","/usr/lib/sakerserver",
     "/usr/lib/systemd/system/sakerserver.service","/etc/systemd/system/sakerserver.service")]
 assert not any(os.path.lexists(p) for p in paths), "nonempty host; refuse fixture"
@@ -31,11 +31,12 @@ installed=False
 with tempfile.TemporaryDirectory(prefix="saker-apt-ci-",dir="/var/lib") as td:
     base=pathlib.Path(td);base.chmod(0o755)
     try:
+        run("namei","-l","/var/lib")
         run("apt-get","install","-y",deb1);installed=True
         config=pathlib.Path("/etc/saker")
         state=pathlib.Path("/var/lib/saker")
         sha=hashlib.sha256(pathlib.Path("/usr/lib/sakerserver/release-manifest.json").read_bytes()).hexdigest()
-        release=pathlib.Path("/opt/saker-apt/releases")/sha
+        release=pathlib.Path("/var/lib/saker-runtime/releases")/sha
         assert not (config/"master.toml").exists()
         assert systemctl("show","-p","ActiveState","--value","sakerserver.service")=="inactive"
         app=base/"app";(app/"public").mkdir(parents=True)
@@ -94,7 +95,7 @@ pids_max=64
         if installed or pathlib.Path("/usr/lib/sakerserver").exists():subprocess.run(["dpkg","-r","sakerserver"],check=False)
         subprocess.run(["systemctl","stop","sakerserver.service"],check=False)
         subprocess.run(["systemctl","disable","sakerserver.service"],check=False)
-        for path in ("/etc/saker","/var/lib/saker","/opt/saker-apt"):
+        for path in ("/etc/saker","/var/lib/saker","/var/lib/saker-runtime"):
             p=pathlib.Path(path)
             if p.is_dir() and not p.is_symlink():shutil.rmtree(p)
         subprocess.run(["systemctl","daemon-reload"],check=False)
