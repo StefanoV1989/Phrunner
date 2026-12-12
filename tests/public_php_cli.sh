@@ -4,16 +4,16 @@ root="$(cd "$(dirname "$0")/.." && pwd)"
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 mkdir -p "$tmp/package" "$tmp/bin"
-install -m 0755 "$root/scripts/saker" "$tmp/package/saker"
+install -m 0755 "$root/scripts/sakerserver" "$tmp/package/sakerserver"
 for n in phrunner phrunner-master; do
     printf '#!/bin/sh\nprintf "%%s\\n" "%s" "$@"\n' "$n" > "$tmp/package/$n"
     chmod +x "$tmp/package/$n"
 done
-ln -s "$tmp/package/saker" "$tmp/bin/saker"
-s="$tmp/bin/saker"
+ln -s "$tmp/package/sakerserver" "$tmp/bin/sakerserver"
+s="$tmp/bin/sakerserver"
 assert() {
     local expected="$1" actual; shift
-    actual=$("$s" server "$@") || { printf 'CLI invocation failed: %s\n' "$*" >&2; return 1; }
+    actual=$("$s" "$@") || { printf 'CLI invocation failed: %s\n' "$*" >&2; return 1; }
     if [[ "$actual" != "$expected" ]]; then
         printf 'CLI mismatch: %s\nExpected: %s\nActual: %s\n' "$*" "$expected" "$actual" >&2
         return 1
@@ -49,18 +49,18 @@ assert $'phrunner\n--ini-inventory-managed\n8.5.13' extension inventory 8.5.13
 assert $'phrunner-master\n--config\nmaster.toml' host --config master.toml
 assert $'phrunner\nserve\n--config\nsites.toml' serve --config sites.toml
 assert $'phrunner\n--config\npath with spaces' run --config 'path with spaces'
-if "$s" server runtime-install; then exit 1; fi
-if "$s" server php version; then exit 1; fi
-"$s" server --help | grep -q "saker server install"
-if "$s" server config unsupported; then exit 1; fi
+if "$s" runtime-install; then exit 1; fi
+if "$s" php version; then exit 1; fi
+"$s" --help | grep -q "sakerserver install"
+if "$s" config unsupported; then exit 1; fi
 rm "$tmp/package/phrunner"
-if "$s" server version; then exit 1; fi
+if "$s" version; then exit 1; fi
 assert $'phrunner-master\nruntime-list\nmaster.toml' versions master.toml
 assert $'phrunner-master\nprocess\nlist' process list
 assert $'phrunner-master\nprocess\nsave' process save
 assert $'phrunner-master\nprocess\nstart\n--site\nexample.com\n--name\nsync\n--cwd\n/srv/app\n--\nphp\nariel\nsync:run' process start --site example.com --name sync --cwd /srv/app -- php ariel sync:run
-"$s" server --help | grep -q "saker server process"
-if "$s" process list; then exit 1; fi
+"$s" --help | grep -q "sakerserver process"
+if "$s" server process list; then exit 1; fi
 test ! -e "$tmp/package/sakerphp"
 test ! -e "$tmp/package/saker-server"
 echo SAKER_PUBLIC_PHP_CLI_OK
