@@ -287,6 +287,11 @@ jobs:
           PHP_CONFIG="$PWD/.build/sdk-8.4.28/bin/php-config" cargo build --release --target-dir target/php84
           test "$(target/php84/release/phrunner --php-version)" = 8.4.28
           test "$(target/release/phrunner --php-version)" = 8.5.13
+      - name: Build matching PHP runtime and CLI packages
+        if: ${{ (github.event_name == 'push' && (contains(github.event.head_commit.message, '[checkpoint]') || contains(github.event.head_commit.message, '[benchmark]'))) || (github.event_name == 'workflow_dispatch' && (!inputs.master_only || inputs.benchmark)) }}
+        run: |
+          bash scripts/package-runtime.sh 8.5.13
+          bash scripts/package-runtime.sh 8.4.28
       - name: Verify checksum pinned runtime packages
         if: ${{ (github.event_name == 'push' && (contains(github.event.head_commit.message, '[checkpoint]') || contains(github.event.head_commit.message, '[benchmark]'))) || (github.event_name == 'workflow_dispatch' && (!inputs.master_only || inputs.benchmark)) }}
         run: sudo python3 -u tests/runtime_package.py
