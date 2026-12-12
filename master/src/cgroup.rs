@@ -35,6 +35,39 @@ pub fn parent(path:&Path)->io::Result<PathBuf>{
     }
     Ok(path)
 }
+// systemd delegates only this unit's subtree. Move the master into its
+// own leaf before enabling domain controllers (no internal processes).
+pub const SERVICE_GROUP:&str="/sys/fs/cgroup/system.slice/sakerserver.service";
+pub fn service_parent()->PathBuf{Path::new(SERVICE_GROUP).join("sites")}
+pub fn prepare_service()->io::Result<PathBuf>{
+    if unsafe{libc::geteuid()}!=0{return Err(invalid("delegated service requires root"))}
+    let root=Path::new(SERVICE_GROUP);
+    if fs::canonicalize(root)?!=root{return Err(invalid("noncanonical service cgroup"))}
+    let membership=fs::read_to_string("/proc/self/cgroup")?;
+    let expected="0::/system.slice/sakerserver.service";
+    if !membership.lines().any(|l|l==expected){return Err(invalid("must run in the dedicated delegated systemd unit"))}
+    for p in root.ancestors(){
+        let m=fs::symlink_metadata(p)?;
+        if !m.is_dir()||m.uid()!=0||m.mode()&0o022!=0{return Err(invalid("unprotected delegated service cgroup"))}
+    }
+    let pid=std::process::id().to_string();
+    let members=fs::read_to_string(root.join("cgroup.procs"))?;
+    if members.split_whitespace().any(|p|p!=pid){return Err(invalid("unexpected direct service cgroup members"))}
+    let available=fs::read_to_string(root.join("cgroup.controllers"))?;
+    if !["cpu","memory","pids"].iter().all(|c|available.split_whitespace().any(|v|v==*c)){return Err(invalid("missing delegated controllers"))}
+    let leaf=root.join("supervisor");
+    let sites=service_parent();
+    for dir in [&leaf,&sites]{
+        match fs::create_dir(dir){Ok(())=>{},Err(e) if e.kind()==io::ErrorKind::AlreadyExists=>{},Err(e)=>return Err(e)}
+        let m=fs::symlink_metadata(dir)?;
+        if !m.is_dir()||m.uid()!=0||m.mode()&0o022!=0{return Err(invalid("invalid service subgroup"))}
+        if !fs::read_to_string(dir.join("cgroup.procs"))?.trim().is_empty(){return Err(invalid("unexpected existing service subgroup processes"))}
+    }
+    write(&leaf.join("cgroup.procs"),&pid)?;
+    write(&root.join("cgroup.subtree_control"),"+cpu +memory +pids")?;
+    write(&sites.join("cgroup.subtree_control"),"+cpu +memory +pids")?;
+    parent(&sites)
+}
 pub struct Group{path:PathBuf}
 impl Group{
     pub fn create(parent:&Path,uid:u32,limits:&Limits)->io::Result<Self>{
