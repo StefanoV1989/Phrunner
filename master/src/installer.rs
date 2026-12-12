@@ -160,7 +160,7 @@ fn init_prefix(prefix:&Path)->io::Result<()>{
     use std::os::unix::fs::{DirBuilderExt,PermissionsExt};
     require_root()?;
     if prefix==Path::new(PREFIX){
-        for p in ["/var/lib/saker/.apt-owner","/opt/saker-apt","/usr/lib/sakerserver","/usr/bin/sakerserver"]{require_absent(Path::new(p))?;}
+        for p in ["/var/lib/saker/.apt-owner","/var/lib/saker-runtime","/usr/lib/sakerserver","/usr/bin/sakerserver"]{require_absent(Path::new(p))?;}
     }
     let parent=prefix.parent().ok_or_else(||invalid("missing install parent"))?;
     protected_dir(parent)?;
