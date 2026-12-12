@@ -42,3 +42,26 @@ impl Owner{
         result?;Ok(nonce)
     }
 }
+
+pub fn lock_master(root:&Path)->io::Result<File>{
+    use std::os::fd::AsRawFd;
+    crate::process_logs::private_dir(root)?;
+    let f=OpenOptions::new().read(true).write(true).create(true).mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW|libc::O_NONBLOCK).open(root.join(".master-recovery.lock"))?;
+    let m=f.metadata()?;
+    if !m.is_file()||m.uid()!=0||m.nlink()!=1||m.mode()&0o777!=0o600||m.len()!=0{return Err(invalid())}
+    if unsafe{libc::flock(f.as_raw_fd(),libc::LOCK_EX|libc::LOCK_NB)}!=0{return Err(io::Error::last_os_error())}
+    Ok(f)
+}
+// Caller must hold the master recovery lock for this state root until
+// its HTTP groups have been cleaned up.
+pub fn reserve_http(root:&Path,parent:&Path,uid:u32)->io::Result<String>{
+    use std::os::unix::fs::DirBuilderExt;
+    let dir=root.join(format!("http-site-{uid}"));
+    match fs::DirBuilder::new().mode(0o700).create(&dir){
+        Ok(())=>{File::open(root)?.sync_all()?;},
+        Err(e) if e.kind()==io::ErrorKind::AlreadyExists=>{},
+        Err(e)=>return Err(e)
+    }
+    Owner::http(&dir,parent,uid)?.reserve()
+}
