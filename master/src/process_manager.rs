@@ -54,6 +54,7 @@ pub struct Definition {
     pub cwd:PathBuf,
     #[serde(default)] pub env:HashMap<String,String>,
     #[serde(default)] pub policy:Policy,
+    #[serde(default,skip_serializing_if="Option::is_none")] pub health:Option<crate::process_health::Config>,
 }
 pub fn safe_name(s:&str)->bool{
     !s.is_empty() && s.len()<=64 && s.as_bytes()[0].is_ascii_alphanumeric()
@@ -66,6 +67,7 @@ fn safe_path(p:&Path)->bool{
 impl Definition {
     pub fn validate(&self)->Result<(), &'static str>{
         self.policy.validate()?;
+        if let Some(health)=&self.health{health.validate()?;}
         if !safe_name(&self.name)||!safe_path(&self.executable)||!safe_path(&self.cwd)
             ||self.args.len()>128||self.env.len()>128{return Err("invalid process definition")}
         let mut total=0usize;
@@ -116,9 +118,10 @@ pub struct State{
     pub retry_at_ms:Option<u64>,
     #[serde(skip)] stop_at_ms:Option<u64>,
     #[serde(skip)] restart_after_stop:bool,
+    #[serde(skip)] health_abort:bool,
 }
 impl Default for State{
-    fn default()->Self{Self{phase:Phase::Stopped,desired_running:false,launches:0,consecutive_failures:0,last_outcome:None,last_uptime_ms:None,down_since_ms:None,last_downtime_ms:None,started_ms:None,retry_at_ms:None,stop_at_ms:None,restart_after_stop:false}}
+    fn default()->Self{Self{phase:Phase::Stopped,desired_running:false,launches:0,consecutive_failures:0,last_outcome:None,last_uptime_ms:None,down_since_ms:None,last_downtime_ms:None,started_ms:None,retry_at_ms:None,stop_at_ms:None,restart_after_stop:false,health_abort:false}}
 }
 impl State{
     pub fn start(&mut self,now:u64)->Action{
@@ -139,7 +142,7 @@ impl State{
         Ok(())
     }
     pub fn stop(&mut self,now:u64,p:&Policy)->Action{
-        self.desired_running=false;self.restart_after_stop=false;self.retry_at_ms=None;
+        self.desired_running=false;self.restart_after_stop=false;self.health_abort=false;self.retry_at_ms=None;
         match self.phase{
             Phase::Running|Phase::Starting=>{self.phase=Phase::Stopping;self.stop_at_ms=Some(now.saturating_add(p.stop_timeout_ms));Action::Terminate}
             Phase::Stopping=>Action::None,
@@ -151,9 +154,15 @@ impl State{
             let a=self.stop(now,p);self.desired_running=true;self.restart_after_stop=true;a
         }else{self.start(now)}
     }
+    pub fn unhealthy(&mut self,now:u64,p:&Policy)->Action{
+        if self.phase!=Phase::Running||!self.desired_running||p.restart==Restart::Never{return Action::None}
+        self.health_abort=true;self.restart_after_stop=false;self.phase=Phase::Stopping;
+        self.stop_at_ms=Some(now.saturating_add(p.stop_timeout_ms));Action::Terminate
+    }
     pub fn exited(&mut self,now:u64,outcome:Outcome,p:&Policy)->Result<Action,&'static str>{
         if !matches!(self.phase,Phase::Starting|Phase::Running|Phase::Stopping){return Err("unexpected process exit")}
-        let stopping=self.phase==Phase::Stopping;
+        let health_abort=std::mem::take(&mut self.health_abort);
+        let stopping=self.phase==Phase::Stopping&&!health_abort;
         self.last_uptime_ms=self.started_ms.take().map(|t|now.saturating_sub(t));
         self.last_outcome=Some(outcome);
         self.down_since_ms.get_or_insert(now);
@@ -165,8 +174,8 @@ impl State{
             }
             return Ok(Action::None)
         }
-        if self.last_uptime_ms.is_some_and(|t|t>=p.stable_ms){self.consecutive_failures=0}
-        let retry=self.desired_running && match p.restart{Restart::Never=>false,Restart::OnFailure=>!outcome.success(),Restart::Always=>true};
+        if !health_abort&&self.last_uptime_ms.is_some_and(|t|t>=p.stable_ms){self.consecutive_failures=0}
+        let retry=self.desired_running && match p.restart{Restart::Never=>false,Restart::OnFailure=>health_abort||!outcome.success(),Restart::Always=>true};
         if !retry{
             self.desired_running=false;
             self.phase=if outcome.success(){Phase::Completed}else{Phase::Failed};
