@@ -82,7 +82,7 @@ impl Journal{
         if let Some(f)=open_existing(&active)?{
             let mut data=Vec::new();f.take(MAX_BYTES+1).read_to_end(&mut data)?;
             if data.len() as u64>MAX_BYTES{return Err(invalid("oversize process history"))}
-            if !data.is_empty()&&!data.ends_with(b'\n'){
+            if !data.is_empty()&&!data.ends_with(b"\n"){
                 let len=data.iter().rposition(|b|*b==b'\n').map_or(0,|p|p+1);
                 let f=OpenOptions::new().write(true).custom_flags(libc::O_NOFOLLOW|libc::O_NONBLOCK).open(&active)?;
                 checked(&f)?;f.set_len(len as u64)?;f.sync_data()?;File::open(dir)?.sync_all()?;
