@@ -1,0 +1,24 @@
+# Standalone layout only; APT will own a separately packaged unit.
+# Install explicitly after provisioning the private master configuration.
+[Unit]
+Description=Saker Server isolated PHP host
+After=network.target
+ConditionPathExists=/etc/saker/master.toml
+
+[Service]
+Type=simple
+User=root
+Group=root
+Slice=system.slice
+Delegate=cpu memory pids
+ExecStart=/opt/saker/current/phrunner-master systemd-host --config /etc/saker/master.toml
+Restart=on-failure
+RestartSec=2s
+KillMode=mixed
+TimeoutStopSec=60s
+UMask=0077
+LimitNOFILE=65536
+LimitCORE=0
+
+[Install]
+WantedBy=multi-user.target
