@@ -131,9 +131,114 @@ fn stage(root:&Path,expected:&str,store:&Path)->io::Result<PathBuf>{
     result?;
     Ok(destination)
 }
+// Standalone install ownership. A protected ledger is required; never
+// adopt an existing directory or a dpkg-owned installation automatically.
+const OWNER:&str="installation.json";
+#[derive(Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Ownership{schema:u32,product:String,manager:String,prefix:PathBuf}
+fn require_root()->io::Result<()>{
+    if unsafe{libc::geteuid()}!=0{return Err(io::Error::new(io::ErrorKind::PermissionDenied,"installer operation requires root"))}
+    Ok(())
+}
+fn protected_dir(path:&Path)->io::Result<()>{
+    if !path.is_absolute()||fs::canonicalize(path)?!=path{return Err(invalid("canonical absolute protected directory required"))}
+    for p in path.ancestors(){
+        let m=fs::symlink_metadata(p)?;
+        if !m.is_dir()||m.uid()!=0||m.mode()&0o022!=0{return Err(invalid("unprotected installation directory"))}
+    }
+    Ok(())
+}
+fn rename_new(from:&Path,to:&Path)->io::Result<()>{
+    use std::{ffi::CString,os::unix::ffi::OsStrExt};
+    let a=CString::new(from.as_os_str().as_bytes()).map_err(|_|invalid("invalid source path"))?;
+    let b=CString::new(to.as_os_str().as_bytes()).map_err(|_|invalid("invalid destination path"))?;
+    if unsafe{libc::syscall(libc::SYS_renameat2,libc::AT_FDCWD,a.as_ptr(),libc::AT_FDCWD,b.as_ptr(),libc::RENAME_NOREPLACE)}!=0{return Err(io::Error::last_os_error())}
+    Ok(())
+}
+fn init_prefix(prefix:&Path)->io::Result<()>{
+    use std::os::unix::fs::{DirBuilderExt,PermissionsExt};
+    require_root()?;
+    let parent=prefix.parent().ok_or_else(||invalid("missing install parent"))?;
+    protected_dir(parent)?;
+    if prefix.file_name().and_then(|n|n.to_str()).is_none_or(|n|!safe_id(n))||parent.join(prefix.file_name().unwrap())!=prefix{return Err(invalid("invalid installation prefix"))}
+    // The standalone installer must not take over system package directories.
+    if !prefix.starts_with("/opt")&&!prefix.starts_with("/var/lib"){return Err(invalid("standalone prefix must be below /opt or /var/lib"))}
+    if fs::symlink_metadata(prefix).is_ok(){return Err(io::Error::new(io::ErrorKind::AlreadyExists,"installation prefix occupied; no adoption"))}
+    let mut nonce=[0u8;16];getrandom::getrandom(&mut nonce).map_err(|_|invalid("installation nonce unavailable"))?;
+    let tmp=parent.join(format!(".saker-init-{:032x}",u128::from_le_bytes(nonce)));
+    fs::DirBuilder::new().mode(0o700).create(&tmp)?;
+    let result=(||->io::Result<()>{
+        fs::DirBuilder::new().mode(0o755).create(tmp.join("releases"))?;
+        let owner=Ownership{schema:1,product:"saker-server".into(),manager:"standalone".into(),prefix:prefix.to_owned()};
+        let mut file=OpenOptions::new().write(true).create_new(true).mode(0o600).custom_flags(libc::O_NOFOLLOW).open(tmp.join(OWNER))?;
+        file.write_all(&serde_json::to_vec_pretty(&owner).map_err(io::Error::other)?)?;file.sync_all()?;
+        File::open(tmp.join("releases"))?.sync_all()?;
+        fs::set_permissions(&tmp,fs::Permissions::from_mode(0o755))?;
+        File::open(&tmp)?.sync_all()?;
+        rename_new(&tmp,prefix)?;
+        File::open(parent)?.sync_all()?;
+        Ok(())
+    })();
+    if result.is_err(){let _=fs::remove_dir_all(&tmp);}
+    result
+}
+fn owned(prefix:&Path)->io::Result<()>{
+    require_root()?;protected_dir(prefix)?;protected_dir(&prefix.join("releases"))?;
+    let file=regular(&prefix.join(OWNER),4096)?;let m=file.metadata()?;
+    if m.uid()!=0||m.mode()&0o777!=0o600{return Err(invalid("invalid installation ownership ledger"))}
+    let mut data=Vec::new();file.take(4097).read_to_end(&mut data)?;
+    let owner:Ownership=serde_json::from_slice(&data).map_err(io::Error::other)?;
+    if owner.schema!=1||owner.product!="saker-server"||owner.manager!="standalone"||owner.prefix!=prefix{return Err(invalid("installation ownership mismatch"))}
+    Ok(())
+}
+fn verify_staged(prefix:&Path,sha:&str)->io::Result<PathBuf>{
+    if !digest_valid(sha){return Err(invalid("invalid release digest"))}
+    let release=prefix.join("releases").join(sha);protected_dir(&release)?;
+    verify(&release,sha)?;
+    for (name,mode) in PAYLOAD.into_iter().chain([(MANIFEST,0o644)]){
+        let m=fs::symlink_metadata(release.join(name))?;
+        if m.uid()!=0||!m.is_file()||m.mode()&0o7777!=mode||m.nlink()!=1{return Err(invalid("staged payload ownership or mode mismatch"))}
+    }
+    Ok(release)
+}
+fn selected(prefix:&Path)->io::Result<Option<String>>{
+    let path=prefix.join("current");
+    match fs::symlink_metadata(&path){
+        Err(e) if e.kind()==io::ErrorKind::NotFound=>Ok(None),
+        Err(e)=>Err(e),
+        Ok(m)=>{
+            if !m.file_type().is_symlink()||m.uid()!=0{return Err(invalid("invalid current release link"))}
+            let target=fs::read_link(&path)?;
+            let digest=target.strip_prefix("releases").ok().and_then(|p|p.to_str()).filter(|d|digest_valid(d)).ok_or_else(||invalid("invalid current release target"))?;
+            verify_staged(prefix,digest)?;
+            Ok(Some(digest.to_owned()))
+        }
+    }
+}
+fn select_initial(prefix:&Path,sha:&str)->io::Result<()>{
+    use std::os::unix::fs::symlink;
+    owned(prefix)?;verify_staged(prefix,sha)?;
+    // Initial selection only. symlink creation is atomic and no-clobber.
+    // A later upgrade requires a separate service health/rollback transaction.
+    symlink(Path::new("releases").join(sha),prefix.join("current"))?;
+    File::open(prefix)?.sync_all()
+}
 pub fn cli(args:&[String])->Result<(),Box<dyn std::error::Error>>{
     match args{
         [cmd] if cmd=="inventory"=>println!("{}",serde_json::to_string_pretty(&inventory()?)?),
+        [cmd,prefix] if cmd=="init"=>{
+            init_prefix(Path::new(prefix))?;
+            println!("{}",serde_json::json!({"initialized":true,"prefix":prefix,"service_started":false}));
+        },
+        [cmd,prefix] if cmd=="status"=>{
+            let prefix=Path::new(prefix);owned(prefix)?;
+            println!("{}",serde_json::to_string_pretty(&serde_json::json!({"manager":"standalone","prefix":prefix,"selected":selected(prefix)?,"service_status_checked":false}))?);
+        },
+        [cmd,prefix,sha] if cmd=="select-initial"=>{
+            select_initial(Path::new(prefix),sha)?;
+            println!("{}",serde_json::json!({"selected":sha,"service_started":false}));
+        },
         [cmd,dir,sha] if cmd=="check"||cmd=="plan"=>{
             let root=package_dir(Path::new(dir))?;let manifest=verify(&root,sha)?;
             if cmd=="check"{println!("{}",serde_json::to_string_pretty(&serde_json::json!({"verified":true,"manifest":manifest,"payload_executed":false}))?);}
@@ -152,7 +257,7 @@ pub fn cli(args:&[String])->Result<(),Box<dyn std::error::Error>>{
             f.write_all(&bytes)?;f.sync_all()?;File::open(&root)?.sync_all()?;
             println!("{:x}",Sha256::digest(&bytes));
         },
-        _=>return Err(invalid("usage: sakerserver installer inventory | check PACKAGE_DIR SHA256 | plan PACKAGE_DIR SHA256 | stage PACKAGE_DIR SHA256 STORE_DIR").into())
+        _=>return Err(invalid("usage: sakerserver installer inventory | check PACKAGE_DIR SHA256 | plan PACKAGE_DIR SHA256 | stage PACKAGE_DIR SHA256 STORE_DIR | init PREFIX | status PREFIX | select-initial PREFIX SHA256").into())
     }
     Ok(())
 }
