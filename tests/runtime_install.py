@@ -19,6 +19,10 @@ try:
             defaults=directory/'defaults.ini';defaults.write_text(f'memory_limit={memory}\nprecision=14\ndate.timezone=UTC\n')
             manifest=directory/'manifest.toml'
             manifest.write_text(f'schema=1\nphp_version="{version}"\narchitecture="{platform.machine()}"\nbinary_sha256="{sha(runtime)}"\ndefaults_sha256="{sha(defaults)}"\n')
+            if version=='8.4.28':
+                cli=directory/'php-cli'
+                shutil.copyfile(ROOT/'dist/runtime-php-8.4.28-linux-x86_64/php-cli',cli);cli.chmod(0o555)
+                manifest.write_text(manifest.read_text().replace('schema=1','schema=2')+f'cli_sha256="{sha(cli)}"\n')
             return manifest
         old=package('8.5.13',ROOT/'target/release/phrunner','128M')
         new=package('8.4.28',ROOT/'target/php84/release/phrunner','256M')
@@ -73,8 +77,11 @@ try:
                 r=run(*args);assert r.returncode==0 and 'SAKER_RUNTIME_INSTALL_REQUESTED' in r.stdout,(r.stdout,r.stderr)
                 wait(lambda:catalog_state.read_bytes()==catalog_marker.read_bytes() and catalog_marker.read_bytes()!=old_marker)
                 installed=store/sha(new)
-                for name in ('runtime','defaults.ini','manifest.toml'):
+                for name in ('runtime','php-cli','defaults.ini','manifest.toml'):
                     assert sha(installed/name)==sha(new.with_name(name))
+                assert (installed/'php-cli').stat().st_mode&0o777==0o555
+                catalog_text=(base/catalog_state.read_text().strip()).read_text()
+                assert str(installed/'php-cli') in catalog_text and sha(installed/'php-cli') in catalog_text
                 assert get('a.test')==before and get('b.test')==other
                 accepted=catalog_marker.read_bytes()
                 assert run(*args).returncode!=0 and catalog_marker.read_bytes()==accepted
@@ -89,6 +96,16 @@ try:
                 active=get('a.test')
                 assert active['memory']=='256M' and active['precision']=='12' and active['pid']!=before['pid'],active
                 assert get('b.test')==other
+                # Verify the real installed CLI under the same unprivileged
+                # site identity, against the exact approved generated INI.
+                import tomllib
+                revision=tomllib.loads((base/'generated.toml').read_text())
+                effective=base/revision['php']['ini']
+                cli_result=subprocess.run(['/usr/bin/setpriv','--reuid=23301','--regid=23301','--clear-groups','--no-new-privs',
+                    str(installed/'php-cli'),'-c',str(effective),'-r','echo json_encode([PHP_VERSION,PHP_SAPI,ini_get("memory_limit"),ini_get("precision")]);'],
+                    capture_output=True,text=True,timeout=15,cwd=str(base/'a.test'),env={'PHP_INI_SCAN_DIR':''})
+                assert cli_result.returncode==0,cli_result.stderr
+                assert json.loads(cli_result.stdout)==['8.4.28','cli','256M','12'],cli_result.stdout
                 # New identity can reuse verified content, without overwrite.
                 same=args.copy();same[2]='php84-alias'
                 r=run(*same);assert r.returncode==0,(r.stdout,r.stderr)
