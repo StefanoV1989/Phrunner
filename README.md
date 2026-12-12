@@ -32,7 +32,7 @@ Linux x86_64, Ubuntu 24.04 or compatible. Download the tarball and checksum from
 sha256sum -c phrunner-linux-x86_64.tar.gz.sha256
 tar -xzf phrunner-linux-x86_64.tar.gz
 cd phrunner-linux-x86_64
-./sakerphp run --config phrunner.toml
+./saker server run --config phrunner.toml
 ```
 
 Visit http://127.0.0.1:8080/ping. The demo is included. Run Composer installation separately for your own application. For dynamic library dependencies see `system-libraries.txt` and run `ldd ./phrunner`. Build from source: see [deployment](docs/DEPLOYMENT.md) and `scripts/build.sh`.
@@ -52,7 +52,7 @@ ini = "/opt/phrunner/php.ini"
 entrypoints = ["/index.php"]
 ```
 
-`./sakerphp run --config /etc/phrunner/myapp.toml`. Only explicitly approved PHP entrypoints execute; other PHP files are not static assets. Public must be a strict subdirectory of the app root. One application per process. For separate sites use separate loopback ports and service instances. See [service installation example](deployment/README.md). Classic mode remains the default and normal index.php is unchanged.
+`./saker server run --config /etc/phrunner/myapp.toml`. Only explicitly approved PHP entrypoints execute; other PHP files are not static assets. Public must be a strict subdirectory of the app root. One application per process. For separate sites use separate loopback ports and service instances. See [service installation example](deployment/README.md). Classic mode remains the default and normal index.php is unchanged.
 
 ## Isolated site instances
 
@@ -206,12 +206,12 @@ The definitive comparative benchmark table will be published with the stable rel
 
 ## Public PHP CLI (candidate)
 
-One command, `sakerphp ...`. Use `sakerphp --help` for the current command list. The complete package includes the native runtime and PHP-free management binary; the launcher execs the chosen binary once at startup. `sakerphp versions MASTER_TOML` lists locally registered committed runtime identities, not remote versions. No public saker-master command is needed. Internal binary names remain for service/test compatibility. Regression screening uses the original fixed paired reference `4f446dc7006d7b8d6c10e1817e3bbeecc186c3db` in every run; see [release benchmark requirements](docs/RELEASE-BENCHMARKS.md).
+One command, `saker server ...`. Use `saker server --help` for the current command list. The complete package includes the native runtime and PHP-free management binary; the launcher execs the chosen binary once at startup. `saker server versions MASTER_TOML` lists locally registered committed runtime identities, not remote versions. No public saker-master command is needed. Internal binary names remain for service/test compatibility. Regression screening uses the original fixed paired reference `4f446dc7006d7b8d6c10e1817e3bbeecc186c3db` in every run; see [release benchmark requirements](docs/RELEASE-BENCHMARKS.md).
 
 
 ### Managed certificate rotation (candidate)
 
-See [TLS rotation](docs/TLS-ROTATION.md) for the administrative `sakerphp tls rotate` command. Uses existing isolated hot-deploy generations, not per-request certificate checks. Native ACME issuance and scheduled renewal are implemented candidates; configurable ARI is under CI and real CA lifecycle validation remains open. See [current TLS manual](docs/manual/tls.md).
+See [TLS rotation](docs/TLS-ROTATION.md) for the administrative `saker server tls rotate` command. Uses existing isolated hot-deploy generations, not per-request certificate checks. Native ACME issuance and scheduled renewal are implemented candidates; configurable ARI is under CI and real CA lifecycle validation remains open. See [current TLS manual](docs/manual/tls.md).
 
 
 ### Native database multi-pool (automated verification complete)
