@@ -20,8 +20,6 @@ mod process_fleet;
 mod process_control;
 mod process_owner;
 mod process_health;
-#[allow(dead_code)]
-mod cron_schedule;
 mod audit;
 mod acme_http01;
 mod acme_client;
