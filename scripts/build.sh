@@ -12,7 +12,8 @@ bash scripts/build-master.sh
 cp target/master/release/phrunner-master dist/phrunner-linux-x86_64/
 rm -f dist/phrunner-linux-x86_64/saker dist/phrunner-linux-x86_64/sakerphp
 rm -f dist/phrunner-linux-x86_64/saker-server dist/phrunner-linux-x86_64/saker-master
-install -m 0755 scripts/saker dist/phrunner-linux-x86_64/saker
+rm -f dist/phrunner-linux-x86_64/sakerserver
+install -m 0755 scripts/sakerserver dist/phrunner-linux-x86_64/sakerserver
 
 
 cp -r applications extensions docs deployment compat examples dist/phrunner-linux-x86_64/
