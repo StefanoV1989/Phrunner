@@ -24,7 +24,7 @@ test ! -e /etc/saker/master.toml
 test "$(stat -c '%u:%a' /var/lib/saker/processes)" = 0:700
 test "$(readlink -f /usr/bin/sakerserver)" = /usr/lib/sakerserver/sakerserver
 sha="$(sha256sum /usr/lib/sakerserver/release-manifest.json | cut -d' ' -f1)"
-runtime=/opt/saker-apt/releases/$sha
+runtime=/var/lib/saker-runtime/releases/$sha
 test -x "$runtime/php-cli"
 test "$("$runtime/php-cli" -n -r 'echo PHP_VERSION;')" = 8.5.13
 echo keep-config > /etc/saker/operator.conf
