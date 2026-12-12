@@ -33,7 +33,7 @@ Development candidate; not a production release. This index links the current us
 
 | Private & Dynamic File Delivery | [6ecbd30](https://github.com/StefanoV1989/Phrunner/commit/6ecbd308fcd243291ae3a522772a271bfa5f3782), [CI](https://github.com/StefanoV1989/Phrunner/actions/runs/48752435558) | Consolidated manual/configuration, regression and paired benchmark passed |
 
-Conventions: `sakerphp` is the public command; `phrunner` and `phrunner-master` are internal executables. `SakerFile` is case-sensitive, without extension. Examples use illustrative paths, users, domains and placeholders; provision actual files, permissions and DNS before running them. Do not copy placeholders as secrets or assume global installation. Never expose experimental builds as production-ready.
+Conventions: `saker server` is the public command; `phrunner` and `phrunner-master` are internal executables. `SakerFile` is case-sensitive, without extension. Examples use illustrative paths, users, domains and placeholders; provision actual files, permissions and DNS before running them. Do not copy placeholders as secrets or assume global installation. Never expose experimental builds as production-ready.
 
 Examples may use illustrative paths/domains. Individual tests verify supported settings; illustrative combined examples are not necessarily executed verbatim. Ship the matching documentation with each release.
 
