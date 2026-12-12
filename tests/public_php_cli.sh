@@ -63,4 +63,9 @@ assert $'phrunner-master\nprocess\nstart\n--site\nexample.com\n--name\nsync\n--c
 if "$s" server process list; then exit 1; fi
 test ! -e "$tmp/package/sakerphp"
 test ! -e "$tmp/package/saker-server"
+assert $'phrunner-master\ninstaller\ninventory' installer inventory
+assert $'phrunner-master\ninstaller\ncheck\npackage\nabc' installer check package abc
+assert $'phrunner-master\ninstaller\nplan\npackage\nabc' installer plan package abc
+if "$s" installer make-manifest package dev; then exit 1; fi
+if "$s" installer apply package abc; then exit 1; fi
 echo SAKER_PUBLIC_PHP_CLI_OK
