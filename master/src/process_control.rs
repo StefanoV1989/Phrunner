@@ -270,6 +270,16 @@ mod tests{
         let args=["stop","--site","ariel.test","--name","sync","--cpu-millis","500"].map(str::to_owned);
         assert!(parse(&args).is_err());
     }
+    #[test]fn managed_php_is_resolved_only_from_approved_site(){
+        let args=["start","--site","ariel.test","--name","sync","--cwd","/srv/ariel","--","php","ariel","sync:run"].map(str::to_owned);
+        let Operation::Register{spec,..}=parse(&args).unwrap().1 else{panic!("expected registration")};
+        assert!(PhpCli::resolve(&spec.command,None).is_err());
+        let cli=PhpCli{binary:"/opt/runtime/php-cli".into(),version:"8.5.13".into(),args:vec!["-c".into(),"/etc/site/php.ini".into()]};
+        let resolved=PhpCli::resolve(&spec.command,Some(&cli)).unwrap();
+        assert_eq!(resolved.executable,cli.binary);assert_eq!(resolved.args,vec!["-c","/etc/site/php.ini","ariel","sync:run"]);
+        assert_eq!(resolved.env.get("PHP_INI_SCAN_DIR").map(String::as_str),Some(""));
+        assert_eq!(spec.command.executable,PathBuf::from("php"));
+    }
     #[test]fn observation_and_mutation_parser(){
         let args=["watch","--site","ariel.test","--name","sync","--after","17"].map(str::to_owned);
         assert!(matches!(parse(&args).unwrap().1,Operation::Events{after:17,..}));
