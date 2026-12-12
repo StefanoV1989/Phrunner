@@ -1,0 +1,54 @@
+#!/bin/sh
+# Pre-unpack guard. Never adopt standalone or unrelated hosting paths.
+set -eu
+umask 077
+fail() { echo "sakerserver: $*" >&2; exit 1; }
+exists() { [ -e "$1" ] || [ -L "$1" ]; }
+protected_dir() {
+    [ -d "$1" ] && [ ! -L "$1" ] && [ "$(stat -c '%u:%a' "$1")" = "0:$2" ] || fail "unsafe directory: $1"
+}
+owned_layout() {
+    protected_dir /etc/saker 755
+    protected_dir /var/lib/saker 700
+    protected_dir /var/lib/saker/processes 700
+    protected_dir /opt/saker-apt 755
+    [ ! -L /var/lib/saker/.apt-owner ] && [ -f /var/lib/saker/.apt-owner ] &&
+        [ "$(stat -c '%u:%a:%h' /var/lib/saker/.apt-owner)" = 0:600:1 ] &&
+        [ "$(cat /var/lib/saker/.apt-owner)" = 'saker-server:apt:v1' ] || fail "unowned retained installation"
+}
+case "$1" in install|upgrade) ;; *) exit 0 ;; esac
+for p in /opt/saker /usr/local/bin/sakerserver /etc/systemd/system/sakerserver.service /run/systemd/system/sakerserver.service /usr/local/lib/systemd/system/sakerserver.service; do
+    if exists "$p"; then fail "conflicting standalone or external path: $p"; fi
+done
+if exists /var/lib/saker/.apt-owner; then
+    owned_layout
+else
+    for p in /etc/saker /var/lib/saker /opt/saker-apt; do
+        if exists "$p"; then fail "existing unowned path: $p"; fi
+    done
+fi
+# dpkg may call install with an old version after removal; only package-owned
+# files may survive. Refuse unrelated preexisting executable/unit paths.
+for p in /usr/bin/sakerserver /usr/lib/sakerserver /usr/lib/systemd/system/sakerserver.service; do
+    if exists "$p"; then
+        owner="$(dpkg-query -S "$p" 2>/dev/null || true)"
+        [ "$owner" = "sakerserver: $p" ] || [ "$owner" = "sakerserver:amd64: $p" ] || fail "unowned package path: $p"
+    fi
+done
+# A failed upgrade leaves its durable restart marker. Do not overwrite it.
+if [ "$1" = upgrade ] && [ -d /run/systemd/system ]; then
+    owned_layout
+    if systemctl is-active --quiet sakerserver.service; then
+        [ "$(systemctl show -p FragmentPath --value sakerserver.service)" = /usr/lib/systemd/system/sakerserver.service ] || fail "unexpected unit"
+        [ "$(systemctl show -p DropInPaths --value sakerserver.service)" = "" ] || fail "unreviewed systemd override"
+        marker=/var/lib/saker/.apt-restart-needed
+        if exists "$marker"; then
+            [ ! -L "$marker" ] && [ -f "$marker" ] && [ "$(stat -c '%u:%a:%h' "$marker")" = 0:600:1 ] || fail "invalid restart marker"
+        else
+            (set -C; printf '%s\n' restart > "$marker")
+        fi
+        sync -f /var/lib/saker
+        systemctl stop sakerserver.service
+        [ "$(systemctl show -p MainPID --value sakerserver.service)" = 0 ] || fail "service did not stop"
+    fi
+fi
