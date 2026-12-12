@@ -1,0 +1,15 @@
+#!/bin/sh
+set -eu
+# Stop only our own unit on removal. During upgrade preinst handles the
+# persisted restart intent. Do not delete configuration, data or runtime pins.
+case "$1" in remove|deconfigure)
+    if [ -d /run/systemd/system ]; then
+        fragment="$(systemctl show -p FragmentPath --value sakerserver.service)"
+        [ -z "$fragment" ] || [ "$fragment" = /usr/lib/systemd/system/sakerserver.service ] || exit 1
+        if [ -n "$fragment" ]; then
+            [ "$(systemctl show -p DropInPaths --value sakerserver.service)" = "" ] || exit 1
+            systemctl stop sakerserver.service
+            systemctl disable sakerserver.service
+        fi
+    fi ;;
+esac
