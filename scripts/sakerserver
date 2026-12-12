@@ -19,6 +19,9 @@ Saker Server — public CLI
   sakerserver installer check PACKAGE_DIR MANIFEST_SHA256
   sakerserver installer plan PACKAGE_DIR MANIFEST_SHA256
   sakerserver installer stage PACKAGE_DIR MANIFEST_SHA256 STORE_DIR
+  sakerserver installer init PREFIX
+  sakerserver installer status PREFIX
+  sakerserver installer select-initial PREFIX MANIFEST_SHA256
   sakerserver version
   sakerserver versions MASTER_TOML
   sakerserver install MASTER_TOML RUNTIME_ID MANIFEST_TOML STORE_DIR SHA256
@@ -61,7 +64,7 @@ case "$command" in
     process) master process "$@" ;;
     installer)
         [ "$#" -gt 0 ] || exit 2
-        case "$1" in inventory|check|plan|stage) master installer "$@" ;; *) usage >&2; exit 2 ;; esac ;;
+        case "$1" in inventory|check|plan|stage|init|status|select-initial) master installer "$@" ;; *) usage >&2; exit 2 ;; esac ;;
     version) [ "$#" -eq 0 ] || exit 2; native --php-version ;;
     versions) master runtime-list "$@" ;;
     install) master runtime-install "$@" ;;
