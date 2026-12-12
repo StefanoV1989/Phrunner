@@ -402,6 +402,9 @@ pub fn serve(path:&Path)->Result<()>{
         if !cfg.isolate_users||cgroup_parent.is_none(){return Err("process manager requires isolated root launcher and cgroups".into())}
         crate::process_logs::private_dir(dir)?;
     }
+    // Serialize ownership recovery before preparing any processes or HTTP
+    // generations. This lock is kept until all supervisor threads stop.
+    let _recovery_lock=cfg.process_state_dir.as_ref().map(|dir|crate::process_owner::lock_master(dir)).transpose()?;
     let mut prepared_processes=crate::process_fleet::Prepared::new();
     let mut process_sites=HashMap::new();
     let quic_relay=if cfg.http3{Some(Relay::start(cfg.listen)?)}else{None};
@@ -536,7 +539,13 @@ pub fn serve(path:&Path)->Result<()>{
     for (site,watch) in sites{
         let slot=Arc::new(RwLock::new(None));
         let group=match (&cgroup_parent,&site.limits){
-            (Some(parent),Some(limits))=>Some(cgroup::Group::create(parent,site.uid.ok_or("site uid required")?,limits)?),
+            (Some(parent),Some(limits))=>{
+                let uid=site.uid.ok_or("site uid required")?;
+                if let Some(root)=cfg.process_state_dir.as_ref(){
+                    let nonce=crate::process_owner::reserve_http(root,parent,uid)?;
+                    Some(cgroup::Group::create_owned_http(parent,uid,&nonce,limits)?)
+                }else{Some(cgroup::Group::create(parent,uid,limits)?)}
+            },
             _=>None,
         };
         let generation=if let Some(d)=site.deploy.as_ref(){
