@@ -66,6 +66,7 @@ test ! -e "$tmp/package/saker-server"
 assert $'phrunner-master\ninstaller\ninventory' installer inventory
 assert $'phrunner-master\ninstaller\ncheck\npackage\nabc' installer check package abc
 assert $'phrunner-master\ninstaller\nplan\npackage\nabc' installer plan package abc
+assert $'phrunner-master\ninstaller\nstage\npackage\nabc\nstore' installer stage package abc store
 if "$s" installer make-manifest package dev; then exit 1; fi
 if "$s" installer apply package abc; then exit 1; fi
 echo SAKER_PUBLIC_PHP_CLI_OK
