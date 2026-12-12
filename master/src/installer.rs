@@ -224,9 +224,124 @@ fn select_initial(prefix:&Path,sha:&str)->io::Result<()>{
     symlink(Path::new("releases").join(sha),prefix.join("current"))?;
     File::open(prefix)?.sync_all()
 }
+const PREFIX:&str="/opt/saker";
+const CONFIG_DIR:&str="/etc/saker";
+const STATE_DIR:&str="/var/lib/saker";
+const UNIT_PATH:&str="/etc/systemd/system/sakerserver.service";
+const CLI_PATH:&str="/usr/local/bin/sakerserver";
+const UNIT:&str=include_str!("../../deployment/sakerserver.service.example");
+#[derive(Serialize,Deserialize,PartialEq,Eq)]
+#[serde(deny_unknown_fields)]
+struct LayoutOwner{schema:u32,product:String,manager:String,prefix:PathBuf,role:String}
+fn layout_record(prefix:&Path,role:&str)->LayoutOwner{
+    LayoutOwner{schema:1,product:"saker-server".into(),manager:"standalone".into(),prefix:prefix.to_owned(),role:role.into()}
+}
+fn verify_layout(dir:&Path,prefix:&Path,role:&str,mode:u32)->io::Result<()>{
+    protected_dir(dir)?;
+    if fs::symlink_metadata(dir)?.mode()&0o7777!=mode{return Err(invalid("installation layout directory mode mismatch"))}
+    let file=regular(&dir.join(OWNER),4096)?;let m=file.metadata()?;
+    if m.uid()!=0||m.mode()&0o7777!=0o600{return Err(invalid("invalid layout ownership ledger"))}
+    let owner:LayoutOwner=serde_json::from_reader(file.take(4097)).map_err(io::Error::other)?;
+    if owner!=layout_record(prefix,role){return Err(invalid("layout ownership mismatch"))}
+    if role=="state"{
+        let p=dir.join("processes");protected_dir(&p)?;
+        if fs::symlink_metadata(p)?.mode()&0o7777!=0o700{return Err(invalid("process state directory must be private"))}
+    }
+    Ok(())
+}
+fn provision_dir(dir:&Path,prefix:&Path,role:&str,mode:u32)->io::Result<()>{
+    use std::os::unix::fs::{DirBuilderExt,PermissionsExt};
+    let parent=dir.parent().ok_or_else(||invalid("missing layout parent"))?;
+    protected_dir(parent)?;
+    match fs::symlink_metadata(dir){
+        Ok(_)=>return verify_layout(dir,prefix,role,mode),
+        Err(e) if e.kind()==io::ErrorKind::NotFound=>{},
+        Err(e)=>return Err(e),
+    }
+    let mut nonce=[0u8;16];getrandom::getrandom(&mut nonce).map_err(|_|invalid("layout nonce unavailable"))?;
+    let tmp=parent.join(format!(".saker-layout-{:032x}",u128::from_le_bytes(nonce)));
+    fs::DirBuilder::new().mode(0o700).create(&tmp)?;
+    let result=(||->io::Result<()>{
+        let mut file=OpenOptions::new().write(true).create_new(true).mode(0o600).custom_flags(libc::O_NOFOLLOW).open(tmp.join(OWNER))?;
+        file.write_all(&serde_json::to_vec(&layout_record(prefix,role)).map_err(io::Error::other)?)?;file.sync_all()?;
+        if role=="state"{fs::DirBuilder::new().mode(0o700).create(tmp.join("processes"))?;File::open(tmp.join("processes"))?.sync_all()?;}
+        fs::set_permissions(&tmp,fs::Permissions::from_mode(mode))?;
+        File::open(&tmp)?.sync_all()?;
+        rename_new(&tmp,dir)?;File::open(parent)?.sync_all()?;
+        Ok(())
+    })();
+    if result.is_err(){let _=fs::remove_dir_all(&tmp);}
+    result
+}
+fn provision_layout(prefix:&Path,config:&Path,state:&Path)->io::Result<()>{
+    owned(prefix)?;
+    // Preflight both destinations before creating either; partial publication
+    // is recoverable by repeating with the same protected ownership records.
+    for (dir,role,mode) in [(config,"config",0o755),(state,"state",0o700)]{
+        protected_dir(dir.parent().ok_or_else(||invalid("missing layout parent"))?)?;
+        match fs::symlink_metadata(dir){
+            Ok(_)=>verify_layout(dir,prefix,role,mode)?,
+            Err(e) if e.kind()==io::ErrorKind::NotFound=>{},
+            Err(e)=>return Err(e)
+        }
+    }
+    provision_dir(config,prefix,"config",0o755)?;
+    provision_dir(state,prefix,"state",0o700)
+}
+fn require_absent(path:&Path)->io::Result<()>{
+    match fs::symlink_metadata(path){
+        Err(e) if e.kind()==io::ErrorKind::NotFound=>Ok(()),
+        Err(e)=>Err(e),
+        Ok(_)=>Err(io::Error::new(io::ErrorKind::AlreadyExists,format!("occupied installation destination: {}",path.display())))
+    }
+}
+// Never publish an incomplete file, even on interruption. A failure after
+// rename but before fsync may leave the complete published file for inspection.
+fn publish_file(path:&Path,data:&[u8],mode:u32)->io::Result<()>{
+    use std::os::unix::fs::PermissionsExt;
+    let parent=path.parent().ok_or_else(||invalid("missing publication parent"))?;
+    protected_dir(parent)?;require_absent(path)?;
+    let mut nonce=[0u8;16];getrandom::getrandom(&mut nonce).map_err(|_|invalid("publication nonce unavailable"))?;
+    let tmp=parent.join(format!(".saker-publish-{:032x}",u128::from_le_bytes(nonce)));
+    let result=(||->io::Result<()>{
+        let mut f=OpenOptions::new().write(true).create_new(true).mode(0o600).custom_flags(libc::O_NOFOLLOW).open(&tmp)?;
+        f.write_all(data)?;f.set_permissions(fs::Permissions::from_mode(mode))?;f.sync_all()?;
+        rename_new(&tmp,path)?;File::open(parent)?.sync_all()
+    })();
+    if result.is_err(){let _=fs::remove_file(&tmp);}
+    result
+}
+fn publish_host()->Result<(),Box<dyn std::error::Error>>{
+    use std::os::unix::fs::symlink;
+    let prefix=Path::new(PREFIX);owned(prefix)?;
+    let sha=selected(prefix)?.ok_or_else(||invalid("select a verified release first"))?;
+    verify_layout(Path::new(CONFIG_DIR),prefix,"config",0o755)?;
+    verify_layout(Path::new(STATE_DIR),prefix,"state",0o700)?;
+    // Explicitly supplied administrator config, never generate a public
+    // listener or adopt preexisting sites by default.
+    crate::supervisor::check_systemd_config(Path::new(CONFIG_DIR).join("master.toml").as_path())?;
+    for dir in ["/etc/systemd/system","/run/systemd/system","/usr/local/lib/systemd/system","/usr/lib/systemd/system","/lib/systemd/system"]{
+        for name in ["sakerserver.service","sakerserver.service.d"]{require_absent(&Path::new(dir).join(name))?;}
+    }
+    for path in cli_candidates(){require_absent(&path)?;}
+    let cli=Path::new(CLI_PATH);protected_dir(cli.parent().unwrap())?;
+    require_absent(cli)?;protected_dir(Path::new(UNIT_PATH).parent().unwrap())?;
+    // Both objects have explicit no-clobber publication. If second publish
+    // fails, retain the first for manual inspection, never unlink unknown files.
+    publish_file(Path::new(UNIT_PATH),UNIT.as_bytes(),0o644)?;
+    symlink(prefix.join("current/sakerserver"),cli)?;
+    File::open(cli.parent().unwrap())?.sync_all()?;
+    println!("{}",serde_json::json!({"published":true,"release":sha,"unit":UNIT_PATH,"cli":CLI_PATH,"service_started":false,"boot_enabled":false}));
+    Ok(())
+}
 pub fn cli(args:&[String])->Result<(),Box<dyn std::error::Error>>{
     match args{
         [cmd] if cmd=="inventory"=>println!("{}",serde_json::to_string_pretty(&inventory()?)?),
+        [cmd] if cmd=="provision"=>{
+            provision_layout(Path::new(PREFIX),Path::new(CONFIG_DIR),Path::new(STATE_DIR))?;
+            println!("{}",serde_json::json!({"provisioned":true,"config":CONFIG_DIR,"state":STATE_DIR,"service_started":false}));
+        },
+        [cmd] if cmd=="publish-host"=>publish_host()?,
         [cmd,prefix] if cmd=="init"=>{
             init_prefix(Path::new(prefix))?;
             println!("{}",serde_json::json!({"initialized":true,"prefix":prefix,"service_started":false}));
@@ -257,7 +372,7 @@ pub fn cli(args:&[String])->Result<(),Box<dyn std::error::Error>>{
             f.write_all(&bytes)?;f.sync_all()?;File::open(&root)?.sync_all()?;
             println!("{:x}",Sha256::digest(&bytes));
         },
-        _=>return Err(invalid("usage: sakerserver installer inventory | check PACKAGE_DIR SHA256 | plan PACKAGE_DIR SHA256 | stage PACKAGE_DIR SHA256 STORE_DIR | init PREFIX | status PREFIX | select-initial PREFIX SHA256").into())
+        _=>return Err(invalid("usage: sakerserver installer inventory | check PACKAGE_DIR SHA256 | plan PACKAGE_DIR SHA256 | stage PACKAGE_DIR SHA256 STORE_DIR | init PREFIX | status PREFIX | select-initial PREFIX SHA256 | provision | publish-host").into())
     }
     Ok(())
 }
