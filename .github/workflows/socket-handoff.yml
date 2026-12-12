@@ -119,8 +119,11 @@ jobs:
           test -x dist/phrunner-linux-x86_64/phrunner-master
           test -x dist/phrunner-master-linux-x86_64/saker
           test ! -e dist/phrunner-master-linux-x86_64/saker-master
-          test ! -e dist/phrunner-master-linux-x86_64/saker
-          test ! -e dist/phrunner-linux-x86_64/saker
+          test -x dist/phrunner-linux-x86_64/saker
+          test ! -e dist/phrunner-master-linux-x86_64/sakerphp
+          test ! -e dist/phrunner-linux-x86_64/sakerphp
+          test ! -e dist/phrunner-master-linux-x86_64/saker-server
+          test ! -e dist/phrunner-linux-x86_64/saker-server
           test ! -e dist/phrunner-linux-x86_64/saker-master
           dist/phrunner-linux-x86_64/saker server config inventory | grep -qx memory_limit
           dist/phrunner-master-linux-x86_64/saker server --help
