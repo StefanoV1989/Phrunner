@@ -92,11 +92,11 @@ pub fn validate_definitions(items:&[Definition])->Result<(), &'static str>{
     Ok(())
 }
 
-#[derive(Clone,Copy,Debug,Serialize,PartialEq,Eq)]
+#[derive(Clone,Copy,Debug,Deserialize,Serialize,PartialEq,Eq)]
 #[serde(rename_all="snake_case")]
 pub enum Phase{Stopped,Starting,Running,Stopping,Backoff,Failed,Completed}
 
-#[derive(Clone,Copy,Debug,Serialize,PartialEq,Eq)]
+#[derive(Clone,Copy,Debug,Deserialize,Serialize,PartialEq,Eq)]
 #[serde(rename_all="snake_case",tag="kind",content="value")]
 pub enum Outcome{Exit(i32),Signal(i32),SpawnFailed}
 impl Outcome{fn success(self)->bool{matches!(self,Self::Exit(0))}}
@@ -130,6 +130,12 @@ impl State{
         self.consecutive_failures=0;
         self.down_since_ms.get_or_insert(now);
         self.begin()
+    }
+    pub fn restore(&mut self,now:u64,running:bool,terminal:Option<Phase>,failures:u32,outcome:Option<Outcome>,p:&Policy)->Action{
+        self.last_outcome=outcome;self.consecutive_failures=failures;
+        if !running{self.phase=terminal.unwrap_or(Phase::Stopped);return Action::None}
+        if failures>p.max_retries{self.phase=Phase::Failed;return Action::None}
+        self.desired_running=true;self.down_since_ms=Some(now);self.begin()
     }
     fn begin(&mut self)->Action{
         self.phase=Phase::Starting;self.retry_at_ms=None;
