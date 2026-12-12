@@ -15,6 +15,9 @@ Saker Server — public CLI
   sakerserver process [--state-dir PATH] update --site HOST --name NAME --cwd PATH [OPTIONS] -- EXECUTABLE [ARGS ...]
   sakerserver process [--state-dir PATH] logs --site HOST --name NAME [--stderr] [--bytes N]
   sakerserver process [--state-dir PATH] watch|events --site HOST --name NAME [--after SEQUENCE]
+  sakerserver installer inventory
+  sakerserver installer check PACKAGE_DIR MANIFEST_SHA256
+  sakerserver installer plan PACKAGE_DIR MANIFEST_SHA256
   sakerserver version
   sakerserver versions MASTER_TOML
   sakerserver install MASTER_TOML RUNTIME_ID MANIFEST_TOML STORE_DIR SHA256
@@ -55,6 +58,9 @@ case "$command" in
     serve) native serve "$@" ;;
     host) master "$@" ;;
     process) master process "$@" ;;
+    installer)
+        [ "$#" -gt 0 ] || exit 2
+        case "$1" in inventory|check|plan) master installer "$@" ;; *) usage >&2; exit 2 ;; esac ;;
     version) [ "$#" -eq 0 ] || exit 2; native --php-version ;;
     versions) master runtime-list "$@" ;;
     install) master runtime-install "$@" ;;
