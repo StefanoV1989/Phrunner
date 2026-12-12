@@ -9,6 +9,7 @@ fn default_delay()->u64{1000}
 fn default_max_delay()->u64{60000}
 fn default_stable()->u64{30000}
 fn default_stop()->u64{15000}
+fn default_downtime_alert()->u64{30000}
 
 #[derive(Clone,Copy,Default,Deserialize,Serialize,PartialEq,Eq,Debug)]
 #[serde(rename_all="snake_case")]
@@ -23,16 +24,18 @@ pub struct Policy {
     #[serde(default="default_max_delay")] pub max_delay_ms:u64,
     #[serde(default="default_stable")] pub stable_ms:u64,
     #[serde(default="default_stop")] pub stop_timeout_ms:u64,
+    #[serde(default="default_downtime_alert")] pub downtime_alert_ms:u64,
 }
 impl Default for Policy {
-    fn default()->Self{Self{restart:Restart::OnFailure,max_retries:default_retries(),initial_delay_ms:default_delay(),max_delay_ms:default_max_delay(),stable_ms:default_stable(),stop_timeout_ms:default_stop()}}
+    fn default()->Self{Self{restart:Restart::OnFailure,max_retries:default_retries(),initial_delay_ms:default_delay(),max_delay_ms:default_max_delay(),stable_ms:default_stable(),stop_timeout_ms:default_stop(),downtime_alert_ms:default_downtime_alert()}}
 }
 impl Policy {
     pub fn validate(&self)->Result<(), &'static str>{
         if self.max_retries>1000 || !(100..=60000).contains(&self.initial_delay_ms)
             || self.max_delay_ms<self.initial_delay_ms || self.max_delay_ms>3600000
             || !(1000..=86400000).contains(&self.stable_ms)
-            || !(100..=300000).contains(&self.stop_timeout_ms) {
+            || !(100..=300000).contains(&self.stop_timeout_ms)
+            || self.downtime_alert_ms>86400000 {
             return Err("invalid process restart policy");
         }
         Ok(())
@@ -100,7 +103,7 @@ pub enum Phase{Stopped,Starting,Running,Stopping,Backoff,Failed,Completed}
 #[derive(Clone,Copy,Debug,Deserialize,Serialize,PartialEq,Eq)]
 #[serde(rename_all="snake_case",tag="kind",content="value")]
 pub enum Outcome{Exit(i32),Signal(i32),SpawnFailed}
-impl Outcome{fn success(self)->bool{matches!(self,Self::Exit(0))}}
+impl Outcome{pub fn success(self)->bool{matches!(self,Self::Exit(0))}}
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub enum Action{None,Spawn,Terminate,Kill}
@@ -165,6 +168,9 @@ impl State{
         if self.phase!=Phase::Running||!self.desired_running||p.restart==Restart::Never{return Action::None}
         self.health_abort=true;self.restart_after_stop=false;self.phase=Phase::Stopping;
         self.stop_at_ms=Some(now.saturating_add(p.stop_timeout_ms));Action::Terminate
+    }
+    pub fn unexpected_exit(&self,outcome:Outcome,p:&Policy)->bool{
+        self.health_abort||self.phase!=Phase::Stopping&&self.desired_running&&(!outcome.success()||p.restart==Restart::Always)
     }
     pub fn exited(&mut self,now:u64,outcome:Outcome,p:&Policy)->Result<Action,&'static str>{
         if !matches!(self.phase,Phase::Starting|Phase::Running|Phase::Stopping){return Err("unexpected process exit")}
