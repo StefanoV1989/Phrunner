@@ -1,12 +1,15 @@
 # Standalone layout only; APT will own a separately packaged unit.
-# Install explicitly after provisioning the private master configuration.
+# Published only after provisioning the private master configuration.
+# Enable/start explicitly with systemctl after daemon-reload.
 [Unit]
 Description=Saker Server isolated PHP host
 After=network.target
 ConditionPathExists=/etc/saker/master.toml
 
 [Service]
-Type=simple
+Type=notify
+NotifyAccess=main
+TimeoutStartSec=300s
 User=root
 Group=root
 Slice=system.slice
