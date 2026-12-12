@@ -20,7 +20,7 @@ impl ManagedProcess{
         if unsafe{libc::geteuid()}!=0||uid<1000||gid<1000||uid==65534||gid==65534||uid==u32::MAX||gid==u32::MAX{return Err(invalid("invalid process manager identity"))}
         let parent=crate::cgroup::parent(parent)?;
         // Lock the per-process history before opening writable output files.
-        let journal=Journal::open(dir)?;let logs=Logs::open(dir)?;let intent=Intent::open(dir)?;
+        let journal=Journal::open(dir)?;let logs=Logs::open(dir,&def.logs)?;let intent=Intent::open(dir)?;
         let _=intent.read()?;
         let owner=Owner::open(dir,&parent,uid,&def.name)?;
         owner.recover()?;
@@ -55,9 +55,10 @@ impl ManagedProcess{
         }
         self.owner.recover()
     }
-    pub fn replace_stopped(&mut self,def:Definition,limits:Limits){
+    pub fn replace_stopped(&mut self,def:Definition,limits:Limits)->io::Result<()>{
+        let result=self.logs.reconfigure(&def.logs);self.guard(result)?;
         // Caller validates and durably commits the replacement first.
-        self.def=def;self.limits=limits;self.health=None;
+        self.def=def;self.limits=limits;self.health=None;Ok(())
     }
     pub fn events(&self,after:u64)->io::Result<serde_json::Value>{self.journal.since(after)}
     pub fn log_tail(&self,stderr:bool,bytes:usize)->io::Result<serde_json::Value>{self.logs.tail(stderr,bytes)}
