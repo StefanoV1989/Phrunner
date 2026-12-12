@@ -72,7 +72,7 @@ impl Definition {
     pub fn validate(&self)->Result<(), &'static str>{
         self.policy.validate()?;self.logs.validate()?;
         if let Some(health)=&self.health{health.validate()?;if health.restart_on_unhealthy&&self.policy.restart==Restart::Never{return Err("health restart requires restart policy")}}
-        if !safe_name(&self.name)||!safe_path(&self.executable)||!safe_path(&self.cwd)
+        if !safe_name(&self.name)||(self.executable!=Path::new("php")&&!safe_path(&self.executable))||!safe_path(&self.cwd)
             ||self.args.len()>128||self.env.len()>128{return Err("invalid process definition")}
         let mut total=0usize;
         for arg in &self.args{
@@ -275,7 +275,8 @@ args=["ariel","sync:run"]"#;
         let d:Definition=toml::from_str(good).unwrap();assert!(d.validate().is_ok());
         let duplicate:Definition=toml::from_str(good).unwrap();assert!(validate_definitions(&[d,duplicate]).is_err());
         let bad:Definition=toml::from_str(&good.replace("ariel-sync","../escape")).unwrap();assert!(bad.validate().is_err());
-        let bad:Definition=toml::from_str(&good.replace("/usr/bin/php","php")).unwrap();assert!(bad.validate().is_err());
+        let managed:Definition=toml::from_str(&good.replace("/usr/bin/php","php")).unwrap();assert!(managed.validate().is_ok());
+        let bad:Definition=toml::from_str(&good.replace("/usr/bin/php","unknown")).unwrap();assert!(bad.validate().is_err());
         let bad:Definition=toml::from_str(&good.replace("/srv/ariel","/srv/../etc")).unwrap();assert!(bad.validate().is_err());
         assert!(toml::from_str::<Definition>(&format!("{good}\nunknown=true")).is_err());
     }
