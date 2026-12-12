@@ -33,4 +33,29 @@ with tempfile.TemporaryDirectory(prefix="saker-installer-ci-",dir="/var/lib") as
     empty=base/"empty";empty.mkdir()
     assert stage(bad,empty).returncode!=0 and not list(empty.iterdir())
     assert not any(p.name.startswith(".stage-") for p in store.iterdir())
+    def installer(*args):
+        return subprocess.run([str(MASTER),"installer",*map(str,args)],capture_output=True,text=True,timeout=60)
+    prefix=base/"installation"
+    assert installer("init",prefix).returncode==0
+    assert (prefix/"installation.json").stat().st_mode&0o777==0o600
+    assert json.loads(installer("status",prefix).stdout)["selected"] is None
+    assert installer("init",prefix).returncode!=0
+    assert stage(PACKAGE,prefix/"releases").returncode==0
+    assert installer("select-initial",prefix,sha).returncode==0
+    assert os.readlink(prefix/"current")==f"releases/{sha}"
+    assert json.loads(installer("status",prefix).stdout)["selected"]==sha
+    assert installer("select-initial",prefix,sha).returncode!=0
+    assert (prefix/"current").is_symlink()
+    foreign=base/"foreign";foreign.mkdir()
+    (foreign/"sentinel").write_text("keep")
+    assert installer("init",foreign).returncode!=0
+    assert installer("select-initial",foreign,sha).returncode!=0
+    assert (foreign/"sentinel").read_text()=="keep"
+    # Selection may only use a verified, root-protected payload.
+    bad_mode=prefix/"releases"/sha/"php.ini"
+    bad_mode.chmod(0o666)
+    assert installer("status",prefix).returncode!=0
+    bad_mode.chmod(0o644)
+    assert installer("status",prefix).returncode==0
+    print("SAKER_INSTALLER_OWNERSHIP_OK")
     print("SAKER_INSTALLER_STAGE_OK")
