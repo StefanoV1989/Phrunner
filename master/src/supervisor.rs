@@ -376,18 +376,43 @@ pub fn audit_enabled(path:&Path)->bool{
     })();
     result.unwrap_or(false)
 }
-pub fn serve_systemd(path:&Path)->Result<()>{
-    // Reject an unconfigured or unrelated service before modifying cgroups.
-    let path=std::fs::canonicalize(path)?;
-    protected(&path,true)?;
-    let cfg:Config=toml::from_str(&read_toml(&path)?)?;
-    if !cfg.isolate_users||cfg.sites.is_empty()||cfg.cgroup_parent.as_ref()!=Some(&crate::cgroup::service_parent()){
-        return Err("systemd host requires isolated sites and the dedicated service sites cgroup".into())
+pub fn check_systemd_config(path:&Path)->Result<()>{
+    // Basic schema and managed layout check, not full live validation.
+    // Actual serve() still validates all site/runtime/transport constraints.
+    protected(path,true)?;
+    let cfg:Config=toml::from_str(&read_toml(path)?)?;
+    if !cfg.isolate_users||cfg.sites.is_empty()||cfg.sites.len()>64||cfg.listen.port()==0||
+        cfg.cgroup_parent.as_ref()!=Some(&crate::cgroup::service_parent())||
+        cfg.process_state_dir.as_deref()!=Some(Path::new("/var/lib/saker/processes")){
+        return Err("systemd host requires isolated sites, dedicated cgroup and installed private process state".into())
     }
-    crate::cgroup::prepare_service()?;
-    serve(&path)
+    crate::process_logs::private_dir(Path::new("/var/lib/saker/processes"))?;
+    Ok(())
 }
-pub fn serve(path:&Path)->Result<()>{
+fn notify_systemd_ready()->io::Result<()>{
+    use std::os::{linux::net::SocketAddrExt,unix::ffi::OsStrExt};
+    let address=std::env::var_os("NOTIFY_SOCKET").ok_or_else(||io::Error::other("missing systemd notify socket"))?;
+    let bytes=address.as_os_str().as_bytes();
+    let socket=UnixDatagram::unbound()?;
+    socket.set_write_timeout(Some(Duration::from_secs(2)))?;
+    let message=b"READY=1\nSTATUS=Workers and ingress bound";
+    let sent=if let Some(name)=bytes.strip_prefix(b"@"){
+        let addr=std::os::unix::net::SocketAddr::from_abstract_name(name)?;
+        socket.send_to_addr(message,&addr)?
+    }else{
+        if !Path::new(&address).is_absolute(){return Err(io::Error::other("invalid systemd notify socket"))}
+        socket.send_to(message,Path::new(&address))?
+    };
+    if sent!=message.len(){return Err(io::Error::other("incomplete systemd notification"))}
+    Ok(())
+}
+pub fn serve_systemd(path:&Path)->Result<()>{
+    check_systemd_config(path)?;
+    crate::cgroup::prepare_service()?;
+    serve_inner(path,true)
+}
+pub fn serve(path:&Path)->Result<()>{serve_inner(path,false)}
+fn serve_inner(path:&Path,notify:bool)->Result<()>{
     let path=std::fs::canonicalize(path)?;
     let base=path.parent().ok_or("missing config directory")?;
     let root=unsafe{libc::geteuid()}==0;
@@ -693,10 +718,20 @@ pub fn serve(path:&Path)->Result<()>{
             // on either listener stops the entire ingress, not a partial host.
             let https_listener=tokio::net::TcpListener::bind(cfg.listen).await?;
             let http_listener=tokio::net::TcpListener::bind(http).await?;
+            if notify{notify_systemd_ready()?;}
             tokio::select!{
                 result=handoff::dispatch_bound(https_listener,cfg.listen,routes,true)=>result,
                 result=crate::http_ingress::dispatch(http_listener,http,http_routes,http_policies,cfg.listen.port(),audit_sink.clone())=>result
             }
+        }else if notify{
+            let standard_port=if cfg.tls{443}else{80};
+            if routes.is_empty()||routes.len()>256||(!cfg.public_tls&&!cfg.public_http&&!cfg.listen.ip().is_loopback())||
+                ((cfg.public_tls||cfg.public_http)&&cfg.listen.port()<1024&&cfg.listen.port()!=standard_port){
+                return Err(io::Error::other("invalid systemd dispatcher configuration"))
+            }
+            let listener=tokio::net::TcpListener::bind(cfg.listen).await?;
+            notify_systemd_ready()?;
+            handoff::dispatch_bound(listener,cfg.listen,routes,cfg.tls).await
         }else{
             handoff::dispatch_live_mode(cfg.listen,routes,cfg.tls,cfg.public_tls||cfg.public_http).await
         }
