@@ -6,6 +6,8 @@ export PHP_CONFIG="$PWD/.build/php/bin/php-config"
 cargo build --release
 ldd target/release/phrunner
 mkdir -p dist/phrunner-linux-x86_64
+install -m 0555 .build/php/bin/php dist/phrunner-linux-x86_64/php-cli
+sha256sum dist/phrunner-linux-x86_64/php-cli > dist/phrunner-linux-x86_64/php-cli.sha256
 cp target/release/phrunner php.ini phrunner.toml README.md ROADMAP.md dist/phrunner-linux-x86_64/
 # One public launcher; exec replaces it immediately with the selected internal binary.
 bash scripts/build-master.sh
