@@ -5,7 +5,7 @@
 use sha2::{Digest,Sha256};
 use subtle::ConstantTimeEq;
 use rsa::{RsaPublicKey,Oaep,pkcs8::DecodePublicKey,pkcs1::DecodeRsaPublicKey,traits::PublicKeyParts,rand_core::OsRng};
-use std::{io,net::SocketAddr,sync::{Arc,Mutex,atomic::{AtomicU32,AtomicU64,Ordering}},time::{Duration,Instant}};
+use std::{io,net::SocketAddr,os::fd::AsRawFd,sync::{Arc,Mutex,atomic::{AtomicU32,AtomicU64,Ordering}},time::{Duration,Instant}};
 use tokio::{io::{AsyncRead,AsyncWrite,AsyncReadExt,AsyncWriteExt,BufReader,ReadBuf},net::{TcpListener,TcpStream},sync::{Semaphore,OwnedSemaphorePermit},task::JoinSet,time::timeout};
 
 #[path="mysql_direct.rs"]
@@ -64,6 +64,16 @@ pub struct BackendMeta {
     version:[u8;128],
 }
 struct Backend{io:BufReader<TcpStream>,meta:BackendMeta}
+impl Backend {
+    // A reset idle MySQL session has no legitimate unsolicited bytes.
+    // Never consume pending data or send a network probe on PHP checkout.
+    // EOF/error/readable data all require discarding the physical session.
+    fn idle_healthy(&self)->bool{
+        if !self.io.buffer().is_empty(){return false}
+        let mut fd=libc::pollfd{fd:self.io.get_ref().as_raw_fd(),events:libc::POLLIN,revents:0};
+        unsafe{libc::poll(&mut fd,1,0)==0}
+    }
+}
 impl AsyncRead for Backend{
     fn poll_read(mut self:std::pin::Pin<&mut Self>,cx:&mut std::task::Context<'_>,buf:&mut ReadBuf<'_>)->std::task::Poll<Result<()>>{
         std::pin::Pin::new(&mut self.io).poll_read(cx,buf)
@@ -246,17 +256,18 @@ impl Profile{
 }
 fn mark(p:Option<&Meter>)->Option<Instant>{p.map(|_|Instant::now())}
 fn finish(p:Option<&Meter>,start:Option<Instant>){if let (Some(m),Some(t))=(p,start){m.add(t.elapsed())}}
-struct Pool{profile:Profile,settings:Arc<Settings>,idle:Mutex<Vec<(Backend,Instant)>>,idle_timeout:Option<Duration>,expired:AtomicU64,slots:Arc<Semaphore>,created:AtomicU64,reused:AtomicU64,reset:AtomicU64,discarded:AtomicU64,direct_auth:AtomicU64,batch_frames:Option<Vec<u8>>,batch_resets:AtomicU64,ready_leases:AtomicU64,slow_leases:AtomicU64,physical_leases:AtomicU64}
+struct Pool{profile:Profile,settings:Arc<Settings>,idle:Mutex<Vec<(Backend,Instant)>>,idle_timeout:Option<Duration>,expired:AtomicU64,idle_dead:AtomicU64,slots:Arc<Semaphore>,created:AtomicU64,reused:AtomicU64,reset:AtomicU64,discarded:AtomicU64,direct_auth:AtomicU64,batch_frames:Option<Vec<u8>>,batch_resets:AtomicU64,ready_leases:AtomicU64,slow_leases:AtomicU64,physical_leases:AtomicU64}
 impl Pool{
     fn new(settings:Arc<Settings>)->Self{Self::with_batch(settings,false)}
     fn with_batch(settings:Arc<Settings>,batch:bool)->Self{
         let batch_frames=batch.then(||maintenance_frames(&settings.db));
-        Self{profile:Profile::new(),idle_timeout:None,expired:0.into(),slots:Arc::new(Semaphore::new(settings.max)),settings,idle:Mutex::new(Vec::new()),created:0.into(),reused:0.into(),reset:0.into(),discarded:0.into(),direct_auth:0.into(),batch_frames,batch_resets:0.into(),ready_leases:0.into(),slow_leases:0.into(),physical_leases:0.into()}
+        Self{profile:Profile::new(),idle_timeout:None,expired:0.into(),idle_dead:0.into(),slots:Arc::new(Semaphore::new(settings.max)),settings,idle:Mutex::new(Vec::new()),created:0.into(),reused:0.into(),reset:0.into(),discarded:0.into(),direct_auth:0.into(),batch_frames,batch_resets:0.into(),ready_leases:0.into(),slow_leases:0.into(),physical_leases:0.into()}
     }
     fn take_idle(&self)->Result<Option<Backend>>{
         let mut idle=self.idle.lock().map_err(|_|invalid())?;
         while let Some((backend,since))=idle.pop(){
             if self.idle_timeout.is_some_and(|ttl|since.elapsed()>=ttl){drop(backend);self.expired.fetch_add(1,Ordering::Relaxed);continue}
+            if !backend.idle_healthy(){drop(backend);self.idle_dead.fetch_add(1,Ordering::Relaxed);continue}
             self.reused.fetch_add(1,Ordering::Relaxed);return Ok(Some(backend))
         }
         Ok(None)
@@ -499,6 +510,7 @@ pub fn stop_native(){
         let drained=matches!(s.runtime.block_on(async{timeout(Duration::from_secs(10),s.admission.clone().acquire_many_owned(128)).await}),Ok(Ok(_)));
         for (i,(_,pool)) in s.pools.iter().enumerate(){
         if s.multi{println!("MYSQL_NATIVE_PROFILE index={} expired={}",i+1,pool.expired.load(Ordering::Relaxed));}
+        println!("MYSQL_NATIVE_IDLE_DEAD index={} discarded={}",i+1,pool.idle_dead.load(Ordering::Relaxed));
         pool.profile.report();
         println!("MYSQL_NATIVE_DIRECT_AUTH authenticated={}",pool.direct_auth.load(Ordering::Relaxed));
         println!("MYSQL_NATIVE_PHYSICAL leases={}",pool.physical_leases.load(Ordering::Relaxed));
@@ -718,6 +730,34 @@ pub unsafe extern "C" fn pr_mysql_native_close(handle:*mut std::ffi::c_void){
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[tokio::test]
+    async fn stale_idle_mysql_socket_is_never_leased(){
+        let listener=TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr=listener.local_addr().unwrap();
+        let pool=Pool::new(Arc::new(Settings{listen:addr,upstream:addr,user:b"test".to_vec(),db:b"test".to_vec(),
+            password:b"test".to_vec(),upstream_password:b"test".to_vec(),max:1,rsa_key:None}));
+        for fault in [0,1,2]{
+            let socket=TcpStream::connect(addr).await.unwrap();
+            let (mut peer,_)=listener.accept().await.unwrap();
+            let backend=Backend{io:BufReader::new(socket),meta:BackendMeta{thread_id:1,status:2,version:[0;128]}};
+            match fault{
+                1=>{peer.shutdown().await.unwrap();},
+                2=>{peer.write_all(b"unsolicited bytes").await.unwrap();},
+                _=>{}
+            }
+            if fault!=0{
+                tokio::time::timeout(Duration::from_secs(2),backend.io.get_ref().readable()).await.unwrap().unwrap();
+            }
+            pool.idle.lock().unwrap().push((backend,Instant::now()));
+            let lease=pool.try_ready().unwrap();
+            assert_eq!(lease.is_some(),fault==0);
+            drop(lease);
+            assert_eq!(pool.slots.available_permits(),1);
+            assert!(pool.idle.lock().unwrap().is_empty());
+        }
+        assert_eq!(pool.reused.load(Ordering::Relaxed),1);
+        assert_eq!(pool.idle_dead.load(Ordering::Relaxed),2);
+    }
     #[tokio::test]
     async fn reusable_packet_and_duplex_probe(){
         use std::task::Poll;
