@@ -159,6 +159,9 @@ fn rename_new(from:&Path,to:&Path)->io::Result<()>{
 fn init_prefix(prefix:&Path)->io::Result<()>{
     use std::os::unix::fs::{DirBuilderExt,PermissionsExt};
     require_root()?;
+    if prefix==Path::new(PREFIX){
+        for p in ["/var/lib/saker/.apt-owner","/opt/saker-apt","/usr/lib/sakerserver","/usr/bin/sakerserver"]{require_absent(Path::new(p))?;}
+    }
     let parent=prefix.parent().ok_or_else(||invalid("missing install parent"))?;
     protected_dir(parent)?;
     if prefix.file_name().and_then(|n|n.to_str()).is_none_or(|n|!safe_id(n))||parent.join(prefix.file_name().unwrap())!=prefix{return Err(invalid("invalid installation prefix"))}
