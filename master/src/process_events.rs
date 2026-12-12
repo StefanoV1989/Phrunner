@@ -10,7 +10,7 @@ const KEEP:usize=4;
 
 #[derive(Clone,Copy,Debug,Serialize)]
 #[serde(rename_all="snake_case")]
-pub enum Kind{StartRequested,Started,SpawnFailed,Exited,RestartScheduled,RestartLimit,StopRequested,KillRequested,Stopped,Recovered,HealthHealthy,HealthUnhealthy}
+pub enum Kind{StartRequested,Started,SpawnFailed,Exited,RestartScheduled,RestartLimit,StopRequested,KillRequested,Stopped,Recovered,HealthHealthy,HealthUnhealthy,UnexpectedExit,DowntimeExceeded,MemoryLimit,PidLimit,SupervisionFault}
 
 #[derive(Debug,Serialize)]
 pub struct Event{
@@ -130,6 +130,7 @@ impl Journal{
         }
         Ok(serde_json::json!({"events":events,"next":next,"latest":self.sequence,"gap":oldest.is_some_and(|s|s>after.saturating_add(1))}))
     }
+    pub fn latest(&self)->u64{self.sequence}
     pub fn append(&mut self,mut e:Event)->io::Result<u64>{
         e.version=1;
         e.sequence=self.sequence.checked_add(1).ok_or_else(||invalid("process event sequence exhausted"))?;
