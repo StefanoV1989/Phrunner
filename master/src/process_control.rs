@@ -179,6 +179,7 @@ fn parse(args:&[String])->io::Result<(PathBuf,Operation)>{
             "--cpu-millis"=>{limits.cpu_millis=take_flag(args,&mut i)?.parse().map_err(io::Error::other)?;custom=true;},
             "--memory-mib"=>{limits.memory_mib=take_flag(args,&mut i)?.parse().map_err(io::Error::other)?;custom=true;},
             "--pids-max"=>{limits.pids_max=take_flag(args,&mut i)?.parse().map_err(io::Error::other)?;custom=true;},
+            "--downtime-alert-ms"=>{policy.downtime_alert_ms=take_flag(args,&mut i)?.parse().map_err(io::Error::other)?;custom=true;},
             "--max-retries"=>{policy.max_retries=take_flag(args,&mut i)?.parse().map_err(io::Error::other)?;custom=true;},
             "--restart"=>{policy.restart=match take_flag(args,&mut i)?.as_str(){"always"=>Restart::Always,"on_failure"=>Restart::OnFailure,"never"=>Restart::Never,_=>return Err(invalid("invalid restart policy"))};custom=true;},
             "--env"=>{let v=take_flag(args,&mut i)?;let(k,v)=v.split_once('=').ok_or_else(||invalid("expected KEY=VALUE"))?;env.insert(k.to_owned(),v.to_owned());custom=true;},
