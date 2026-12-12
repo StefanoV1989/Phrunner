@@ -131,6 +131,12 @@ jobs:
           test ! -e dist/phrunner-linux-x86_64/saker-master
           dist/phrunner-linux-x86_64/sakerserver config inventory | grep -qx memory_limit
           dist/phrunner-master-linux-x86_64/sakerserver --help
+          release_dir="$PWD/dist/phrunner-linux-x86_64"
+          release_sha="$(sha256sum "$release_dir/release-manifest.json" | cut -d' ' -f1)"
+          (cd "$release_dir" && sha256sum -c release-manifest.sha256)
+          "$release_dir/sakerserver" installer check "$release_dir" "$release_sha" | python3 -c 'import json,sys; r=json.load(sys.stdin); assert r["verified"] and not r["payload_executed"]'
+          "$release_dir/sakerserver" installer plan "$release_dir" "$release_sha" | python3 -c 'import json,sys; r=json.load(sys.stdin); assert r["verified"] and not r["applied"]'
+          "$release_dir/sakerserver" installer inventory | python3 -c 'import json,sys; assert not json.load(sys.stdin)["activation_performed"]'
       - name: Verify real MySQL and PostgreSQL native pools and isolated multi-profile hosting
         if: ${{ (github.event_name == 'push' && (contains(github.event.head_commit.message, '[checkpoint]') || contains(github.event.head_commit.message, '[benchmark]'))) || (github.event_name == 'workflow_dispatch' && (!inputs.master_only || inputs.benchmark)) }}
         run: |
