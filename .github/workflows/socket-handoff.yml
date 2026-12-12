@@ -115,18 +115,22 @@ jobs:
         run: |
           bash tests/public_php_cli.sh
           bash tests/cli_conflict_preflight.sh
-          test "$(dist/phrunner-linux-x86_64/saker server version)" = 8.5.13
+          test "$(dist/phrunner-linux-x86_64/sakerserver version)" = 8.5.13
           test -x dist/phrunner-linux-x86_64/phrunner-master
-          test -x dist/phrunner-master-linux-x86_64/saker
+          test -x dist/phrunner-master-linux-x86_64/sakerserver
+          test ! -e dist/phrunner-master-linux-x86_64/saker
+          test ! -L dist/phrunner-master-linux-x86_64/saker
           test ! -e dist/phrunner-master-linux-x86_64/saker-master
-          test -x dist/phrunner-linux-x86_64/saker
+          test -x dist/phrunner-linux-x86_64/sakerserver
+          test ! -e dist/phrunner-linux-x86_64/saker
+          test ! -L dist/phrunner-linux-x86_64/saker
           test ! -e dist/phrunner-master-linux-x86_64/sakerphp
           test ! -e dist/phrunner-linux-x86_64/sakerphp
           test ! -e dist/phrunner-master-linux-x86_64/saker-server
           test ! -e dist/phrunner-linux-x86_64/saker-server
           test ! -e dist/phrunner-linux-x86_64/saker-master
-          dist/phrunner-linux-x86_64/saker server config inventory | grep -qx memory_limit
-          dist/phrunner-master-linux-x86_64/saker server --help
+          dist/phrunner-linux-x86_64/sakerserver config inventory | grep -qx memory_limit
+          dist/phrunner-master-linux-x86_64/sakerserver --help
       - name: Verify real MySQL and PostgreSQL native pools and isolated multi-profile hosting
         if: ${{ (github.event_name == 'push' && (contains(github.event.head_commit.message, '[checkpoint]') || contains(github.event.head_commit.message, '[benchmark]'))) || (github.event_name == 'workflow_dispatch' && (!inputs.master_only || inputs.benchmark)) }}
         run: |
@@ -589,12 +593,14 @@ jobs:
           rustup override set stable
           bash scripts/build-master.sh
           env -u PHP_CONFIG cargo test --release --manifest-path master/Cargo.toml --target-dir target/master process_
-          test -x dist/phrunner-master-linux-x86_64/saker
+          test -x dist/phrunner-master-linux-x86_64/sakerserver
+          test ! -e dist/phrunner-master-linux-x86_64/saker
+          test ! -L dist/phrunner-master-linux-x86_64/saker
           test ! -e dist/phrunner-master-linux-x86_64/saker-server
           test ! -L dist/phrunner-master-linux-x86_64/saker-server
           test ! -e dist/phrunner-master-linux-x86_64/sakerphp
           test ! -L dist/phrunner-master-linux-x86_64/sakerphp
-          dist/phrunner-master-linux-x86_64/saker server --help
+          dist/phrunner-master-linux-x86_64/sakerserver --help
           bash tests/public_php_cli.sh
           bash tests/cli_conflict_preflight.sh
       - name: Verify native process fleet lifecycle in delegated cgroups
