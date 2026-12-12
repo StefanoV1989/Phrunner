@@ -239,6 +239,14 @@ mod tests{
         s.exited(41001,Outcome::Exit(1),&p).unwrap();assert_eq!(s.phase,Phase::Failed);
         assert_eq!(s.tick(u64::MAX),Action::None);
     }
+    #[test]fn unexpected_exit_excludes_operator_stop_and_completed_one_shot(){
+        let p=Policy::default();let mut s=State::default();s.start(0);s.spawned(1).unwrap();
+        assert!(!s.unexpected_exit(Outcome::Exit(0),&p));
+        assert!(s.unexpected_exit(Outcome::Exit(2),&p));
+        let always=Policy{restart:Restart::Always,..Policy::default()};
+        assert!(s.unexpected_exit(Outcome::Exit(0),&always));
+        s.stop(2,&p);assert!(!s.unexpected_exit(Outcome::Signal(15),&p));
+    }
     #[test]fn intentional_stop_and_restart(){
         let p=Policy::default();let mut s=State::default();
         s.start(0);s.spawned(1).unwrap();assert_eq!(s.restart(10,&p),Action::Terminate);
