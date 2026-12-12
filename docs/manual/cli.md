@@ -1,6 +1,6 @@
 # Public CLI reference
 
-[Manual index](README.md) · Source: scripts/sakerserver, src/main.rs and master/src/main.rs, supervisor.rs, php_ini_migration.rs. The shell launcher executes the appropriate native binary. Use package-local ./saker until installed; no standalone saker-master alias. Help lists public commands; some older diagnostic usage strings still use internal names. Exit nonzero indicates failure; "requested" is not proof of activation. Inspect service logs and accepted marker.
+[Manual index](README.md) · Source: scripts/sakerserver, src/main.rs and master/src/main.rs, supervisor.rs, php_ini_migration.rs. The shell launcher executes the appropriate native binary. Use package-local ./sakerserver until installed; no standalone saker-master alias. Help lists public commands; some older diagnostic usage strings still use internal names. Exit nonzero indicates failure; "requested" is not proof of activation. Inspect service logs and accepted marker.
 
 ## Runtime and configuration
 
@@ -59,7 +59,7 @@ sakerserver tls challenge-serve CONFIG_TOML
 
 Root-only issue/renew-all/rotate/reconcile. issue defaults native production, plan offline, dry-run staging never deploys, renew only due (candidate policy), certbot explicitly external. renew-all processes enrolled sites, reports aggregate failures and continues on individual failure. rotate validates and requests an explicit new revision, reconcile idempotently deploys newer validated leaf, initial pending supported. challenge-serve separate HTTP-01 responder. See [TLS guide](tls.md).
 
-Internal diagnostic commands (not public stable CLI): phrunner check-sites --config PATH, phrunner mysql-proxy (experimental environment-controlled TCP mode), internal native handoff/worker flags. Do not use internal readiness flags as deployment controls. PHP functions saker_cache_clear() and saker_cache_purge(path) exist; CLI cache management, generic server stop/restart, process manager, panel API, signed remote install and automated failover are still planned. Use systemd and documented protected revision flow for current candidates.
+Internal diagnostic commands (not public stable CLI): phrunner check-sites --config PATH, phrunner mysql-proxy (experimental environment-controlled TCP mode), internal native handoff/worker flags. Do not use internal readiness flags as deployment controls. PHP functions saker_cache_clear() and saker_cache_purge(path) exist; CLI cache management, generic server stop/restart, panel API, signed remote install and automated failover are still planned. Use systemd and documented protected revision flow for current candidates.
 
 ### Offline renewal status (candidate)
 
@@ -84,3 +84,15 @@ Phase 3 candidate: `tls failover ... --prepare` also renews an existing native s
 ### TLS notification delivery (candidate)
 
 `sudo sakerserver tls notify MASTER_TOML [--status]`: absent tls_notifications prints disabled; status read-only reports pending/delivered counts and hook configured. Default processes up to 16 oldest pending via root-configured hook, retries failures on next invocation, nonzero for delivery errors; no CA or worker publication. Optional systemd example every five minutes. See TLS for event schema, at-least-once contract and limits.
+
+## Process management (verified)
+
+```text
+sakerserver process [--state-dir PATH] list|save
+sakerserver process [--state-dir PATH] start|update --site HOST --name NAME --cwd PATH [OPTIONS] -- EXECUTABLE [ARGS...]
+sakerserver process [--state-dir PATH] start|stop|restart|status|delete --site HOST --name NAME
+sakerserver process [--state-dir PATH] logs --site HOST --name NAME [--stderr] [--bytes N]
+sakerserver process [--state-dir PATH] watch|events --site HOST --name NAME [--after SEQUENCE]
+```
+
+Root-only. See [Process Manager](process-manager.md) for complete options, persistence semantics, managed PHP CLI, resource limits and event protocol. No internal cron command.
