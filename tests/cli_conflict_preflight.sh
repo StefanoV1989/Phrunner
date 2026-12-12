@@ -34,6 +34,7 @@ rmdir "$tmp/occupied/sakerserver"
     cd "$tmp/occupied"
     printf 'local tool\n' > sakerserver
     assert_conflict "$tmp/clean:"
+    rm sakerserver
 )
 if /bin/bash "$check" unexpected; then exit 1; fi
 for name in saker sakerphp saker-server; do
