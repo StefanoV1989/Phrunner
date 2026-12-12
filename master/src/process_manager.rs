@@ -67,7 +67,7 @@ fn safe_path(p:&Path)->bool{
 impl Definition {
     pub fn validate(&self)->Result<(), &'static str>{
         self.policy.validate()?;
-        if let Some(health)=&self.health{health.validate()?;}
+        if let Some(health)=&self.health{health.validate()?;if health.restart_on_unhealthy&&self.policy.restart==Restart::Never{return Err("health restart requires restart policy")}}
         if !safe_name(&self.name)||!safe_path(&self.executable)||!safe_path(&self.cwd)
             ||self.args.len()>128||self.env.len()>128{return Err("invalid process definition")}
         let mut total=0usize;
@@ -201,6 +201,14 @@ impl State{
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]fn health_restart_uses_retry_budget_even_after_clean_exit(){
+        let p=Policy{max_retries:1,..Policy::default()};let mut s=State::default();
+        s.start(0);s.spawned(0).unwrap();assert_eq!(s.unhealthy(40000,&p),Action::Terminate);
+        s.exited(40001,Outcome::Exit(0),&p).unwrap();assert_eq!(s.phase,Phase::Backoff);
+        assert_eq!(s.tick(41001),Action::Spawn);s.spawned(41001).unwrap();
+        assert_eq!(s.unhealthy(81001,&p),Action::Terminate);
+        s.exited(81002,Outcome::Exit(0),&p).unwrap();assert_eq!(s.phase,Phase::Failed);
+    }
     #[test]fn crash_backoff_and_downtime(){
         let p=Policy::default();let mut s=State::default();
         assert_eq!(s.start(0),Action::Spawn);s.spawned(5).unwrap();
