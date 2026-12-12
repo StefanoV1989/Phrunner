@@ -40,6 +40,44 @@ impl Group{
     pub fn create(parent:&Path,uid:u32,limits:&Limits)->io::Result<Self>{
         Self::create_named(parent,&format!("saker-site-{uid}"),limits)
     }
+    fn http_name(uid:u32,nonce:&str)->io::Result<String>{
+        if uid<1000||uid==65534||uid==u32::MAX||nonce.len()!=32||!nonce.bytes().all(|b|b.is_ascii_digit()||matches!(b,b'a'..=b'f')){
+            return Err(invalid("invalid HTTP ownership identity"))
+        }
+        Ok(format!("saker-http-{uid}-{nonce}"))
+    }
+    pub fn create_owned_http(parent:&Path,uid:u32,nonce:&str,limits:&Limits)->io::Result<Self>{
+        Self::create_named(parent,&Self::http_name(uid,nonce)?,limits)
+    }
+    pub fn recover_http(parent:&Path,uid:u32,nonce:&str)->io::Result<()>{
+        let path=parent.join(Self::http_name(uid,nonce)?);
+        match fs::symlink_metadata(&path){
+            Ok(m) if m.is_dir()&&m.uid()==0&&m.mode()&0o022==0=>{},
+            Ok(_)=>return Err(invalid("unprotected HTTP recovery group")),
+            Err(e) if e.kind()==io::ErrorKind::NotFound=>return Ok(()),
+            Err(e)=>return Err(e)
+        }
+        // Only the recorded owned group and its recognized generation
+        // leaves. Validate all children before issuing a recursive kill.
+        let mut leaves=Vec::new();
+        for item in fs::read_dir(&path)?{
+            let item=item?;let m=fs::symlink_metadata(item.path())?;
+            if m.file_type().is_symlink(){return Err(invalid("unexpected HTTP recovery symlink"))}
+            if !m.is_dir(){continue}
+            let name=item.file_name();
+            if m.uid()!=0||m.mode()&0o022!=0||!name.to_str().and_then(|s|s.strip_prefix("generation-")).is_some_and(|n|n.parse::<u64>().is_ok()){
+                return Err(invalid("unexpected HTTP recovery generation"))
+            }
+            for child in fs::read_dir(item.path())?{
+                let m=fs::symlink_metadata(child?.path())?;
+                if m.is_dir()||m.file_type().is_symlink(){return Err(invalid("unexpected nested HTTP recovery group"))}
+            }
+            leaves.push(item.path());if leaves.len()>64{return Err(invalid("too many HTTP recovery generations"))}
+        }
+        Self::clear_path(&path)?;
+        for leaf in leaves{fs::remove_dir(leaf)?;}
+        fs::remove_dir(path)
+    }
     // Independent process envelope; no impact on HTTP generation groups.
     fn process_name(uid:u32,name:&str,nonce:&str)->io::Result<String>{
         if uid<1000||uid==65534||uid==u32::MAX||!crate::process_manager::safe_name(name)||
