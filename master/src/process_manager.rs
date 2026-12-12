@@ -152,7 +152,7 @@ impl State{
         Ok(())
     }
     pub fn stop(&mut self,now:u64,p:&Policy)->Action{
-        self.desired_running=false;self.restart_after_stop=false;self.health_abort=false;self.retry_at_ms=None;
+        self.desired_running=false;self.restart_after_stop=false;self.health_abort=false;self.retry_at_ms=None;self.down_since_ms=None;
         match self.phase{
             Phase::Running|Phase::Starting=>{self.phase=Phase::Stopping;self.stop_at_ms=Some(now.saturating_add(p.stop_timeout_ms));Action::Terminate}
             Phase::Stopping=>Action::None,
@@ -185,7 +185,7 @@ impl State{
             if std::mem::take(&mut self.restart_after_stop)&&self.desired_running{
                 self.consecutive_failures=0;return Ok(self.begin())
             }
-            return Ok(Action::None)
+            self.down_since_ms=None;return Ok(Action::None)
         }
         if !health_abort&&self.last_uptime_ms.is_some_and(|t|t>=p.stable_ms){self.consecutive_failures=0}
         let retry=self.desired_running && match p.restart{Restart::Never=>false,Restart::OnFailure=>health_abort||!outcome.success(),Restart::Always=>true};
