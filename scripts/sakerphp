@@ -5,7 +5,7 @@ self=$(/usr/bin/readlink -f -- "$0")
 dir=${self%/*}
 usage() {
     cli_name=${0##*/}
-    case "$cli_name" in saker-server) cli_name=saker-server ;; *) cli_name=sakerphp ;; esac
+    case "$cli_name" in saker) cli_name='saker server' ;; saker-server) cli_name=saker-server ;; *) cli_name=sakerphp ;; esac
     /usr/bin/sed "s/sakerphp /$cli_name /g" <<'HELP'
 Saker Server — public CLI
   sakerphp run [APP PORT THREADS INFLIGHT | --config PATH]
@@ -50,6 +50,11 @@ master() {
     if [ ! -x "$dir/phrunner-master" ]; then echo "PHP management binary missing from this package" >&2; exit 1; fi
     exec "$dir/phrunner-master" "$@"
 }
+if [ "${0##*/}" = saker ]; then
+    if [ "$#" -eq 0 ] || [ "$1" = "--help" ] || [ "$1" = "-h" ]; then usage; exit 0; fi
+    if [ "$1" != server ]; then usage >&2; exit 2; fi
+    shift
+fi
 if [ "$#" -eq 0 ] || [ "$1" = "--help" ] || [ "$1" = "-h" ]; then usage; exit 0; fi
 command=$1; shift
 case "$command" in
