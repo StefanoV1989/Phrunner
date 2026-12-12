@@ -33,7 +33,8 @@ pub fn prepare(root:&Path,parent:&Path,uid:u32,gid:u32,php_cli:Option<&crate::pr
         }
         private_dir(&dir)?;
         let command=crate::process_control::PhpCli::resolve(&s.command,php_cli)?;
-        let p=ManagedProcess::new(command,uid,gid,parent,s.limits,&dir)?;
+        let mut p=ManagedProcess::new(command,uid,gid,parent,s.limits,&dir)?;
+        if s.command.executable==Path::new("php"){p.set_php_cli_version(php_cli.map(|c|c.version.clone()));}
         out.push((p,s.auto_start));
     }
     Ok(out)
@@ -93,6 +94,7 @@ fn handle(root:&Path,parent:&Path,sites:&HashMap<String,SiteIdentity>,processes:
             crate::process_control::save(root,&candidate)?;
             *registry=candidate;
             p.replace_stopped(command,spec.limits)?;
+            p.set_php_cli_version(if spec.command.executable==Path::new("php"){identity.php_cli.as_ref().map(|c|c.version.clone())}else{None});
             Ok(p.status())
         },
         Operation::Register{site,spec}=>{
