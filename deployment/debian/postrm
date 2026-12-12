@@ -3,5 +3,5 @@ set -eu
 case "$1" in remove|purge|abort-install|abort-upgrade)
     if [ -d /run/systemd/system ]; then systemctl daemon-reload; fi ;;
 esac
-# Intentionally preserve /etc/saker, /var/lib/saker and /opt/saker-apt,
+# Intentionally preserve /etc/saker, /var/lib/saker and /var/lib/saker-runtime,
 # including on purge; administrator explicitly disposes of data after backup.
