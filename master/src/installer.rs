@@ -218,7 +218,8 @@ fn selected(prefix:&Path)->io::Result<Option<String>>{
 }
 fn select_initial(prefix:&Path,sha:&str)->io::Result<()>{
     use std::os::unix::fs::symlink;
-    owned(prefix)?;verify_staged(prefix,sha)?;
+    let _lock=transaction_lock(prefix)?;verify_staged(prefix,sha)?;
+    if pending(prefix)?.is_some(){return Err(invalid("interrupted update pending"))}
     // Initial selection only. symlink creation is atomic and no-clobber.
     // A later upgrade requires a separate service health/rollback transaction.
     symlink(Path::new("releases").join(sha),prefix.join("current"))?;
@@ -334,6 +335,184 @@ fn publish_host()->Result<(),Box<dyn std::error::Error>>{
     println!("{}",serde_json::json!({"published":true,"release":sha,"unit":UNIT_PATH,"cli":CLI_PATH,"service_started":false,"boot_enabled":false}));
     Ok(())
 }
+const PENDING:&str="update-pending.json";
+#[derive(Debug,Serialize,Deserialize,PartialEq,Eq)]
+#[serde(deny_unknown_fields)]
+struct Pending{schema:u32,previous:String,candidate:String}
+fn transaction_lock(prefix:&Path)->io::Result<File>{
+    use std::os::fd::AsRawFd;
+    owned(prefix)?;
+    let f=OpenOptions::new().read(true).write(true).create(true).mode(0o600).custom_flags(libc::O_NOFOLLOW|libc::O_NONBLOCK).open(prefix.join(".update.lock"))?;
+    let m=f.metadata()?;
+    if !m.is_file()||m.uid()!=0||m.nlink()!=1||m.mode()&0o7777!=0o600{return Err(invalid("invalid installer transaction lock"))}
+    if unsafe{libc::flock(f.as_raw_fd(),libc::LOCK_EX|libc::LOCK_NB)}!=0{return Err(io::Error::other("installer update already in progress"))}
+    Ok(f)
+}
+fn pending(prefix:&Path)->io::Result<Option<Pending>>{
+    let f=match regular(&prefix.join(PENDING),4096){
+        Ok(f)=>f,
+        Err(e) if e.kind()==io::ErrorKind::NotFound=>return Ok(None),
+        Err(e)=>return Err(e)
+    };
+    let m=f.metadata()?;
+    if m.uid()!=0||m.mode()&0o7777!=0o600{return Err(invalid("invalid update journal ownership"))}
+    let p:Pending=serde_json::from_reader(f.take(4097)).map_err(io::Error::other)?;
+    if p.schema!=1||!digest_valid(&p.previous)||!digest_valid(&p.candidate)||p.previous==p.candidate{return Err(invalid("invalid update journal"))}
+    Ok(Some(p))
+}
+fn raw_selection(prefix:&Path)->io::Result<String>{
+    let path=prefix.join("current");let m=fs::symlink_metadata(&path)?;
+    if !m.file_type().is_symlink()||m.uid()!=0{return Err(invalid("invalid current release link"))}
+    let target=fs::read_link(&path)?;
+    target.strip_prefix("releases").ok().and_then(|p|p.to_str()).filter(|d|digest_valid(d)).map(str::to_owned).ok_or_else(||invalid("invalid current release target"))
+}
+fn switch_selection(prefix:&Path,from:&str,to:&str)->io::Result<()>{
+    use std::os::unix::fs::symlink;
+    verify_staged(prefix,to)?;
+    if raw_selection(prefix)?!=from{return Err(invalid("current release changed outside update transaction"))}
+    let mut nonce=[0u8;16];getrandom::getrandom(&mut nonce).map_err(|_|invalid("update nonce unavailable"))?;
+    let tmp=prefix.join(format!(".current-{:032x}",u128::from_le_bytes(nonce)));
+    symlink(Path::new("releases").join(to),&tmp)?;
+    let result=(||->io::Result<()>{
+        if raw_selection(prefix)?!=from{return Err(invalid("current release changed outside update transaction"))}
+        // Only the validated owned current link may be replaced. All installer
+        // writers serialize through the same lock; root must not edit it concurrently.
+        fs::rename(&tmp,prefix.join("current"))?;
+        File::open(prefix)?.sync_all()
+    })();
+    if result.is_err(){let _=fs::remove_file(&tmp);}
+    result
+}
+fn clear_pending(prefix:&Path,p:&Pending)->io::Result<()>{
+    if pending(prefix)?.as_ref()!=Some(p){return Err(invalid("update journal changed"))}
+    fs::remove_file(prefix.join(PENDING))?;File::open(prefix)?.sync_all()
+}
+trait Service{
+    fn stop(&mut self)->io::Result<()>;
+    fn start(&mut self)->io::Result<()>;
+    fn healthy(&mut self,expected:&Path)->io::Result<()>;
+}
+fn restore<S:Service>(prefix:&Path,p:&Pending,service:&mut S)->io::Result<()>{
+    let old=verify_staged(prefix,&p.previous)?;
+    let current=raw_selection(prefix)?;
+    if current!=p.previous&&current!=p.candidate{return Err(invalid("unrelated selected release; recovery refused"))}
+    service.stop()?;
+    if current!=p.previous{switch_selection(prefix,&current,&p.previous)?;}
+    service.start()?;service.healthy(&old.join("phrunner-master"))?;
+    clear_pending(prefix,p)
+}
+fn update<S:Service>(prefix:&Path,sha:&str,service:&mut S)->io::Result<()>{
+    let _lock=transaction_lock(prefix)?;
+    if pending(prefix)?.is_some(){return Err(invalid("interrupted update pending; recover first"))}
+    let previous=selected(prefix)?.ok_or_else(||invalid("no active release selected"))?;
+    if previous==sha{return Err(invalid("release already selected"))}
+    let candidate=verify_staged(prefix,sha)?;
+    service.healthy(&prefix.join("releases").join(&previous).join("phrunner-master"))?;
+    let p=Pending{schema:1,previous,candidate:sha.into()};
+    publish_file(&prefix.join(PENDING),&serde_json::to_vec(&p).map_err(io::Error::other)?,0o600)?;
+    let attempt=(||->io::Result<()>{
+        service.stop()?;
+        switch_selection(prefix,&p.previous,&p.candidate)?;
+        service.start()?;
+        service.healthy(&candidate.join("phrunner-master"))
+    })();
+    match attempt{
+        Ok(())=>clear_pending(prefix,&p),
+        Err(e)=>match restore(prefix,&p,service){
+            Ok(())=>Err(io::Error::other(format!("candidate rejected; previous release restored: {e}"))),
+            Err(rollback)=>Err(io::Error::other(format!("candidate failed: {e}; rollback incomplete: {rollback}; journal retained, run installer recover")))
+        }
+    }
+}
+fn recover<S:Service>(prefix:&Path,service:&mut S)->io::Result<()>{
+    let _lock=transaction_lock(prefix)?;
+    let p=pending(prefix)?.ok_or_else(||invalid("no interrupted update"))?;
+    restore(prefix,&p,service)
+}
+struct Systemd;
+impl Systemd{
+    fn command(args:&[&str],limit:u64)->io::Result<String>{
+        use std::{process::{Command,Stdio},time::{Duration,Instant}};
+        // systemctl output is limited to the requested properties; no shell,
+        // inherited environment, user-selected unit, or arbitrary commands.
+        let mut child=Command::new("/usr/bin/systemctl").args(args).env_clear()
+            .env("PATH","/usr/bin:/bin").env("LC_ALL","C").env("SYSTEMD_PAGER","cat")
+            .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn()?;
+        let mut out=child.stdout.take().ok_or_else(||invalid("missing systemctl output"))?;
+        let reader=std::thread::spawn(move||->io::Result<String>{
+            let mut data=Vec::new();(&mut out).take(65537).read_to_end(&mut data)?;
+            if data.len()>65536{return Err(invalid("systemctl output too large"))}
+            String::from_utf8(data).map_err(io::Error::other)
+        });
+        let deadline=Instant::now()+Duration::from_secs(limit);
+        loop{
+            match child.try_wait(){
+                Ok(Some(status))=>{
+                    let result=reader.join().map_err(|_|io::Error::other("systemctl output reader failed"))??;
+                    if !status.success(){return Err(io::Error::other("systemctl command failed"))}
+                    return Ok(result)
+                },
+                Ok(None) if Instant::now()<deadline=>std::thread::sleep(Duration::from_millis(50)),
+                _=>{let _=child.kill();let _=child.wait();return Err(io::Error::other("systemctl command timed out or failed; service job may require recovery"))}
+            }
+        }
+    }
+    fn properties()->io::Result<BTreeMap<String,String>>{
+        let result=Self::command(&["show","sakerserver.service","--property=FragmentPath,DropInPaths,LoadState,ActiveState,SubState,MainPID,NeedDaemonReload,Type,UnitFileState"],10)?;
+        Ok(result.lines().filter_map(|l|l.split_once('=')).map(|(k,v)|(k.into(),v.into())).collect())
+    }
+    fn ownership()->io::Result<()>{
+        let unit=Path::new(UNIT_PATH);protected_dir(unit.parent().unwrap())?;
+        let f=regular(unit,65536)?;let m=f.metadata()?;
+        if m.uid()!=0||m.mode()&0o7777!=0o644{return Err(invalid("unowned systemd unit"))}
+        let mut data=Vec::new();f.take(65537).read_to_end(&mut data)?;
+        if data!=UNIT.as_bytes(){return Err(invalid("systemd unit differs from owned standalone template"))}
+        let p=Self::properties()?;
+        for (k,v) in [("FragmentPath",UNIT_PATH),("DropInPaths",""),("LoadState","loaded"),("NeedDaemonReload","no"),("Type","notify")]{
+            if p.get(k).map(String::as_str)!=Some(v){return Err(invalid("unexpected effective systemd unit; update refused"))}
+        }
+        Ok(())
+    }
+}
+impl Service for Systemd{
+    fn stop(&mut self)->io::Result<()>{
+        Self::ownership()?;Self::command(&["stop","sakerserver.service"],90)?;
+        let p=Self::properties()?;
+        if p.get("ActiveState").map(String::as_str)!=Some("inactive")||p.get("MainPID").map(String::as_str)!=Some("0"){return Err(invalid("service did not stop"))}
+        Ok(())
+    }
+    fn start(&mut self)->io::Result<()>{
+        Self::ownership()?;Self::command(&["start","sakerserver.service"],330)?;Ok(())
+    }
+    fn healthy(&mut self,expected:&Path)->io::Result<()>{
+        Self::ownership()?;
+        // Type=notify is the worker/ingress startup gate, plus a stable
+        // main PID and exact executable identity over a short observation.
+        let mut first=None;
+        for i in 0..6{
+            let p=Self::properties()?;
+            if p.get("ActiveState").map(String::as_str)!=Some("active")||p.get("SubState").map(String::as_str)!=Some("running"){return Err(invalid("service not active and running"))}
+            let pid=p.get("MainPID").and_then(|s|s.parse::<u32>().ok()).filter(|p|*p>1).ok_or_else(||invalid("missing service main PID"))?;
+            if first.is_some_and(|p|p!=pid)||fs::read_link(format!("/proc/{pid}/exe"))?!=expected{return Err(invalid("service executable or PID changed"))}
+            first=Some(pid);
+            if i<5{std::thread::sleep(std::time::Duration::from_secs(1));}
+        }
+        Ok(())
+    }
+}
+fn host_update(sha:Option<&str>)->Result<(),Box<dyn std::error::Error>>{
+    let prefix=Path::new(PREFIX);owned(prefix)?;
+    verify_layout(Path::new(CONFIG_DIR),prefix,"config",0o755)?;
+    verify_layout(Path::new(STATE_DIR),prefix,"state",0o700)?;
+    Systemd::ownership()?;
+    let cli=Path::new(CLI_PATH);protected_dir(cli.parent().unwrap())?;
+    let m=fs::symlink_metadata(cli)?;
+    if m.uid()!=0||!m.file_type().is_symlink()||fs::read_link(cli)?!=prefix.join("current/sakerserver"){return Err(invalid("unowned standalone public CLI").into())}
+    let mut service=Systemd;
+    match sha{Some(sha)=>update(prefix,sha,&mut service)?,None=>recover(prefix,&mut service)?}
+    println!("{}",serde_json::json!({"selected":selected(prefix)?,"service_ready":true,"application_health_checked":false}));
+    Ok(())
+}
 pub fn cli(args:&[String])->Result<(),Box<dyn std::error::Error>>{
     match args{
         [cmd] if cmd=="inventory"=>println!("{}",serde_json::to_string_pretty(&inventory()?)?),
@@ -342,13 +521,15 @@ pub fn cli(args:&[String])->Result<(),Box<dyn std::error::Error>>{
             println!("{}",serde_json::json!({"provisioned":true,"config":CONFIG_DIR,"state":STATE_DIR,"service_started":false}));
         },
         [cmd] if cmd=="publish-host"=>publish_host()?,
+        [cmd,sha] if cmd=="update"||cmd=="rollback"=>host_update(Some(sha))?,
+        [cmd] if cmd=="recover"=>host_update(None)?,
         [cmd,prefix] if cmd=="init"=>{
             init_prefix(Path::new(prefix))?;
             println!("{}",serde_json::json!({"initialized":true,"prefix":prefix,"service_started":false}));
         },
         [cmd,prefix] if cmd=="status"=>{
             let prefix=Path::new(prefix);owned(prefix)?;
-            println!("{}",serde_json::to_string_pretty(&serde_json::json!({"manager":"standalone","prefix":prefix,"selected":selected(prefix)?,"service_status_checked":false}))?);
+            println!("{}",serde_json::to_string_pretty(&serde_json::json!({"manager":"standalone","prefix":prefix,"selected":selected(prefix)?,"pending_update":pending(prefix)?,"service_status_checked":false}))?);
         },
         [cmd,prefix,sha] if cmd=="select-initial"=>{
             select_initial(Path::new(prefix),sha)?;
@@ -372,7 +553,7 @@ pub fn cli(args:&[String])->Result<(),Box<dyn std::error::Error>>{
             f.write_all(&bytes)?;f.sync_all()?;File::open(&root)?.sync_all()?;
             println!("{:x}",Sha256::digest(&bytes));
         },
-        _=>return Err(invalid("usage: sakerserver installer inventory | check PACKAGE_DIR SHA256 | plan PACKAGE_DIR SHA256 | stage PACKAGE_DIR SHA256 STORE_DIR | init PREFIX | status PREFIX | select-initial PREFIX SHA256 | provision | publish-host").into())
+        _=>return Err(invalid("usage: sakerserver installer inventory | check PACKAGE_DIR SHA256 | plan PACKAGE_DIR SHA256 | stage PACKAGE_DIR SHA256 STORE_DIR | init PREFIX | status PREFIX | select-initial PREFIX SHA256 | provision | publish-host | update SHA256 | rollback SHA256 | recover").into())
     }
     Ok(())
 }
