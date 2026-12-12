@@ -86,6 +86,51 @@ fn inventory()->io::Result<serde_json::Value>{
     let blockers=destinations.iter().any(|x|x["occupied"]==true)||!collisions.is_empty()||!required_controllers||!systemd||std::env::consts::OS!="linux";
     Ok(serde_json::json!({"schema":1,"os":std::env::consts::OS,"architecture":std::env::consts::ARCH,"root":root,"systemd_detected":systemd,"cgroup_v2_detected":cgroup_v2,"required_controllers_detected":required_controllers,"destinations":destinations,"cli_collisions":collisions,"first_install_blocked":blockers,"activation_performed":false,"note":"Read-only snapshot. Existing destinations are unclassified; never assume ownership. Systemd delegation, dependencies, sockets, disk space and ownership must be rechecked before activation."}))
 }
+// Stage a content-addressed release into an administrator-provisioned store.
+// No activation, global command, systemd change or config mutation.
+// Source directory may be untrusted: copy only allowlisted regular files,
+// then verify the actual root-owned copy before publishing it atomically.
+fn stage(root:&Path,expected:&str,store:&Path)->io::Result<PathBuf>{
+    use std::{ffi::CString,os::unix::{ffi::OsStrExt,fs::{DirBuilderExt,PermissionsExt}}};
+    if unsafe{libc::geteuid()}!=0{return Err(io::Error::new(io::ErrorKind::PermissionDenied,"release staging requires root"))}
+    if !store.is_absolute()||store==Path::new("/")||fs::canonicalize(store)?!=store{return Err(invalid("release store must be an existing canonical absolute directory"))}
+    for p in store.ancestors(){
+        let m=fs::symlink_metadata(p)?;
+        if !m.is_dir()||m.uid()!=0||m.mode()&0o022!=0{return Err(invalid("release store and ancestors must be protected root-owned directories"))}
+    }
+    verify(root,expected)?;
+    let destination=store.join(expected);
+    match fs::symlink_metadata(&destination){
+        Ok(_)=>return Err(io::Error::new(io::ErrorKind::AlreadyExists,"release destination occupied; no overwrite")),
+        Err(e) if e.kind()==io::ErrorKind::NotFound=>{},
+        Err(e)=>return Err(e)
+    }
+    let mut nonce=[0u8;16];getrandom::getrandom(&mut nonce).map_err(|_|invalid("release staging nonce unavailable"))?;
+    let tmp=store.join(format!(".stage-{:032x}",u128::from_le_bytes(nonce)));
+    fs::DirBuilder::new().mode(0o700).create(&tmp)?;
+    let result=(||->io::Result<()>{
+        for (name,mode,max) in PAYLOAD.iter().map(|(n,m)|(*n,*m,MAX_FILE)).chain([(MANIFEST,0o644,MAX_MANIFEST)]){
+            let source=regular(&root.join(name),max)?;
+            let mut out=OpenOptions::new().write(true).create_new(true).mode(0o600).custom_flags(libc::O_NOFOLLOW).open(tmp.join(name))?;
+            let copied=io::copy(&mut source.take(max+1),&mut out)?;
+            if copied>max{return Err(invalid("release source exceeded size bound during staging"))}
+            out.set_permissions(fs::Permissions::from_mode(mode))?;
+            out.sync_all()?;
+        }
+        verify(&tmp,expected)?;
+        fs::set_permissions(&tmp,fs::Permissions::from_mode(0o755))?;
+        File::open(&tmp)?.sync_all()?;
+        let from=CString::new(tmp.as_os_str().as_bytes()).map_err(|_|invalid("invalid staging path"))?;
+        let to=CString::new(destination.as_os_str().as_bytes()).map_err(|_|invalid("invalid release destination"))?;
+        // RENAME_NOREPLACE is mandatory. No fallback to overwriting rename.
+        if unsafe{libc::syscall(libc::SYS_renameat2,libc::AT_FDCWD,from.as_ptr(),libc::AT_FDCWD,to.as_ptr(),libc::RENAME_NOREPLACE)}!=0{return Err(io::Error::last_os_error())}
+        File::open(store)?.sync_all()?;
+        Ok(())
+    })();
+    if result.is_err(){let _=fs::remove_dir_all(&tmp);}
+    result?;
+    Ok(destination)
+}
 pub fn cli(args:&[String])->Result<(),Box<dyn std::error::Error>>{
     match args{
         [cmd] if cmd=="inventory"=>println!("{}",serde_json::to_string_pretty(&inventory()?)?),
@@ -93,6 +138,11 @@ pub fn cli(args:&[String])->Result<(),Box<dyn std::error::Error>>{
             let root=package_dir(Path::new(dir))?;let manifest=verify(&root,sha)?;
             if cmd=="check"{println!("{}",serde_json::to_string_pretty(&serde_json::json!({"verified":true,"manifest":manifest,"payload_executed":false}))?);}
             else{println!("{}",serde_json::to_string_pretty(&serde_json::json!({"verified":true,"manifest":manifest,"inventory":inventory()?,"release_destination":format!("/opt/saker/releases/{}",sha),"operation":"first_install_plan","applied":false}))?);}
+        },
+        [cmd,dir,sha,store] if cmd=="stage"=>{
+            let root=package_dir(Path::new(dir))?;
+            let destination=stage(&root,sha,Path::new(store))?;
+            println!("{}",serde_json::to_string_pretty(&serde_json::json!({"staged":true,"destination":destination,"active":false}))?);
         },
         // Build-time only; refuses to overwrite an existing manifest.
         [cmd,dir,id] if cmd=="make-manifest"=>{
@@ -102,7 +152,7 @@ pub fn cli(args:&[String])->Result<(),Box<dyn std::error::Error>>{
             f.write_all(&bytes)?;f.sync_all()?;File::open(&root)?.sync_all()?;
             println!("{:x}",Sha256::digest(&bytes));
         },
-        _=>return Err(invalid("usage: sakerserver installer inventory | check PACKAGE_DIR SHA256 | plan PACKAGE_DIR SHA256").into())
+        _=>return Err(invalid("usage: sakerserver installer inventory | check PACKAGE_DIR SHA256 | plan PACKAGE_DIR SHA256 | stage PACKAGE_DIR SHA256 STORE_DIR").into())
     }
     Ok(())
 }
