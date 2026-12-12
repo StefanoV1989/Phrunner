@@ -39,4 +39,8 @@ if /bin/bash "$check" unexpected; then exit 1; fi
 printf 'other tool\n' > "$tmp/occupied/saker-server"
 assert_conflict "$tmp/occupied:$tmp/clean"
 [[ "$(cat "$tmp/occupied/saker-server")" == 'other tool' ]]
+rm "$tmp/occupied/saker-server"
+printf 'other tool\n' > "$tmp/occupied/saker"
+assert_conflict "$tmp/occupied:$tmp/clean"
+[[ "$(cat "$tmp/occupied/saker")" == 'other tool' ]]
 printf '%s\n' 'SAKER_CLI_CONFLICT_PREFLIGHT_OK'
