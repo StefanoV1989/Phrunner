@@ -715,6 +715,38 @@ fn resolve_runtime(site:&Site,config:&Path,catalog:&Catalog)->Result<(PathBuf,Op
     let selected=selected_extensions(entry,php)?;
     Ok((binary,version,selected))
 }
+// Probe only the administrator-pinned CLI, never site scripts, with the
+// site's real identity and no loaded ini or inherited environment.
+fn verify_php_cli_version(binary:&Path,version:&str,uid:u32,gid:u32)->Result<()>{
+    use std::process::Stdio;
+    let mut cmd=Command::new(binary);
+    cmd.args(["-n","-r","exit(PHP_SAPI === 'cli' && PHP_ZTS && PHP_VERSION === $argv[1] ? 0 : 1);","--",version])
+        .env_clear().current_dir("/").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    let parent=std::process::id() as i32;
+    unsafe{cmd.pre_exec(move||{
+        if libc::setgroups(0,std::ptr::null())!=0||libc::setresgid(gid,gid,gid)!=0||libc::setresuid(uid,uid,uid)!=0||
+            libc::prctl(libc::PR_SET_NO_NEW_PRIVS,1,0,0,0)!=0||
+            libc::prctl(libc::PR_SET_PDEATHSIG,libc::SIGKILL)!=0||libc::getppid()!=parent{
+            return Err(io::Error::from_raw_os_error(libc::EPERM))
+        }
+        for (resource,limit) in [(libc::RLIMIT_CORE,0),(libc::RLIMIT_CPU,5),(libc::RLIMIT_AS,1024*1024*1024),(libc::RLIMIT_NOFILE,64),(libc::RLIMIT_NPROC,32),(libc::RLIMIT_FSIZE,0)]{
+            let r=libc::rlimit{rlim_cur:limit,rlim_max:limit};
+            if libc::setrlimit(resource,&r)!=0{return Err(io::Error::last_os_error())}
+        }
+        Ok(())
+    });}
+    let mut child=cmd.spawn()?;
+    let deadline=Instant::now()+Duration::from_secs(10);
+    loop{
+        match child.try_wait(){
+            Ok(Some(status))=>return if status.success(){Ok(())}else{Err("PHP CLI version, SAPI or ZTS mismatch".into())},
+            Ok(None) if Instant::now()<deadline=>std::thread::sleep(Duration::from_millis(25)),
+            _=>break
+        }
+    }
+    let _=child.kill();let _=child.wait();
+    Err("PHP CLI version probe failed or timed out".into())
+}
 fn process_php_cli(site:&Site,catalog:&Catalog)->Result<Option<crate::process_control::PhpCli>>{
     let worker:toml::Value=toml::from_str(&read_toml(&site.config)?)?;
     let php=worker.get("php");
@@ -726,6 +758,7 @@ fn process_php_cli(site:&Site,catalog:&Catalog)->Result<Option<crate::process_co
     // CLI requests later instead of falling back to the system ini.
     if !ini.exists(){return Ok(None)}
     protected(&ini,false)?;
+    verify_php_cli_version(&cli.binary,&entry.php_version,site.uid.ok_or("missing CLI uid")?,site.gid.ok_or("missing CLI gid")?)?;
     let extensions=selected_extensions(Some(entry),php)?;
     let mut args=vec!["-c".to_owned(),ini.to_str().ok_or("invalid CLI ini path")?.to_owned()];
     for line in extensions.lines(){let path=line.split('\t').nth(2).ok_or("invalid CLI extension selection")?;args.push("-d".into());args.push(format!("extension={path}"));}
