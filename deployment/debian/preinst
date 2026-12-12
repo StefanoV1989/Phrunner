@@ -11,7 +11,7 @@ owned_layout() {
     protected_dir /etc/saker 755
     protected_dir /var/lib/saker 700
     protected_dir /var/lib/saker/processes 700
-    protected_dir /opt/saker-apt 755
+    protected_dir /var/lib/saker-runtime 755
     [ ! -L /var/lib/saker/.apt-owner ] && [ -f /var/lib/saker/.apt-owner ] &&
         [ "$(stat -c '%u:%a:%h' /var/lib/saker/.apt-owner)" = 0:600:1 ] &&
         [ "$(cat /var/lib/saker/.apt-owner)" = 'saker-server:apt:v1' ] || fail "unowned retained installation"
@@ -23,7 +23,7 @@ done
 if exists /var/lib/saker/.apt-owner; then
     owned_layout
 else
-    for p in /etc/saker /var/lib/saker /opt/saker-apt; do
+    for p in /etc/saker /var/lib/saker /var/lib/saker-runtime; do
         if exists "$p"; then fail "existing unowned path: $p"; fi
     done
 fi
