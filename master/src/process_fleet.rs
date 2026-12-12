@@ -201,7 +201,7 @@ mod integration{
         fs::create_dir(&parent).unwrap();
         let fixture=Fixture{root,parent};
         fs::write(fixture.parent.join("cgroup.subtree_control"),"+cpu +memory +pids").unwrap();
-        let sites=HashMap::from([("a.test".into(),SiteIdentity{host:"a.test".into(),uid:24501,gid:24501,php_cli:None})]);
+        let sites=HashMap::from([("a.test".into(),SiteIdentity{host:"a.test".into(),uid:24501,gid:24501,php_cli:None}),("b.test".into(),SiteIdentity{host:"b.test".into(),uid:24502,gid:24502,php_cli:None})]);
         let start=||Fleet::start(Vec::new(),Some(fixture.root.clone()),Some(fixture.parent.clone()),sites.clone()).unwrap().unwrap();
         let call=|op|{let r=exchange(&fixture.root,op).unwrap();assert!(r.ok,"{:?}",r.data);r.data};
         let status=||call(Operation::Status{site:"a.test".into(),name:"sync".into()});
@@ -213,6 +213,8 @@ mod integration{
         call(Operation::Register{site:"a.test".into(),spec});
         wait(||status()["state"]["phase"]=="running");
         let pid=status()["pid"].as_u64().unwrap();
+        let denied=exchange(&fixture.root,Operation::Status{site:"b.test".into(),name:"sync".into()}).unwrap();assert!(!denied.ok);
+        let denied=exchange(&fixture.root,Operation::Start{site:"b.test".into(),name:"sync".into()}).unwrap();assert!(!denied.ok);
         wait(||fs::read_to_string(fixture.root.join("site-24501-sync/stdout.log")).unwrap_or_default().contains("fixture stdout"));
         let data=call(Operation::Logs{site:"a.test".into(),name:"sync".into(),stderr:true,bytes:4096});
         use base64::Engine;
@@ -259,6 +261,20 @@ mod integration{
         wait(||failed()["state"]["phase"]=="failed");
         assert_eq!(failed()["state"]["consecutive_failures"],2);
         assert!(failed()["pid"].is_null());
+        drop(fleet);
+        let fleet=start();
+        let spec=Spec{
+            command:Definition{name:"rotate".into(),executable:"/bin/sh".into(),args:vec!["-c".into(),"head -c 3145728 /dev/zero; printf ROTATION_END".into()],cwd:"/".into(),env:HashMap::from([("PATH".into(),"/usr/bin:/bin".into())]),policy:Policy{restart:Restart::Never,..Policy::default()},health:None,logs:crate::process_logs::Policy{max_mib:1,rotations:1}},
+            limits:Limits{cpu_millis:500,memory_mib:64,pids_max:16},auto_start:true
+        };
+        call(Operation::Register{site:"b.test".into(),spec});
+        wait(||call(Operation::Status{site:"b.test".into(),name:"rotate".into()})["state"]["phase"]=="completed");
+        let dir=fixture.root.join("site-24502-rotate");
+        assert!(fs::metadata(dir.join("stdout.log")).unwrap().len()<=1024*1024);
+        assert!(fs::metadata(dir.join("stdout.log.1")).unwrap().len()<=1024*1024);
+        assert!(!dir.join("stdout.log.2").exists());
+        let data=call(Operation::Logs{site:"b.test".into(),name:"rotate".into(),stderr:false,bytes:64});
+        assert!(base64::engine::general_purpose::STANDARD.decode(data["data"].as_str().unwrap()).unwrap().ends_with(b"ROTATION_END"));
         drop(fleet);
         println!("SAKER_PROCESS_FLEET_OK");
     }
