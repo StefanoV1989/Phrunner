@@ -585,8 +585,12 @@ jobs:
           rustup override set stable
           bash scripts/build-master.sh
           env -u PHP_CONFIG cargo test --release --manifest-path master/Cargo.toml --target-dir target/master process_
-          test -x dist/phrunner-master-linux-x86_64/saker-server
-          dist/phrunner-master-linux-x86_64/saker-server --help
+          test -x dist/phrunner-master-linux-x86_64/saker
+          test ! -e dist/phrunner-master-linux-x86_64/saker-server
+          test ! -L dist/phrunner-master-linux-x86_64/saker-server
+          test ! -e dist/phrunner-master-linux-x86_64/sakerphp
+          test ! -L dist/phrunner-master-linux-x86_64/sakerphp
+          dist/phrunner-master-linux-x86_64/saker server --help
           bash tests/public_php_cli.sh
           bash tests/cli_conflict_preflight.sh
       - name: Verify native process fleet lifecycle in delegated cgroups
