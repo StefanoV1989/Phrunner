@@ -50,6 +50,7 @@ jobs:
           TEST_BINARY="$(python3 -c 'import json,sys; a=[x["executable"] for l in open(sys.argv[1]) if (x:=json.loads(l)).get("reason")=="compiler-artifact" and x.get("profile",{}).get("test") and x.get("executable")]; assert len(a)==1,a; print(a[0])' "$RUNNER_TEMP/process-test-artifacts.json")"
           sudo "$TEST_BINARY" --ignored --exact process_fleet::integration::live_cli_registry_and_restore --nocapture
           sudo "$TEST_BINARY" --ignored --exact installer::tests::protected_layout_and_publication --nocapture
+          sudo "$TEST_BINARY" --ignored --exact installer::tests::transactional_update_and_recovery --nocapture
       - name: Save compiled master before integration tests
         if: steps.master-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
