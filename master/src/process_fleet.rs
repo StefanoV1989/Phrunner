@@ -29,7 +29,7 @@ pub fn prepare(root:&Path,parent:&Path,uid:u32,gid:u32,specs:Vec<Spec>)->io::Res
     for s in specs{
         let dir=root.join(format!("site-{uid}-{}",s.command.name));
         match DirBuilder::new().mode(0o700).create(&dir){
-            Ok(())=>{},Err(e) if e.kind()==io::ErrorKind::AlreadyExists=>{},Err(e)=>return Err(e)
+            Ok(())=>{std::fs::File::open(root)?.sync_all()?;},Err(e) if e.kind()==io::ErrorKind::AlreadyExists=>{},Err(e)=>return Err(e)
         }
         private_dir(&dir)?;
         let p=ManagedProcess::new(s.command,uid,gid,parent,s.limits,&dir)?;
@@ -78,7 +78,7 @@ fn handle(root:&Path,parent:&Path,sites:&HashMap<String,SiteIdentity>,processes:
             let mut candidate=registry.clone();candidate[i].spec=spec.clone();
             crate::process_control::save(root,&candidate)?;
             *registry=candidate;
-            p.replace_stopped(spec.command,spec.limits);
+            p.replace_stopped(spec.command,spec.limits)?;
             Ok(p.status())
         },
         Operation::Register{site,spec}=>{
@@ -191,7 +191,7 @@ mod integration{
         let status=||call(Operation::Status{site:"a.test".into(),name:"sync".into()});
         let fleet=start();
         let spec=Spec{
-            command:Definition{name:"sync".into(),executable:"/bin/sh".into(),args:vec!["-c".into(),"printf 'fixture stdout\\n'; printf 'fixture stderr\\n' >&2; exec /bin/sleep 60".into()],cwd:"/".into(),env:HashMap::new(),policy:Policy{restart:Restart::Always,initial_delay_ms:100,stop_timeout_ms:1000,..Policy::default()},health:None},
+            command:Definition{name:"sync".into(),executable:"/bin/sh".into(),args:vec!["-c".into(),"printf 'fixture stdout\\n'; printf 'fixture stderr\\n' >&2; exec /bin/sleep 60".into()],cwd:"/".into(),env:HashMap::new(),policy:Policy{restart:Restart::Always,initial_delay_ms:100,stop_timeout_ms:1000,..Policy::default()},health:None,logs:Default::default()},
             limits:Limits{cpu_millis:500,memory_mib:64,pids_max:16},auto_start:true
         };
         call(Operation::Register{site:"a.test".into(),spec});
