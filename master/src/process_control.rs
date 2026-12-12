@@ -154,6 +154,7 @@ fn parse(args:&[String])->io::Result<(PathBuf,Operation)>{
     let mut policy=Policy{restart:Restart::Always,..Policy::default()};
     let mut env=HashMap::from([("PATH".into(),"/usr/bin:/bin".into())]);
     let mut custom=false;let mut command=None;
+    let mut health_tcp=None;let mut health_restart=false;
     let mut stderr=false;let mut bytes=8192usize;let mut after=0u64;let mut read_options=false;
     while i<args.len(){
         let key=args[i].as_str();
@@ -162,6 +163,8 @@ fn parse(args:&[String])->io::Result<(PathBuf,Operation)>{
             "--stderr" if op=="logs"=>{stderr=true;read_options=true;i+=1;},
             "--bytes" if op=="logs"=>{bytes=take_flag(args,&mut i)?.parse().map_err(io::Error::other)?;read_options=true;},
             "--after" if op=="watch"||op=="events"=>{after=take_flag(args,&mut i)?.parse().map_err(io::Error::other)?;read_options=true;},
+            "--health-tcp" if health_tcp.is_none()=>{health_tcp=Some(take_flag(args,&mut i)?.parse().map_err(io::Error::other)?);custom=true;},
+            "--health-restart"=>{health_restart=true;custom=true;i+=1;},
             "--site" if site.is_none()=>site=Some(take_flag(args,&mut i)?),
             "--name" if name.is_none()=>name=Some(take_flag(args,&mut i)?),
             "--cwd" if cwd.is_none()=>{cwd=Some(PathBuf::from(take_flag(args,&mut i)?));custom=true;},
@@ -181,7 +184,9 @@ fn parse(args:&[String])->io::Result<(PathBuf,Operation)>{
         ("start"|"update",Some(argv)) if !read_options=>{
             let executable=argv.first().ok_or_else(||invalid("missing executable after --"))?;
             let executable=if executable=="php"{PathBuf::from("/usr/bin/php")}else{PathBuf::from(executable)};
-            let spec=Spec{command:Definition{name,executable,args:argv[1..].to_vec(),cwd:cwd.ok_or_else(||invalid("--cwd required when registering"))?,env,policy},limits,auto_start:true};
+            if health_restart&&health_tcp.is_none(){return Err(invalid("--health-restart requires --health-tcp"))}
+            let health=health_tcp.map(|tcp|crate::process_health::Config{tcp,interval_ms:5000,timeout_ms:1000,startup_grace_ms:15000,failure_threshold:3,restart_on_unhealthy:health_restart});
+            let spec=Spec{command:Definition{name,executable,args:argv[1..].to_vec(),cwd:cwd.ok_or_else(||invalid("--cwd required when registering"))?,env,policy,health},limits,auto_start:true};
             spec.command.validate().map_err(invalid)?;spec.limits.validate()?;
             if op=="update"{Operation::Update{site,spec}}else{Operation::Register{site,spec}}
         }
