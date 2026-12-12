@@ -390,9 +390,12 @@ pub fn check_systemd_config(path:&Path)->Result<()>{
     Ok(())
 }
 fn notify_systemd_ready()->io::Result<()>{
-    use std::os::{linux::net::SocketAddrExt,unix::ffi::OsStrExt};
     let address=std::env::var_os("NOTIFY_SOCKET").ok_or_else(||io::Error::other("missing systemd notify socket"))?;
-    let bytes=address.as_os_str().as_bytes();
+    send_systemd_ready(&address)
+}
+fn send_systemd_ready(address:&std::ffi::OsStr)->io::Result<()>{
+    use std::os::{linux::net::SocketAddrExt,unix::ffi::OsStrExt};
+    let bytes=address.as_bytes();
     let socket=UnixDatagram::unbound()?;
     socket.set_write_timeout(Some(Duration::from_secs(2)))?;
     let message=b"READY=1\nSTATUS=Workers and ingress bound";
@@ -400,8 +403,8 @@ fn notify_systemd_ready()->io::Result<()>{
         let addr=std::os::unix::net::SocketAddr::from_abstract_name(name)?;
         socket.send_to_addr(message,&addr)?
     }else{
-        if !Path::new(&address).is_absolute(){return Err(io::Error::other("invalid systemd notify socket"))}
-        socket.send_to(message,Path::new(&address))?
+        if !Path::new(address).is_absolute(){return Err(io::Error::other("invalid systemd notify socket"))}
+        socket.send_to(message,Path::new(address))?
     };
     if sent!=message.len(){return Err(io::Error::other("incomplete systemd notification"))}
     Ok(())
@@ -2334,5 +2337,25 @@ mod extension_dependency_tests{
         for r in [runtime(&[("a",&["missing"])]),runtime(&[("a",&["b"]),("b",&["a"])]),runtime(&[("a",&["a"])]),runtime(&[("a",&["b","b"]),("b",&[])])]{
             assert!(validate_dependencies(&r).is_err());
         }
+    }
+}
+
+
+#[cfg(test)]
+mod systemd_notify_tests{
+    use super::*;
+    use std::{ffi::OsString,os::{linux::net::SocketAddrExt,unix::ffi::OsStringExt}};
+    #[test]
+    fn ready_notification_abstract_socket(){
+        let mut n=[0u8;16];getrandom::getrandom(&mut n).unwrap();
+        let name=format!("saker-notify-{:032x}",u128::from_le_bytes(n));
+        let addr=std::os::unix::net::SocketAddr::from_abstract_name(name.as_bytes()).unwrap();
+        let sock=UnixDatagram::bind_addr(&addr).unwrap();
+        sock.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let target=OsString::from_vec(format!("@{name}").into_bytes());
+        send_systemd_ready(&target).unwrap();
+        let mut buf=[0u8;128];let size=sock.recv(&mut buf).unwrap();
+        assert_eq!(&buf[..size],b"READY=1\nSTATUS=Workers and ingress bound");
+        assert!(send_systemd_ready(std::ffi::OsStr::new("relative")).is_err());
     }
 }
