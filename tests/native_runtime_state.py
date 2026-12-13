@@ -41,6 +41,7 @@ class FixtureState {
     }
 }
 $state=phrunner_run_once(static fn()=>new FixtureState());
+$opaque=phrunner_run_once(static fn()=>getenv('SAKER_OPAQUE_FIXTURE')==='1' ? new DateTime('2020-01-01',new DateTimeZone('UTC')) : null);
 $nested=phrunner_run_once(static function(){
     $child=(object)['value'=>'original'];
     $root=(object)['child'=>$child,'second'=>$child];
@@ -74,7 +75,7 @@ $boot=phrunner_run_once(static function(){
     date_default_timezone_set('UTC');
     return bin2hex(random_bytes(8));
 });
-phrunner_on_request(static function() use($boot,$state,$nested,$peer,$closures){
+phrunner_on_request(static function() use($boot,$state,$nested,$peer,$closures,$opaque){
     header('Content-Type: application/json');
     $path=parse_url($_SERVER['REQUEST_URI'],PHP_URL_PATH);
     if($path==='/mutate'){
@@ -88,6 +89,8 @@ phrunner_on_request(static function() use($boot,$state,$nested,$peer,$closures){
     if($path==='/object-array') $state->routes[]='private';
     if($path==='/object-graph') $state->payload=(object)['identity'=>'private'];
     if($path==='/object-destructor') $state->payload=new FixtureDestructible();
+    if($path==='/object-opaque') $state->payload=new ArrayObject(['identity'=>'private']);
+    if($path==='/opaque-mutate'&&$opaque!==null) $opaque->modify('+1 day');
     if($path==='/object-cycle') {
         $cycle=(object)['identity'=>'private'];
         $cycle->self=$cycle;
@@ -131,23 +134,25 @@ phrunner_on_request(static function() use($boot,$state,$nested,$peer,$closures){
         'global'=>isset($GLOBALS['private_fixture_identity']),
         'catalog'=>$GLOBALS['catalog']['route']??null,
         'identity'=>$state->identity(),'routes'=>$state->routes,
-        'payload'=>is_array($state->payload)?count($state->payload):($state->payload===$peer?'peer':(is_object($state->payload)?['identity'=>$state->payload->identity]:$state->payload)),'alias'=>$state->alias,
+        'payload'=>is_array($state->payload)?count($state->payload):($state->payload===$peer?'peer':($state->payload instanceof ArrayObject?['identity'=>$state->payload['identity']]:(is_object($state->payload)?['identity'=>$state->payload->identity]:$state->payload))),'alias'=>$state->alias,
         'function_static'=>fixture_counter(),'method_static'=>FixtureState::counter(),'lazy_static'=>fixture_lazy_counter(),
         'closure_static'=>$closures[0](),'closure_shared'=>$closures[2](),
         'static'=>FixtureState::$staticIdentity,'static_routes'=>FixtureState::$staticRoutes,
         'nested'=>$nested->child->value??null,'dynamic'=>$nested->extra??null,
         'shared_graph'=>$nested->child===$nested->second,
         'cycle_graph'=>($nested->second->parent??null)===$nested,
-        'json_error'=>$json_error,'pcre_error'=>$pcre_error];
+        'json_error'=>$json_error,'pcre_error'=>$pcre_error,
+        'opaque_date'=>$opaque?->format('Y-m-d'),'gc_collected'=>gc_status()['collected']];
     echo json_encode($row);
 },native_http:true);
 ''')
     env=dict(os.environ,SAKER_STATE_DB=str(db));env.pop('PHRUNNER_EXPERIMENTAL_PERSISTENT_BOOTSTRAP',None)
-    for mode in ('classic','native'):
+    for mode in ('classic','native','native-opaque'):
+        env['SAKER_OPAQUE_FIXTURE']='1' if mode=='native-opaque' else '0'
         with socket.socket() as sk:
             sk.bind(('127.0.0.1',0));port=sk.getsockname()[1]
         cfg=base/(mode+'.toml')
-        cfg.write_text(f'[server]\nlisten="127.0.0.1:{port}"\nphp_threads=1\nmax_inflight=16\n[application]\nroot={json.dumps(str(app))}\n[php]\nini={json.dumps(str(ROOT/"php.ini"))}\npersistent={str(mode=="native").lower()}\n')
+        cfg.write_text(f'[server]\nlisten="127.0.0.1:{port}"\nphp_threads=1\nmax_inflight=16\n[application]\nroot={json.dumps(str(app))}\n[php]\nini={json.dumps(str(ROOT/"php.ini"))}\npersistent={str(mode!="classic").lower()}\n')
         with (OUT/(mode+'.log')).open('wb') as log:
             proc=subprocess.Popen([str(ROOT/'target/release/phrunner'),'--config',str(cfg)],cwd=ROOT,env=env,stdout=log,stderr=subprocess.STDOUT)
             def req(path):
@@ -163,6 +168,14 @@ phrunner_on_request(static function() use($boot,$state,$nested,$peer,$closures){
                     try:first=req('/');break
                     except OSError:time.sleep(.1)
                 else:raise AssertionError('server not ready')
+                if mode=='native-opaque':
+                    assert first['opaque_date']=='2020-01-01',first
+                    dirty=req('/opaque-mutate')
+                    clean=req('/')
+                    assert dirty['opaque_date']=='2020-01-02' and clean['opaque_date']=='2020-01-01', (dirty,clean)
+                    assert first['boot']!=dirty['boot'] and dirty['boot']!=clean['boot'],(first,dirty,clean)
+                    print('SAKER_OPAQUE_BOOTSTRAP_RECYCLE_OK',flush=True)
+                    continue
                 changed=req('/mutate')
                 assert changed['precision']=='4' and changed['serialize']=='3' and changed['tz']=='Asia/Tokyo',changed
                 clean=req('/')
@@ -185,7 +198,8 @@ phrunner_on_request(static function() use($boot,$state,$nested,$peer,$closures){
                     ('/closure-static','closure_static',1,True),('/closure-shared','closure_shared','private',True),
                     ('/object-graph','payload',{'identity':'private'},True),
                     ('/object-destructor','payload',{'identity':'private'},False),
-                    ('/object-cycle','payload',{'identity':'private'},False),
+                    ('/object-cycle','payload',{'identity':'private'},True),
+                    ('/object-opaque','payload',{'identity':'private'},False),
                     ('/object-alias','alias','private',False),
                     ('/nested','nested','private',True),('/dynamic','dynamic','private',True),
                     ('/dynamic-unset','nested',None,True),('/graph-replace','nested','private',True),
@@ -193,9 +207,17 @@ phrunner_on_request(static function() use($boot,$state,$nested,$peer,$closures){
                     dirty=req(path);assert dirty[field]==expected,dirty
                     if path=='/extension-errors':assert dirty['pcre_error']==4,dirty
                     clean=req('/')
+                    if path=='/object-cycle' and mode=='native':
+                        assert clean['gc_collected']>dirty['gc_collected'],(dirty,clean)
                     assert clean['shared_graph'] and clean['cycle_graph'] and clean['json_error']==0 and clean['pcre_error']==0,clean
                     assert (clean['boot']==dirty['boot'])==(mode=='native' and restore),(path,mode,dirty,clean)
                     assert clean['identity'] is None and clean['routes']==['original'] and clean['nested']=='original' and clean['dynamic'] is None and clean['payload'] is None and clean['alias']=='original' and clean['static'] is None and clean['static_routes']==['original'] and clean['closure_static']==0 and clean['closure_shared']=='original' and clean['function_static']==0 and clean['method_static']==0 and clean['lazy_static']==1 and dirty['lazy_static']==1,clean
+                if mode=='native':
+                    baseline=req('/')
+                    for _ in range(32):
+                        dirty=req('/object-cycle');clean=req('/')
+                        assert dirty['boot']==clean['boot']==baseline['boot'],(dirty,clean)
+                        assert clean['payload'] is None and clean['gc_collected']>dirty['gc_collected'],clean
                 dirty=req('/db');assert dirty['retained'],dirty
                 clean=req('/');assert not clean['retained'] and clean['boot']!=dirty['boot'],clean
                 with sqlite3.connect(db,timeout=1) as conn:
@@ -207,5 +229,5 @@ phrunner_on_request(static function() use($boot,$state,$nested,$peer,$closures){
                 if proc.poll() is None:proc.send_signal(signal.SIGINT)
                 try:proc.wait(timeout=20)
                 except subprocess.TimeoutExpired:proc.kill();proc.wait()
-            assert proc.returncode==0,(mode,proc.returncode)
+                assert proc.returncode==0,(mode,proc.returncode)
 print('SAKER_NATIVE_RUNTIME_STATE_OK ini, timezone, tokenizer, handler/global recycle, plain property/class/function static and simple request-object restore, complex object recycle and rollback',flush=True)

@@ -846,7 +846,19 @@ static __thread pr_boot_object *persistent_objects;
 static __thread uint32_t persistent_objects_count;
 static __thread HashTable *persistent_object_ids;
 static __thread HashTable *persistent_closures;
+static __thread bool persistent_opaque_bootstrap;
+static bool pr_tracked_object(zend_object *obj){
+    zend_ulong id=(zend_ulong)(uintptr_t)obj;
+    return (persistent_object_ids&&zend_hash_index_exists(persistent_object_ids,id))||
+           (persistent_closures&&zend_hash_index_exists(persistent_closures,id));
+}
+static bool pr_plain_object_layout(zend_object *obj){
+    return obj->handlers==zend_get_std_object_handlers()&&
+        (obj->ce->type==ZEND_USER_CLASS||obj->ce==zend_standard_class_def)&&
+        !zend_object_is_lazy(obj);
+}
 static void pr_object_release(void){
+    persistent_opaque_bootstrap=false;
     if(persistent_object_ids){
         zend_hash_destroy(persistent_object_ids);FREE_HASHTABLE(persistent_object_ids);
         persistent_object_ids=NULL;
@@ -919,7 +931,7 @@ static int pr_object_snapshot(void){
 // bootstrap objects. Their object identity is retained and their properties
 // are separately checked. No new object, resource, PHP reference alias,
 // custom handler, userland comparison, hook, clone or serialization.
-static int pr_plain_restore_value(zval *v,unsigned depth,size_t *budget){
+static int pr_plain_restore_walk(zval *v,unsigned depth,size_t *budget,zend_object **ancestors,unsigned n){
     if(!*budget||depth>16)return 0;
     --*budget;
     switch(Z_TYPE_P(v)){
@@ -927,25 +939,24 @@ static int pr_plain_restore_value(zval *v,unsigned depth,size_t *budget){
         case IS_LONG:case IS_DOUBLE:case IS_STRING:return 1;
         case IS_OBJECT:{
             zend_object *obj=Z_OBJ_P(v);
-            zend_ulong id=(zend_ulong)(uintptr_t)obj;
-            if((persistent_object_ids&&zend_hash_index_exists(persistent_object_ids,id))||
-               (persistent_closures&&zend_hash_index_exists(persistent_closures,id)))return 1;
-            // Request-created ordinary objects can be released only if
-            // their entire reachable graph is callback-free. Depth/budget
-            // also reject cycles; no manual object-store deletion.
-            if(obj->handlers!=zend_get_std_object_handlers()||
-               obj->ce->destructor||zend_object_is_lazy(obj)||
+            if(pr_tracked_object(obj))return 1;
+            // Only ordinary callback-free objects are eligible. A repeated
+            // ancestor is a cycle, not permission to manually free it.
+            if(!pr_plain_object_layout(obj)||obj->ce->destructor||
                (GC_FLAGS(obj)&IS_OBJ_WEAKLY_REFERENCED))return 0;
+            for(unsigned i=0;i<n;i++)if(ancestors[i]==obj)return 1;
+            if(n>=17)return 0;
+            ancestors[n++]=obj;
             for(uint32_t i=0;i<(uint32_t)obj->ce->default_properties_count;i++){
                 zval *slot=OBJ_PROP_NUM(obj,i);
                 if(Z_TYPE_P(slot)==IS_UNDEF)continue;
-                if(!pr_plain_restore_value(slot,depth+1,budget))return 0;
+                if(!pr_plain_restore_walk(slot,depth+1,budget,ancestors,n))return 0;
             }
             if(obj->properties){
                 zval *child;
                 ZEND_HASH_FOREACH_VAL(obj->properties,child){
                     if(Z_TYPE_P(child)==IS_INDIRECT)continue;
-                    if(!pr_plain_restore_value(child,depth+1,budget))return 0;
+                    if(!pr_plain_restore_walk(child,depth+1,budget,ancestors,n))return 0;
                 }ZEND_HASH_FOREACH_END();
             }
             return 1;
@@ -953,12 +964,16 @@ static int pr_plain_restore_value(zval *v,unsigned depth,size_t *budget){
         case IS_ARRAY:{
             zval *child;
             ZEND_HASH_FOREACH_VAL(Z_ARRVAL_P(v),child){
-                if(!pr_plain_restore_value(child,depth+1,budget))return 0;
+                if(!pr_plain_restore_walk(child,depth+1,budget,ancestors,n))return 0;
             }ZEND_HASH_FOREACH_END();
             return 1;
         }
         default:return 0;
     }
+}
+static int pr_plain_restore_value(zval *v,unsigned depth,size_t *budget){
+    zend_object *ancestors[17];
+    return pr_plain_restore_walk(v,depth,budget,ancestors,0);
 }
 static int pr_object_preflight(size_t *budget){
     // First preflight every object and property. Do not partly restore
@@ -1317,7 +1332,58 @@ static void pr_function_apply(HashTable *plan){
         }ZEND_HASH_FOREACH_END();
     }ZEND_HASH_FOREACH_END();
 }
+// Opaque extension objects may hide mutable state even when their zval
+// identity never changes. Treat such bootstrap objects as a recycle
+// boundary, not as an immutable object just because its handle is stable.
+static void pr_opaque_bootstrap_check(void){
+    zend_objects_store *store=&EG(objects_store);
+    persistent_opaque_bootstrap=false;
+    for(uint32_t i=1;i<store->top;i++){
+        zend_object *obj=store->object_buckets[i];
+        if(!obj||!IS_OBJ_VALID(obj))continue;
+        if(obj->ce==zend_ce_closure&&pr_tracked_object(obj))continue;
+        if(!pr_plain_object_layout(obj)||!pr_tracked_object(obj)){
+            persistent_opaque_bootstrap=true;
+            fprintf(stderr,"SAKER_NATIVE_OPAQUE_BOOTSTRAP class=%s\n",ZSTR_VAL(obj->ce->name));
+            return;
+        }
+    }
+}
+// After restoration, new objects must actually have died, not merely
+// disappeared from one tracked slot. Cycles are collected by Zend only
+// in a deliberately narrow environment with no possible user destructors,
+// weak refs, unknown GC handlers or live resources.
+static int pr_verify_request_objects(void){
+    zend_objects_store *store=&EG(objects_store);
+    bool survivor=false,gc_safe=true;
+    for(uint32_t i=1;i<store->top;i++){
+        zend_object *obj=store->object_buckets[i];
+        if(!obj||!IS_OBJ_VALID(obj))continue;
+        if(!pr_tracked_object(obj))survivor=true;
+        if((!pr_plain_object_layout(obj)&&
+            !(obj->ce==zend_ce_closure&&pr_tracked_object(obj)))||
+           obj->ce->destructor||(GC_FLAGS(obj)&IS_OBJ_WEAKLY_REFERENCED))gc_safe=false;
+    }
+    if(!survivor)return 1;
+    zval *v;
+    ZEND_HASH_FOREACH_VAL(&EG(regular_list),v){
+        if(Z_TYPE_P(v)==IS_RESOURCE&&Z_RES_P(v)->type>=0){gc_safe=false;break;}
+    }ZEND_HASH_FOREACH_END();
+    if(!gc_safe||!gc_enabled()||gc_protected())return 0;
+    zend_gc_collect_cycles();
+    if(EG(exception))return 0;
+    for(uint32_t i=1;i<store->top;i++){
+        zend_object *obj=store->object_buckets[i];
+        if(!obj||!IS_OBJ_VALID(obj))continue;
+        if(!pr_tracked_object(obj)){
+            fprintf(stderr,"SAKER_NATIVE_OBJECT_SURVIVOR class=%s\n",ZSTR_VAL(obj->ce->name));
+            return 0;
+        }
+    }
+    return 1;
+}
 static int pr_boot_state_restore(void){
+    if(persistent_opaque_bootstrap)return 0;
     size_t budget=65536;
     HashTable plan;zend_hash_init(&plan,16,NULL,NULL,0);
     int ok=pr_object_preflight(&budget)&&pr_static_preflight(&budget)&&
@@ -1327,7 +1393,7 @@ static int pr_boot_state_restore(void){
         gc_enable(false);
         pr_object_apply();pr_static_apply();pr_function_apply(&plan);
         gc_enable(gc_was_enabled);
-        ok=!EG(exception);
+        ok=!EG(exception)&&pr_verify_request_objects();
     }
     zend_hash_destroy(&plan);
     return ok;
@@ -1700,6 +1766,7 @@ static int pr_native_http_execute(const pr_request *req,pr_response *res) {
             if(pr_http_unsupported_state()||pr_session_dirty()||EG(exception))goto finished;
             pr_http_end_sapi();
             if(!pr_global_snapshot()||!pr_object_snapshot()||!pr_static_snapshot()||!pr_function_snapshot())goto finished;
+            pr_opaque_bootstrap_check();
         }
         const zend_long resource_floor=EG(regular_list).nNextFreeElement;
         // Standard multipart POST is parsed by PHP's RFC1867 handler via
