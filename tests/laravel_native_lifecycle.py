@@ -49,6 +49,10 @@ if (getenv('SAKER_COMPARE_OCTANE')==='1') {
 }
 $app=$builder
     ->withRouting(using: static function () {
+        Route::get('/__jit', static function () {
+            $status=opcache_get_status(false);
+            return response()->json(['opcache'=>is_array($status)&&($status['opcache_enabled']??false),'jit'=>is_array($status)?($status['jit']??null):null]);
+        });
         Route::match(['GET','POST'],'/probe', static function () {
             $identity = request()->header('X-Fixture-Identity');
             if ($identity !== null) {

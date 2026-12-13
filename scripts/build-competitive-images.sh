@@ -19,6 +19,8 @@ f=p/'performance.ini'
 s=f.read_text().replace('opcache.jit=tracing','opcache.jit=disable').replace('opcache.jit_buffer_size=64M','opcache.jit_buffer_size=0')
 f.write_text(s)
 PY
-for arm in fpm franken native; do
+if [[ $# -eq 0 ]]; then set -- fpm franken native; fi
+for arm in "$@"; do
+    case "$arm" in fpm|franken|native) ;; *) echo 'unknown image arm' >&2; exit 1 ;; esac
     docker build -t "saker-competitive-$arm" -f "$ctx/docker/$arm.Dockerfile" "$ctx"
 done

@@ -65,6 +65,11 @@ final class FixtureKernel extends Kernel {
     }
     private function configureRoutes(RoutingConfigurator $routes):void {
         $routes->add('probe','/probe')->controller([$this,'probe'])->methods(['GET','POST']);
+        $routes->add('jit','/__jit')->controller([$this,'jit'])->methods(['GET']);
+    }
+    public function jit():JsonResponse {
+        $status=opcache_get_status(false);
+        return new JsonResponse(['opcache'=>is_array($status)&&($status['opcache_enabled']??false),'jit'=>is_array($status)?($status['jit']??null):null]);
     }
     public function probe(Request $request):JsonResponse {
         $state=$this->getContainer()->get('fixture.state');

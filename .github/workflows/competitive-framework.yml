@@ -8,7 +8,7 @@ jobs:
   compare:
     if: ${{ contains(github.event.head_commit.message, '[competitive-screen]') }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 75
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
       - name: Validate benchmark harness before compilation
@@ -44,7 +44,11 @@ jobs:
           sed 's/^opcache.validate_timestamps=.*/opcache.validate_timestamps=0/' php.ini > "$RUNNER_TEMP/saker-bin/php.ini"
           .build/php/bin/php -v > competitive-results/saker-php-version.txt
           for f in adapters/php/src/*.php; do .build/php/bin/php -l "$f"; done
-          bash scripts/build-competitive-images.sh
+          if [[ "${{ contains(github.event.head_commit.message, '[callback-jit-matrix]') }}" == "true" ]]; then
+            bash scripts/build-competitive-images.sh native
+          else
+            bash scripts/build-competitive-images.sh
+          fi
           docker run --rm -v "$RUNNER_TEMP/saker-bin:/opt/phrunner:ro" saker-competitive-native /opt/phrunner/phrunner --help > competitive-results/saker-loader.txt
       - name: Prepare and compare real Laravel and Symfony
         run: |
@@ -96,6 +100,9 @@ jobs:
             python3 benchmarks/competitive_suite.py "$framework" "$base/suite.json" "${suite_extra[@]}"
             extra=()
             if [[ "${suite_extra[0]:-}" == --official-octane ]]; then extra=(--concurrency 1 25 64 100); fi
+            if [[ "${{ contains(github.event.head_commit.message, '[callback-jit-matrix]') }}" == "true" ]]; then
+              extra=(--callback-jit-matrix --concurrency 1 25 64 100 --seconds 5 --repeats 3)
+            fi
             if [[ "${{ contains(github.event.head_commit.message, '[callback-soak]') }}" == "true" ]]; then
               if [[ "$framework" == laravel ]]; then
                 extra=(--soak-modes saker-callback-local saker-callback-warm)

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Matched current-framework screening. Franken worker shim is diagnostic, not Octane/Runtime."""
-import argparse, concurrent.futures, http.client, json, os, pathlib, re, statistics, subprocess as sp, tempfile, threading, time
+import argparse, concurrent.futures, http.client, itertools, json, os, pathlib, re, statistics, subprocess as sp, tempfile, threading, time
 P=argparse.ArgumentParser()
 P.add_argument('--app',type=pathlib.Path,required=True)
 P.add_argument('--suite',type=pathlib.Path,required=True)
@@ -10,6 +10,8 @@ P.add_argument('--repeats',type=int,default=3)
 P.add_argument('--seconds',type=int,default=3)
 P.add_argument('--concurrency',type=int,nargs='+',default=[25,64])
 P.add_argument('--soak-modes',nargs='+',default=None,help='focused order and sustained-load diagnostic instead of the full matrix')
+P.add_argument('--callback-jit-matrix',action='store_true')
+P.add_argument('--matrix-endpoints',nargs='+',default=None,help='subset of suite workload names for focused JIT matrix')
 args=P.parse_args()
 ROOT=pathlib.Path(__file__).resolve().parents[1]
 APP=args.app.resolve(); BIN=args.binary_dir.resolve(); OUT=args.output.resolve(); OUT.mkdir(parents=True,exist_ok=True)
@@ -73,7 +75,7 @@ def check_db():
         assert out(S['db_check']['command']).strip()==S['db_check']['expected'],'DB fixture residue'
 def remove():
     sp.run(['docker','rm','-f',N],stdout=sp.DEVNULL,stderr=sp.DEVNULL)
-def start(mode,workers,config):
+def start(mode,workers,config,jit=None):
     remove()
     env=dict(S.get('environment',{}))
     warm='warm' in mode
@@ -94,7 +96,14 @@ def start(mode,workers,config):
     for k,v in env.items():base+=['-e',k+'='+str(v)]
     if mode.startswith('saker'):
         p=config/'saker.toml'
-        p.write_text('[server]\nlisten="127.0.0.1:18080"\nphp_threads='+str(workers)+'\nmax_inflight=256\n[application]\nroot="/app"\npublic="'+PUBLIC+'"\n[php]\nini="/opt/phrunner/php.ini"\nentrypoints=["/index.php"]\npersistent='+str('native' in mode or 'callback' in mode).lower()+'\n')
+        ini_path='/opt/phrunner/php.ini'
+        if jit is not None:
+            assert jit in ('disable','tracing','function')
+            ini=config/'jit.ini'
+            ini.write_text((BIN/'php.ini').read_text()+f'\n[opcache]\nopcache.jit={jit}\nopcache.jit_buffer_size={0 if jit=="disable" else 128}M\n')
+            ini_path='/etc/saker-benchmark.ini'
+            base+=['-v',str(ini)+':'+ini_path+':ro']
+        p.write_text('[server]\nlisten="127.0.0.1:18080"\nphp_threads='+str(workers)+'\nmax_inflight=256\n[application]\nroot="/app"\npublic="'+PUBLIC+'"\n[php]\nini="'+ini_path+'"\nentrypoints=["/index.php"]\npersistent='+str('native' in mode or 'callback' in mode).lower()+'\n')
         base+=['-v',str(BIN)+':/opt/phrunner:ro','-v',str(p)+':/etc/saker.toml:ro','saker-competitive-native','/opt/phrunner/phrunner','--config','/etc/saker.toml']
     elif mode in ('fpm','fpm-adapter'):
         p=config/'fpm.conf';p.write_text('[www]\nlisten=127.0.0.1:19000\npm=static\npm.max_children='+str(workers)+'\npm.max_requests=0\nclear_env=no\ncatch_workers_output=yes\naccess.log=/dev/null\n')
@@ -217,6 +226,118 @@ def soak(config):
                 print('SAKER_CALLBACK_ROTATION_CHECK',mode,phase,len(auto),len(rotations),flush=True)
     print('SAKER_CALLBACK_SOAK_OK',len(samples),flush=True)
 
+def callback_jit_matrix(config):
+    """Same host, fresh process per sample; no canaries during timed C1 or load."""
+    modes=CALLBACK_MODES + ([m+'-pool' for m in CALLBACK_MODES] if S.get('pool') else [])
+    assert modes,'no callback modes'
+    workloads=[c for c in S['workloads'] if args.matrix_endpoints is None or c['name'] in args.matrix_endpoints]
+    assert workloads and (args.matrix_endpoints is None or set(args.matrix_endpoints)=={c['name'] for c in workloads})
+    jits=('disable','tracing','function')
+    combos=list(itertools.product(modes,(4,32),jits,workloads,args.concurrency))
+    probes={}
+    failures=[]
+    def jit_status(jit):
+        data=json.loads(request({'path':'/__jit'})[0])
+        assert data['opcache'],('OPcache unavailable',data)
+        info=data['jit'] or {}
+        if jit=='disable':
+            assert not info.get('on',False),('JIT unexpectedly on',data)
+        else:
+            assert info.get('enabled') and info.get('on') and info.get('kind')=={'tracing':5,'function':0}[jit],('JIT not active as requested',jit,data)
+            assert info.get('buffer_size',0)>0,('missing JIT buffer',data)
+        return data
+    def lifecycle(mode,workers,markers,log):
+        auto={m.get('autoload') for m in markers}
+        assert None not in auto and auto
+        rotations=[l for l in log.splitlines() if l.startswith('SAKER_PERSISTENT_ROTATE ')]
+        assert all(l=='SAKER_PERSISTENT_ROTATE reason=request-limit requests=10000' for l in rotations),rotations
+        assert len(auto)<=workers+len(rotations),(mode,workers,len(auto),len(rotations))
+        assert 'SAKER_NATIVE_RECYCLE' not in log and 'SAKER_NATIVE_REQUEST_REJECTED' not in log
+        if 'warm' in mode:
+            boots={}
+            for m in markers:
+                assert m.get('boot') is not None
+                boots.setdefault(m['autoload'],set()).add(m['boot'])
+            assert all(len(b)==1 for b in boots.values()),'warm boot changed within generation'
+        return len(auto),len(rotations)
+    def persist():
+        (OUT/'jit-probes.json').write_text(json.dumps(probes,indent=2))
+        (OUT/'jit-failures.json').write_text(json.dumps(failures,indent=2))
+        (OUT/'jit-samples.json').write_text(json.dumps(rows,indent=2))
+    for mode,jit in itertools.product(modes,jits):
+        label='jit-probe-'+mode+'-'+jit
+        try:
+            start(mode,1,config,jit)
+            state=probe(mode)
+            assert state['reuse_validated'],state
+            for case in workloads:verify(case)
+            probes[mode+'-'+jit]=dict(state,accepted=True,jit_status=jit_status(jit))
+        except (AssertionError,RuntimeError,OSError,ValueError,KeyError,http.client.HTTPException,sp.CalledProcessError) as e:
+            probes[mode+'-'+jit]=dict(accepted=False,reason=str(e))
+        finally:
+            stop(label);persist()
+    # Interleave configuration order across rounds, never compare a later
+    # concurrency window on an older application with a fresh earlier window.
+    for rnd in range(args.repeats):
+        offset=(rnd*max(1,len(combos)//args.repeats))%len(combos)
+        order=combos[offset:]+combos[:offset]
+        if rnd%2:order=list(reversed(order))
+        for mode,workers,jit,case,c in order:
+            if not probes[mode+'-'+jit]['accepted']:continue
+            label=f'jit-r{rnd}-{mode}-w{workers}-{jit}-{case["name"]}-c{c}'
+            markers=[];row=None
+            try:
+                start(mode,workers,config,jit)
+                with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
+                    markers.extend(ex.map(verify,S['probes']*max(8,workers)))
+                verify(case)
+                load(case,c,3,label+'-warm')
+                before_jit=jit_status(jit)
+                cpu0,mem0,t0=snapshot()
+                row=load(case,c,args.seconds,label)
+                cpu1,mem1,t1=snapshot()
+                after_jit=jit_status(jit)
+                verify(case);check_db()
+                with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
+                    markers.extend(ex.map(verify,S['probes']*max(8,workers)))
+                check_db()
+                assert cpu1>=cpu0 and t1>t0
+                row.update(runtime=mode,workers=workers,jit=jit,round=rnd,endpoint=case['name'],concurrency=c,
+                    cpu_pct=(cpu1-cpu0)/(t1-t0)*100,ram_before_mib=mem0/1048576,ram_mib=mem1/1048576,
+                    jit_before=before_jit,jit_after=after_jit)
+            except (AssertionError,RuntimeError,OSError,ValueError,KeyError,http.client.HTTPException,sp.CalledProcessError) as e:
+                failures.append(dict(label=label,reason=str(e)));row=None
+            finally:
+                log=stop(label)
+            if row is not None:
+                try:
+                    row['sampled_generations'],row['scheduled_rotations']=lifecycle(mode,workers,markers,log)
+                    if mode.endswith('-pool'):
+                        a=re.search(r'MYSQL_NATIVE_STATS created=(\d+) reused=(\d+) reset=(\d+) discarded=(\d+) drained=true',log)
+                        b=re.search(r'MYSQL_NATIVE_PHYSICAL leases=(\d+)',log)
+                        assert a and b and int(a[2])>0 and int(a[4])==0 and int(b[1])>0,'physical pool reuse not proven'
+                    rows.append(row)
+                    print('SAKER_CALLBACK_JIT_SAMPLE',json.dumps(row),flush=True)
+                except AssertionError as e:
+                    failures.append(dict(label=label,reason=str(e)))
+            persist()
+    report=['# Callback JIT and worker-count screening','',
+        'Same host, fresh server per sample, 3s warmup; verified HTTP JIT status, exact body parity, concurrent isolation before/after. Cgroup memory includes cache. Incomplete configurations excluded.','',
+        '| Runtime | Workers | JIT | Endpoint | C | RPS median | p95 ms | p99 ms | CPU % | RAM MiB |',
+        '|---|---:|---|---|---:|---:|---:|---:|---:|---:|']
+    for mode,w,jit,case,c in combos:
+        g=[r for r in rows if (r['runtime'],r['workers'],r['jit'],r['endpoint'],r['concurrency'])==(mode,w,jit,case['name'],c)]
+        if len(g)!=args.repeats:continue
+        med=lambda k:statistics.median(r[k] for r in g)
+        report.append(f"| {mode} | {w} | {jit} | {case['name']} | {c} | {med('rps'):.0f} | {med('p95_ms'):.3f} | {med('p99_ms'):.3f} | {med('cpu_pct'):.1f} | {med('ram_mib'):.1f} |")
+    report+=['',f'Completed samples: {len(rows)}/{len(combos)*args.repeats}',f'Failed samples: {len(failures)}']
+    summary='\n'.join(report)+'\n'
+    (OUT/'jit-report.md').write_text(summary)
+    if os.environ.get('GITHUB_STEP_SUMMARY'):
+        with open(os.environ['GITHUB_STEP_SUMMARY'],'a') as f:f.write(summary)
+    print(summary,flush=True)
+    assert len(rows)==len(combos)*args.repeats,('incomplete callback JIT matrix',len(rows),len(combos)*args.repeats)
+
 # A fixture-only compatibility trampoline. Not an official framework worker adapter.
 compat=APP/S.get('compat','compat.php')
 original=compat.read_text()
@@ -224,6 +345,12 @@ needle='        if ($native_http) {\n            $callback();'
 assert original.count(needle)==1
 compat.write_text(original.replace(needle,'        if ($native_http) {\n            if (getenv("SAKER_COMPARE_FRANKEN_WORKER")==="1" && function_exists("frankenphp_handle_request")) {\n                while (frankenphp_handle_request($callback)) {}\n                return;\n            }\n            $callback();'))
 try:
+    if args.callback_jit_matrix:
+        (OUT/'cpu-set.txt').write_text(CPUS)
+        (OUT/'native-image.txt').write_text(out(['docker','image','inspect','saker-competitive-native','--format','{{.Id}} {{json .RepoDigests}}']))
+        with tempfile.TemporaryDirectory() as td:
+            callback_jit_matrix(pathlib.Path(td))
+        raise SystemExit(0)
     # All arms see the same immutable app and synthetic fixture state.
     for image in ('fpm','franken','native'):
         (OUT/(image+'-image.txt')).write_text(out(['docker','image','inspect','saker-competitive-'+image,'--format','{{.Id}} {{json .RepoDigests}}']))
