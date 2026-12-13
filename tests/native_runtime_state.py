@@ -180,9 +180,9 @@ phrunner_on_request(static function() use($boot,$state,$nested,$peer,$closures,$
                     print('SAKER_OPAQUE_BOOTSTRAP_RECYCLE_OK',flush=True)
                     continue
                 changed=req('/mutate')
-                assert changed['mime']=='' and clean['mime']==first['mime'],(changed,clean)
                 assert changed['precision']=='4' and changed['serialize']=='3' and changed['tz']=='Asia/Tokyo',changed
                 clean=req('/')
+                assert changed['mime']=='' and clean['mime']==first['mime'],(changed,clean)
                 assert clean['precision']=='12' and clean['serialize']==first['serialize'] and clean['tz']=='UTC' and clean['token'] is False,clean
                 assert (clean['boot']==changed['boot']==first['boot'])==(mode=='native'),clean
                 unreviewed=req('/unreviewed-ini');restored=req('/')
