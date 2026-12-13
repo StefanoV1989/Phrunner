@@ -49,6 +49,39 @@ if (getenv('SAKER_COMPARE_OCTANE')==='1' || getenv('SAKER_COMPARE_SANDBOX')==='1
 }
 $app=$builder
     ->withRouting(using: static function () {
+        // Dedicated correctness probes; excluded from timed routing workload.
+        Route::get('/__sandbox/{value}', static function (string $value) {
+            $identity=request()->header('X-Fixture-Identity');
+            $previousConfig=config('fixture.sandbox_canary');
+            $previousBinding=app()->bound('fixture.ephemeral')?app('fixture.ephemeral'):null;
+            if ($identity!==null) {
+                config(['fixture.sandbox_canary'=>$identity]);
+                app()->instance('fixture.ephemeral',$identity);
+            }
+            return response()->json([
+                'previous_config'=>$previousConfig,
+                'previous_binding'=>$previousBinding,
+                'config'=>config('fixture.sandbox_canary'),
+                'binding'=>app()->bound('fixture.ephemeral')?app('fixture.ephemeral'):null,
+                'scope'=>app('fixture.scope'),
+                'identity'=>$identity,
+                'route'=>$value,
+                'request_binding'=>app('request')===request(),
+                'application_binding'=>app('app')===app(),
+                'boot'=>app('fixture.boot'),
+                'autoload'=>app('fixture.autoload'),
+            ]);
+        });
+        Route::get('/__sandbox_profile', static function () {
+            return response()->json([
+                'memory_used'=>memory_get_usage(false),
+                'memory_allocated'=>memory_get_usage(true),
+                'memory_peak'=>memory_get_peak_usage(true),
+                'gc'=>gc_status(),
+                'autoload'=>app('fixture.autoload'),
+                'boot'=>app('fixture.boot'),
+            ]);
+        });
         Route::get('/__jit', static function () {
             $status=opcache_get_status(false);
             return response()->json(['opcache'=>is_array($status)&&($status['opcache_enabled']??false),'jit'=>is_array($status)?($status['jit']??null):null]);

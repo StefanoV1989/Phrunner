@@ -101,6 +101,9 @@ jobs:
             python3 benchmarks/competitive_suite.py "$framework" "$base/suite.json" "${suite_extra[@]}"
             extra=()
             if [[ "${suite_extra[0]:-}" == --official-octane ]]; then extra=(--concurrency 1 25 64 100); fi
+            if [[ "${{ contains(github.event.head_commit.message, '[sandbox-gate]') }}" == "true" ]]; then
+              extra=(--sandbox-gate)
+            fi
             if [[ "${{ contains(github.event.head_commit.message, '[callback-jit-matrix]') }}" == "true" ]]; then
               extra=(--callback-jit-matrix --concurrency 1 25 64 100 --seconds 5 --repeats 3)
             fi

@@ -11,6 +11,7 @@ P.add_argument('--seconds',type=int,default=3)
 P.add_argument('--concurrency',type=int,nargs='+',default=[25,64])
 P.add_argument('--soak-modes',nargs='+',default=None,help='focused order and sustained-load diagnostic instead of the full matrix')
 P.add_argument('--callback-jit-matrix',action='store_true')
+P.add_argument('--sandbox-gate',action='store_true',help='focused sandbox isolation and sustained diagnostics')
 P.add_argument('--matrix-endpoints',nargs='+',default=None,help='subset of suite workload names for focused JIT matrix')
 args=P.parse_args()
 ROOT=pathlib.Path(__file__).resolve().parents[1]
@@ -341,6 +342,100 @@ def callback_jit_matrix(config):
     print(summary,flush=True)
     assert len(rows)==len(combos)*args.repeats,('incomplete callback JIT matrix',len(rows),len(combos)*args.repeats)
 
+def sandbox_gate(config):
+    """Extra sandbox state contract; do not confuse it with arbitrary PHP isolation."""
+    assert S.get('sandbox') and S.get('official_octane')
+    samples=[]; results={}
+    def persist():
+        (OUT/'sandbox-gate.json').write_text(json.dumps(results,indent=2))
+        (OUT/'sandbox-soak.json').write_text(json.dumps(samples,indent=2))
+    def canary(i):
+        token='sandbox-'+str(i) if i%2==0 else None
+        path='route-'+str(i)
+        return dict(path='/__sandbox/'+path,headers={'X-Fixture-Identity':token} if token else {},
+            expected_json=dict(previous_config=None,previous_binding=None,config=token,binding=token,
+                scope=token,identity=token,route=path,request_binding=True,application_binding=True))
+    def profile():
+        data=json.loads(request({'path':'/__sandbox_profile'})[0])
+        assert data['memory_used']>0 and data['memory_allocated']>=data['memory_used']
+        assert isinstance(data['gc'],dict) and data.get('autoload') and data.get('boot')
+        return data
+    modes=('franken-worker-octane','saker-callback-sandbox')
+    case=S['workloads'][0]
+    errors=[]
+    for mode in modes:
+        results[mode]={}
+        for workers in (1,4,32):
+            label=f'sandbox-gate-{mode}-w{workers}'
+            markers=[];profiles=[];failure=None;rotations=[]
+            try:
+                start(mode,workers,config)
+                state=probe(mode) if workers==1 else None
+                if state is not None:assert state['reuse_validated'],state
+                # Different route and identity every call. A single worker
+                # guarantees consecutive requests hit the same resident root.
+                if workers==1:
+                    markers.extend(verify(canary(i)) for i in range(128))
+                    assert len({m['autoload'] for m in markers})==1
+                else:
+                    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
+                        markers.extend(ex.map(verify,(canary(i) for i in range(512))))
+                profiles.append(profile())
+                if workers>1:
+                    for i in range(6):
+                        name=label+'-'+str(i)
+                        done=threading.Event()
+                        def live():
+                            n=0
+                            while not done.is_set():
+                                for k in range(8):
+                                    if done.is_set():break
+                                    markers.append(verify(canary(100000+i*100000+n)))
+                                    n+=1
+                                done.wait(.05)
+                            return n
+                        load(case,64,2,name+'-warm')
+                        cpu0,mem0,t0=snapshot()
+                        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as ex:
+                            future=ex.submit(live)
+                            try:row=load(case,64,10,name)
+                            finally:done.set()
+                            n=future.result()
+                        cpu1,mem1,t1=snapshot()
+                        assert n>0 and cpu1>=cpu0 and t1>t0
+                        profiles.append(profile())
+                        verify(case);check_db()
+                        row.update(runtime=mode,workers=workers,window=i,canaries=n,cpu_pct=(cpu1-cpu0)/(t1-t0)*100,
+                            memory_before_mib=mem0/1048576,memory_after_mib=mem1/1048576,php_profile=profiles[-1])
+                        samples.append(row);persist()
+                        print('SAKER_SANDBOX_SOAK',json.dumps(row),flush=True)
+                    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
+                        markers.extend(ex.map(verify,(canary(i) for i in range(900000,900512))))
+                check_db()
+                boots={}
+                for m in markers:
+                    assert m.get('autoload') is not None and m.get('boot') is not None
+                    boots.setdefault(m['autoload'],set()).add(m['boot'])
+                assert all(len(b)==1 for b in boots.values()),'bootstrap changed within worker generation'
+            except (AssertionError,RuntimeError,OSError,ValueError,KeyError,http.client.HTTPException,sp.CalledProcessError) as e:
+                failure=str(e)
+            finally:
+                log=stop(label)
+                if mode.startswith('saker-'):
+                    rotations=[l for l in log.splitlines() if l.startswith('SAKER_PERSISTENT_ROTATE ')]
+                    if (any(l!='SAKER_PERSISTENT_ROTATE reason=request-limit requests=10000' for l in rotations)
+                        or 'SAKER_NATIVE_RECYCLE' in log or 'SAKER_NATIVE_REQUEST_REJECTED' in log):
+                        failure=failure or 'unexpected worker recycle/reject'
+                    if len({m.get('autoload') for m in markers})>workers+len(rotations):
+                        failure=failure or 'unexplained worker generations'
+                results[mode][str(workers)]=dict(accepted=failure is None,reason=failure,canaries=len(markers),
+                    sampled_generations=len({m.get('autoload') for m in markers}),logged_saker_rotations=len(rotations),
+                    profiles=profiles)
+                persist()
+                print('SAKER_SANDBOX_GATE',mode,workers,json.dumps(results[mode][str(workers)]),flush=True)
+                if failure is not None:errors.append((mode,workers,failure))
+    assert not errors,errors
+
 # A fixture-only compatibility trampoline. Not an official framework worker adapter.
 compat=APP/S.get('compat','compat.php')
 original=compat.read_text()
@@ -348,6 +443,11 @@ needle='        if ($native_http) {\n            $callback();'
 assert original.count(needle)==1
 compat.write_text(original.replace(needle,'        if ($native_http) {\n            if (getenv("SAKER_COMPARE_FRANKEN_WORKER")==="1" && function_exists("frankenphp_handle_request")) {\n                while (frankenphp_handle_request($callback)) {}\n                return;\n            }\n            $callback();'))
 try:
+    if args.sandbox_gate:
+        (OUT/'cpu-set.txt').write_text(CPUS)
+        with tempfile.TemporaryDirectory() as td:
+            sandbox_gate(pathlib.Path(td))
+        raise SystemExit(0)
     if args.callback_jit_matrix:
         (OUT/'cpu-set.txt').write_text(CPUS)
         (OUT/'native-image.txt').write_text(out(['docker','image','inspect','saker-competitive-native','--format','{{.Id}} {{json .RepoDigests}}']))
