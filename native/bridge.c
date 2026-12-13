@@ -557,6 +557,71 @@ static __thread zend_long persistent_timeout;
 static __thread int persistent_http_idle;
 static __thread uint32_t persistent_shutdown_count;
 
+// Store only the session module's INI values, not PHP objects or user data.
+// The baseline is owned by this Zend generation. No global INI mutations.
+#define PR_SESSION_INI_MAX 64
+typedef struct {zend_ini_entry *entry;zend_string *value;} pr_session_ini;
+static __thread pr_session_ini persistent_session_ini[PR_SESSION_INI_MAX];
+static __thread size_t persistent_session_ini_count;
+static void pr_session_release_ini(void){
+    for(size_t i=0;i<persistent_session_ini_count;i++){
+        if(persistent_session_ini[i].value)zend_string_release(persistent_session_ini[i].value);
+    }
+    persistent_session_ini_count=0;
+}
+static int pr_session_snapshot_ini(void){
+    zend_ini_entry *entry;
+    ZEND_HASH_MAP_FOREACH_PTR(EG(ini_directives),entry){
+        if(ZSTR_LEN(entry->name)<8||memcmp(ZSTR_VAL(entry->name),"session.",8))continue;
+        if(persistent_session_ini_count==PR_SESSION_INI_MAX)return 0;
+        persistent_session_ini[persistent_session_ini_count++]=(pr_session_ini){entry,entry->value?zend_string_copy(entry->value):NULL};
+    }ZEND_HASH_FOREACH_END();
+    return 1;
+}
+static int pr_session_restore_ini(void){
+    // This runs after SAPI deactivation, so header-sensitive session INI
+    // setters see a clean header state. The module is no longer active.
+    for(size_t i=0;i<persistent_session_ini_count;i++){
+        pr_session_ini *p=&persistent_session_ini[i];
+        zend_string *current=p->entry->value;
+        if(current==p->value||(current&&p->value&&zend_string_equals(current,p->value)))continue;
+        if(!p->value||zend_alter_ini_entry(p->entry->name,p->value,ZEND_INI_USER,ZEND_INI_STAGE_DEACTIVATE)!=SUCCESS)return 0;
+    }
+    return 1;
+}
+static int pr_session_dirty(void){
+    return PS(session_status)==php_session_active||PS(id)!=NULL||
+        PS(mod_data)!=NULL||!Z_ISUNDEF(PS(http_session_vars))||
+        !Z_ISUNDEF(PS(mod_user_names).ps_open)||
+        zend_hash_str_exists(&EG(symbol_table),"_SESSION",sizeof("_SESSION")-1);
+}
+static int pr_session_files_only(void){
+    return !PS(auto_start)&&PS(mod)&&!strcmp(PS(mod)->s_name,"files")&&
+        !PS(use_trans_sid)&&PS(use_only_cookies)&&
+        !PS(mod_user_implemented)&&Z_ISUNDEF(PS(mod_user_names).ps_open);
+}
+static int pr_session_finish(void){
+    if(!pr_session_dirty())return 1;
+    if(!pr_session_files_only())return 0;
+    // Match the built-in files handler lifecycle. On failure paths the
+    // session is aborted instead; no request is replayed.
+    if(PS(session_status)==php_session_active&&php_session_flush(1)!=SUCCESS)return 0;
+    if(EG(exception))return 0;
+    if(session_module_entry.request_shutdown_func(MODULE_PERSISTENT,session_module_entry.module_number)!=SUCCESS)return 0;
+    zend_hash_str_del(&EG(symbol_table),"_SESSION",sizeof("_SESSION")-1);
+    // SID is request-specific in PHP 8.4/8.5; never retain it across users.
+    zend_hash_str_del(EG(zend_constants),"SID",sizeof("SID")-1);
+    if(EG(exception)||pr_session_dirty())return 0;
+    return 1;
+}
+static int pr_session_begin(void){
+    // RINIT reinitializes the module's request globals; the configured
+    // save-handler and serializer are selected from restored INI values.
+    if(!pr_session_files_only())return 0;
+    return session_module_entry.request_startup_func(MODULE_PERSISTENT,session_module_entry.module_number)==SUCCESS&&
+        !EG(exception)&&!pr_session_dirty();
+}
+
 static uint32_t pr_shutdown_count(void) {
     return BG(user_shutdown_function_names)?zend_hash_num_elements(BG(user_shutdown_function_names)):0;
 }
@@ -584,10 +649,7 @@ static int pr_http_input_retained(void) {
     return 0;
 }
 static int pr_http_unsupported_state(void) {
-    return PS(session_status)==php_session_active||PS(id)!=NULL||
-        zend_hash_str_exists(&EG(symbol_table),"_SESSION",sizeof("_SESSION")-1)||
-        pr_shutdown_count()!=persistent_shutdown_count||
-        pr_http_input_retained();
+    return pr_shutdown_count()!=persistent_shutdown_count||pr_http_input_retained();
 }
 // Resource IDs in the live Zend regular list are monotonic within the
 // generation. Only resources allocated during this logical request are
@@ -641,6 +703,7 @@ void pr_persistent_shutdown(void) {
     SG(server_context)=NULL;
     zend_first_try {
         pr_http_neutral_sapi();
+        pr_session_release_ini();
         memset(&persistent_dispatch_fcc,0,sizeof(persistent_dispatch_fcc));
         if (!Z_ISUNDEF(persistent_dispatch)) zval_ptr_dtor(&persistent_dispatch);
         ZVAL_UNDEF(&persistent_dispatch);
@@ -763,6 +826,12 @@ bootstrap_done:;
         pr_persistent_shutdown();
         return 0;
     }
+    if(persistent_native_http&&(!pr_session_files_only()||pr_session_dirty()||
+       zend_hash_str_exists(EG(zend_constants),"SID",sizeof("SID")-1)||!pr_session_snapshot_ini())){
+        fprintf(stderr,"SAKER_PERSISTENT_SESSION_BOOT_UNSUPPORTED\n");
+        pr_persistent_shutdown();
+        return 0;
+    }
     // A Zend request spans the worker generation, not the logical request.
     // Stop the bootstrap timer before waiting idle for the next HTTP job.
     persistent_timeout=INI_INT("max_execution_time");
@@ -785,16 +854,19 @@ static int pr_native_http_execute(const pr_request *req,pr_response *res) {
             // First logical request: discard all bootstrap HTTP state.
             php_output_discard_all();
             php_output_deactivate();
-            if(pr_http_unsupported_state()||SG(rfc1867_uploaded_files)||EG(exception))goto finished;
+            if(pr_http_unsupported_state()||pr_session_dirty()||SG(rfc1867_uploaded_files)||EG(exception))goto finished;
             pr_http_clear_globals();
-            if(pr_http_unsupported_state()||EG(exception))goto finished;
+            if(pr_http_unsupported_state()||pr_session_dirty()||EG(exception))goto finished;
             pr_http_end_sapi();
         }
         const zend_long resource_floor=EG(regular_list).nNextFreeElement;
         // Standard multipart POST is parsed by PHP's RFC1867 handler via
         // sapi_activate/php_hash_environment. No parallel custom parser.
-        // Native session upload-progress callbacks are not supported here:
-        // session lifecycle is still guarded separately.
+        // Native session upload-progress callbacks are not supported here.
+        // Disable them while SAPI parses input, then restore the setting.
+        if(!pr_session_begin())goto finished;
+        const bool upload_progress=PS(rfc1867_enabled);
+        PS(rfc1867_enabled)=false;
         SG(server_context)=&context;
         SG(request_info).request_method=req->method;
         SG(request_info).request_uri=(char *)req->uri;
@@ -820,6 +892,7 @@ static int pr_native_http_execute(const pr_request *req,pr_response *res) {
             php_output_start_user(NULL,PG(output_buffering)>1?PG(output_buffering):0,PHP_OUTPUT_HANDLER_STDFLAGS);
         }else if(PG(implicit_flush))php_output_set_implicit_flush(1);
         php_hash_environment();
+        PS(rfc1867_enabled)=upload_progress;
         // Cached opcodes may fetch an auto-global without compiling again.
         zend_is_auto_global_str("_SERVER",sizeof("_SERVER")-1);
         zend_is_auto_global_str("_ENV",sizeof("_ENV")-1);
@@ -831,20 +904,26 @@ static int pr_native_http_execute(const pr_request *req,pr_response *res) {
         good=!EG(exception)&&Z_TYPE(result)==IS_TRUE;
         zval_ptr_dtor(&arg);
         if(!Z_ISUNDEF(result))zval_ptr_dtor(&result);
-        if(!good||pr_http_unsupported_state()){good=0;goto finished;}
-        // Buffered output only in B1, no streaming claim.
+        if(!good||pr_http_unsupported_state()||!pr_session_files_only()||!pr_session_finish()){good=0;goto finished;}
+        // Buffered output only, no streaming claim.
         php_output_end_all();
         if(sapi_send_headers()==FAILURE||EG(exception)||res->failed||
-           pr_http_unsupported_state()||INI_INT("max_execution_time")!=persistent_timeout){good=0;goto finished;}
+           pr_http_unsupported_state()||pr_session_dirty()||!pr_session_files_only()||INI_INT("max_execution_time")!=persistent_timeout){good=0;goto finished;}
         php_output_deactivate();
         pr_http_clear_globals();
-        if(EG(exception)||pr_http_unsupported_state()||
+        if(EG(exception)||pr_http_unsupported_state()||pr_session_dirty()||
            pr_http_new_resources_retained(resource_floor)){good=0;goto finished;}
         pr_http_end_sapi();
-        good=!EG(exception)&&!res->failed;
+        good=pr_session_restore_ini()&&!EG(exception)&&!res->failed;
 finished:
         zend_unset_timeout();
         if(EG(exception)){zend_clear_exception();good=0;}
+        // Do not persist a still-open built-in session on a rejected
+        // request. An explicit earlier session_write_close cannot be undone.
+        if(!good&&PS(session_status)==php_session_active&&pr_session_files_only()){
+            php_session_flush(0);
+            if(EG(exception))zend_clear_exception();
+        }
     } zend_catch {fprintf(stderr,"PHrunner: native HTTP bailout; refusing reuse\n");abort();} zend_end_try();
     SG(server_context)=NULL;
     pr_diagnostic_response=NULL;pr_diagnostic_mode=0;
