@@ -12,6 +12,19 @@ with tempfile.TemporaryDirectory() as td:
     (app/'public/index.php').write_text(r'''<?php
 require_once dirname(__DIR__).'/compat.php';
 $catalog=phrunner_run_once(static fn()=>['route'=>'original']);
+function fixture_counter(bool $increment=false):int {
+    static $count=0;
+    if($increment)++$count;
+    return $count;
+}
+function fixture_lazy_counter():int {
+    static $count=0;
+    return ++$count;
+}
+class FixtureDestructible {
+    public string $identity='private';
+    public function __destruct() {}
+}
 class FixtureState {
     private ?string $identity=null;
     public array $routes=['original'];
@@ -21,6 +34,11 @@ class FixtureState {
     public string $alias='original';
     public function setIdentity(string $identity):void {$this->identity=$identity;}
     public function identity():?string {return $this->identity;}
+    public static function counter(bool $increment=false):int {
+        static $count=0;
+        if($increment)++$count;
+        return $count;
+    }
 }
 $state=phrunner_run_once(static fn()=>new FixtureState());
 $nested=phrunner_run_once(static fn()=> (object)['child'=>(object)['value'=>'original']]);
@@ -28,6 +46,8 @@ $peer=phrunner_run_once(static fn()=>new FixtureState());
 phrunner_run_once(static function(){
     FixtureState::$staticIdentity=null;
     FixtureState::$staticRoutes=['original'];
+    fixture_counter();
+    FixtureState::counter();
 });
 $boot=phrunner_run_once(static function(){
     ini_set('precision','12');
@@ -47,6 +67,14 @@ phrunner_on_request(static function() use($boot,$state,$nested,$peer){
     if($path==='/object') $state->setIdentity('private');
     if($path==='/object-array') $state->routes[]='private';
     if($path==='/object-graph') $state->payload=(object)['identity'=>'private'];
+    if($path==='/object-destructor') $state->payload=new FixtureDestructible();
+    if($path==='/object-cycle') {
+        $cycle=(object)['identity'=>'private'];
+        $cycle->self=$cycle;
+        $state->payload=$cycle;
+    }
+    if($path==='/function-static') fixture_counter(true);
+    if($path==='/method-static') FixtureState::counter(true);
     if($path==='/existing-object') $state->payload=$peer;
     if($path==='/existing-array') $state->payload=[$peer,$state];
     if($path==='/static') FixtureState::$staticIdentity='private';
@@ -73,7 +101,8 @@ phrunner_on_request(static function() use($boot,$state,$nested,$peer){
         'global'=>isset($GLOBALS['private_fixture_identity']),
         'catalog'=>$GLOBALS['catalog']['route']??null,
         'identity'=>$state->identity(),'routes'=>$state->routes,
-        'payload'=>is_array($state->payload)?count($state->payload):($state->payload===$peer?'peer':$state->payload),'alias'=>$state->alias,
+        'payload'=>is_array($state->payload)?count($state->payload):($state->payload===$peer?'peer':(is_object($state->payload)?['identity'=>$state->payload->identity]:$state->payload)),'alias'=>$state->alias,
+        'function_static'=>fixture_counter(),'method_static'=>FixtureState::counter(),'lazy_static'=>fixture_lazy_counter(),
         'static'=>FixtureState::$staticIdentity,'static_routes'=>FixtureState::$staticRoutes,
         'nested'=>$nested->child->value,'dynamic'=>$nested->extra??null];
     echo json_encode($row);
@@ -118,13 +147,16 @@ phrunner_on_request(static function() use($boot,$state,$nested,$peer){
                     ('/object','identity','private',True),('/object-array','routes',['original','private'],True),
                     ('/existing-object','payload','peer',True),('/existing-array','payload',2,True),
                     ('/static','static','private',True),('/static-array','static_routes',['original','private'],True),
-                    ('/object-graph','payload',{'identity':'private'},False),
+                    ('/function-static','function_static',1,True),('/method-static','method_static',1,True),
+                    ('/object-graph','payload',{'identity':'private'},True),
+                    ('/object-destructor','payload',{'identity':'private'},False),
+                    ('/object-cycle','payload',{'identity':'private'},False),
                     ('/object-alias','alias','private',False),
                     ('/nested','nested','private',False),('/dynamic','dynamic','private',False)):
                     dirty=req(path);assert dirty[field]==expected,dirty
                     clean=req('/')
                     assert (clean['boot']==dirty['boot'])==(mode=='native' and restore),(path,mode,dirty,clean)
-                    assert clean['identity'] is None and clean['routes']==['original'] and clean['nested']=='original' and clean['dynamic'] is None and clean['payload'] is None and clean['alias']=='original' and clean['static'] is None and clean['static_routes']==['original'],clean
+                    assert clean['identity'] is None and clean['routes']==['original'] and clean['nested']=='original' and clean['dynamic'] is None and clean['payload'] is None and clean['alias']=='original' and clean['static'] is None and clean['static_routes']==['original'] and clean['function_static']==0 and clean['method_static']==0 and clean['lazy_static']==1 and dirty['lazy_static']==1,clean
                 dirty=req('/db');assert dirty['retained'],dirty
                 clean=req('/');assert not clean['retained'] and clean['boot']!=dirty['boot'],clean
                 with sqlite3.connect(db,timeout=1) as conn:
@@ -137,4 +169,4 @@ phrunner_on_request(static function() use($boot,$state,$nested,$peer){
                 try:proc.wait(timeout=20)
                 except subprocess.TimeoutExpired:proc.kill();proc.wait()
             assert proc.returncode==0,(mode,proc.returncode)
-print('SAKER_NATIVE_RUNTIME_STATE_OK ini, timezone, tokenizer, handler/global recycle, plain property/static/pinned object restore, complex object recycle and rollback',flush=True)
+print('SAKER_NATIVE_RUNTIME_STATE_OK ini, timezone, tokenizer, handler/global recycle, plain property/class/function static and simple request-object restore, complex object recycle and rollback',flush=True)
