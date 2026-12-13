@@ -722,6 +722,14 @@ jobs:
           cp "$RUNNER_TEMP/saker-laravel-fixture/composer.lock" benchmark-results/laravel-native/composer.lock
           composer --working-dir="$RUNNER_TEMP/saker-laravel-fixture" audit --locked --no-dev --format=json > benchmark-results/laravel-native/composer-audit.json
           python3 -u tests/laravel_native_lifecycle.py --vendor "$RUNNER_TEMP/saker-laravel-fixture/vendor" --probe
+      - name: Probe actual Symfony 8.2 (not a production compatibility gate)
+        run: |
+          mkdir -p "$RUNNER_TEMP/saker-symfony-fixture" benchmark-results/symfony-native
+          printf '%s\n' '{"name":"saker/symfony-fixture","require":{"symfony/framework-bundle":"^8.2.1"},"config":{"platform":{"php":"8.5.13"}}}' > "$RUNNER_TEMP/saker-symfony-fixture/composer.json"
+          composer --working-dir="$RUNNER_TEMP/saker-symfony-fixture" install --no-dev --no-interaction --no-scripts --prefer-dist
+          cp "$RUNNER_TEMP/saker-symfony-fixture/composer.lock" benchmark-results/symfony-native/composer.lock
+          composer --working-dir="$RUNNER_TEMP/saker-symfony-fixture" audit --locked --no-dev --format=json > benchmark-results/symfony-native/composer-audit.json
+          python3 -u tests/symfony_native_lifecycle.py --vendor "$RUNNER_TEMP/saker-symfony-fixture/vendor" --probe
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -735,5 +743,6 @@ jobs:
             benchmark-results/native-runtime
             benchmark-results/native-legacy-compat
             benchmark-results/laravel-native
+            benchmark-results/symfony-native
             persistent-native-results
           if-no-files-found: warn
