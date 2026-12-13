@@ -587,7 +587,23 @@ static int pr_http_unsupported_state(void) {
     return PS(session_status)==php_session_active||PS(id)!=NULL||
         zend_hash_str_exists(&EG(symbol_table),"_SESSION",sizeof("_SESSION")-1)||
         pr_shutdown_count()!=persistent_shutdown_count||
-        SG(rfc1867_uploaded_files)!=NULL||pr_http_input_retained();
+        pr_http_input_retained();
+}
+// Resource IDs in the live Zend regular list are monotonic within the
+// generation. Only resources allocated during this logical request are
+// checked; bootstrap resources may intentionally persist. The SAPI owns its
+// own input stream, which is released by pr_http_end_sapi below.
+static int pr_http_new_resources_retained(zend_long floor) {
+    zend_ulong index;zval *v;
+    ZEND_HASH_FOREACH_NUM_KEY_VAL(&EG(regular_list),index,v) {
+        if(index<(zend_ulong)floor||Z_TYPE_P(v)!=IS_RESOURCE)continue;
+        zend_resource *r=Z_RES_P(v);
+        if(r->type<0)continue;
+        if((r->type==php_file_le_stream()||r->type==php_file_le_pstream())&&
+           r->ptr==SG(request_info).request_body)continue;
+        return 1;
+    } ZEND_HASH_FOREACH_END();
+    return 0;
 }
 static void pr_http_end_sapi(void) {
     if(SG(request_info).request_body){
@@ -598,6 +614,9 @@ static void pr_http_end_sapi(void) {
     if(!Z_ISUNDEF(SG(callback_func))){
         zval_ptr_dtor(&SG(callback_func));ZVAL_UNDEF(&SG(callback_func));
     }
+    // sapi_deactivate_destroy also unlinks every remaining registered
+    // RFC1867 temporary file. move_uploaded_file removes moved files from
+    // that registry; their explicitly chosen destination is preserved.
     sapi_deactivate();
     memset(&SG(request_info),0,sizeof(SG(request_info)));
     SG(server_context)=NULL;
@@ -766,13 +785,16 @@ static int pr_native_http_execute(const pr_request *req,pr_response *res) {
             // First logical request: discard all bootstrap HTTP state.
             php_output_discard_all();
             php_output_deactivate();
-            if(pr_http_unsupported_state()||EG(exception))goto finished;
+            if(pr_http_unsupported_state()||SG(rfc1867_uploaded_files)||EG(exception))goto finished;
             pr_http_clear_globals();
+            if(pr_http_unsupported_state()||EG(exception))goto finished;
             pr_http_end_sapi();
         }
-        if(req->content_type&&!strncasecmp(req->content_type,"multipart/form-data",19)){
-            res->status=415;good=1;goto finished;
-        }
+        const zend_long resource_floor=EG(regular_list).nNextFreeElement;
+        // Standard multipart POST is parsed by PHP's RFC1867 handler via
+        // sapi_activate/php_hash_environment. No parallel custom parser.
+        // Native session upload-progress callbacks are not supported here:
+        // session lifecycle is still guarded separately.
         SG(server_context)=&context;
         SG(request_info).request_method=req->method;
         SG(request_info).request_uri=(char *)req->uri;
@@ -816,7 +838,8 @@ static int pr_native_http_execute(const pr_request *req,pr_response *res) {
            pr_http_unsupported_state()||INI_INT("max_execution_time")!=persistent_timeout){good=0;goto finished;}
         php_output_deactivate();
         pr_http_clear_globals();
-        if(EG(exception)||pr_http_unsupported_state()){good=0;goto finished;}
+        if(EG(exception)||pr_http_unsupported_state()||
+           pr_http_new_resources_retained(resource_floor)){good=0;goto finished;}
         pr_http_end_sapi();
         good=!EG(exception)&&!res->failed;
 finished:

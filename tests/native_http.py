@@ -16,6 +16,29 @@ $state=phrunner_run_once(static fn()=>[bin2hex(random_bytes(8)),require dirname(
 phrunner_on_request(static function() use ($boot,$route) {
     $path=parse_url($_SERVER['REQUEST_URI'],PHP_URL_PATH);
     if ($path==='/failure') throw new RuntimeException('expected');
+    if ($path==='/upload' || $path==='/move' || $path==='/retain-upload') {
+        header('Content-Type: application/json');
+        $f=$_FILES['file']??null;
+        if (!is_array($f)||$f['error']!==UPLOAD_ERR_OK) {
+            echo json_encode(['boot'=>$boot,'error'=>$f['error']??null,'files'=>$_FILES]);return;
+        }
+        $tmp=$f['tmp_name'];
+        $valid=is_uploaded_file($tmp);
+        $data=file_get_contents($tmp);
+        if ($path==='/retain-upload') {
+            $GLOBALS['retained_upload']=fopen($tmp,'rb');
+        }
+        $moved=false;
+        if ($path==='/move') $moved=move_uploaded_file($tmp,dirname(__DIR__).'/storage/logs/moved-upload');
+        echo json_encode(['boot'=>$boot,'tmp'=>$tmp,'valid'=>$valid,'data'=>$data,'moved'=>$moved,
+            'name'=>$f['name'],'size'=>$f['size'],'field'=>$_POST['field']??null]);
+        return;
+    }
+    if ($path==='/retain-resource') {
+        $GLOBALS['retained_stream']=fopen('php://temp','w+b');
+        fwrite($GLOBALS['retained_stream'],'private');
+        echo 'must not reuse';return;
+    }
     if ($path==='/retain') {
         $GLOBALS['retained_input']=fopen('php://input','rb');
         echo 'must not reuse';return;
@@ -69,10 +92,25 @@ phrunner_on_request(static function() use ($boot,$route) {
                 assert (c['boot']==b['boot'])==(mode=='native')
                 s,h,d=req('/','PUT',{'Content-Type':'application/json'},b'{"private":1}')
                 assert s==200 and d['body']==d['raw_again']=='{"private":1}' and d['post']==[],d
+                multipart=b'--saker-fixture\r\nContent-Disposition: form-data; name="field"\r\n\r\nvalue\r\n--saker-fixture\r\nContent-Disposition: form-data; name="file"; filename="test.txt"\r\nContent-Type: text/plain\r\n\r\nprivate upload\r\n--saker-fixture--\r\n'
+                upload_headers={'Content-Type':'multipart/form-data; boundary=saker-fixture'}
+                s,h,u=req('/upload','POST',upload_headers,multipart)
+                assert s==200 and u['valid'] and u['data']=='private upload' and u['field']=='value' and u['name']=='test.txt' and u['size']==14,(s,u)
+                assert not pathlib.Path(u['tmp']).exists(),u
+                assert (u['boot']==d['boot'])==(mode=='native'),u
+                s,h,m=req('/move','POST',upload_headers,multipart)
+                assert s==200 and m['valid'] and m['moved'] and not pathlib.Path(m['tmp']).exists(),m
+                assert (app/'storage/logs/moved-upload').read_bytes()==b'private upload'
+                s,h,clean=req()
+                assert s==200 and clean['files']==[] and clean['post']==[] and clean['body']=='',clean
+                assert (clean['boot']==m['boot']==u['boot'])==(mode=='native'),clean
                 if mode=='native':
-                    assert req('/','POST',{'Content-Type':'multipart/form-data; boundary=x'},b'--x--')[0]==415
+                    assert req('/retain-upload','POST',upload_headers,multipart)[0]==500
+                    s,h,after=req();assert s==200 and after['boot']!=clean['boot'] and after['files']==[]
+                    assert req('/retain-resource')[0]==500
+                    s,h,after2=req();assert s==200 and after2['boot']!=after['boot']
                     assert req('/failure')[0]==500
-                    s,h,e=req();assert s==200 and e['boot']!=d['boot']
+                    s,h,e=req();assert s==200 and e['boot']!=after2['boot']
                     assert req('/retain','POST',{'Content-Type':'application/json'},b'private')[0]==500
                     s,h,f=req();assert s==200 and f['boot']!=e['boot'] and f['body']==''
                     # Real PHP dependency changes must reload without marker touch.
