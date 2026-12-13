@@ -9,7 +9,7 @@ for identity in ('alpha',None,'beta',None,'gamma',None,'delta',None):
     if identity:headers={'X-Fixture-Identity':identity,'Cookie':'fixture='+identity}
     if framework=='laravel':fields['scope']=identity
     fields.update(query=identity,body=identity,auth=('Bearer synthetic-'+identity) if identity else None)
-    case=dict(path='/probe',headers=headers,expected_json=fields)
+    case=dict(path='/probe',headers=headers,expected_json=fields,absent_auth_equivalence=True)
     if identity:
         case.update(path='/probe?canary='+identity,method='POST',body=json.dumps({'payload':identity}))
         headers.update({'Authorization':'Bearer synthetic-'+identity,'Content-Type':'application/json'})

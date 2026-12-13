@@ -47,6 +47,13 @@ def verify(case):
         for k,v in case['expected_json'].items():
             actual=parsed[k]
             if case.get('empty_map_equivalence') and v=={} and actual==[]:actual={}
+            # FastCGI explicitly supplies HTTP_AUTHORIZATION="" when absent.
+            # Only an omitted Authorization header may be normalized. Never
+            # normalize a supplied credential, nonempty stale token or other field.
+            if (case.get('absent_auth_equivalence') and k=='auth' and v is None
+                and not any(h.lower()=='authorization' for h in case.get('headers',{}))
+                and actual==''):
+                actual=None
             assert actual==v,(case['path'],k,actual,v)
     if 'expected' in case:assert body==case['expected'],(case['path'],body[:160])
     for k,v in case.get('expected_headers',{}).items():assert h.get(k.lower())==v,(k,h.get(k.lower()),v)
