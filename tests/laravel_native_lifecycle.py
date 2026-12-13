@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Compare real Laravel with classic, fully warm and request-local app lifecycles.
-Use a Composer vendor tree pinned to laravel/framework 13.34.0.
+Use a Composer vendor tree resolved against supported Laravel 13 releases.
 This is an exploratory compatibility test, NOT a certified integration.
 No framework source, runtime adapter or Laravel-specific server code.
 """
@@ -15,12 +15,19 @@ args=p.parse_args()
 vendor=args.vendor.resolve()
 assert (vendor/'autoload.php').is_file() and (vendor/'laravel/framework/src/Illuminate/Foundation/Application.php').is_file()
 args.output.mkdir(parents=True,exist_ok=True)
+installed=json.loads((vendor/'composer/installed.json').read_text())
+packages=installed['packages'] if isinstance(installed,dict) else installed
+framework=next(p for p in packages if p['name']=='laravel/framework')
+framework_version=framework['version'].lstrip('v')
+assert framework_version.startswith('13.'),framework_version
+(args.output/'framework.json').write_text(json.dumps(framework,indent=2))
+print('SAKER_LARAVEL_VERSION',framework_version,flush=True)
 with tempfile.TemporaryDirectory(prefix='saker-laravel-native-') as td:
     base=pathlib.Path(td);app=base/'app'
     for d in ['public','bootstrap/cache','config','routes','storage/logs','storage/framework/cache/data','storage/framework/sessions','storage/framework/views']:
         (app/d).mkdir(parents=True,exist_ok=True)
     (app/'vendor').symlink_to(vendor,target_is_directory=True)
-    (app/'composer.json').write_text(json.dumps({'name':'saker/laravel-fixture','require':{'laravel/framework':'13.34.0'}}))
+    (app/'composer.json').write_text(json.dumps({'name':'saker/laravel-fixture','require':{'laravel/framework':framework_version}}))
     (app/'compat.php').write_bytes((ROOT/'compat/phrunner.php').read_bytes())
     (app/'.phrunner-generation').write_text('fixture')
     (app/'bootstrap/app.php').write_text(r'''<?php

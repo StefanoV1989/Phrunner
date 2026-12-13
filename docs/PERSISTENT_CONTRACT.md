@@ -81,4 +81,4 @@ Ariel is private: verify its integration in its own repository; do not copy
 proprietary source into this public repository.
 
 Status: design and candidate implementation, not a production-ready promise.
-C1-C4 and this new guard have not yet passed grouped CI.
+C1-C4 and D0 passed the native functional checkpoint on PHP 8.5.13 (run 49059910644). Laravel dependency installation was blocked by Composer security advisories; framework acceptance and full performance gate remain pending.
