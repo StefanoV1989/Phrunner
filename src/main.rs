@@ -97,7 +97,7 @@ struct Job {
     _admission: Arc<OwnedSemaphorePermit>,
 }
 struct Script { name:String, filename:String, native:CString }
-struct App { cache:Arc<http_cache::Cache>,rules:sakerfile_live::Snapshot, tx: crossbeam_channel::Sender<Job>, admission: Arc<Semaphore>, public: PathBuf, public_fd: Arc<std::fs::File>, static_policy:Arc<static_http::Policy>, access:Option<access::Policy>, requests:Option<Arc<connection_limit::Limit>>, basic_auth:Option<basic_auth::Policy>, response:Option<Arc<response_policy::Policy>>, hotlink:Option<hotlink::Policy>, bandwidth:Option<u64>, logging:Option<Arc<telemetry::Log>>, proxy:Option<reverse_proxy::Policy>, private_delivery:Option<Arc<private_delivery::Policy>>, scripts:HashMap<String,Arc<Script>>, default_script:Option<Arc<Script>>, forward_authorization:bool, local: SocketAddr, profile:bool, tls:bool, hosts:Vec<String> }
+struct App { persistent_php:bool, cache:Arc<http_cache::Cache>,rules:sakerfile_live::Snapshot, tx: crossbeam_channel::Sender<Job>, admission: Arc<Semaphore>, public: PathBuf, public_fd: Arc<std::fs::File>, static_policy:Arc<static_http::Policy>, access:Option<access::Policy>, requests:Option<Arc<connection_limit::Limit>>, basic_auth:Option<basic_auth::Policy>, response:Option<Arc<response_policy::Policy>>, hotlink:Option<hotlink::Policy>, bandwidth:Option<u64>, logging:Option<Arc<telemetry::Log>>, proxy:Option<reverse_proxy::Policy>, private_delivery:Option<Arc<private_delivery::Policy>>, scripts:HashMap<String,Arc<Script>>, default_script:Option<Arc<Script>>, forward_authorization:bool, local: SocketAddr, profile:bool, tls:bool, hosts:Vec<String> }
 fn plain(status: StatusCode, msg: &'static str) -> Reply {
     Response::builder().status(status).header(header::CONTENT_TYPE,"text/plain; charset=utf-8")
         .body(Body::from(msg)).unwrap()
@@ -584,7 +584,9 @@ async fn handle_routed(app:Arc<App>,peer:SocketAddr,local:SocketAddr,tls:bool,ef
     // checks. This first integration caches only complete PHP responses.
     use axum::body::HttpBody as _;
     let mut ticket=None;
-    if !restricted&&app.basic_auth.is_none()&&!app.private_delivery.as_ref().is_some_and(|p|p.allow_php)&&cache_epoch.is_some()&&nominated.is_empty()&&req.body().size_hint().exact()==Some(0){
+    // Persistent generations are not yet integrated with response-cache
+    // tickets. Bypass only PHP caching until generation fencing is proven.
+    if !app.persistent_php&&!restricted&&app.basic_auth.is_none()&&!app.private_delivery.as_ref().is_some_and(|p|p.allow_php)&&cache_epoch.is_some()&&nominated.is_empty()&&req.body().size_hint().exact()==Some(0){
         if let (Some(p),Some(epoch),Some(authority))=(&policy,cache_epoch,authority.as_ref()){
             let mode=http_cache::request_mode(req.method(),req.headers());
             if mode!=http_cache::RequestMode::Bypass&&!p.cache().header_denied(req.headers()){
@@ -1020,7 +1022,7 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
     let (logging,log_writer,metrics_endpoint)=match logging{Some(settings)=>{let (log,writer,endpoint)=telemetry::start(settings)?;(Some(log),writer,endpoint)},None=>(None,None,None)};
     if private_delivery.as_ref().is_some_and(|p|p.ghosts_enabled()){if let Some(log)=&logging{ghost_delivery::install_audit(log.clone());}}
     let shutdown_log=logging.clone();
-    let app=Arc::new(App{cache,rules:rules.snapshot.clone(),tx:tx.clone(),admission,public_fd,public,static_policy:Arc::new(static_policy),access,requests,basic_auth,response,hotlink,bandwidth,logging,proxy,private_delivery,scripts,default_script,forward_authorization,local,profile,tls:tls.is_some(),hosts});
+    let app=Arc::new(App{persistent_php:persistent.is_some(),cache,rules:rules.snapshot.clone(),tx:tx.clone(),admission,public_fd,public,static_policy:Arc::new(static_policy),access,requests,basic_auth,response,hotlink,bandwidth,logging,proxy,private_delivery,scripts,default_script,forward_authorization,local,profile,tls:tls.is_some(),hosts});
     let result=rt.block_on(async move{
         if let Some(proxy)=&app.proxy{proxy.start_reaper();}
         if let (Some(endpoint),Some(log))=(metrics_endpoint,app.logging.as_ref()){

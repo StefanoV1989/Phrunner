@@ -180,6 +180,7 @@ jobs:
           python3 -u tests/native_http.py
           python3 -u tests/native_sessions.py
           python3 -u tests/native_termination.py
+          python3 -u tests/native_runtime_state.py
           sudo python3 -u tests/db_multi_pool.py
       - name: Verify static HTTP validators and byte ranges
         if: ${{ (github.event_name == 'push' && (contains(github.event.head_commit.message, '[checkpoint]') || contains(github.event.head_commit.message, '[benchmark]'))) || (github.event_name == 'workflow_dispatch' && (!inputs.master_only || inputs.benchmark)) }}
@@ -554,6 +555,7 @@ jobs:
           python3 -u tests/native_http.py
           python3 -u tests/native_sessions.py
           python3 -u tests/native_termination.py
+          python3 -u tests/native_runtime_state.py
           sudo python3 -u tests/db_multi_pool.py
 
   benchmark-retry:
@@ -699,6 +701,7 @@ jobs:
           python3 -u tests/native_http.py
           python3 -u tests/native_sessions.py
           python3 -u tests/native_termination.py
+          python3 -u tests/native_runtime_state.py
           python3 -u benchmarks/persistent_native.py --smoke
       - uses: actions/upload-artifact@v4
         if: always()
@@ -710,5 +713,6 @@ jobs:
             benchmark-results/native-http
             benchmark-results/native-sessions
             benchmark-results/native-termination
+            benchmark-results/native-runtime
             persistent-native-results
           if-no-files-found: warn

@@ -8,6 +8,9 @@
 #include <ext/standard/basic_functions.h>
 #include <ext/standard/php_filestat.h>
 #include <ext/session/php_session.h>
+#include <ext/date/php_date.h>
+#include <ext/standard/file.h>
+#include <Zend/zend_objects_API.h>
 #include <strings.h>
 #include <sapi/embed/php_embed.h>
 #include <Zend/zend_signal.h>
@@ -701,8 +704,136 @@ static int pr_session_begin(void){
         !EG(exception)&&!pr_session_dirty();
 }
 
+// Only the modified INI registry is traversed on the hot path. Bootstrap
+// changes are retained; safe request-local changes are restored. Unknown
+// extension setters require a full recycle rather than a guessed reset.
+typedef struct {zend_ini_entry *entry;zend_string *value;} pr_runtime_ini;
+#define PR_RUNTIME_INI_MAX 256
+static __thread pr_runtime_ini persistent_runtime_ini[PR_RUNTIME_INI_MAX];
+static __thread size_t persistent_runtime_ini_count;
+static __thread zval persistent_error_handler,persistent_exception_handler;
+static __thread int persistent_error_handler_depth,persistent_exception_handler_depth;
+static __thread int persistent_error_handler_mask;
+static __thread char *persistent_timezone;
+static __thread uint32_t persistent_env_count;
+static __thread zend_llist *persistent_ticks;
+static __thread php_stream_context *persistent_default_context;
+static __thread HashTable *persistent_stream_wrappers;
+static __thread zend_class_entry *persistent_db_classes[10];
+static int pr_ini_equal(zend_string *a,zend_string *b){
+    return a==b||(a&&b&&zend_string_equals(a,b));
+}
+static int pr_ini_safe_restore(zend_string *name){
+    static const char *safe[]={"precision","serialize_precision","default_charset","display_errors","log_errors","error_reporting","memory_limit","date.timezone"};
+    if(ZSTR_LEN(name)>=8&&!memcmp(ZSTR_VAL(name),"session.",8))return 1;
+    for(size_t i=0;i<sizeof(safe)/sizeof(safe[0]);i++)
+        if(zend_string_equals_cstr(name,safe[i],strlen(safe[i])))return 1;
+    return 0;
+}
+static int pr_runtime_snapshot(void){
+    persistent_runtime_ini_count=0;
+    ZVAL_COPY(&persistent_error_handler,&EG(user_error_handler));
+    ZVAL_COPY(&persistent_exception_handler,&EG(user_exception_handler));
+    persistent_error_handler_depth=zend_stack_count(&EG(user_error_handlers));
+    persistent_exception_handler_depth=zend_stack_count(&EG(user_exception_handlers));
+    persistent_error_handler_mask=EG(user_error_handler_error_reporting);
+    persistent_timezone=DATEG(timezone)?estrdup(DATEG(timezone)):NULL;
+    persistent_env_count=zend_hash_num_elements(&BG(putenv_ht));
+    persistent_ticks=BG(user_tick_functions);
+    persistent_default_context=FG(default_context);
+    persistent_stream_wrappers=FG(stream_wrappers);
+    static const char *db[]={"pdo","pdostatement","mysqli","mysqli_stmt","mysqli_result","pgsql\\connection","pgsql\\result","sqlite3","sqlite3stmt","sqlite3result"};
+    for(size_t i=0;i<sizeof(db)/sizeof(db[0]);i++)
+        persistent_db_classes[i]=zend_hash_str_find_ptr(EG(class_table),db[i],strlen(db[i]));
+    if(EG(modified_ini_directives)){
+        zend_ini_entry *entry;
+        ZEND_HASH_MAP_FOREACH_PTR(EG(modified_ini_directives),entry){
+            if(persistent_runtime_ini_count==PR_RUNTIME_INI_MAX)return 0;
+            persistent_runtime_ini[persistent_runtime_ini_count++]=(pr_runtime_ini){entry,entry->value?zend_string_copy(entry->value):NULL};
+        }ZEND_HASH_FOREACH_END();
+    }
+    return 1;
+}
+static void pr_runtime_release(void){
+    for(size_t i=0;i<persistent_runtime_ini_count;i++)if(persistent_runtime_ini[i].value)zend_string_release(persistent_runtime_ini[i].value);
+    persistent_runtime_ini_count=0;
+    if(persistent_timezone){efree(persistent_timezone);persistent_timezone=NULL;}
+    zval_ptr_dtor(&persistent_error_handler);ZVAL_UNDEF(&persistent_error_handler);
+    zval_ptr_dtor(&persistent_exception_handler);ZVAL_UNDEF(&persistent_exception_handler);
+    memset(persistent_db_classes,0,sizeof(persistent_db_classes));
+}
+static int pr_runtime_restore_ini(void){
+    // Copy names first: zend_restore_ini_entry removes modified entries.
+    zend_string *restore[PR_RUNTIME_INI_MAX];size_t count=0;int ok=1;
+    if(EG(modified_ini_directives)){
+        zend_ini_entry *entry;
+        ZEND_HASH_MAP_FOREACH_PTR(EG(modified_ini_directives),entry){
+            bool baseline=false;
+            for(size_t i=0;i<persistent_runtime_ini_count;i++)
+                if(persistent_runtime_ini[i].entry==entry){baseline=true;break;}
+            if(baseline)continue;
+            if(!pr_ini_equal(entry->value,entry->orig_value)&&!pr_ini_safe_restore(entry->name)){ok=0;break;}
+            if(count==PR_RUNTIME_INI_MAX){ok=0;break;}
+            restore[count++]=zend_string_copy(entry->name);
+        }ZEND_HASH_FOREACH_END();
+    }
+    for(size_t i=0;i<count;i++){
+        if(ok&&zend_restore_ini_entry(restore[i],ZEND_INI_STAGE_RUNTIME)!=SUCCESS)ok=0;
+        zend_string_release(restore[i]);
+    }
+    if(!ok||EG(exception))return 0;
+    for(size_t i=0;i<persistent_runtime_ini_count;i++){
+        pr_runtime_ini *p=&persistent_runtime_ini[i];
+        if(pr_ini_equal(p->entry->value,p->value))continue;
+        if(!p->value||!pr_ini_safe_restore(p->entry->name)||
+           zend_alter_ini_entry(p->entry->name,p->value,ZEND_INI_USER,ZEND_INI_STAGE_RUNTIME)!=SUCCESS)return 0;
+    }
+    return !EG(exception);
+}
+static int pr_runtime_same_handler(zval *a,zval *b){
+    if(Z_TYPE_P(a)!=Z_TYPE_P(b))return 0;
+    if(Z_REFCOUNTED_P(a))return Z_COUNTED_P(a)==Z_COUNTED_P(b);
+    return Z_TYPE_P(a)==IS_UNDEF||Z_TYPE_P(a)==IS_NULL||Z_TYPE_P(a)==IS_FALSE||Z_TYPE_P(a)==IS_TRUE;
+}
+static int pr_runtime_has_db_objects(void){
+    // PDO statements and mysqli results can keep a logical lease alive.
+    // Never preserve such objects solely because their physical socket is
+    // pooled. Full Zend shutdown releases the logical handle/rolls back.
+    zend_objects_store *store=&EG(objects_store);
+    for(uint32_t i=1;i<store->top;i++){
+        zend_object *obj=store->object_buckets[i];
+        if(!obj||!IS_OBJ_VALID(obj))continue;
+        for(zend_class_entry *ce=obj->ce;ce;ce=ce->parent){
+            if(ce->type!=ZEND_INTERNAL_CLASS)continue;
+            for(size_t k=0;k<sizeof(persistent_db_classes)/sizeof(persistent_db_classes[0]);k++)
+                if(ce==persistent_db_classes[k])return 1;
+        }
+    }
+    return 0;
+}
+static int pr_runtime_restore(void){
+    if(!pr_runtime_restore_ini())return 0;
+    if(!pr_runtime_same_handler(&EG(user_error_handler),&persistent_error_handler)||
+       !pr_runtime_same_handler(&EG(user_exception_handler),&persistent_exception_handler)||
+       zend_stack_count(&EG(user_error_handlers))!=persistent_error_handler_depth||
+       zend_stack_count(&EG(user_exception_handlers))!=persistent_exception_handler_depth||
+       EG(user_error_handler_error_reporting)!=persistent_error_handler_mask||
+       zend_hash_num_elements(&BG(putenv_ht))!=persistent_env_count||
+       BG(user_tick_functions)!=persistent_ticks||FG(default_context)!=persistent_default_context||
+       FG(stream_wrappers)!=persistent_stream_wrappers)return 0;
+    if((DATEG(timezone)==NULL)!=(persistent_timezone==NULL)||
+       (DATEG(timezone)&&persistent_timezone&&strcmp(DATEG(timezone),persistent_timezone))){
+        if(DATEG(timezone))efree(DATEG(timezone));
+        DATEG(timezone)=persistent_timezone?estrdup(persistent_timezone):NULL;
+    }
+    if(BG(strtok_string)){zend_string_release(BG(strtok_string));BG(strtok_string)=NULL;}
+    BG(strtok_last)=NULL;BG(strtok_len)=0;
+    zval_ptr_dtor(&BG(last_http_headers));ZVAL_UNDEF(&BG(last_http_headers));
+    return !EG(exception)&&!pr_runtime_has_db_objects();
+}
+
 static void pr_http_clear_globals(void) {
-    static const char *names[]={"_GET","_POST","_COOKIE","_SERVER","_FILES","_ENV","_REQUEST"};
+    static const char *names[]={"_GET","_POST","_COOKIE","_SERVER","_FILES","_ENV","_REQUEST","http_response_header"};
     for(size_t i=0;i<sizeof(names)/sizeof(names[0]);i++)
         zend_hash_str_del(&EG(symbol_table),names[i],strlen(names[i]));
     for(int i=0;i<NUM_TRACK_VARS;i++){
@@ -780,7 +911,7 @@ void pr_persistent_shutdown(void) {
     zend_first_try {
         pr_http_neutral_sapi();
         pr_session_release_ini();
-        if(persistent_native_http)pr_http_free_shutdown_templates();
+        if(persistent_native_http){pr_runtime_release();pr_http_free_shutdown_templates();}
         persistent_boundary_function=NULL;
         memset(&persistent_dispatch_fcc,0,sizeof(persistent_dispatch_fcc));
         if (!Z_ISUNDEF(persistent_dispatch)) zval_ptr_dtor(&persistent_dispatch);
@@ -921,6 +1052,7 @@ bootstrap_done:;
         persistent_boot_shutdown=BG(user_shutdown_function_names);
         BG(user_shutdown_function_names)=NULL;
         persistent_error_reporting=EG(error_reporting);
+        if(!pr_runtime_snapshot()){pr_persistent_shutdown();return 0;}
     }
     zend_unset_timeout();
     persistent_generation=generation;
@@ -931,7 +1063,7 @@ bootstrap_done:;
 // The Zend application context stays alive on successful logical requests.
 static int pr_native_http_execute(const pr_request *req,pr_response *res) {
     pr_context context={req,res,0,0,0};
-    volatile int good=0;
+    volatile int good=0,recycle=0;
     pr_diagnostic_mode=req->diagnostic_mode;
     pr_diagnostic_response=pr_diagnostic_mode?res:NULL;
     zend_first_try {
@@ -1006,6 +1138,7 @@ static int pr_native_http_execute(const pr_request *req,pr_response *res) {
            pr_http_new_resources_retained(resource_floor)){good=0;goto finished;}
         pr_http_end_sapi();
         good=pr_session_restore_ini()&&!EG(exception)&&!res->failed;
+        if(good&&!pr_runtime_restore())recycle=1;
         EG(error_reporting)=persistent_error_reporting;
         EG(exit_status)=0;
         pr_http_clear_last_error();
@@ -1026,6 +1159,9 @@ finished:
         res->failed=1;res->execution_failed=1;
         return -1;
     }
+    // Preserve a completed response but never dispatch another request into
+    // a context retaining unsupported state or logical DB handles.
+    if(recycle)pr_persistent_shutdown();
     return 0;
 }
 

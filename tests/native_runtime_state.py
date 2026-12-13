@@ -1,0 +1,82 @@
+#!/usr/bin/env python3
+"""Runtime configuration isolation and retained DB logical handle recycle."""
+import pathlib,tempfile,subprocess,time,http.client,json,os,signal,shutil,socket,sqlite3
+ROOT=pathlib.Path(__file__).resolve().parents[1]
+OUT=ROOT/'benchmark-results/native-runtime';OUT.mkdir(parents=True,exist_ok=True)
+with tempfile.TemporaryDirectory() as td:
+    base=pathlib.Path(td);app=base/'app';(app/'public').mkdir(parents=True)
+    shutil.copy(ROOT/'compat/phrunner.php',app/'compat.php')
+    (app/'.phrunner-generation').write_text('one')
+    db=base/'state.sqlite'
+    with sqlite3.connect(db) as conn:conn.execute('CREATE TABLE fixture(value TEXT)')
+    (app/'public/index.php').write_text(r'''<?php
+require_once dirname(__DIR__).'/compat.php';
+$boot=phrunner_run_once(static function(){
+    ini_set('precision','12');
+    date_default_timezone_set('UTC');
+    return bin2hex(random_bytes(8));
+});
+phrunner_on_request(static function() use($boot){
+    header('Content-Type: application/json');
+    $path=parse_url($_SERVER['REQUEST_URI'],PHP_URL_PATH);
+    if($path==='/mutate'){
+        ini_set('precision','4');
+        ini_set('serialize_precision','3');
+        date_default_timezone_set('Asia/Tokyo');
+        strtok('private:token',':');
+    }
+    if($path==='/handler') set_error_handler(static fn()=>true);
+    if($path==='/db'){
+        $pdo=new PDO('sqlite:'.getenv('SAKER_STATE_DB'));
+        $pdo->beginTransaction();
+        $pdo->exec("INSERT INTO fixture VALUES ('uncommitted')");
+        $GLOBALS['retained_database']=$pdo;
+    }
+    $row=['boot'=>$boot,'precision'=>ini_get('precision'),'serialize'=>ini_get('serialize_precision'),
+        'tz'=>date_default_timezone_get(),'token'=>$path==='/mutate'?null:strtok(':'),
+        'retained'=>isset($GLOBALS['retained_database'])];
+    echo json_encode($row);
+},native_http:true);
+''')
+    env=dict(os.environ,SAKER_STATE_DB=str(db));env.pop('PHRUNNER_EXPERIMENTAL_PERSISTENT_BOOTSTRAP',None)
+    for mode in ('classic','native'):
+        with socket.socket() as sk:
+            sk.bind(('127.0.0.1',0));port=sk.getsockname()[1]
+        cfg=base/(mode+'.toml')
+        cfg.write_text(f'[server]\nlisten="127.0.0.1:{port}"\nphp_threads=1\nmax_inflight=16\n[application]\nroot={json.dumps(str(app))}\n[php]\nini={json.dumps(str(ROOT/"php.ini"))}\npersistent={str(mode=="native").lower()}\n')
+        with (OUT/(mode+'.log')).open('wb') as log:
+            proc=subprocess.Popen([str(ROOT/'target/release/phrunner'),'--config',str(cfg)],cwd=ROOT,env=env,stdout=log,stderr=subprocess.STDOUT)
+            def req(path):
+                conn=http.client.HTTPConnection('127.0.0.1',port,timeout=5)
+                try:
+                    conn.request('GET',path);r=conn.getresponse();b=r.read()
+                    assert r.status==200,(mode,path,r.status,b)
+                    return json.loads(b)
+                finally:conn.close()
+            try:
+                for _ in range(100):
+                    assert proc.poll() is None,(mode,proc.returncode)
+                    try:first=req('/');break
+                    except OSError:time.sleep(.1)
+                else:raise AssertionError('server not ready')
+                changed=req('/mutate')
+                assert changed['precision']=='4' and changed['serialize']=='3' and changed['tz']=='Asia/Tokyo',changed
+                clean=req('/')
+                assert clean['precision']=='12' and clean['serialize']==first['serialize'] and clean['tz']=='UTC' and clean['token'] is False,clean
+                assert (clean['boot']==changed['boot']==first['boot'])==(mode=='native'),clean
+                h=req('/handler');after=req('/')
+                assert h['boot']!=after['boot'],(h,after)
+                if mode=='native':assert h['boot']==clean['boot'],h
+                dirty=req('/db');assert dirty['retained'],dirty
+                clean=req('/');assert not clean['retained'] and clean['boot']!=dirty['boot'],clean
+                with sqlite3.connect(db,timeout=1) as conn:
+                    assert conn.execute('SELECT count(*) FROM fixture').fetchone()[0]==0
+                    conn.execute("INSERT INTO fixture VALUES ('committed')")
+                    conn.execute('DELETE FROM fixture')
+                print('SAKER_RUNTIME_STATE_MODE_OK',mode,flush=True)
+            finally:
+                if proc.poll() is None:proc.send_signal(signal.SIGINT)
+                try:proc.wait(timeout=20)
+                except subprocess.TimeoutExpired:proc.kill();proc.wait()
+            assert proc.returncode==0,(mode,proc.returncode)
+print('SAKER_NATIVE_RUNTIME_STATE_OK ini, timezone, tokenizer, handler recycle and rollback',flush=True)
