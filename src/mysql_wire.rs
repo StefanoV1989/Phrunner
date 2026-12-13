@@ -850,7 +850,10 @@ mod tests{
         pool.keepalive_tick(policy).await;
         assert_eq!(pool.probe_ok.load(Ordering::Relaxed),1);
         assert_eq!(pool.slots.available_permits(),0);
-        assert!(timeout(Duration::from_millis(30),peer.readable()).await.is_err());
+        // Readiness may remain cached after the previous packet. Actual data
+        // or EOF are both errors; only a pending read proves no traffic.
+        let mut unexpected=[0u8;1];
+        assert!(timeout(Duration::from_millis(30),peer.read(&mut unexpected)).await.is_err());
         drop(lease);
     }
     #[tokio::test]
