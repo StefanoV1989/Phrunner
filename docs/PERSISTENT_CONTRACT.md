@@ -5,6 +5,12 @@ framework, use framework-specific reset rules, install a framework adapter,
 or require the application to run a worker loop. Laravel, Symfony, Ariel,
 CakePHP and ordinary PHP are compatibility targets, not runtime dependencies.
 
+## Owner-approved isolation-first policy (2026-12-13)
+
+Saker Server is universal by preserving ordinary PHP execution as the compatibility reference, not by claiming that every possible application can safely reuse every PHP object. Native server, OPCache/JIT and physical DB pools remain independent of the logical PHP request. Ordinary PHP (including legacy multi-file/multi-entrypoint applications) uses full Zend startup/shutdown by default, no required framework, adapter or application edits. Optional run_once/on_request warm mode is experimental and must retain only demonstrably reusable state. If any state cannot be safely restored, execute the necessary code afresh on each request; discard unsafe contexts before the next request. Preserve a completed valid response only when cleanup is safe; never replay a request after dispatch or an uncertain external side effect. Do not switch an already executing request to classic and execute it twice. No framework-name heuristics, no mandatory adapters and no raw module-memory copying. Opaque extension state, request-global side effects and untracked roots are reasons to prefer classic, not reasons to weaken guards. Symfony/Ariel may be easier but must independently pass tests; CakePHP and unmodified legacy PHP are also targets. Universal zero-leak or universal acceleration is not established by fixture success.
+
+Release acceptance: compare stock PHP/FPM semantics and classic Saker against every optimized fixture; distinguish true reuse from per-request recycle. Test multi-entrypoint legacy PHP, concurrent alternating identities, stateful extensions, session and transaction isolation, exact-once side effects, exception paths, reload, and long-running memory/resource bounds. Require measured benefit on representative equivalent uncached workloads, not a guaranteed speedup for every application. Preserve the fixed original direct-path performance gate and run the complete regression/benchmarks at macroarea closure. If in-process graph restoration cannot establish isolation, evaluate a separate isolation architecture or keep that workload classic; stop adding unsafe exceptions merely to obtain a warm Laravel result.
+
 ## Two calls, ordinary PHP
 
 The existing portable interface is still the only application-facing interface:

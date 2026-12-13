@@ -701,7 +701,7 @@ jobs:
           # Run independent native fixtures even when one fails, retaining
           # a failing checkpoint and avoiding repeated compile-only cycles.
           failures=0
-          for fixture in native_http native_sessions native_termination native_runtime_state; do
+          for fixture in native_http native_sessions native_termination native_runtime_state classic_legacy_compat; do
             echo "::group::${fixture}"
             if ! python3 -u "tests/${fixture}.py"; then
               echo "::error::Native fixture ${fixture} failed"
@@ -733,6 +733,7 @@ jobs:
             benchmark-results/native-sessions
             benchmark-results/native-termination
             benchmark-results/native-runtime
+            benchmark-results/native-legacy-compat
             benchmark-results/laravel-native
             persistent-native-results
           if-no-files-found: warn
