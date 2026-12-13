@@ -2011,6 +2011,9 @@ finished:
 int pr_persistent_execute(const pr_request *req,pr_response *res,const char *bootstrap,uint64_t generation) {
     memset(res,0,sizeof(*res));res->status=500;
     if (persistent_started && (persistent_generation!=generation || persistent_count>=10000)) {
+        /* Distinguish routine lifecycle rotation from isolation failures. */
+        fprintf(stderr,"SAKER_PERSISTENT_ROTATE reason=%s requests=%u\n",
+            persistent_generation!=generation?"generation-change":"request-limit",persistent_count);
         uint64_t begin=req->profile?pr_now_ns():0;
         pr_persistent_shutdown();
         if(req->profile)res->shutdown_ns=pr_elapsed(begin,pr_now_ns());
