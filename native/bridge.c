@@ -718,7 +718,7 @@ static __thread pr_runtime_ini persistent_runtime_ini[PR_RUNTIME_INI_MAX];
 static __thread size_t persistent_runtime_ini_count;
 static __thread zval persistent_error_handler,persistent_exception_handler;
 static __thread int persistent_error_handler_depth,persistent_exception_handler_depth;
-static __thread int persistent_error_handler_mask;
+static __thread int persistent_error_handler_mask,persistent_error_handler_mask_depth;
 static __thread char *persistent_timezone;
 static __thread php_json_error_code persistent_json_error;
 static __thread int persistent_json_depth,persistent_json_max_depth;
@@ -755,6 +755,7 @@ static int pr_runtime_snapshot(void){
     persistent_error_handler_depth=zend_stack_count(&EG(user_error_handlers));
     persistent_exception_handler_depth=zend_stack_count(&EG(user_exception_handlers));
     persistent_error_handler_mask=EG(user_error_handler_error_reporting);
+    persistent_error_handler_mask_depth=zend_stack_count(&EG(user_error_handlers_error_reporting));
     persistent_date_globals=pr_date_globals();
     if(!persistent_date_globals)return 0;
     persistent_timezone=persistent_date_globals->timezone?estrdup(persistent_date_globals->timezone):NULL;
@@ -1502,7 +1503,7 @@ static int pr_http_release_default_context(void){
 // Follow Zend restore_error_handler ownership transfer, but preflight the
 // discarded callable graph before releasing it. Never invoke the handler.
 static void pr_runtime_try_pop_error_handler(void){
-    if(persistent_error_handler_depth!=0||Z_TYPE(persistent_error_handler)!=IS_UNDEF||
+    if(persistent_error_handler_depth!=0||persistent_error_handler_mask_depth!=0||Z_TYPE(persistent_error_handler)!=IS_UNDEF||
        zend_stack_count(&EG(user_error_handlers))!=1||
        zend_stack_count(&EG(user_error_handlers_error_reporting))!=1)return;
     zval *saved=zend_stack_top(&EG(user_error_handlers));
@@ -1521,6 +1522,25 @@ static void pr_runtime_try_pop_error_handler(void){
     zend_stack_del_top(&EG(user_error_handlers_error_reporting));
     ZVAL_COPY_VALUE(&EG(user_error_handler),saved);
     zend_stack_del_top(&EG(user_error_handlers));
+}
+// Exception handlers use the same zval ownership transfer as Zend's
+// restore_exception_handler, but have no parallel reporting-mask stack.
+static void pr_runtime_try_pop_exception_handler(void){
+    if(persistent_exception_handler_depth!=0||Z_TYPE(persistent_exception_handler)!=IS_UNDEF||
+       zend_stack_count(&EG(user_exception_handlers))!=1)return;
+    zval *saved=zend_stack_top(&EG(user_exception_handlers));
+    if(!saved||Z_TYPE_P(saved)!=IS_UNDEF)return;
+    size_t budget=65536;
+    if(Z_TYPE(EG(user_exception_handler))!=IS_UNDEF&&
+       !pr_plain_restore_value(&EG(user_exception_handler),0,&budget))return;
+    zval discard;ZVAL_COPY_VALUE(&discard,&EG(user_exception_handler));
+    ZVAL_UNDEF(&EG(user_exception_handler));
+    bool gc_was_enabled=gc_enabled();
+    gc_enable(false);
+    zval_ptr_dtor(&discard);
+    gc_enable(gc_was_enabled);
+    ZVAL_COPY_VALUE(&EG(user_exception_handler),saved);
+    zend_stack_del_top(&EG(user_exception_handlers));
 }
 static int pr_runtime_restore(void){
     if(!pr_runtime_restore_ini()){
@@ -1541,10 +1561,12 @@ static int pr_runtime_restore(void){
         }
         fprintf(stderr,"SAKER_NATIVE_RUNTIME_UNRESTORABLE reason=error-handler\n");return 0;
     }
+    pr_runtime_try_pop_exception_handler();
     if(!pr_runtime_same_handler(&EG(user_exception_handler),&persistent_exception_handler)){
         fprintf(stderr,"SAKER_NATIVE_RUNTIME_UNRESTORABLE reason=exception-handler\n");return 0;
     }
-    if(zend_stack_count(&EG(user_error_handlers))!=persistent_error_handler_depth){
+    if(zend_stack_count(&EG(user_error_handlers))!=persistent_error_handler_depth||
+       zend_stack_count(&EG(user_error_handlers_error_reporting))!=persistent_error_handler_mask_depth){
         fprintf(stderr,"SAKER_NATIVE_RUNTIME_UNRESTORABLE reason=error-handler-stack\n");return 0;
     }
     if(zend_stack_count(&EG(user_exception_handlers))!=persistent_exception_handler_depth){

@@ -91,6 +91,18 @@ phrunner_on_request(static function() use($boot,$state,$nested,$peer,$closures,$
     if($path==='/log-clean') error_log('fixture-clean-log');
     if($path==='/unreviewed-ini') ini_set('default_socket_timeout','123');
     if($path==='/handler-safe') set_error_handler(static fn()=>true,E_USER_WARNING);
+    if($path==='/handler-pair') {
+        set_error_handler(static fn()=>true,E_USER_WARNING);
+        set_exception_handler(static function(Throwable $e):void {});
+    }
+    if($path==='/exception-captured') {
+        $private='private';
+        set_exception_handler(static function(Throwable $e) use($private):void {});
+    }
+    if($path==='/exception-stack') {
+        set_exception_handler(static function(Throwable $e):void {});
+        set_exception_handler(static function(Throwable $e):void {});
+    }
     if($path==='/handler') { $private='private'; set_error_handler(static fn()=>$private==='private'); }
     if($path==='/handler-stack') { set_error_handler(static fn()=>true); set_error_handler(static fn()=>false); }
     if($path==='/object') $state->setIdentity('private');
@@ -143,6 +155,7 @@ phrunner_on_request(static function() use($boot,$state,$nested,$peer,$closures,$
     $row=['boot'=>$boot,'precision'=>ini_get('precision'),'serialize'=>ini_get('serialize_precision'),
         'locale'=>Locale::getDefault(),'locale_ini'=>ini_get('intl.default_locale'),
         'has_handler'=>get_error_handler()!==null,
+        'has_exception_handler'=>get_exception_handler()!==null,
         'error_log'=>ini_get('error_log'),
         'mime'=>ini_get('default_mimetype'),'socket_timeout'=>ini_get('default_socket_timeout'),
         'tz'=>date_default_timezone_get(),'token'=>$path==='/mutate'?null:strtok(':'),
@@ -214,10 +227,18 @@ phrunner_on_request(static function() use($boot,$state,$nested,$peer,$closures,$
                 safe=req('/handler-safe');after_safe=req('/')
                 assert safe['has_handler'] and not after_safe['has_handler'],(safe,after_safe)
                 assert (safe['boot']==after_safe['boot'])==(mode=='native'),(safe,after_safe)
+                pair=req('/handler-pair');after_pair=req('/')
+                assert pair['has_handler'] and pair['has_exception_handler'],pair
+                assert not after_pair['has_handler'] and not after_pair['has_exception_handler'],after_pair
+                assert (pair['boot']==after_pair['boot']==after_safe['boot'])==(mode=='native'),after_pair
+                for path in ('/exception-captured','/exception-stack'):
+                    dirty=req(path);clean=req('/')
+                    assert dirty['has_exception_handler'] and not clean['has_exception_handler'],(dirty,clean)
+                    assert dirty['boot']!=clean['boot'],(dirty,clean)
                 h=req('/handler');after=req('/')
                 assert h['has_handler'] and not after['has_handler'],(h,after)
                 assert h['boot']!=after['boot'],(h,after)
-                if mode=='native':assert h['boot']==after_safe['boot']==restored['boot'],h
+                if mode=='native':assert h['boot']==clean['boot'] and after_safe['boot']==restored['boot'],h
                 stacked=req('/handler-stack');after_stack=req('/')
                 assert stacked['has_handler'] and not after_stack['has_handler'] and stacked['boot']!=after_stack['boot'],(stacked,after_stack)
                 for path,field,expected in (
@@ -273,5 +294,6 @@ phrunner_on_request(static function() use($boot,$state,$nested,$peer,$closures,$
             diagnostics=(OUT/(mode+'.log')).read_text()
             assert 'SAKER_NATIVE_INI_UNRESTORABLE reason=unreviewed name=default_socket_timeout\n' in diagnostics,diagnostics
             assert 'SAKER_NATIVE_RUNTIME_UNRESTORABLE reason=error-handler\n' in diagnostics,diagnostics
+            assert 'SAKER_NATIVE_RUNTIME_UNRESTORABLE reason=exception-handler\n' in diagnostics,diagnostics
             assert 'SAKER_NATIVE_RUNTIME_UNRESTORABLE reason=database-object\n' in diagnostics,diagnostics
 print('SAKER_NATIVE_RUNTIME_STATE_OK ini, timezone, tokenizer, handler/global recycle, plain property/class/function static and simple request-object restore, complex object recycle and rollback',flush=True)
