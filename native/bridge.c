@@ -832,7 +832,12 @@ static int pr_global_matches(void){
 typedef struct {zend_object *obj;uint32_t slots;zval *values;bool *direct;bool lazy;HashTable *dynamic;} pr_boot_object;
 static __thread pr_boot_object *persistent_objects;
 static __thread uint32_t persistent_objects_count;
+static __thread HashTable *persistent_object_ids;
 static void pr_object_release(void){
+    if(persistent_object_ids){
+        zend_hash_destroy(persistent_object_ids);FREE_HASHTABLE(persistent_object_ids);
+        persistent_object_ids=NULL;
+    }
     for(uint32_t i=0;i<persistent_objects_count;i++){
         pr_boot_object *p=&persistent_objects[i];
         for(uint32_t k=0;k<p->slots;k++)zval_ptr_dtor(&p->values[k]);
@@ -859,11 +864,14 @@ static int pr_object_snapshot(void){
     }
     if(!count)return 1;
     persistent_objects=ecalloc(count,sizeof(pr_boot_object));
+    ALLOC_HASHTABLE(persistent_object_ids);
+    zend_hash_init(persistent_object_ids,count,NULL,NULL,0);
     for(uint32_t i=1;i<store->top;i++){
         zend_object *obj=store->object_buckets[i];
         if(!obj||!IS_OBJ_VALID(obj)||obj->handlers!=zend_get_std_object_handlers())continue;
         pr_boot_object *p=&persistent_objects[persistent_objects_count++];
         p->obj=obj;GC_ADDREF(obj);
+        zend_hash_index_add_ptr(persistent_object_ids,(zend_ulong)(uintptr_t)obj,obj);
         p->slots=obj->ce->default_properties_count;
         p->lazy=zend_object_is_lazy(obj);
         if(p->slots){
@@ -893,15 +901,19 @@ static int pr_object_snapshot(void){
     }
     return !EG(exception);
 }
-// Plain values have no user destructor, resource cleanup, indirect or
-// reference aliases. A bounded recursive check rejects objects even
-// inside arrays; no userland comparison, hook, clone or serialization.
+// Restore only scalars, plain arrays and references to pinned ordinary
+// bootstrap objects. Their object identity is retained and their properties
+// are separately checked. No new object, resource, PHP reference alias,
+// custom handler, userland comparison, hook, clone or serialization.
 static int pr_plain_restore_value(zval *v,unsigned depth,size_t *budget){
     if(!*budget||depth>16)return 0;
     --*budget;
     switch(Z_TYPE_P(v)){
         case IS_NULL:case IS_FALSE:case IS_TRUE:
         case IS_LONG:case IS_DOUBLE:case IS_STRING:return 1;
+        case IS_OBJECT:
+            return persistent_object_ids&&
+                zend_hash_index_exists(persistent_object_ids,(zend_ulong)(uintptr_t)Z_OBJ_P(v));
         case IS_ARRAY:{
             zval *child;
             ZEND_HASH_FOREACH_VAL(Z_ARRVAL_P(v),child){
@@ -912,8 +924,7 @@ static int pr_plain_restore_value(zval *v,unsigned depth,size_t *budget){
         default:return 0;
     }
 }
-static int pr_object_restore(void){
-    size_t budget=65536;
+static int pr_object_preflight(size_t *budget){
     // First preflight every object and property. Do not partly restore
     // an unsupported graph, then run its normal generation shutdown.
     for(uint32_t i=0;i<persistent_objects_count;i++){
@@ -923,10 +934,11 @@ static int pr_object_restore(void){
            zend_object_is_lazy(obj)!=p->lazy)return 0;
         for(uint32_t k=0;k<p->slots;k++){
             zval *raw=OBJ_PROP_NUM(obj,k),*current=pr_global_value(raw);
+            if(p->direct[k]&&(raw!=current||Z_PROP_FLAG_P(raw)!=0))return 0;
             if(pr_global_value_same(&p->values[k],current))continue;
             if(!p->direct[k]||raw!=current||Z_PROP_FLAG_P(raw)!=0||
-               !pr_plain_restore_value(&p->values[k],0,&budget)||
-               !pr_plain_restore_value(raw,0,&budget)){
+               !pr_plain_restore_value(&p->values[k],0,budget)||
+               !pr_plain_restore_value(raw,0,budget)){
                 // Type name only; no property values, credentials or IDs.
                 fprintf(stderr,"SAKER_NATIVE_OBJECT_UNRESTORABLE class=%s\n",ZSTR_VAL(obj->ce->name));
                 return 0;
@@ -945,8 +957,11 @@ static int pr_object_restore(void){
         }
         if(seen!=(p->dynamic?zend_hash_num_elements(p->dynamic):0))return 0;
     }
-    // All changed direct slots passed the preflight. Restoring their
-    // original zval values cannot call user code or close a resource.
+    return 1;
+}
+static void pr_object_apply(void){
+    // All changed direct slots passed the preflight. Pinned bootstrap
+    // objects cannot reach zero references during this operation.
     for(uint32_t i=0;i<persistent_objects_count;i++){
         pr_boot_object *p=&persistent_objects[i];
         for(uint32_t k=0;k<p->slots;k++){
@@ -957,9 +972,92 @@ static int pr_object_restore(void){
             Z_PROP_FLAG_P(raw)=0;
         }
     }
+}
+// Track class statics without eagerly initializing classes. A newly
+// materialized static table has no baseline; recycle rather than guess
+// defaults, especially for inherited statics and dynamic class loading.
+typedef struct {zend_class_entry *ce;uint32_t count;zval *table;zval *values;bool *direct;} pr_boot_static;
+static __thread HashTable *persistent_class_statics;
+static void pr_static_entry_dtor(zval *entry){
+    pr_boot_static *p=Z_PTR_P(entry);
+    if(p->values){
+        for(uint32_t i=0;i<p->count;i++)zval_ptr_dtor(&p->values[i]);
+        efree(p->values);efree(p->direct);
+    }
+    efree(p);
+}
+static void pr_static_release(void){
+    if(persistent_class_statics){
+        zend_hash_destroy(persistent_class_statics);FREE_HASHTABLE(persistent_class_statics);
+        persistent_class_statics=NULL;
+    }
+}
+static int pr_static_snapshot(void){
+    ALLOC_HASHTABLE(persistent_class_statics);
+    zend_hash_init(persistent_class_statics,32,NULL,pr_static_entry_dtor,0);
+    size_t budget=65536;
+    zend_class_entry *ce;
+    ZEND_HASH_FOREACH_PTR(EG(class_table),ce){
+        if(ce->type!=ZEND_USER_CLASS||ce->default_static_members_count<=0||!(ce->ce_flags&ZEND_ACC_LINKED))continue;
+        zend_ulong key=(zend_ulong)(uintptr_t)ce;
+        if(zend_hash_index_exists(persistent_class_statics,key))continue;
+        zval *table=CE_STATIC_MEMBERS(ce);
+        if(!table)continue;
+        uint32_t count=ce->default_static_members_count;
+        if(count>budget||zend_hash_num_elements(persistent_class_statics)>=8192)return 0;
+        budget-=count;
+        pr_boot_static *p=ecalloc(1,sizeof(*p));p->ce=ce;p->count=count;p->table=table;
+        p->values=safe_emalloc(count,sizeof(zval),0);
+        p->direct=safe_emalloc(count,sizeof(bool),0);
+        for(uint32_t i=0;i<count;i++){
+            zval *raw=&table[i],*v=pr_global_value(raw);
+            p->direct[i]=raw==v;
+            ZVAL_COPY(&p->values[i],v);
+        }
+        zend_hash_index_add_ptr(persistent_class_statics,key,p);
+    }ZEND_HASH_FOREACH_END();
+    return !EG(exception);
+}
+static int pr_static_preflight(size_t *budget){
+    if(!persistent_class_statics)return 0;
+    zend_class_entry *ce;
+    ZEND_HASH_FOREACH_PTR(EG(class_table),ce){
+        if(ce->type!=ZEND_USER_CLASS||ce->default_static_members_count<=0||!(ce->ce_flags&ZEND_ACC_LINKED))continue;
+        zval *table=CE_STATIC_MEMBERS(ce);
+        if(!table)continue;
+        pr_boot_static *p=zend_hash_index_find_ptr(persistent_class_statics,(zend_ulong)(uintptr_t)ce);
+        if(!p||p->table!=table||p->count!=(uint32_t)ce->default_static_members_count)return 0;
+        for(uint32_t i=0;i<p->count;i++){
+            zval *raw=&table[i],*v=pr_global_value(raw);
+            if(p->direct[i]&&raw!=v)return 0;
+            if(pr_global_value_same(&p->values[i],v))continue;
+            if(!p->direct[i]||raw!=v||!pr_plain_restore_value(&p->values[i],0,budget)||
+               !pr_plain_restore_value(raw,0,budget)){
+                fprintf(stderr,"SAKER_NATIVE_STATIC_UNRESTORABLE class=%s\n",ZSTR_VAL(ce->name));
+                return 0;
+            }
+        }
+    }ZEND_HASH_FOREACH_END();
+    return 1;
+}
+static void pr_static_apply(void){
+    pr_boot_static *p;
+    ZEND_HASH_FOREACH_PTR(persistent_class_statics,p){
+        for(uint32_t i=0;i<p->count;i++){
+            zval *raw=&p->table[i];
+            if(pr_global_value_same(&p->values[i],pr_global_value(raw)))continue;
+            zval_ptr_dtor(raw);ZVAL_COPY(raw,&p->values[i]);
+        }
+    }ZEND_HASH_FOREACH_END();
+}
+static int pr_boot_state_restore(void){
+    size_t budget=65536;
+    if(!pr_object_preflight(&budget)||!pr_static_preflight(&budget))return 0;
+    pr_object_apply();pr_static_apply();
     return !EG(exception);
 }
 static void pr_runtime_release(void){
+    pr_static_release();
     pr_object_release();
     if(persistent_global_baseline){
         zend_hash_destroy(persistent_global_baseline);
@@ -1313,7 +1411,7 @@ static int pr_native_http_execute(const pr_request *req,pr_response *res) {
             pr_http_clear_globals();
             if(pr_http_unsupported_state()||pr_session_dirty()||EG(exception))goto finished;
             pr_http_end_sapi();
-            if(!pr_global_snapshot()||!pr_object_snapshot())goto finished;
+            if(!pr_global_snapshot()||!pr_object_snapshot()||!pr_static_snapshot())goto finished;
         }
         const zend_long resource_floor=EG(regular_list).nNextFreeElement;
         // Standard multipart POST is parsed by PHP's RFC1867 handler via
@@ -1392,7 +1490,7 @@ static int pr_native_http_execute(const pr_request *req,pr_response *res) {
             fprintf(stderr,"SAKER_NATIVE_RECYCLE stage=runtime-state\n");recycle=1;
         }else if(good&&!pr_global_matches()){
             fprintf(stderr,"SAKER_NATIVE_RECYCLE stage=bootstrap-globals\n");recycle=1;
-        }else if(good&&!pr_object_restore()){
+        }else if(good&&!pr_boot_state_restore()){
             fprintf(stderr,"SAKER_NATIVE_RECYCLE stage=bootstrap-objects\n");recycle=1;
         }
         EG(error_reporting)=persistent_error_reporting;

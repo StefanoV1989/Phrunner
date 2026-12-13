@@ -16,18 +16,25 @@ class FixtureState {
     private ?string $identity=null;
     public array $routes=['original'];
     public mixed $payload=null;
+    public static ?string $staticIdentity=null;
+    public static array $staticRoutes=['original'];
     public string $alias='original';
     public function setIdentity(string $identity):void {$this->identity=$identity;}
     public function identity():?string {return $this->identity;}
 }
 $state=phrunner_run_once(static fn()=>new FixtureState());
 $nested=phrunner_run_once(static fn()=> (object)['child'=>(object)['value'=>'original']]);
+$peer=phrunner_run_once(static fn()=>new FixtureState());
+phrunner_run_once(static function(){
+    FixtureState::$staticIdentity=null;
+    FixtureState::$staticRoutes=['original'];
+});
 $boot=phrunner_run_once(static function(){
     ini_set('precision','12');
     date_default_timezone_set('UTC');
     return bin2hex(random_bytes(8));
 });
-phrunner_on_request(static function() use($boot,$state,$nested){
+phrunner_on_request(static function() use($boot,$state,$nested,$peer){
     header('Content-Type: application/json');
     $path=parse_url($_SERVER['REQUEST_URI'],PHP_URL_PATH);
     if($path==='/mutate'){
@@ -40,6 +47,10 @@ phrunner_on_request(static function() use($boot,$state,$nested){
     if($path==='/object') $state->setIdentity('private');
     if($path==='/object-array') $state->routes[]='private';
     if($path==='/object-graph') $state->payload=(object)['identity'=>'private'];
+    if($path==='/existing-object') $state->payload=$peer;
+    if($path==='/existing-array') $state->payload=[$peer,$state];
+    if($path==='/static') FixtureState::$staticIdentity='private';
+    if($path==='/static-array') FixtureState::$staticRoutes[]='private';
     if($path==='/object-alias') {
         $ref=&$state->alias;
         $ref='private';
@@ -62,7 +73,8 @@ phrunner_on_request(static function() use($boot,$state,$nested){
         'global'=>isset($GLOBALS['private_fixture_identity']),
         'catalog'=>$GLOBALS['catalog']['route']??null,
         'identity'=>$state->identity(),'routes'=>$state->routes,
-        'payload'=>$state->payload,'alias'=>$state->alias,
+        'payload'=>is_array($state->payload)?count($state->payload):($state->payload===$peer?'peer':$state->payload),'alias'=>$state->alias,
+        'static'=>FixtureState::$staticIdentity,'static_routes'=>FixtureState::$staticRoutes,
         'nested'=>$nested->child->value,'dynamic'=>$nested->extra??null];
     echo json_encode($row);
 },native_http:true);
@@ -104,13 +116,15 @@ phrunner_on_request(static function() use($boot,$state,$nested){
                     assert clean['boot']!=dirty['boot'] and not clean['global'] and clean['catalog']=='original',clean
                 for path,field,expected,restore in (
                     ('/object','identity','private',True),('/object-array','routes',['original','private'],True),
+                    ('/existing-object','payload','peer',True),('/existing-array','payload',2,True),
+                    ('/static','static','private',True),('/static-array','static_routes',['original','private'],True),
                     ('/object-graph','payload',{'identity':'private'},False),
                     ('/object-alias','alias','private',False),
                     ('/nested','nested','private',False),('/dynamic','dynamic','private',False)):
                     dirty=req(path);assert dirty[field]==expected,dirty
                     clean=req('/')
                     assert (clean['boot']==dirty['boot'])==(mode=='native' and restore),(path,mode,dirty,clean)
-                    assert clean['identity'] is None and clean['routes']==['original'] and clean['nested']=='original' and clean['dynamic'] is None and clean['payload'] is None and clean['alias']=='original',clean
+                    assert clean['identity'] is None and clean['routes']==['original'] and clean['nested']=='original' and clean['dynamic'] is None and clean['payload'] is None and clean['alias']=='original' and clean['static'] is None and clean['static_routes']==['original'],clean
                 dirty=req('/db');assert dirty['retained'],dirty
                 clean=req('/');assert not clean['retained'] and clean['boot']!=dirty['boot'],clean
                 with sqlite3.connect(db,timeout=1) as conn:
@@ -123,4 +137,4 @@ phrunner_on_request(static function() use($boot,$state,$nested){
                 try:proc.wait(timeout=20)
                 except subprocess.TimeoutExpired:proc.kill();proc.wait()
             assert proc.returncode==0,(mode,proc.returncode)
-print('SAKER_NATIVE_RUNTIME_STATE_OK ini, timezone, tokenizer, handler/global recycle, plain property restore, complex object recycle and rollback',flush=True)
+print('SAKER_NATIVE_RUNTIME_STATE_OK ini, timezone, tokenizer, handler/global recycle, plain property/static/pinned object restore, complex object recycle and rollback',flush=True)
