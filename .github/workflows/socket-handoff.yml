@@ -714,21 +714,38 @@ jobs:
           done
           test "$failures" -eq 0
           python3 -u benchmarks/persistent_native.py --smoke
+      - name: Verify framework Composer runtime
+        run: |
+          export PHP_INI_SCAN_DIR=
+          PHP_BIN="$PWD/.build/php/bin/php"
+          COMPOSER_BIN="$(command -v composer)"
+          "$PHP_BIN" -c "$PWD/php.ini" -r 'echo PHP_VERSION, " ZTS=", PHP_ZTS, PHP_EOL; if (!PHP_ZTS || extension_loaded("redis")) exit(1);'
+          "$PHP_BIN" -c "$PWD/php.ini" "$COMPOSER_BIN" --version
       - name: Probe actual Laravel 13 (not a production compatibility gate)
         run: |
+          export PHP_INI_SCAN_DIR=
+          PHP_BIN="$PWD/.build/php/bin/php"
+          COMPOSER_BIN="$(command -v composer)"
+          composer_runtime() { "$PHP_BIN" -c "$PWD/php.ini" "$COMPOSER_BIN" "$@"; }
           mkdir -p "$RUNNER_TEMP/saker-laravel-fixture" benchmark-results/laravel-native
           printf '%s\n' '{"name":"saker/laravel-fixture","require":{"laravel/framework":"^13.46.0"},"config":{"platform":{"php":"8.5.13"}}}' > "$RUNNER_TEMP/saker-laravel-fixture/composer.json"
-          composer --working-dir="$RUNNER_TEMP/saker-laravel-fixture" install --no-dev --no-interaction --no-scripts --prefer-dist
+          composer_runtime --working-dir="$RUNNER_TEMP/saker-laravel-fixture" install --no-dev --no-interaction --no-scripts --prefer-dist
+          composer_runtime --working-dir="$RUNNER_TEMP/saker-laravel-fixture" check-platform-reqs --no-dev
           cp "$RUNNER_TEMP/saker-laravel-fixture/composer.lock" benchmark-results/laravel-native/composer.lock
-          composer --working-dir="$RUNNER_TEMP/saker-laravel-fixture" audit --locked --no-dev --format=json > benchmark-results/laravel-native/composer-audit.json
+          composer_runtime --working-dir="$RUNNER_TEMP/saker-laravel-fixture" audit --locked --no-dev --format=json > benchmark-results/laravel-native/composer-audit.json
           python3 -u tests/laravel_native_lifecycle.py --vendor "$RUNNER_TEMP/saker-laravel-fixture/vendor" --probe
       - name: Probe actual Symfony 8.2 (not a production compatibility gate)
         run: |
+          export PHP_INI_SCAN_DIR=
+          PHP_BIN="$PWD/.build/php/bin/php"
+          COMPOSER_BIN="$(command -v composer)"
+          composer_runtime() { "$PHP_BIN" -c "$PWD/php.ini" "$COMPOSER_BIN" "$@"; }
           mkdir -p "$RUNNER_TEMP/saker-symfony-fixture" benchmark-results/symfony-native
           printf '%s\n' '{"name":"saker/symfony-fixture","require":{"symfony/framework-bundle":"^8.2.1"},"config":{"platform":{"php":"8.5.13"}}}' > "$RUNNER_TEMP/saker-symfony-fixture/composer.json"
-          composer --working-dir="$RUNNER_TEMP/saker-symfony-fixture" install --no-dev --no-interaction --no-scripts --prefer-dist
+          composer_runtime --working-dir="$RUNNER_TEMP/saker-symfony-fixture" install --no-dev --no-interaction --no-scripts --prefer-dist
+          composer_runtime --working-dir="$RUNNER_TEMP/saker-symfony-fixture" check-platform-reqs --no-dev
           cp "$RUNNER_TEMP/saker-symfony-fixture/composer.lock" benchmark-results/symfony-native/composer.lock
-          composer --working-dir="$RUNNER_TEMP/saker-symfony-fixture" audit --locked --no-dev --format=json > benchmark-results/symfony-native/composer-audit.json
+          composer_runtime --working-dir="$RUNNER_TEMP/saker-symfony-fixture" audit --locked --no-dev --format=json > benchmark-results/symfony-native/composer-audit.json
           python3 -u tests/symfony_native_lifecycle.py --vendor "$RUNNER_TEMP/saker-symfony-fixture/vendor" --probe
       - uses: actions/upload-artifact@v4
         if: always()
