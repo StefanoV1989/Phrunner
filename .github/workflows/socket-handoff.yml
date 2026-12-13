@@ -703,6 +703,13 @@ jobs:
           python3 -u tests/native_termination.py
           python3 -u tests/native_runtime_state.py
           python3 -u benchmarks/persistent_native.py --smoke
+      - name: Probe actual Laravel 13.34.0 (not a production compatibility gate)
+        run: |
+          mkdir -p "$RUNNER_TEMP/saker-laravel-fixture" benchmark-results/laravel-native
+          printf '%s\n' '{"name":"saker/laravel-fixture","require":{"laravel/framework":"13.34.0"},"config":{"platform":{"php":"8.5.13"}}}' > "$RUNNER_TEMP/saker-laravel-fixture/composer.json"
+          composer --working-dir="$RUNNER_TEMP/saker-laravel-fixture" install --no-dev --no-interaction --no-scripts --prefer-dist
+          cp "$RUNNER_TEMP/saker-laravel-fixture/composer.lock" benchmark-results/laravel-native/composer.lock
+          python3 -u tests/laravel_native_lifecycle.py --vendor "$RUNNER_TEMP/saker-laravel-fixture/vendor" --probe
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -714,5 +721,6 @@ jobs:
             benchmark-results/native-sessions
             benchmark-results/native-termination
             benchmark-results/native-runtime
+            benchmark-results/laravel-native
             persistent-native-results
           if-no-files-found: warn

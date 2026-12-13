@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Laravel 13 lifecycle acceptance probe, not a compatibility claim.
-Run with a separately installed actual Laravel 13 application's vendor tree:
-python3 tests/laravel_native_lifecycle.py --vendor /path/to/vendor
-No framework source is modified. Classic and native share the front controller.
+"""Compare real Laravel with classic, fully warm and request-local app lifecycles.
+Use a Composer vendor tree pinned to laravel/framework 13.34.0.
+This is an exploratory compatibility test, NOT a certified integration.
+No framework source, runtime adapter or Laravel-specific server code.
 """
 import argparse,http.client,json,os,pathlib,signal,socket,subprocess,tempfile,time
 ROOT=pathlib.Path(__file__).resolve().parents[1]
@@ -10,6 +10,7 @@ p=argparse.ArgumentParser()
 p.add_argument('--vendor',required=True,type=pathlib.Path)
 p.add_argument('--binary',type=pathlib.Path,default=ROOT/'target/release/phrunner')
 p.add_argument('--output',type=pathlib.Path,default=ROOT/'benchmark-results/laravel-native')
+p.add_argument('--probe',action='store_true',help='report native failures without treating them as a successful compatibility gate')
 args=p.parse_args()
 vendor=args.vendor.resolve()
 assert (vendor/'autoload.php').is_file() and (vendor/'laravel/framework/src/Illuminate/Foundation/Application.php').is_file()
@@ -19,6 +20,7 @@ with tempfile.TemporaryDirectory(prefix='saker-laravel-native-') as td:
     for d in ['public','bootstrap/cache','config','routes','storage/logs','storage/framework/cache/data','storage/framework/sessions','storage/framework/views']:
         (app/d).mkdir(parents=True,exist_ok=True)
     (app/'vendor').symlink_to(vendor,target_is_directory=True)
+    (app/'composer.json').write_text(json.dumps({'name':'saker/laravel-fixture','require':{'laravel/framework':'13.34.0'}}))
     (app/'compat.php').write_bytes((ROOT/'compat/phrunner.php').read_bytes())
     (app/'.phrunner-generation').write_text('fixture')
     (app/'bootstrap/app.php').write_text(r'''<?php
@@ -41,29 +43,46 @@ return Application::configure(basePath: dirname(__DIR__))
                 'cookie'=>Cookie::queued('fixture')?->getValue(),
                 'header'=>request()->header('X-Fixture-Identity'),
                 'boot'=>app('fixture.boot'),
+                'autoload'=>app('fixture.autoload'),
             ]);
         });
     })->create();
 ''')
-    (app/'public/index.php').write_text(r'''<?php
+    front=r'''<?php
 use Illuminate\Http\Request;
+use Illuminate\Contracts\Http\Kernel;
 require_once dirname(__DIR__).'/compat.php';
-$app=phrunner_run_once(static function(){
-    require_once dirname(__DIR__).'/vendor/autoload.php';
+function fixture_application(string $autoload) {
     $app=require dirname(__DIR__).'/bootstrap/app.php';
     $app->instance('fixture.boot',bin2hex(random_bytes(8)));
+    $app->instance('fixture.autoload',$autoload);
     $app->scoped('fixture.scope',static fn()=>request()->header('X-Fixture-Identity'));
     return $app;
+}
+$warm=phrunner_run_once(static function(){
+    require_once dirname(__DIR__).'/vendor/autoload.php';
+    $autoload=bin2hex(random_bytes(8));
+    if(getenv('SAKER_FIXTURE_LOCAL_APP')==='1') return $autoload;
+    $app=fixture_application($autoload);
+    // Warm the real kernel/providers/routes before accepting HTTP. The
+    // request used for bootstrap is neutral, not a real user's identity.
+    $app->instance('request',Request::create('/'));
+    $app->make(Kernel::class)->bootstrap();
+    return $app;
 });
-phrunner_on_request(static fn()=> $app->handleRequest(Request::capture()),native_http:true);
-''')
-    failures=[]
-    for mode in ['classic','native']:
+phrunner_on_request(static function() use($warm) {
+    $app=is_string($warm)?fixture_application($warm):$warm;
+    $app->handleRequest(Request::capture());
+},native_http:true);
+'''
+    (app/'public/index.php').write_text(front)
+    results={}
+    for mode in ['classic','warm','local']:
         with socket.socket() as s:
             s.bind(('127.0.0.1',0));port=s.getsockname()[1]
         cfg=base/(mode+'.toml')
-        cfg.write_text(f'[server]\nlisten="127.0.0.1:{port}"\nphp_threads=1\nmax_inflight=16\n[application]\nroot={json.dumps(str(app))}\n[php]\nini={json.dumps(str(ROOT/"php.ini"))}\npersistent={str(mode=="native").lower()}\n')
-        env=dict(os.environ,APP_ENV='testing',APP_DEBUG='false',APP_KEY='base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=',SESSION_DRIVER='array',CACHE_STORE='array',LOG_CHANNEL='stderr')
+        cfg.write_text(f'[server]\nlisten="127.0.0.1:{port}"\nphp_threads=1\nmax_inflight=16\n[application]\nroot={json.dumps(str(app))}\n[php]\nini={json.dumps(str(ROOT/"php.ini"))}\npersistent={str(mode!="classic").lower()}\n')
+        env=dict(os.environ,APP_ENV='testing',APP_DEBUG='false',APP_KEY='base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=',SESSION_DRIVER='array',CACHE_STORE='array',LOG_CHANNEL='stderr',SAKER_FIXTURE_LOCAL_APP='0' if mode=='warm' else '1')
         env.pop('PHRUNNER_EXPERIMENTAL_PERSISTENT_BOOTSTRAP',None)
         with (args.output/(mode+'.log')).open('wb') as log:
             proc=subprocess.Popen([str(args.binary.resolve()),'--config',str(cfg)],cwd=ROOT,env=env,stdout=log,stderr=subprocess.STDOUT)
@@ -77,23 +96,38 @@ phrunner_on_request(static fn()=> $app->handleRequest(Request::capture()),native
                     assert r.status==200,(mode,r.status,body[:300])
                     return json.loads(body)
                 finally:conn.close()
+            rows=[];failures=[]
             try:
                 for _ in range(100):
                     assert proc.poll() is None,(mode,proc.returncode)
                     try:first=get('alpha');break
                     except OSError:time.sleep(.1)
                 else:raise AssertionError('Laravel fixture not ready')
-                rows=[first,get(),get('beta'),get()]
-                (args.output/(mode+'.json')).write_text(json.dumps(rows,indent=2))
-                for row,identity in zip(rows,['alpha',None,'beta',None]):
+                rows.append(first)
+                for identity in [None,'beta',None,'gamma',None]:
+                    rows.append(get(identity))
+                for row,identity in zip(rows,['alpha',None,'beta',None,'gamma',None]):
                     for k in ['identity','scope','cookie','header']:
-                        if row[k]!=identity:failures.append((mode,k,identity,row[k]))
-                if (len({r['boot'] for r in rows})==1)!=(mode=='native'):
-                    failures.append((mode,'bootstrap lifetime','persistent only in native',None))
+                        if row[k]!=identity:failures.append((k,identity,row[k]))
+                boot_count=len({r['boot'] for r in rows})
+                autoload_count=len({r['autoload'] for r in rows})
+                if boot_count!=(1 if mode=='warm' else len(rows)):
+                    failures.append(('application lifetime',1 if mode=='warm' else len(rows),boot_count))
+                if autoload_count!=(len(rows) if mode=='classic' else 1):
+                    failures.append(('autoload lifetime',len(rows) if mode=='classic' else 1,autoload_count))
+            except (AssertionError,RuntimeError,OSError,ValueError,http.client.HTTPException) as exc:
+                failures.append(('execution',str(exc)))
             finally:
                 if proc.poll() is None:proc.send_signal(signal.SIGINT)
                 try:proc.wait(timeout=20)
                 except subprocess.TimeoutExpired:proc.kill();proc.wait()
-            assert proc.returncode==0,(mode,proc.returncode)
-    assert not failures,failures
-print('SAKER_LARAVEL_NATIVE_LIFECYCLE_OK authentication, scoped services, queued cookies and bootstrap reuse',flush=True)
+            if proc.returncode!=0:failures.append(('server exit',proc.returncode))
+            results[mode]={'passed':not failures,'failures':failures,'rows':rows}
+            print('SAKER_LARAVEL_PROBE',mode,json.dumps(results[mode]),flush=True)
+    (args.output/'results.json').write_text(json.dumps(results,indent=2))
+    assert results['classic']['passed'],results['classic']['failures']
+    if not any(results[m]['passed'] for m in ('warm','local')):
+        print('SAKER_LARAVEL_NATIVE_NOT_VALIDATED: no passing reusable lifecycle',flush=True)
+        if not args.probe:raise SystemExit(1)
+    else:
+        print('SAKER_LARAVEL_PROBE_PASS',','.join(m for m in ('warm','local') if results[m]['passed']),flush=True)

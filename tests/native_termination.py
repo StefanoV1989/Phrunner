@@ -24,7 +24,8 @@ phrunner_on_request(static function() use($boot){
         try { exit('exit-body'); } catch(Throwable $e){echo 'caught';}
         echo 'unreachable';
     }
-    if ($path==='/die') {echo 'die-body';die(7);}
+    if ($path==='/die') {echo 'die-body';die();}
+    if ($path==='/numeric-exit') {echo 'numeric-body';exit(7);}
     if ($path==='/shutdown-exit'){
         register_shutdown_function(static function(){exit('|shutdown-exit');});
         register_shutdown_function(static fn()=>print('|unreachable'));
@@ -75,6 +76,7 @@ phrunner_on_request(static function() use($boot){
                     s,k,b=req(path);assert (s,b)==(status,body),(mode,path,s,b)
                     assert (k==boot)==(mode=='native'),(mode,path,k,boot)
                 if mode=='native':
+                    s,k,b=req('/numeric-exit');assert (s,k,b)==(200,boot,'numeric-body|boot-shutdown:none'),(s,k,b)
                     assert req('/failure')[0]==500
                     s,k,b=req('/');assert s==200 and k!=boot and b=='clean|boot-shutdown:none',(s,k,b)
                 print('SAKER_NATIVE_TERMINATION_MODE_OK',mode,flush=True)
