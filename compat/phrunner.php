@@ -12,8 +12,12 @@ if (!function_exists('phrunner_run_once')) {
         return $callback();
     }
 
-    function phrunner_on_request(callable $callback): void
+    function phrunner_on_request(callable $callback, bool $native_http = false): void
     {
+        if ($native_http) {
+            $callback();
+            return;
+        }
         $server = $_SERVER;
         $input = [
             'method' => (string)($server['REQUEST_METHOD'] ?? 'GET'),

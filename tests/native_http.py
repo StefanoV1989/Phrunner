@@ -1,0 +1,84 @@
+#!/usr/bin/env python3
+"""Native HTTP vs classic: SAPI isolation and persistent bootstrap."""
+import pathlib,tempfile,subprocess,time,http.client,json,os,signal,shutil
+ROOT=pathlib.Path(__file__).resolve().parents[1]
+OUT=ROOT/'benchmark-results/native-http';OUT.mkdir(parents=True,exist_ok=True)
+with tempfile.TemporaryDirectory() as td:
+    base=pathlib.Path(td);app=base/'app';(app/'public').mkdir(parents=True)
+    shutil.copy(ROOT/'compat/phrunner.php',app/'compat.php')
+    marker=app/'.phrunner-generation';marker.write_text('one')
+    (app/'public/index.php').write_text(r'''<?php
+require_once dirname(__DIR__).'/compat.php';
+$boot=phrunner_run_once(static fn()=>bin2hex(random_bytes(8)));
+phrunner_on_request(static function() use ($boot) {
+    $path=parse_url($_SERVER['REQUEST_URI'],PHP_URL_PATH);
+    if ($path==='/failure') throw new RuntimeException('expected');
+    if ($path==='/retain') {
+        $GLOBALS['retained_input']=fopen('php://input','rb');
+        echo 'must not reuse';return;
+    }
+    header('Content-Type: application/json');
+    if (isset($_SERVER['HTTP_X_PRIVATE'])) {
+        header('X-Private: '.$_SERVER['HTTP_X_PRIVATE']);
+        setcookie('private','value');http_response_code(201);
+    }
+    $raw=file_get_contents('php://input');
+    ob_start();
+    echo json_encode(['boot'=>$boot,'get'=>$_GET,'post'=>$_POST,'cookie'=>$_COOKIE,
+      'request'=>$_REQUEST,'files'=>$_FILES,'method'=>$_SERVER['REQUEST_METHOD'],
+      'auth'=>$_SERVER['HTTP_AUTHORIZATION']??'','user'=>$_SERVER['PHP_AUTH_USER']??'',
+      'password'=>$_SERVER['PHP_AUTH_PW']??'','body'=>$raw,
+      'raw_again'=>file_get_contents('php://input'),'time'=>$_SERVER['REQUEST_TIME_FLOAT']]);
+    ob_end_flush();
+}, native_http: true);
+''')
+    env=dict(os.environ);env.pop('PHRUNNER_EXPERIMENTAL_PERSISTENT_BOOTSTRAP',None)
+    for mode,port in [('native',18097),('classic',18098)]:
+        cfg=base/(mode+'.toml')
+        cfg.write_text(f'[server]\nlisten="127.0.0.1:{port}"\nphp_threads=1\nmax_inflight=16\n[application]\nroot={json.dumps(str(app))}\n[php]\nini={json.dumps(str(ROOT/"php.ini"))}\npersistent={str(mode=="native").lower()}\n')
+        with (OUT/(mode+'.log')).open('wb') as log:
+            p=subprocess.Popen([str(ROOT/'target/release/phrunner'),'--config',str(cfg)],cwd=ROOT,env=env,stdout=log,stderr=subprocess.STDOUT)
+            def req(path='/',method='GET',headers=None,body=None):
+                conn=http.client.HTTPConnection('127.0.0.1',port,timeout=5)
+                try:
+                    conn.request(method,path,body=body,headers=headers or {})
+                    r=conn.getresponse();data=r.read()
+                    return r.status,r.headers,json.loads(data) if r.status in (200,201) else data
+                finally:conn.close()
+            try:
+                for _ in range(100):
+                    assert p.poll() is None,p.returncode
+                    try:
+                        s,h,a=req();assert s==200;break
+                    except OSError:time.sleep(.1)
+                else:raise RuntimeError('not ready')
+                s,h,b=req('/?q[]=one&q[]=two','POST',{'Content-Type':'application/x-www-form-urlencoded','Cookie':'sid=one','Authorization':'Basic dXNlcjpwYXNz','X-Private':'one'},b'field=secret')
+                assert s==201 and h['X-Private']=='one' and h['Set-Cookie'],(s,h,b)
+                assert b['get']=={'q':['one','two']} and b['post']=={'field':'secret'} and b['cookie']=={'sid':'one'},b
+                assert b['request']=={'q':['one','two'],'field':'secret'} and b['user']=='user' and b['password']=='pass',b
+                assert b['body']==b['raw_again']=='field=secret' and b['method']=='POST',b
+                assert (b['boot']==a['boot'])==(mode=='native'),b
+                s,h,c=req()
+                assert s==200 and not h['X-Private'] and not h['Set-Cookie'],(s,h,c)
+                for k in ('get','post','cookie','request','files'):assert c[k]==[],c
+                for k in ('auth','user','password','body','raw_again'):assert c[k]=='',c
+                assert c['method']=='GET' and c['time']>=b['time'],c
+                assert (c['boot']==b['boot'])==(mode=='native')
+                s,h,d=req('/','PUT',{'Content-Type':'application/json'},b'{"private":1}')
+                assert s==200 and d['body']==d['raw_again']=='{"private":1}' and d['post']==[],d
+                if mode=='native':
+                    assert req('/','POST',{'Content-Type':'multipart/form-data; boundary=x'},b'--x--')[0]==415
+                    assert req('/failure')[0]==500
+                    s,h,e=req();assert s==200 and e['boot']!=d['boot']
+                    assert req('/retain','POST',{'Content-Type':'application/json'},b'private')[0]==500
+                    s,h,f=req();assert s==200 and f['boot']!=e['boot'] and f['body']==''
+                    tmp=app/'new-marker';tmp.write_text('two');tmp.replace(marker)
+                    s,h,g=req();assert s==200 and g['boot']!=f['boot']
+                print('NATIVE_HTTP_MODE_OK',mode,flush=True)
+            finally:
+                if p.poll() is None:p.send_signal(signal.SIGINT)
+                try:p.wait(timeout=20)
+                except subprocess.TimeoutExpired:p.kill();p.wait()
+                log.flush()
+            assert p.returncode==0,p.returncode
+print('SAKER_NATIVE_HTTP_OK superglobals, SAPI, body, response, recycle and fallback',flush=True)

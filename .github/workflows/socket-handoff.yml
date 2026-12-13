@@ -176,6 +176,8 @@ jobs:
           PHP_CONFIG="$PWD/.build/php/bin/php-config" cargo test --release --lib mysql_wire::
           env PHRUNNER_NATIVE_MYSQL=1 PHRUNNER_PROXY_UPSTREAM=127.0.0.1:13306 PHRUNNER_PROXY_USER=phrunner_ci PHRUNNER_PROXY_DB=phrunner_ci PHRUNNER_PROXY_PASSWORD=phrunner-ci-test-only PHRUNNER_PROXY_UPSTREAM_PASSWORD=phrunner-ci-test-only PHRUNNER_PROXY_MAX=4 PHRUNNER_BENCH_DSN='mysql:host=127.0.0.1;port=13306;dbname=phrunner_ci;charset=utf8mb4' PHRUNNER_BENCH_USER=phrunner_ci PHRUNNER_BENCH_PASSWORD=phrunner-ci-test-only python3 -u tests/mysql_native.py
           python3 -u tests/postgres_native_pdo.py
+          python3 -u tests/inline_persistent.py
+          python3 -u tests/native_http.py
           sudo python3 -u tests/db_multi_pool.py
       - name: Verify static HTTP validators and byte ranges
         if: ${{ (github.event_name == 'push' && (contains(github.event.head_commit.message, '[checkpoint]') || contains(github.event.head_commit.message, '[benchmark]'))) || (github.event_name == 'workflow_dispatch' && (!inputs.master_only || inputs.benchmark)) }}
@@ -543,6 +545,8 @@ jobs:
           PHP_CONFIG="$PWD/.build/php/bin/php-config" cargo test --release --lib mysql_wire::
           env PHRUNNER_NATIVE_MYSQL=1 PHRUNNER_PROXY_UPSTREAM=127.0.0.1:13306 PHRUNNER_PROXY_USER=phrunner_ci PHRUNNER_PROXY_DB=phrunner_ci PHRUNNER_PROXY_PASSWORD=phrunner-ci-test-only PHRUNNER_PROXY_UPSTREAM_PASSWORD=phrunner-ci-test-only PHRUNNER_PROXY_MAX=4 PHRUNNER_BENCH_DSN='mysql:host=127.0.0.1;port=13306;dbname=phrunner_ci;charset=utf8mb4' PHRUNNER_BENCH_USER=phrunner_ci PHRUNNER_BENCH_PASSWORD=phrunner-ci-test-only python3 -u tests/mysql_native.py
           python3 -u tests/postgres_native_pdo.py
+          python3 -u tests/inline_persistent.py
+          python3 -u tests/native_http.py
           sudo python3 -u tests/db_multi_pool.py
 
   benchmark-retry:

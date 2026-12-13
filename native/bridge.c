@@ -3,6 +3,11 @@
 #include <SAPI.h>
 #include <php_main.h>
 #include <php_variables.h>
+#include <php_output.h>
+#include <php_streams.h>
+#include <ext/standard/basic_functions.h>
+#include <ext/session/php_session.h>
+#include <strings.h>
 #include <sapi/embed/php_embed.h>
 #include <Zend/zend_signal.h>
 #include <Zend/zend_exceptions.h>
@@ -129,9 +134,15 @@ static void pr_log(const char *message, int type) {
 static int pr_inline_mode;
 static __thread int pr_registration_open;
 static __thread zval persistent_handler;
+static __thread int persistent_native_http;
 
 ZEND_BEGIN_ARG_INFO_EX(arginfo_phrunner_callback, 0, 0, 1)
     ZEND_ARG_CALLABLE_INFO(0, callback, 0)
+ZEND_END_ARG_INFO()
+
+ZEND_BEGIN_ARG_INFO_EX(arginfo_phrunner_on_request, 0, 0, 1)
+    ZEND_ARG_CALLABLE_INFO(0, callback, 0)
+    ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, native_http, _IS_BOOL, 0, "false")
 ZEND_END_ARG_INFO()
 
 PHP_FUNCTION(phrunner_run_once) {
@@ -156,8 +167,11 @@ PHP_FUNCTION(phrunner_run_once) {
 
 PHP_FUNCTION(phrunner_on_request) {
     zval *callback;
-    ZEND_PARSE_PARAMETERS_START(1,1)
+    bool native_http=false;
+    ZEND_PARSE_PARAMETERS_START(1,2)
         Z_PARAM_ZVAL(callback)
+        Z_PARAM_OPTIONAL
+        Z_PARAM_BOOL(native_http)
     ZEND_PARSE_PARAMETERS_END();
     if (!pr_registration_open || !Z_ISUNDEF(persistent_handler)) {
         zend_throw_error(NULL,"phrunner_on_request requires exactly one registration during index.php bootstrap");
@@ -168,6 +182,7 @@ PHP_FUNCTION(phrunner_on_request) {
         RETURN_THROWS();
     }
     ZVAL_COPY(&persistent_handler,callback);
+    persistent_native_http=native_http;
     RETURN_NULL();
 }
 
@@ -301,7 +316,7 @@ static const zend_function_entry pr_inline_functions[] = {
     PHP_FE(server_create_download_from_data,arginfo_server_create_download_from_data)
     PHP_FE(server_revoke_download,arginfo_server_revoke_download)
     PHP_FE(phrunner_run_once,arginfo_phrunner_callback)
-    PHP_FE(phrunner_on_request,arginfo_phrunner_callback)
+    PHP_FE(phrunner_on_request,arginfo_phrunner_on_request)
     PHP_FE_END
 };
 
@@ -537,12 +552,74 @@ static __thread int persistent_started;
 static __thread uint64_t persistent_generation;
 static __thread unsigned persistent_count;
 static __thread zend_long persistent_timeout;
+static __thread int persistent_http_idle;
+static __thread uint32_t persistent_shutdown_count;
+
+static uint32_t pr_shutdown_count(void) {
+    return BG(user_shutdown_function_names)?zend_hash_num_elements(BG(user_shutdown_function_names)):0;
+}
+static void pr_http_clear_globals(void) {
+    static const char *names[]={"_GET","_POST","_COOKIE","_SERVER","_FILES","_ENV","_REQUEST"};
+    for(size_t i=0;i<sizeof(names)/sizeof(names[0]);i++)
+        zend_hash_str_del(&EG(symbol_table),names[i],strlen(names[i]));
+    for(int i=0;i<NUM_TRACK_VARS;i++){
+        zval_ptr_dtor(&PG(http_globals)[i]);
+        ZVAL_UNDEF(&PG(http_globals)[i]);
+    }
+}
+// php://input wrappers borrow the backing stream. Never free that stream
+// while a wrapper is still retained; recycle the full Zend context instead.
+static int pr_http_input_retained(void) {
+    zval *v;
+    ZEND_HASH_FOREACH_VAL(&EG(regular_list),v) {
+        if(Z_TYPE_P(v)!=IS_RESOURCE)continue;
+        zend_resource *r=Z_RES_P(v);
+        if(r->type==php_file_le_stream()||r->type==php_file_le_pstream()){
+            php_stream *s=(php_stream *)r->ptr;
+            if(s&&s->ops&&s->ops->label&&!strcmp(s->ops->label,"Input"))return 1;
+        }
+    } ZEND_HASH_FOREACH_END();
+    return 0;
+}
+static int pr_http_unsupported_state(void) {
+    return PS(session_status)==php_session_active||PS(id)!=NULL||
+        zend_hash_str_exists(&EG(symbol_table),"_SESSION",sizeof("_SESSION")-1)||
+        pr_shutdown_count()!=persistent_shutdown_count||
+        SG(rfc1867_uploaded_files)!=NULL||pr_http_input_retained();
+}
+static void pr_http_end_sapi(void) {
+    if(SG(request_info).request_body){
+        php_stream *body=SG(request_info).request_body;
+        SG(request_info).request_body=NULL;
+        php_stream_close(body);
+    }
+    if(!Z_ISUNDEF(SG(callback_func))){
+        zval_ptr_dtor(&SG(callback_func));ZVAL_UNDEF(&SG(callback_func));
+    }
+    sapi_deactivate();
+    memset(&SG(request_info),0,sizeof(SG(request_info)));
+    SG(server_context)=NULL;
+    persistent_http_idle=1;
+}
+static void pr_http_neutral_sapi(void) {
+    if(!persistent_http_idle)return;
+    SG(server_context)=NULL;
+    memset(&SG(request_info),0,sizeof(SG(request_info)));
+    SG(request_info).request_method="GET";
+    SG(request_info).request_uri="/";
+    SG(request_info).query_string="";
+    php_output_activate();
+    sapi_activate();
+    SG(sapi_started)=1;
+    persistent_http_idle=0;
+}
 
 void pr_persistent_shutdown(void) {
     if (!persistent_started) return;
     zend_unset_timeout();
     SG(server_context)=NULL;
     zend_first_try {
+        pr_http_neutral_sapi();
         if (!Z_ISUNDEF(persistent_dispatch)) zval_ptr_dtor(&persistent_dispatch);
         ZVAL_UNDEF(&persistent_dispatch);
         if (!Z_ISUNDEF(persistent_handler)) zval_ptr_dtor(&persistent_handler);
@@ -554,6 +631,8 @@ void pr_persistent_shutdown(void) {
     } zend_end_try();
     persistent_started=0;
     persistent_count=0;
+    persistent_native_http=0;
+    persistent_http_idle=0;
 }
 static int persistent_boot(const char *path,uint64_t generation) {
     SG(server_context)=NULL;
@@ -572,6 +651,8 @@ static int persistent_boot(const char *path,uint64_t generation) {
     SG(sapi_headers).http_response_code=200;
     ZVAL_UNDEF(&persistent_handler);
     ZVAL_UNDEF(&persistent_dispatch);
+    persistent_native_http=0;
+    persistent_http_idle=0;
     volatile int success=0;
     zend_first_try {
         if (php_request_startup()!=SUCCESS) abort();
@@ -598,6 +679,8 @@ static int persistent_boot(const char *path,uint64_t generation) {
            a fixed, trusted PHP trampoline; NULL forces a full recycle. */
         if (success) {
             success=zend_eval_string(
+                persistent_native_http?
+                "static function($handler) { try { $handler(); return true; } catch (\\Throwable $error) { return false; } }":
                 "static function($handler, array $request) { try { return $handler($request); } catch (\\Throwable $error) { return null; } }",
                 &persistent_dispatch,"PHrunner persistent dispatch")==SUCCESS
                 && !EG(exception) && zend_is_callable(&persistent_dispatch,0,NULL);
@@ -611,11 +694,90 @@ static int persistent_boot(const char *path,uint64_t generation) {
     // A Zend request spans the worker generation, not the logical request.
     // Stop the bootstrap timer before waiting idle for the next HTTP job.
     persistent_timeout=INI_INT("max_execution_time");
+    persistent_shutdown_count=pr_shutdown_count();
     zend_unset_timeout();
     persistent_generation=generation;
     persistent_count=0;
     return 1;
 }
+// New native path: regular SAPI variables and I/O, no framework adapter.
+// The Zend application context stays alive on successful logical requests.
+static int pr_native_http_execute(const pr_request *req,pr_response *res) {
+    pr_context context={req,res,0,0,0};
+    volatile int good=0;
+    pr_diagnostic_mode=req->diagnostic_mode;
+    pr_diagnostic_response=pr_diagnostic_mode?res:NULL;
+    zend_first_try {
+        zend_set_timeout(persistent_timeout,0);
+        if(!persistent_http_idle){
+            // First logical request: discard all bootstrap HTTP state.
+            php_output_discard_all();
+            php_output_deactivate();
+            if(pr_http_unsupported_state()||EG(exception))goto finished;
+            pr_http_clear_globals();
+            pr_http_end_sapi();
+        }
+        if(req->content_type&&!strncasecmp(req->content_type,"multipart/form-data",19)){
+            res->status=415;good=1;goto finished;
+        }
+        SG(server_context)=&context;
+        SG(request_info).request_method=req->method;
+        SG(request_info).request_uri=(char *)req->uri;
+        SG(request_info).query_string=(char *)req->query;
+        SG(request_info).path_translated=(char *)req->script;
+        SG(request_info).content_type=req->content_type;
+        SG(request_info).content_length=(zend_long)req->body_len;
+        SG(sapi_headers).http_response_code=200;
+        php_output_activate();
+        if(req->authorization&&req->authorization[0])php_handle_auth_data(req->authorization);
+        sapi_activate();
+        SG(request_info).proto_num=req->proto_num;
+        SG(sapi_started)=1;
+        persistent_http_idle=0;
+        PG(during_request_startup)=0;
+        PG(connection_status)=PHP_CONNECTION_NORMAL;
+        if(PG(expose_php)&&!SG(headers_sent))
+            sapi_add_header("X-Powered-By: PHP/" PHP_VERSION,sizeof("X-Powered-By: PHP/" PHP_VERSION)-1,1);
+        if(PG(output_handler)&&PG(output_handler)[0]){
+            zval oh;ZVAL_STRING(&oh,PG(output_handler));
+            php_output_start_user(&oh,0,PHP_OUTPUT_HANDLER_STDFLAGS);zval_ptr_dtor(&oh);
+        }else if(PG(output_buffering)){
+            php_output_start_user(NULL,PG(output_buffering)>1?PG(output_buffering):0,PHP_OUTPUT_HANDLER_STDFLAGS);
+        }else if(PG(implicit_flush))php_output_set_implicit_flush(1);
+        php_hash_environment();
+        // Cached opcodes may fetch an auto-global without compiling again.
+        zend_is_auto_global_str("_SERVER",sizeof("_SERVER")-1);
+        zend_is_auto_global_str("_ENV",sizeof("_ENV")-1);
+        zend_is_auto_global_str("_REQUEST",sizeof("_REQUEST")-1);
+        zval arg,result;ZVAL_COPY(&arg,&persistent_handler);ZVAL_UNDEF(&result);
+        good=call_user_function(EG(function_table),NULL,&persistent_dispatch,&result,1,&arg)==SUCCESS&&
+            !EG(exception)&&Z_TYPE(result)==IS_TRUE;
+        zval_ptr_dtor(&arg);
+        if(!Z_ISUNDEF(result))zval_ptr_dtor(&result);
+        if(!good||pr_http_unsupported_state()){good=0;goto finished;}
+        // Buffered output only in B1, no streaming claim.
+        php_output_end_all();
+        if(sapi_send_headers()==FAILURE||EG(exception)||res->failed||
+           pr_http_unsupported_state()||INI_INT("max_execution_time")!=persistent_timeout){good=0;goto finished;}
+        php_output_deactivate();
+        pr_http_clear_globals();
+        if(EG(exception)||pr_http_unsupported_state()){good=0;goto finished;}
+        pr_http_end_sapi();
+        good=!EG(exception)&&!res->failed;
+finished:
+        zend_unset_timeout();
+        if(EG(exception)){zend_clear_exception();good=0;}
+    } zend_catch {fprintf(stderr,"PHrunner: native HTTP bailout; refusing reuse\n");abort();} zend_end_try();
+    SG(server_context)=NULL;
+    pr_diagnostic_response=NULL;pr_diagnostic_mode=0;
+    if(!good){
+        pr_persistent_shutdown();
+        res->failed=1;res->execution_failed=1;
+        return -1;
+    }
+    return 0;
+}
+
 int pr_persistent_execute(const pr_request *req,pr_response *res,const char *bootstrap,uint64_t generation) {
     memset(res,0,sizeof(*res));res->status=500;
     if (persistent_started && (persistent_generation!=generation || persistent_count>=10000)) {
@@ -630,6 +792,11 @@ int pr_persistent_execute(const pr_request *req,pr_response *res,const char *boo
     }
     ++persistent_count;
     uint64_t execute_begin=req->profile?pr_now_ns():0;
+    if(persistent_native_http){
+        int rc=pr_native_http_execute(req,res);
+        if(req->profile)res->execute_ns=pr_elapsed(execute_begin,pr_now_ns());
+        return rc;
+    }
     /* The adapter owns superglobals and scoped application state. It must
        return an explicit status/header/body tuple, not send SAPI output. */
     pr_context context={req,res,0,0,0};
