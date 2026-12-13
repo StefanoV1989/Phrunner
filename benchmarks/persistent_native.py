@@ -129,7 +129,7 @@ with tempfile.TemporaryDirectory(prefix='saker-persistent-bench-') as td:
                     if not args.smoke:
                         # Sample the actual bootstrap marker before and after
                         # each workload. Four PHP threads imply at most four
-                        # initial generations, plus intentional 10k-request rotations.
+                        # initial generations plus intentional request-limit rotations.
                         ids={first['id'],secret['id'],clean['id']}
                         def check_generations():
                             for _ in range(16):
@@ -139,71 +139,8 @@ with tempfile.TemporaryDirectory(prefix='saker-persistent-bench-') as td:
                             if mode=='classic':assert len(ids)>1,(label,'classic did not reinitialize')
                             else:
                                 log_text=(args.output/(label+'.server.log')).read_text(errors='replace')
-                                rotations=re.findall(r'^SAKER_PERSISTENT_ROTATE reason=request-limit requests=10000
-                        check_generations()
-                        for concurrency in (16,64):
-                            wrk(portnum,3,concurrency,label+f'-c{concurrency}-warmup')
-                            before=cpu(p.pid);t=time.monotonic()
-                            row=wrk(portnum,args.seconds,concurrency,label+f'-c{concurrency}')
-                            elapsed=time.monotonic()-t
-                            row.update(mode=mode,jit=jit,repeat=repeat,concurrency=concurrency,cold_first_response_ms=cold_ms,
-                                cpu_cores=(cpu(p.pid)-before)/elapsed,rss_kb=rss(p.pid),jit_status=j)
-                            assert get(portnum,'/work?k=7')==expected,label
-                            check_generations()
-                            row['sampled_bootstrap_generations']=len(ids)
-                            row['scheduled_rotations_total']=check_generations()
-                            samples.append(row)
-                            (args.output/'samples.json').write_text(json.dumps(samples,indent=2))
-                            print('SAKER_PERSISTENT_SAMPLE',json.dumps(row),flush=True)
-                finally:
-                    if p.poll() is None:p.send_signal(signal.SIGINT)
-                    try:p.wait(timeout=25)
-                    except subprocess.TimeoutExpired:p.kill();p.wait()
-                assert p.returncode==0,(label,p.returncode)
-            if not args.smoke and mode=='native':
-                assert 'SAKER_NATIVE_RECYCLE' not in (args.output/(label+'.server.log')).read_text(errors='replace'),(label,'native recycle during workload')
-if not args.smoke:
-    summary=[]
-    for mode,jit in MODES:
-        for concurrency in (16,64):
-            rows=[x for x in samples if (x['mode'],x['jit'],x['concurrency'])==(mode,jit,concurrency)]
-            assert len(rows)==args.repeats
-            summary.append(dict(mode=mode,jit=jit,concurrency=concurrency,**{k:statistics.median(x[k] for x in rows) for k in ('rps','p50_us','p95_us','p99_us','cpu_cores','cold_first_response_ms')},median_rss_kb=statistics.median(x['rss_kb']['VmRSS'] for x in rows)))
-    (args.output/'summary.json').write_text(json.dumps(summary,indent=2))
-print('SAKER_PERSISTENT_JIT_MATRIX_OK', 'smoke' if args.smoke else 'benchmark',flush=True)
-,log_text,re.M)
-                                all_rotations=re.findall(r'^SAKER_PERSISTENT_ROTATE .*
-                        check_generations()
-                        for concurrency in (16,64):
-                            wrk(portnum,3,concurrency,label+f'-c{concurrency}-warmup')
-                            before=cpu(p.pid);t=time.monotonic()
-                            row=wrk(portnum,args.seconds,concurrency,label+f'-c{concurrency}')
-                            elapsed=time.monotonic()-t
-                            row.update(mode=mode,jit=jit,repeat=repeat,concurrency=concurrency,cold_first_response_ms=cold_ms,
-                                cpu_cores=(cpu(p.pid)-before)/elapsed,rss_kb=rss(p.pid),jit_status=j)
-                            assert get(portnum,'/work?k=7')==expected,label
-                            check_generations()
-                            row['sampled_bootstrap_generations']=len(ids)
-                            samples.append(row)
-                            (args.output/'samples.json').write_text(json.dumps(samples,indent=2))
-                            print('SAKER_PERSISTENT_SAMPLE',json.dumps(row),flush=True)
-                finally:
-                    if p.poll() is None:p.send_signal(signal.SIGINT)
-                    try:p.wait(timeout=25)
-                    except subprocess.TimeoutExpired:p.kill();p.wait()
-                assert p.returncode==0,(label,p.returncode)
-            if not args.smoke and mode=='native':
-                assert 'SAKER_NATIVE_RECYCLE' not in (args.output/(label+'.server.log')).read_text(errors='replace'),(label,'native recycle during workload')
-if not args.smoke:
-    summary=[]
-    for mode,jit in MODES:
-        for concurrency in (16,64):
-            rows=[x for x in samples if (x['mode'],x['jit'],x['concurrency'])==(mode,jit,concurrency)]
-            assert len(rows)==args.repeats
-            summary.append(dict(mode=mode,jit=jit,concurrency=concurrency,**{k:statistics.median(x[k] for x in rows) for k in ('rps','p50_us','p95_us','p99_us','cpu_cores','cold_first_response_ms')},median_rss_kb=statistics.median(x['rss_kb']['VmRSS'] for x in rows)))
-    (args.output/'summary.json').write_text(json.dumps(summary,indent=2))
-print('SAKER_PERSISTENT_JIT_MATRIX_OK', 'smoke' if args.smoke else 'benchmark',flush=True)
-,log_text,re.M)
+                                all_rotations=[line for line in log_text.splitlines() if line.startswith('SAKER_PERSISTENT_ROTATE ')]
+                                rotations=[line for line in all_rotations if line=='SAKER_PERSISTENT_ROTATE reason=request-limit requests=10000']
                                 assert len(rotations)==len(all_rotations),(label,'unexpected rotation reason',all_rotations)
                                 assert 'SAKER_NATIVE_RECYCLE' not in log_text and 'SAKER_NATIVE_REQUEST_REJECTED' not in log_text,(label,'unsafe native recycle')
                                 assert len(ids)<=4+len(rotations),(label,'unexplained bootstrap generations',len(ids),len(rotations))
@@ -218,7 +155,7 @@ print('SAKER_PERSISTENT_JIT_MATRIX_OK', 'smoke' if args.smoke else 'benchmark',f
                             row.update(mode=mode,jit=jit,repeat=repeat,concurrency=concurrency,cold_first_response_ms=cold_ms,
                                 cpu_cores=(cpu(p.pid)-before)/elapsed,rss_kb=rss(p.pid),jit_status=j)
                             assert get(portnum,'/work?k=7')==expected,label
-                            check_generations()
+                            row['scheduled_rotations_total']=check_generations()
                             row['sampled_bootstrap_generations']=len(ids)
                             samples.append(row)
                             (args.output/'samples.json').write_text(json.dumps(samples,indent=2))

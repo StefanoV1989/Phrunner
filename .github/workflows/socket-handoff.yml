@@ -670,6 +670,8 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
+      - name: Validate Python benchmark syntax before native compilation
+        run: python3 -m py_compile benchmarks/persistent_native.py
       - name: Install native dependencies
         run: |
           sudo apt-get update
