@@ -82,6 +82,7 @@ phrunner_on_request(static function() use($boot,$state,$nested,$peer,$closures,$
         ini_set('precision','4');
         ini_set('serialize_precision','3');
         ini_set('default_mimetype','');
+        Locale::setDefault('ja_JP');
         date_default_timezone_set('Asia/Tokyo');
         strtok('private:token',':');
     }
@@ -131,6 +132,7 @@ phrunner_on_request(static function() use($boot,$state,$nested,$peer,$closures,$
         $GLOBALS['retained_database']=$pdo;
     }
     $row=['boot'=>$boot,'precision'=>ini_get('precision'),'serialize'=>ini_get('serialize_precision'),
+        'locale'=>Locale::getDefault(),'locale_ini'=>ini_get('intl.default_locale'),
         'mime'=>ini_get('default_mimetype'),'socket_timeout'=>ini_get('default_socket_timeout'),
         'tz'=>date_default_timezone_get(),'token'=>$path==='/mutate'?null:strtok(':'),
         'retained'=>isset($GLOBALS['retained_database']),
@@ -182,6 +184,8 @@ phrunner_on_request(static function() use($boot,$state,$nested,$peer,$closures,$
                 changed=req('/mutate')
                 assert changed['precision']=='4' and changed['serialize']=='3' and changed['tz']=='Asia/Tokyo',changed
                 clean=req('/')
+                assert changed['locale']=='ja_JP' and changed['locale_ini']=='ja_JP',changed
+                assert clean['locale']==first['locale'] and clean['locale_ini']==first['locale_ini'],(first,clean)
                 assert changed['mime']=='' and clean['mime']==first['mime'],(changed,clean)
                 assert clean['precision']=='12' and clean['serialize']==first['serialize'] and clean['tz']=='UTC' and clean['token'] is False,clean
                 assert (clean['boot']==changed['boot']==first['boot'])==(mode=='native'),clean

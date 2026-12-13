@@ -742,7 +742,7 @@ static int pr_ini_equal(zend_string *a,zend_string *b){
     return a==b||(a&&b&&zend_string_equals(a,b));
 }
 static int pr_ini_safe_restore(zend_string *name){
-    static const char *safe[]={"precision","serialize_precision","default_charset","default_mimetype","display_errors","log_errors","error_reporting","memory_limit","date.timezone"};
+    static const char *safe[]={"precision","serialize_precision","default_charset","default_mimetype","display_errors","log_errors","error_reporting","memory_limit","date.timezone","intl.default_locale"};
     if(ZSTR_LEN(name)>=8&&!memcmp(ZSTR_VAL(name),"session.",8))return 1;
     for(size_t i=0;i<sizeof(safe)/sizeof(safe[0]);i++)
         if(zend_string_equals_cstr(name,safe[i],strlen(safe[i])))return 1;
