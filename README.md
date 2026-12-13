@@ -72,43 +72,41 @@ Persistent mode is explicitly different. Put only stable worker initialization (
 
 Adding the optional callback adapter to an application is not sufficient to activate persistent mode: set `php.persistent = true`, create the private generation marker and restart/replace the instance. The portable helper keeps the same entrypoint compatible with classic PHP. A live worker cannot safely replace already loaded PHP classes/functions or its bootstrapped objects merely because a file changed on disk. Restart the instance after persistent-mode source/vendor/config deployment. The generation marker recycles worker state, not necessarily the process-wide OPcache. Normal file-based hot deployment applies to classic mode, not arbitrary persistent application changes. Never assume persistent mode has FPM's isolation or leak characteristics. Use classic mode when the application cannot implement and validate request cleanup.
 
-## Optional persistent bootstrap — one entrypoint
+## Optional Saker Callback — PHP without a framework
 
-Enable the mode explicitly in the existing configuration:
+Enable explicitly with [php] persistent = true and entrypoints = ["/index.php"] in Saker's TOML configuration. Create the private .phrunner-generation marker in the application root. Copy [the portable helper](compat/phrunner.php) outside the public directory.
 
-```toml
-[php]
-ini = "/opt/phrunner/php.ini"
-entrypoints = ["/index.php"]
-persistent = true
-```
-
-Create the private generation marker (`printf 'initial\n' > .phrunner-generation` in the application root). Copy [compat/phrunner.php](compat/phrunner.php) into your private `bootstrap/phrunner-compat.php`. Then wrap your existing `public/index.php`:
-
-```php
+~~~php
 <?php
-require_once dirname(__DIR__).'/bootstrap/phrunner-compat.php';
+require_once __DIR__.'/../phrunner.php';
 
-$app = phrunner_run_once(static function () {
-    require_once dirname(__DIR__).'/vendor/autoload.php';
-    return require dirname(__DIR__).'/bootstrap/app.php';
-});
+// Once per worker in Saker Callback; once per request on ordinary PHP.
+$routes = phrunner_run_once(fn() => ['/' => 'Hello from PHP!']);
 
-phrunner_on_request(static function (array $request) use ($app): array {
-    // Handle the request using your application's lifecycle and reset state.
+phrunner_on_request(static function (array $request) use ($routes): array {
+    $path = parse_url($request['uri'], PHP_URL_PATH);
     return [
-        'status' => 200,
-        'headers' => ['Content-Type: application/json'],
-        'body' => json_encode(['ok' => true], JSON_THROW_ON_ERROR),
+        'status' => isset($routes[$path]) ? 200 : 404,
+        'headers' => ['Content-Type: text/plain; charset=utf-8'],
+        'body' => $routes[$path] ?? 'Not found',
     ];
 });
-```
+~~~
 
-The same index runs under normal PHP/FPM using the portable fallback. In Saker Server persistent mode the native functions are available before Composer: `phrunner_run_once` executes during worker bootstrap and returns its result; `phrunner_on_request` registers one callback for subsequent requests. In classic mode and FPM both callbacks run on each request. No second entrypoint. The callback receives method, uri, query, cookie, body and server; returns an explicit status, headers and body tuple. A bare include of an arbitrary router is not automatically safe. Use application-specific request cleanup. The worker recycles after 10,000 callbacks, invalid result or generation replacement; restart the process after code/ini/vendor deployment. No native SAPI sessions, uploads, php://input, arbitrary output/exit or streaming in this mode. See [contract](docs/PERSISTENT-CALLBACK-EXPERIMENT.md).
+Same index under PHP-FPM or Apache. Only immutable state belongs in the once callback. The request callback must clean up mutable application state; no arbitrary SAPI output, native sessions, multipart uploads or streaming. Planned rotation every 10,000 callbacks; invalid result recycles. Restart after deployment. [Contract](docs/PERSISTENT-CALLBACK-EXPERIMENT.md).
 
-### Laravel example
+### Framework adapters
 
-[Single-index Laravel example](examples/laravel/index.php) uses the standard Laravel HTTP kernel with the compatibility helper. It is for the stateless synthetic benchmark only, not a generic production adapter. The original measured [historical adapter](benchmark-preflight/php/phrunner.php) and workflow remain available for reproducibility. The benchmark below uses the native registration API.
+Experimental opt-in [Laravel and Symfony adapters](adapters/php/README.md) keep normal framework entrypoints on other servers. For example, after Composer autoload:
+
+~~~php
+if (\Saker\Callback\Laravel::serve(
+    fn() => require __DIR__.'/../bootstrap/app.php', warm: true
+)) return;
+// Original Laravel entrypoint.
+~~~
+
+Symfony has the corresponding Symfony::serve factory. Ariel integration is developed privately, not on its main branch. Warm mode needs audited application cleanup. The current adapter candidates are not production certified; benchmark correctness and reuse gates are mandatory. Native HTTP generic rollback remains experimental and paused. Historical [Laravel fixture](examples/laravel/index.php) remains available.
 
 ## Verified benchmark — Laravel 12.75.0 (v0.3, full saturation sweep)
 
