@@ -312,7 +312,7 @@ def callback_jit_matrix(config):
             if row is not None:
                 try:
                     row['sampled_generations'],row['scheduled_rotations']=lifecycle(mode,workers,markers,log)
-                    if mode.endswith('-pool'):
+                    if mode.endswith('-pool') and case.get('uses_database',True):
                         a=re.search(r'MYSQL_NATIVE_STATS created=(\d+) reused=(\d+) reset=(\d+) discarded=(\d+) drained=true',log)
                         b=re.search(r'MYSQL_NATIVE_PHYSICAL leases=(\d+)',log)
                         assert a and b and int(a[2])>0 and int(a[4])==0 and int(b[1])>0,'physical pool reuse not proven'
