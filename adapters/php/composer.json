@@ -13,6 +13,7 @@
   },
   "suggest": {
     "laravel/framework": "Laravel 13 integration",
-    "symfony/framework-bundle": "Symfony 8 integration"
+    "symfony/framework-bundle": "Symfony 8 integration",
+    "laravel/octane": "Required for optional Laravel sandbox lifecycle (tested candidate 2.27.0)"
   }
 }

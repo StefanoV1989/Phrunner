@@ -31,6 +31,8 @@ if S.get('official_symfony'):
     MODES+=['franken-worker-symfony-local','franken-worker-symfony-warm']
 if S.get('official_octane'):
     MODES+=['franken-worker-octane']
+if S.get('sandbox'):
+    MODES+=['fpm-sandbox']
 if S.get('pool'):
     MODES+=['saker-classic-pool','saker-native-local-pool','saker-native-warm-pool']
 if S.get('pool') and S.get('callback'):
@@ -78,10 +80,11 @@ def remove():
 def start(mode,workers,config,jit=None):
     remove()
     env=dict(S.get('environment',{}))
-    warm='warm' in mode
+    warm='warm' in mode or 'sandbox' in mode
     env.update(S['warm_env'] if warm else S['local_env'])
     env['SAKER_COMPARE_FRANKEN_WORKER']='1' if mode.startswith('franken-worker') else '0'
-    env['SAKER_COMPARE_CALLBACK']='1' if 'callback' in mode or mode=='fpm-adapter' else '0'
+    env['SAKER_COMPARE_CALLBACK']='1' if 'callback' in mode or mode in ('fpm-adapter','fpm-sandbox') else '0'
+    env['SAKER_COMPARE_SANDBOX']='1' if 'sandbox' in mode else '0'
     if S.get('official_symfony'):
         env['SAKER_COMPARE_SYMFONY_RUNTIME']='1' if mode.startswith('franken-worker-symfony-') else '0'
         if mode.startswith('franken-worker-symfony-'):
@@ -105,7 +108,7 @@ def start(mode,workers,config,jit=None):
             base+=['-v',str(ini)+':'+ini_path+':ro']
         p.write_text('[server]\nlisten="127.0.0.1:18080"\nphp_threads='+str(workers)+'\nmax_inflight=256\n[application]\nroot="/app"\npublic="'+PUBLIC+'"\n[php]\nini="'+ini_path+'"\nentrypoints=["/index.php"]\npersistent='+str('native' in mode or 'callback' in mode).lower()+'\n')
         base+=['-v',str(BIN)+':/opt/phrunner:ro','-v',str(p)+':/etc/saker.toml:ro','saker-competitive-native','/opt/phrunner/phrunner','--config','/etc/saker.toml']
-    elif mode in ('fpm','fpm-adapter'):
+    elif mode in ('fpm','fpm-adapter','fpm-sandbox'):
         p=config/'fpm.conf';p.write_text('[www]\nlisten=127.0.0.1:19000\npm=static\npm.max_children='+str(workers)+'\npm.max_requests=0\nclear_env=no\ncatch_workers_output=yes\naccess.log=/dev/null\n')
         q=config/'nginx.conf';q.write_text((ROOT/'benchmark-preflight/docker/nginx.conf').read_text().replace('/app/public','/app/'+PUBLIC))
         base+=['-v',str(p)+':/usr/local/etc/php-fpm.d/zzzz-benchmark.conf:ro','-v',str(q)+':/etc/nginx/nginx.conf:ro','saker-competitive-fpm']
@@ -139,7 +142,7 @@ def probe(mode):
     a={x.get('autoload') for x in seen}; b={x.get('boot') for x in seen}
     assert None not in a,'missing autoload marker'
     persistent='native' in mode or 'worker' in mode or 'callback' in mode
-    reused=len(a)==1 and (('warm' not in mode and mode!='franken-worker-octane') or (None not in b and len(b)==1))
+    reused=len(a)==1 and (('warm' not in mode and 'sandbox' not in mode and mode!='franken-worker-octane') or (None not in b and len(b)==1))
     if mode=='franken-worker-symfony-local':
         reused=reused and None not in b and len(b)==len(seen)
     return dict(autoload_generations=len(a),boot_generations=len(b),reuse_validated=persistent and reused,classification=('persistent' if reused else 'recycled-fallback') if persistent else 'classic')
@@ -392,7 +395,7 @@ try:
                             list(executor.map(verify,S['probes']*8))
                     for case in S['workloads']:
                         verify(case)
-                        for c in args.concurrency:
+                        for c in (list(reversed(args.concurrency)) if S.get('sandbox') and rnd%2 else args.concurrency):
                             name=label+'-'+case['name']+'-c'+str(c)
                             load(case,c,2,name+'-warm')
                             cpu0,_,t0=snapshot()
@@ -439,7 +442,10 @@ try:
         if S.get('official_symfony'):
             assert all(states[m]['accepted'] and not states[m].get('timing_failed') for m in ('franken-worker-symfony-local','franken-worker-symfony-warm')),'official Symfony worker comparison incomplete'
         if S.get('callback'):
-            required=['fpm-adapter']
+            required=['fpm-adapter']+(['fpm-sandbox'] if S.get('sandbox') else [])
+            if S.get('sandbox'):
+                m='saker-callback-sandbox'
+                assert states[m]['accepted'] and not states[m].get('timing_failed'),'sandbox failed acceptance'
             assert all(states[m]['accepted'] and not states[m].get('timing_failed') for m in required),'adapter classic fallback failed'
             assert any(states[m]['accepted'] and not states[m].get('timing_failed') for m in CALLBACK_MODES),'no correct reusable callback adapter'
 finally:

@@ -11,9 +11,27 @@ use Symfony\Component\HttpFoundation\Response;
 
 final class Laravel
 {
-    /** Stateless routes only. Audit custom singletons; provide reset hook for mutable app state. */
-    public static function serve(callable $factory, bool $warm = false, ?callable $reset = null): bool
+    /** Shared safe DB cleanup; release native physical leases, never retain user transaction. */
+    public static function releaseDatabase(Application $app): void
     {
+    if ($app->resolved('db')) {
+        foreach ($app->make('db')->getConnections() as $db) {
+            try {
+                while ($db->transactionLevel() > 0) $db->rollBack();
+                foreach ([$db->getRawPdo(), $db->getRawReadPdo()] as $pdo) {
+                    if ($pdo instanceof \PDO && $pdo->inTransaction()) $pdo->rollBack();
+                }
+                $db->flushQueryLog();
+                $db->forgetRecordModificationState();
+            } finally { $db->disconnect(); }
+        }
+    }
+    }
+
+    /** Stateless routes only. Audit custom singletons; provide reset hook for mutable app state. */
+    public static function serve(callable $factory, bool $warm = false, ?callable $reset = null, bool $sandbox = false): bool
+    {
+        if ($sandbox) return LaravelSandbox::serve($factory,$reset);
         $boot = static function () use ($factory, $warm): Application {
             $app = $factory();
             Application::setInstance($app);
@@ -36,18 +54,7 @@ final class Laravel
             } finally {
                 try {
                     if ($reset !== null) $reset($app);
-                    if ($app->resolved('db')) {
-                        foreach ($app->make('db')->getConnections() as $db) {
-                            try {
-                                while ($db->transactionLevel() > 0) $db->rollBack();
-                                foreach ([$db->getRawPdo(), $db->getRawReadPdo()] as $pdo) {
-                                    if ($pdo instanceof \PDO && $pdo->inTransaction()) $pdo->rollBack();
-                                }
-                                $db->flushQueryLog();
-                                $db->forgetRecordModificationState();
-                            } finally { $db->disconnect(); }
-                        }
-                    }
+                    self::releaseDatabase($app);
                     if ($app->resolved('auth')) $app->make('auth')->forgetGuards();
                     if ($app->resolved('cookie')) $app->make('cookie')->flushQueuedCookies();
                     $app->forgetScopedInstances();

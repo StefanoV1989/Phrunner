@@ -44,7 +44,7 @@ use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\Cookie;
 use Illuminate\Auth\GenericUser;
 $builder=Application::configure(basePath: dirname(__DIR__));
-if (getenv('SAKER_COMPARE_OCTANE')==='1') {
+if (getenv('SAKER_COMPARE_OCTANE')==='1' || getenv('SAKER_COMPARE_SANDBOX')==='1') {
     $builder->withProviders([\Laravel\Octane\OctaneServiceProvider::class]);
 }
 $app=$builder
@@ -104,9 +104,10 @@ if (getenv('SAKER_COMPARE_CALLBACK') === '1') {
     require_once dirname(__DIR__).'/vendor/autoload.php';
     require_once dirname(__DIR__).'/saker-callback/Http.php';
     require_once dirname(__DIR__).'/saker-callback/Laravel.php';
+    require_once dirname(__DIR__).'/saker-callback/LaravelSandbox.php';
     $id=bin2hex(random_bytes(8));
     if (\Saker\Callback\Laravel::serve(static fn()=>fixture_application($id),
-        warm:getenv('SAKER_FIXTURE_LOCAL_APP')!=='1')) return;
+        warm:getenv('SAKER_FIXTURE_LOCAL_APP')!=='1', sandbox:getenv('SAKER_COMPARE_SANDBOX')==='1')) return;
 }
 $warm=phrunner_run_once(static function(){
     require_once dirname(__DIR__).'/vendor/autoload.php';

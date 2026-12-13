@@ -32,3 +32,17 @@ Each repository has independent composer.json, PSR-4 namespace, explicit support
 Public Ariel adapter contains only its integration glue and documented framework interfaces, no BaseMVC proprietary framework code, customer code, credentials, private Composer lockfiles or private fixtures. It must not require a nonpublic framework package through public package resolution; the consuming Ariel application already provides the compatible classes. Its full integration and performance CI stays in private BaseMVC, pinning the public adapter release/commit, with sanitized public tests for capability detection and HTTP contract. Review IP/license and public package contents before extraction. Remove the temporary in-framework adapter only after installing and validating the external package on the experiment branch. Main stays untouched until explicitly approved.
 
 Non-Saker and disabled classic paths must continue their original framework entrypoint, without Saker-specific setup/worker state. Detect real internal registration functions, not a request header or mere environment flag. Do not compromise isolation, response correctness, or no-replay rules for distribution simplicity. Current benchmark runs 49169564362 (Laravel/Symfony) and 49169747453 (private Ariel) are still building; package split is a future release milestone, not evidence of successful adapter tests. No extra heavy CI for this documentation-only change.
+
+## Laravel Sandbox candidate
+
+A third opt-in lifecycle uses the upstream Laravel Octane application factory, ApplicationGateway, lifecycle events/listeners and a per-request shallow clone of the resident application. Saker keeps its own transport, buffered response checks and mandatory DB cleanup. This is not a complete Octane server implementation, nor process-level sandboxing. Require laravel/octane 2.27.0 for this candidate, register its service provider (normal package discovery or an explicit provider) and audit shared services/listeners. Do not enable Octane's own HTTP worker entrypoint on Saker.
+
+~~~php
+if (\Saker\Callback\Laravel::serve(
+    fn() => require __DIR__.'/../bootstrap/app.php',
+    sandbox: true
+)) return;
+// Original Laravel entrypoint.
+~~~
+
+Local and Warm remain unchanged (shared DB cleanup refactored without changing its behavior). Sandbox is separate and experimental. No automatically safe arbitrary singletons or static properties, sessions, uploads, streaming, direct output, task APIs, or full Octane server feature compatibility. Benchmark only after verified isolation and genuine bootstrap reuse. Symfony and private Ariel sandbox variants are later candidates; shallow cloning a Symfony kernel or Ariel static router is not sufficient for safe sharing.

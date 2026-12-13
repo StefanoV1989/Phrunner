@@ -88,6 +88,7 @@ jobs:
           p.write_text(json.dumps(d))
           PY
               suite_extra=(--official-octane)
+              if [[ "${{ contains(github.event.head_commit.message, '[callback-sandbox]') }}" == "true" ]]; then suite_extra+=(--sandbox); fi
             fi
             "$PHP_BIN" -c "$PWD/php.ini" "$COMPOSER_BIN" --working-dir="$base/vendor-source" install --no-dev --no-interaction --no-scripts --prefer-dist
             if [[ "${suite_extra[0]:-}" == --official-symfony ]]; then test -f "$base/vendor-source/vendor/autoload_runtime.php"; fi
