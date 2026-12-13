@@ -53,8 +53,11 @@ phrunner_on_request(static function(array $r) use ($state):array {
                 assert (c['boot']==b['boot'])==(mode=='inline')
                 if mode=='inline':
                     new=app/'new-marker';new.write_text('two');new.replace(marker)
-                    s,h,d=get('/')
-                    assert s==200 and d['boot']!=c['boot'] and d['generation']=='two'
+                    for _ in range(100):
+                        s,h,d=get('/')
+                        if s==200 and d['boot']!=c['boot'] and d['generation']=='two':break
+                        time.sleep(.05)
+                    else:raise AssertionError('background marker reload missing')
                     assert get('/failure')[0]==500
                     s,h,e=get('/')
                     assert s==200 and e['boot']!=d['boot']

@@ -7,10 +7,13 @@ with tempfile.TemporaryDirectory() as td:
     base=pathlib.Path(td);app=base/'app';(app/'public').mkdir(parents=True)
     shutil.copy(ROOT/'compat/phrunner.php',app/'compat.php')
     marker=app/'.phrunner-generation';marker.write_text('one')
+    (app/'routes.php').write_text("<?php return 'route-one';")
+    (app/'storage/logs').mkdir(parents=True)
     (app/'public/index.php').write_text(r'''<?php
 require_once dirname(__DIR__).'/compat.php';
-$boot=phrunner_run_once(static fn()=>bin2hex(random_bytes(8)));
-phrunner_on_request(static function() use ($boot) {
+$state=phrunner_run_once(static fn()=>[bin2hex(random_bytes(8)),require dirname(__DIR__).'/routes.php']);
+[$boot,$route]=$state;
+phrunner_on_request(static function() use ($boot,$route) {
     $path=parse_url($_SERVER['REQUEST_URI'],PHP_URL_PATH);
     if ($path==='/failure') throw new RuntimeException('expected');
     if ($path==='/retain') {
@@ -24,7 +27,7 @@ phrunner_on_request(static function() use ($boot) {
     }
     $raw=file_get_contents('php://input');
     ob_start();
-    echo json_encode(['boot'=>$boot,'get'=>$_GET,'post'=>$_POST,'cookie'=>$_COOKIE,
+    echo json_encode(['boot'=>$boot,'route'=>$route,'get'=>$_GET,'post'=>$_POST,'cookie'=>$_COOKIE,
       'request'=>$_REQUEST,'files'=>$_FILES,'method'=>$_SERVER['REQUEST_METHOD'],
       'auth'=>$_SERVER['HTTP_AUTHORIZATION']??'','user'=>$_SERVER['PHP_AUTH_USER']??'',
       'password'=>$_SERVER['PHP_AUTH_PW']??'','body'=>$raw,
@@ -72,8 +75,24 @@ phrunner_on_request(static function() use ($boot) {
                     s,h,e=req();assert s==200 and e['boot']!=d['boot']
                     assert req('/retain','POST',{'Content-Type':'application/json'},b'private')[0]==500
                     s,h,f=req();assert s==200 and f['boot']!=e['boot'] and f['body']==''
+                    # Real PHP dependency changes must reload without marker touch.
+                    (app/'routes.php').write_text("<?php return 'route-two';")
+                    for _ in range(100):
+                        s,h,g=req()
+                        if s==200 and g['route']=='route-two':break
+                        time.sleep(.05)
+                    else:raise AssertionError('automatic route reload missing')
+                    assert g['boot']!=f['boot']
+                    # Runtime log writes must not create a bootstrap loop.
+                    (app/'storage/logs/app.log').write_text('runtime log')
+                    time.sleep(.6)
+                    s,h,hdata=req();assert s==200 and hdata['boot']==g['boot']
                     tmp=app/'new-marker';tmp.write_text('two');tmp.replace(marker)
-                    s,h,g=req();assert s==200 and g['boot']!=f['boot']
+                    for _ in range(100):
+                        s,h,i=req()
+                        if s==200 and i['boot']!=g['boot']:break
+                        time.sleep(.05)
+                    else:raise AssertionError('explicit marker reload missing')
                 print('NATIVE_HTTP_MODE_OK',mode,flush=True)
             finally:
                 if p.poll() is None:p.send_signal(signal.SIGINT)

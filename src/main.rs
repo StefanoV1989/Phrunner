@@ -14,6 +14,7 @@ mod edge;
 mod libpq_pool;
 mod config;
 mod sapi_profile;
+mod persistent_watch;
 mod routing;
 mod static_http;
 mod access;
@@ -40,7 +41,7 @@ mod sakerfile_live;
 mod streaming;
 mod ini_portable;
 use axum::{body::{Body, Bytes, to_bytes}, extract::{Request, State, ConnectInfo}, http::{header, HeaderName, HeaderValue, Method, Response, StatusCode}, Router};
-use std::{collections::HashMap, ffi::{CString, c_char, c_int}, net::SocketAddr, path::{Path, PathBuf}, sync::Arc, time::{Duration,Instant}};
+use std::{collections::HashMap, ffi::{CString, c_char, c_int}, net::SocketAddr, path::{Path, PathBuf}, sync::{Arc,atomic::{AtomicU64,Ordering}}, time::{Duration,Instant}};
 use tokio::sync::{oneshot, Semaphore, OwnedSemaphorePermit};
 const MAX_REQUEST: usize = 8 * 1024 * 1024;
 type Reply = Response<Body>;
@@ -681,16 +682,12 @@ async fn handle_routed(app:Arc<App>,peer:SocketAddr,local:SocketAddr,tls:bool,ef
     }
 }
 // Experimental opt-in application callback, confined to the private root.
-struct Persistent{bootstrap:CString,marker:PathBuf}
-impl Persistent {
+struct Persistent{bootstrap:CString,generation:Arc<AtomicU64>}
+impl Persistent{
+    #[inline]
     fn generation(&self)->std::io::Result<u64>{
-        use std::os::unix::fs::MetadataExt;
-        use std::hash::{Hash,Hasher};
-        let m=std::fs::symlink_metadata(&self.marker)?;
-        if !m.is_file(){return Err(std::io::Error::other("invalid generation marker"))}
-        let mut h=std::collections::hash_map::DefaultHasher::new();
-        (m.ino(),m.mtime(),m.mtime_nsec(),m.len()).hash(&mut h);
-        Ok(h.finish())
+        let epoch=self.generation.load(Ordering::Acquire);
+        if epoch==0{Err(std::io::Error::other("persistent observer unavailable"))}else{Ok(epoch)}
     }
 }
 fn main()->Result<(),Box<dyn std::error::Error>>{
@@ -866,7 +863,7 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
     if args.iter().any(|x|x=="--help"||x=="-h"){
         println!("Usage: phrunner serve --config PATH (virtual hosts)\n       phrunner check-sites --config PATH\n       phrunner --config PATH\n       phrunner [application directory] [port] [PHP threads] [max in-flight PHP requests]\nDefault: applications/demo 8080 available CPU threads, max(128, threads*4) in-flight");return Ok(())
     }
-    let config::Config{listen:local,threads,inflight,root,public,entrypoints,ini,locked_ini,required_extensions,extensions,forward_authorization,persistent_bootstrap,persistent: inline_persistent,tls,reject_expired,static_policy,hosts,access,connections,requests,basic_auth,response,hotlink,bandwidth,http2_max_streams,http3,logging,proxy,private_delivery}=config::load_mode(&args[1..],public_tls,public_http,pending_tls)?;
+    let config::Config{listen:local,threads,inflight,root,public,entrypoints,ini,locked_ini,required_extensions,extensions,forward_authorization,persistent_bootstrap,persistent: inline_persistent,persistent_watch_exclude,tls,reject_expired,static_policy,hosts,access,connections,requests,basic_auth,response,hotlink,bandwidth,http2_max_streams,http3,logging,proxy,private_delivery}=config::load_mode(&args[1..],public_tls,public_http,pending_tls)?;
     if handoff_sock.is_some()&&(http3.is_some()!=quic_relay.is_some()){return Err("HTTP/3 managed configuration and inherited relay must agree".into())}
     if handoff_sock.is_some()&&hosts.is_empty(){return Err("experimental handoff requires explicit site hosts".into())}
     let handoff_hosts=hosts.clone();
@@ -894,9 +891,8 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
             if !path.is_file() || !path.starts_with(&root) || path.starts_with(&public) || path.extension().and_then(|x|x.to_str())!=Some("php"){return Err("legacy persistent bootstrap must be a private PHP file".into())}
             path
         };
-        let marker=root.join(".phrunner-generation");
-        let p=Persistent{bootstrap:c(path.to_str().ok_or("invalid bootstrap path")?),marker};
-        p.generation()?;
+        if !std::fs::symlink_metadata(root.join(".phrunner-generation"))?.is_file(){return Err("invalid persistent generation marker".into())}
+        let p=Persistent{bootstrap:c(path.to_str().ok_or("invalid bootstrap path")?),generation:Arc::new(AtomicU64::new(0))};
         println!("PHRUNNER_PERSISTENT_EXPERIMENTAL mode={}, recycle=10000",if inline_persistent{"index"}else{"legacy"});
         Some(Arc::new(p))
     }else{None};
@@ -960,6 +956,7 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
         ghost_delivery::install(policy.clone())?;
     }
     let rules=sakerfile_live::Watcher::start(&root,handoff_sock.is_some(),cache.clone())?;
+    let persistent_watcher=persistent.as_ref().map(|p|persistent_watch::Watcher::start(root.clone(),persistent_watch_exclude,p.generation.clone(),cache.clone())).transpose()?;
     let rt=tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
     if let Some(registry)=private_delivery.as_ref().and_then(|p|p.ghosts.clone()){
         rt.spawn(async move{
@@ -1127,6 +1124,7 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
     });
     drop(rules);drop(rt);drop(tx);
     for w in workers { let _=w.join(); }
+    drop(persistent_watcher);
     if let Some(log)=shutdown_log{log.runtime("worker_stopped",None);drop(log);}
     if let Some(writer)=log_writer{let _=writer.join();}
     if php_enabled{unsafe{pr_shutdown()};phrunner::mysql_wire::stop_native();libpq_pool::shutdown();}

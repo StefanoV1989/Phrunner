@@ -51,8 +51,11 @@ return static function(array $r) use ($boot,$generation):array {
             s,h,c=get('/')
             assert s==200 and c['boot']==a['boot'] and c['auth']=='' and c['query']==[] and c['body']=='' and h['X-Request']=='none'
             new=app/'generation-new';new.write_text('two');new.replace(marker)
-            s,h,d=get('/')
-            assert s==200 and d['boot']!=c['boot'] and d['generation']=='two'
+            for _ in range(100):
+                s,h,d=get('/')
+                if s==200 and d['boot']!=c['boot'] and d['generation']=='two':break
+                time.sleep(.05)
+            else:raise AssertionError('background marker reload missing')
             assert get('/failure')[0]==500
             s,h,e=get('/')
             assert s==200 and e['boot']!=d['boot'] and e['auth']==''

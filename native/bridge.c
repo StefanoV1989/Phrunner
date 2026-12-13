@@ -6,6 +6,7 @@
 #include <php_output.h>
 #include <php_streams.h>
 #include <ext/standard/basic_functions.h>
+#include <ext/standard/php_filestat.h>
 #include <ext/session/php_session.h>
 #include <strings.h>
 #include <sapi/embed/php_embed.h>
@@ -634,6 +635,40 @@ void pr_persistent_shutdown(void) {
     persistent_native_http=0;
     persistent_http_idle=0;
 }
+static int pr_invalidate_cached_code(void) {
+    php_clear_stat_cache(1,NULL,0);
+    if(!zend_hash_str_exists(EG(function_table),"opcache_get_status",sizeof("opcache_get_status")-1))return 1;
+    const char *disk=INI_STR("opcache.file_cache"),*restrict_api=INI_STR("opcache.restrict_api");
+    if((disk&&*disk)||(restrict_api&&*restrict_api))return 0;
+    if(!INI_BOOL("opcache.enable"))return 1;
+    zval fn,arg,result;ZVAL_STRING(&fn,"opcache_get_status");ZVAL_TRUE(&arg);ZVAL_UNDEF(&result);
+    int ok=call_user_function(EG(function_table),NULL,&fn,&result,1,&arg)==SUCCESS&&!EG(exception);
+    zval_ptr_dtor(&fn);
+    if(!ok){if(!Z_ISUNDEF(result))zval_ptr_dtor(&result);return 0;}
+    // FALSE means no accelerator startup; no shared opcode cache to flush.
+    if(Z_TYPE(result)==IS_FALSE){zval_ptr_dtor(&result);return 1;}
+    if(Z_TYPE(result)!=IS_ARRAY){zval_ptr_dtor(&result);return 0;}
+    zval *scripts=zend_hash_str_find(Z_ARRVAL(result),"scripts",sizeof("scripts")-1);
+    if(scripts&&Z_TYPE_P(scripts)==IS_ARRAY){
+        zend_string *key;
+        ZEND_HASH_FOREACH_STR_KEY(Z_ARRVAL_P(scripts),key){
+            if(!key){ok=0;break;}
+            zval args[2],ret;
+            ZVAL_STRING(&fn,"opcache_invalidate");
+            ZVAL_STR_COPY(&args[0],key);ZVAL_TRUE(&args[1]);ZVAL_UNDEF(&ret);
+            int called=call_user_function(EG(function_table),NULL,&fn,&ret,2,args)==SUCCESS&&!EG(exception);
+            // Another worker may already have invalidated/deleted the same
+            // script. A false result is ambiguous; fail closed rather than
+            // publish a stale bootstrap.
+            ok=called&&Z_TYPE(ret)==IS_TRUE;
+            zval_ptr_dtor(&fn);zval_ptr_dtor(&args[0]);
+            if(!Z_ISUNDEF(ret))zval_ptr_dtor(&ret);
+            if(!ok)break;
+        }ZEND_HASH_FOREACH_END();
+    }
+    zval_ptr_dtor(&result);
+    return ok;
+}
 static int persistent_boot(const char *path,uint64_t generation) {
     SG(server_context)=NULL;
     SG(options)|=SAPI_OPTION_NO_CHDIR;
@@ -658,6 +693,12 @@ static int persistent_boot(const char *path,uint64_t generation) {
         if (php_request_startup()!=SUCCESS) abort();
         persistent_started=1;
         if (pr_apply_ini_locks()!=0) abort();
+        // Fresh workers and workers that skipped epochs both invalidate
+        // process-local cached scripts before loading a changed bootstrap.
+        if(generation>1&&persistent_generation!=generation&&!pr_invalidate_cached_code()){
+            fprintf(stderr,"SAKER_PERSISTENT_OPCACHE_INVALIDATION_FAILED\n");
+            goto bootstrap_done;
+        }
         zend_file_handle file;
         zend_stream_init_filename(&file,path);
         zend_result result;
@@ -685,6 +726,7 @@ static int persistent_boot(const char *path,uint64_t generation) {
                 &persistent_dispatch,"PHrunner persistent dispatch")==SUCCESS
                 && !EG(exception) && zend_is_callable(&persistent_dispatch,0,NULL);
         }
+bootstrap_done:;
     } zend_catch { fprintf(stderr,"PHrunner: persistent bootstrap bailout\n"); abort(); } zend_end_try();
     if (!success) {
         if(EG(exception)) zend_clear_exception();
