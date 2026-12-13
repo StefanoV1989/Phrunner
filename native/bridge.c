@@ -11,6 +11,7 @@
 #include <ext/date/php_date.h>
 #include <ext/standard/file.h>
 #include <Zend/zend_objects_API.h>
+#include <Zend/zend_lazy_objects.h>
 #include <strings.h>
 #include <sapi/embed/php_embed.h>
 #include <Zend/zend_signal.h>
@@ -824,10 +825,11 @@ static int pr_global_matches(void){
 // store includes objects held in a container, array or closure capture,
 // not just direct global variables. Never call custom property handlers,
 // serialize objects, clone application services or invoke magic methods.
-// The baseline owns references; this is detection/recycle, not rollback.
+// The baseline owns references. Only ordinary direct scalar/plain array
+// slots are eligible for the bounded, non-callback restore below.
 #define PR_BOOT_OBJECT_MAX 8192
 #define PR_BOOT_PROPERTY_MAX 65536
-typedef struct {zend_object *obj;uint32_t slots;zval *values;HashTable *dynamic;} pr_boot_object;
+typedef struct {zend_object *obj;uint32_t slots;zval *values;bool *direct;bool lazy;HashTable *dynamic;} pr_boot_object;
 static __thread pr_boot_object *persistent_objects;
 static __thread uint32_t persistent_objects_count;
 static void pr_object_release(void){
@@ -835,6 +837,7 @@ static void pr_object_release(void){
         pr_boot_object *p=&persistent_objects[i];
         for(uint32_t k=0;k<p->slots;k++)zval_ptr_dtor(&p->values[k]);
         if(p->values)efree(p->values);
+        if(p->direct)efree(p->direct);
         if(p->dynamic){zend_hash_destroy(p->dynamic);FREE_HASHTABLE(p->dynamic);}
         OBJ_RELEASE(p->obj);
     }
@@ -862,9 +865,14 @@ static int pr_object_snapshot(void){
         pr_boot_object *p=&persistent_objects[persistent_objects_count++];
         p->obj=obj;GC_ADDREF(obj);
         p->slots=obj->ce->default_properties_count;
-        if(p->slots)p->values=safe_emalloc(p->slots,sizeof(zval),0);
+        p->lazy=zend_object_is_lazy(obj);
+        if(p->slots){
+            p->values=safe_emalloc(p->slots,sizeof(zval),0);
+            p->direct=safe_emalloc(p->slots,sizeof(bool),0);
+        }
         for(uint32_t k=0;k<p->slots;k++){
-            zval *value=pr_global_value(OBJ_PROP_NUM(obj,k));
+            zval *raw=OBJ_PROP_NUM(obj,k),*value=pr_global_value(raw);
+            p->direct[k]=!p->lazy&&raw==value&&Z_PROP_FLAG_P(raw)==0;
             ZVAL_COPY(&p->values[k],value);
         }
         // Materialized declared properties are IS_INDIRECT entries into
@@ -885,12 +893,44 @@ static int pr_object_snapshot(void){
     }
     return !EG(exception);
 }
-static int pr_object_matches(void){
+// Plain values have no user destructor, resource cleanup, indirect or
+// reference aliases. A bounded recursive check rejects objects even
+// inside arrays; no userland comparison, hook, clone or serialization.
+static int pr_plain_restore_value(zval *v,unsigned depth,size_t *budget){
+    if(!*budget||depth>16)return 0;
+    --*budget;
+    switch(Z_TYPE_P(v)){
+        case IS_NULL:case IS_FALSE:case IS_TRUE:
+        case IS_LONG:case IS_DOUBLE:case IS_STRING:return 1;
+        case IS_ARRAY:{
+            zval *child;
+            ZEND_HASH_FOREACH_VAL(Z_ARRVAL_P(v),child){
+                if(!pr_plain_restore_value(child,depth+1,budget))return 0;
+            }ZEND_HASH_FOREACH_END();
+            return 1;
+        }
+        default:return 0;
+    }
+}
+static int pr_object_restore(void){
+    size_t budget=65536;
+    // First preflight every object and property. Do not partly restore
+    // an unsupported graph, then run its normal generation shutdown.
     for(uint32_t i=0;i<persistent_objects_count;i++){
         pr_boot_object *p=&persistent_objects[i];zend_object *obj=p->obj;
-        if(obj->handlers!=zend_get_std_object_handlers()||obj->ce->default_properties_count!=p->slots)return 0;
+        if(obj->handlers!=zend_get_std_object_handlers()||
+           obj->ce->default_properties_count!=p->slots||
+           zend_object_is_lazy(obj)!=p->lazy)return 0;
         for(uint32_t k=0;k<p->slots;k++){
-            if(!pr_global_value_same(&p->values[k],pr_global_value(OBJ_PROP_NUM(obj,k))))return 0;
+            zval *raw=OBJ_PROP_NUM(obj,k),*current=pr_global_value(raw);
+            if(pr_global_value_same(&p->values[k],current))continue;
+            if(!p->direct[k]||raw!=current||Z_PROP_FLAG_P(raw)!=0||
+               !pr_plain_restore_value(&p->values[k],0,&budget)||
+               !pr_plain_restore_value(raw,0,&budget)){
+                // Type name only; no property values, credentials or IDs.
+                fprintf(stderr,"SAKER_NATIVE_OBJECT_UNRESTORABLE class=%s\n",ZSTR_VAL(obj->ce->name));
+                return 0;
+            }
         }
         uint32_t seen=0;
         if(obj->properties){
@@ -905,7 +945,19 @@ static int pr_object_matches(void){
         }
         if(seen!=(p->dynamic?zend_hash_num_elements(p->dynamic):0))return 0;
     }
-    return 1;
+    // All changed direct slots passed the preflight. Restoring their
+    // original zval values cannot call user code or close a resource.
+    for(uint32_t i=0;i<persistent_objects_count;i++){
+        pr_boot_object *p=&persistent_objects[i];
+        for(uint32_t k=0;k<p->slots;k++){
+            zval *raw=OBJ_PROP_NUM(p->obj,k);
+            if(pr_global_value_same(&p->values[k],pr_global_value(raw)))continue;
+            zval_ptr_dtor(raw);
+            ZVAL_COPY(raw,&p->values[k]);
+            Z_PROP_FLAG_P(raw)=0;
+        }
+    }
+    return !EG(exception);
 }
 static void pr_runtime_release(void){
     pr_object_release();
@@ -1049,6 +1101,8 @@ static int pr_http_new_resources_retained(zend_long floor) {
             // or STDIO stream with its own Zend resource ID. Both belong
             // to SAPI; neither is an escaped userland resource.
             if(body&&s&&(s==body||s->enclosing_stream==body))continue;
+            if(s&&s->ops&&s->ops->label)
+                fprintf(stderr,"SAKER_NATIVE_RETAINED_STREAM kind=%s refs=%u\n",s->ops->label,GC_REFCOUNT(r));
         }
         const char *type=zend_rsrc_list_get_rsrc_type(r);
         fprintf(stderr,"SAKER_NATIVE_RESOURCE_RETAINED type=%d kind=%s\n",r->type,type?type:"unknown");
@@ -1338,7 +1392,7 @@ static int pr_native_http_execute(const pr_request *req,pr_response *res) {
             fprintf(stderr,"SAKER_NATIVE_RECYCLE stage=runtime-state\n");recycle=1;
         }else if(good&&!pr_global_matches()){
             fprintf(stderr,"SAKER_NATIVE_RECYCLE stage=bootstrap-globals\n");recycle=1;
-        }else if(good&&!pr_object_matches()){
+        }else if(good&&!pr_object_restore()){
             fprintf(stderr,"SAKER_NATIVE_RECYCLE stage=bootstrap-objects\n");recycle=1;
         }
         EG(error_reporting)=persistent_error_reporting;

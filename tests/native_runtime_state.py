@@ -15,6 +15,8 @@ $catalog=phrunner_run_once(static fn()=>['route'=>'original']);
 class FixtureState {
     private ?string $identity=null;
     public array $routes=['original'];
+    public mixed $payload=null;
+    public string $alias='original';
     public function setIdentity(string $identity):void {$this->identity=$identity;}
     public function identity():?string {return $this->identity;}
 }
@@ -37,6 +39,12 @@ phrunner_on_request(static function() use($boot,$state,$nested){
     if($path==='/handler') set_error_handler(static fn()=>true);
     if($path==='/object') $state->setIdentity('private');
     if($path==='/object-array') $state->routes[]='private';
+    if($path==='/object-graph') $state->payload=(object)['identity'=>'private'];
+    if($path==='/object-alias') {
+        $ref=&$state->alias;
+        $ref='private';
+        $state->payload=&$ref;
+    }
     if($path==='/nested') $nested->child->value='private';
     if($path==='/dynamic') $nested->extra='private';
     if($path==='/global') $GLOBALS['private_fixture_identity']='private';
@@ -54,6 +62,7 @@ phrunner_on_request(static function() use($boot,$state,$nested){
         'global'=>isset($GLOBALS['private_fixture_identity']),
         'catalog'=>$GLOBALS['catalog']['route']??null,
         'identity'=>$state->identity(),'routes'=>$state->routes,
+        'payload'=>$state->payload,'alias'=>$state->alias,
         'nested'=>$nested->child->value,'dynamic'=>$nested->extra??null];
     echo json_encode($row);
 },native_http:true);
@@ -93,12 +102,15 @@ phrunner_on_request(static function() use($boot,$state,$nested){
                     dirty=req(path);assert dirty[field]==expected,dirty
                     clean=req('/')
                     assert clean['boot']!=dirty['boot'] and not clean['global'] and clean['catalog']=='original',clean
-                for path,field,expected in (
-                    ('/object','identity','private'),('/object-array','routes',['original','private']),
-                    ('/nested','nested','private'),('/dynamic','dynamic','private')):
+                for path,field,expected,restore in (
+                    ('/object','identity','private',True),('/object-array','routes',['original','private'],True),
+                    ('/object-graph','payload',{'identity':'private'},False),
+                    ('/object-alias','alias','private',False),
+                    ('/nested','nested','private',False),('/dynamic','dynamic','private',False)):
                     dirty=req(path);assert dirty[field]==expected,dirty
                     clean=req('/')
-                    assert clean['boot']!=dirty['boot'] and clean['identity'] is None and clean['routes']==['original'] and clean['nested']=='original' and clean['dynamic'] is None,clean
+                    assert (clean['boot']==dirty['boot'])==(mode=='native' and restore),(path,mode,dirty,clean)
+                    assert clean['identity'] is None and clean['routes']==['original'] and clean['nested']=='original' and clean['dynamic'] is None and clean['payload'] is None and clean['alias']=='original',clean
                 dirty=req('/db');assert dirty['retained'],dirty
                 clean=req('/');assert not clean['retained'] and clean['boot']!=dirty['boot'],clean
                 with sqlite3.connect(db,timeout=1) as conn:
@@ -111,4 +123,4 @@ phrunner_on_request(static function() use($boot,$state,$nested){
                 try:proc.wait(timeout=20)
                 except subprocess.TimeoutExpired:proc.kill();proc.wait()
             assert proc.returncode==0,(mode,proc.returncode)
-print('SAKER_NATIVE_RUNTIME_STATE_OK ini, timezone, tokenizer, handler/global/object recycle and rollback',flush=True)
+print('SAKER_NATIVE_RUNTIME_STATE_OK ini, timezone, tokenizer, handler/global recycle, plain property restore, complex object recycle and rollback',flush=True)
