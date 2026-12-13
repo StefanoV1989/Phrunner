@@ -103,7 +103,7 @@ phrunner_on_request(static function() use($warm) {
                     assert r.status==200,(mode,r.status,body[:300])
                     return json.loads(body)
                 finally:conn.close()
-            rows=[];failures=[]
+            rows=[];failures=[];isolation_failures=[]
             try:
                 for _ in range(100):
                     assert proc.poll() is None,(mode,proc.returncode)
@@ -115,7 +115,9 @@ phrunner_on_request(static function() use($warm) {
                     rows.append(get(identity))
                 for row,identity in zip(rows,['alpha',None,'beta',None,'gamma',None]):
                     for k in ['identity','scope','cookie','header']:
-                        if row[k]!=identity:failures.append((k,identity,row[k]))
+                        if row[k]!=identity:
+                            isolation_failures.append((k,identity,row[k]))
+                failures.extend(isolation_failures)
                 boot_count=len({r['boot'] for r in rows})
                 autoload_count=len({r['autoload'] for r in rows})
                 if boot_count!=(1 if mode=='warm' else len(rows)):
@@ -129,10 +131,13 @@ phrunner_on_request(static function() use($warm) {
                 try:proc.wait(timeout=20)
                 except subprocess.TimeoutExpired:proc.kill();proc.wait()
             if proc.returncode!=0:failures.append(('server exit',proc.returncode))
-            results[mode]={'passed':not failures,'failures':failures,'rows':rows}
+            results[mode]={'passed':not failures,'isolation_failures':isolation_failures,'failures':failures,'rows':rows}
             print('SAKER_LARAVEL_PROBE',mode,json.dumps(results[mode]),flush=True)
     (args.output/'results.json').write_text(json.dumps(results,indent=2))
     assert results['classic']['passed'],results['classic']['failures']
+    # Probe mode tolerates unvalidated persistence or execution errors, but
+    # an observed cross-request identity leak is always a failed checkpoint.
+    assert not any(results[m]['isolation_failures'] for m in ('warm','local')),results
     if not any(results[m]['passed'] for m in ('warm','local')):
         print('SAKER_LARAVEL_NATIVE_NOT_VALIDATED: no passing reusable lifecycle',flush=True)
         if not args.probe:raise SystemExit(1)

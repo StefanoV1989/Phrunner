@@ -81,4 +81,4 @@ Ariel is private: verify its integration in its own repository; do not copy
 proprietary source into this public repository.
 
 Status: design and candidate implementation, not a production-ready promise.
-C1-C4 and D0 passed the native functional checkpoint on PHP 8.5.13 (run 49059910644). Laravel dependency installation was blocked by Composer security advisories; framework acceptance and full performance gate remain pending.
+C1-C4 and D0 passed the native functional checkpoint on PHP 8.5.13 (run 49059910644). Laravel 13.46.0 installed and audited successfully in run 49061979362; classic passed, native full leaked state, native local rejected retained resource. Added a bounded standard-object property mutation guard (candidate), not a rollback mechanism. Observed identity leaks now fail the checkpoint. Framework acceptance and full performance gate remain pending.

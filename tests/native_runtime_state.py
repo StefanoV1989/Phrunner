@@ -12,12 +12,20 @@ with tempfile.TemporaryDirectory() as td:
     (app/'public/index.php').write_text(r'''<?php
 require_once dirname(__DIR__).'/compat.php';
 $catalog=phrunner_run_once(static fn()=>['route'=>'original']);
+class FixtureState {
+    private ?string $identity=null;
+    public array $routes=['original'];
+    public function setIdentity(string $identity):void {$this->identity=$identity;}
+    public function identity():?string {return $this->identity;}
+}
+$state=phrunner_run_once(static fn()=>new FixtureState());
+$nested=phrunner_run_once(static fn()=> (object)['child'=>(object)['value'=>'original']]);
 $boot=phrunner_run_once(static function(){
     ini_set('precision','12');
     date_default_timezone_set('UTC');
     return bin2hex(random_bytes(8));
 });
-phrunner_on_request(static function() use($boot){
+phrunner_on_request(static function() use($boot,$state,$nested){
     header('Content-Type: application/json');
     $path=parse_url($_SERVER['REQUEST_URI'],PHP_URL_PATH);
     if($path==='/mutate'){
@@ -27,6 +35,10 @@ phrunner_on_request(static function() use($boot){
         strtok('private:token',':');
     }
     if($path==='/handler') set_error_handler(static fn()=>true);
+    if($path==='/object') $state->setIdentity('private');
+    if($path==='/object-array') $state->routes[]='private';
+    if($path==='/nested') $nested->child->value='private';
+    if($path==='/dynamic') $nested->extra='private';
     if($path==='/global') $GLOBALS['private_fixture_identity']='private';
     if($path==='/catalog') $GLOBALS['catalog']['route']='mutated';
     if($path==='/unset-catalog') unset($GLOBALS['catalog']);
@@ -40,7 +52,9 @@ phrunner_on_request(static function() use($boot){
         'tz'=>date_default_timezone_get(),'token'=>$path==='/mutate'?null:strtok(':'),
         'retained'=>isset($GLOBALS['retained_database']),
         'global'=>isset($GLOBALS['private_fixture_identity']),
-        'catalog'=>$GLOBALS['catalog']['route']??null];
+        'catalog'=>$GLOBALS['catalog']['route']??null,
+        'identity'=>$state->identity(),'routes'=>$state->routes,
+        'nested'=>$nested->child->value,'dynamic'=>$nested->extra??null];
     echo json_encode($row);
 },native_http:true);
 ''')
@@ -79,6 +93,12 @@ phrunner_on_request(static function() use($boot){
                     dirty=req(path);assert dirty[field]==expected,dirty
                     clean=req('/')
                     assert clean['boot']!=dirty['boot'] and not clean['global'] and clean['catalog']=='original',clean
+                for path,field,expected in (
+                    ('/object','identity','private'),('/object-array','routes',['original','private']),
+                    ('/nested','nested','private'),('/dynamic','dynamic','private')):
+                    dirty=req(path);assert dirty[field]==expected,dirty
+                    clean=req('/')
+                    assert clean['boot']!=dirty['boot'] and clean['identity'] is None and clean['routes']==['original'] and clean['nested']=='original' and clean['dynamic'] is None,clean
                 dirty=req('/db');assert dirty['retained'],dirty
                 clean=req('/');assert not clean['retained'] and clean['boot']!=dirty['boot'],clean
                 with sqlite3.connect(db,timeout=1) as conn:
@@ -91,4 +111,4 @@ phrunner_on_request(static function() use($boot){
                 try:proc.wait(timeout=20)
                 except subprocess.TimeoutExpired:proc.kill();proc.wait()
             assert proc.returncode==0,(mode,proc.returncode)
-print('SAKER_NATIVE_RUNTIME_STATE_OK ini, timezone, tokenizer, handler/global recycle and rollback',flush=True)
+print('SAKER_NATIVE_RUNTIME_STATE_OK ini, timezone, tokenizer, handler/global/object recycle and rollback',flush=True)

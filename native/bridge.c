@@ -796,7 +796,7 @@ static int pr_global_snapshot(void){
 static int pr_global_value_same(zval *a,zval *b){
     if(Z_TYPE_P(a)!=Z_TYPE_P(b))return 0;
     switch(Z_TYPE_P(a)){
-        case IS_NULL:case IS_FALSE:case IS_TRUE:return 1;
+        case IS_UNDEF:case IS_NULL:case IS_FALSE:case IS_TRUE:return 1;
         case IS_LONG:return Z_LVAL_P(a)==Z_LVAL_P(b);
         case IS_DOUBLE:return Z_DVAL_P(a)==Z_DVAL_P(b);
         case IS_STRING:return zend_string_equals(Z_STR_P(a),Z_STR_P(b));
@@ -820,7 +820,95 @@ static int pr_global_matches(void){
     }ZEND_HASH_FOREACH_END();
     return seen==zend_hash_num_elements(persistent_global_baseline);
 }
+// Observe standard PHP objects alive at the end of bootstrap. The object
+// store includes objects held in a container, array or closure capture,
+// not just direct global variables. Never call custom property handlers,
+// serialize objects, clone application services or invoke magic methods.
+// The baseline owns references; this is detection/recycle, not rollback.
+#define PR_BOOT_OBJECT_MAX 8192
+#define PR_BOOT_PROPERTY_MAX 65536
+typedef struct {zend_object *obj;uint32_t slots;zval *values;HashTable *dynamic;} pr_boot_object;
+static __thread pr_boot_object *persistent_objects;
+static __thread uint32_t persistent_objects_count;
+static void pr_object_release(void){
+    for(uint32_t i=0;i<persistent_objects_count;i++){
+        pr_boot_object *p=&persistent_objects[i];
+        for(uint32_t k=0;k<p->slots;k++)zval_ptr_dtor(&p->values[k]);
+        if(p->values)efree(p->values);
+        if(p->dynamic){zend_hash_destroy(p->dynamic);FREE_HASHTABLE(p->dynamic);}
+        OBJ_RELEASE(p->obj);
+    }
+    if(persistent_objects)efree(persistent_objects);
+    persistent_objects=NULL;persistent_objects_count=0;
+}
+static int pr_object_snapshot(void){
+    zend_objects_store *store=&EG(objects_store);
+    uint32_t count=0,properties=0;
+    for(uint32_t i=1;i<store->top;i++){
+        zend_object *obj=store->object_buckets[i];
+        if(!obj||!IS_OBJ_VALID(obj)||obj->handlers!=zend_get_std_object_handlers())continue;
+        uint32_t slots=obj->ce->default_properties_count;
+        uint32_t dynamic=obj->properties?zend_hash_num_elements(obj->properties):0;
+        if(++count>PR_BOOT_OBJECT_MAX||slots>PR_BOOT_PROPERTY_MAX-properties)return 0;
+        properties+=slots;
+        if(dynamic>PR_BOOT_PROPERTY_MAX-properties)return 0;
+        properties+=dynamic;
+    }
+    if(!count)return 1;
+    persistent_objects=ecalloc(count,sizeof(pr_boot_object));
+    for(uint32_t i=1;i<store->top;i++){
+        zend_object *obj=store->object_buckets[i];
+        if(!obj||!IS_OBJ_VALID(obj)||obj->handlers!=zend_get_std_object_handlers())continue;
+        pr_boot_object *p=&persistent_objects[persistent_objects_count++];
+        p->obj=obj;GC_ADDREF(obj);
+        p->slots=obj->ce->default_properties_count;
+        if(p->slots)p->values=safe_emalloc(p->slots,sizeof(zval),0);
+        for(uint32_t k=0;k<p->slots;k++){
+            zval *value=pr_global_value(OBJ_PROP_NUM(obj,k));
+            ZVAL_COPY(&p->values[k],value);
+        }
+        // Materialized declared properties are IS_INDIRECT entries into
+        // the slots above. Only copy actual dynamic properties here.
+        if(obj->properties){
+            zend_string *key;zend_ulong index;zval *value;
+            ZEND_HASH_FOREACH_KEY_VAL(obj->properties,index,key,value){
+                if(Z_TYPE_P(value)==IS_INDIRECT)continue;
+                if(!p->dynamic){
+                    ALLOC_HASHTABLE(p->dynamic);
+                    zend_hash_init(p->dynamic,8,NULL,ZVAL_PTR_DTOR,0);
+                }
+                value=pr_global_value(value);zval copy;ZVAL_COPY(&copy,value);
+                zval *added=key?zend_hash_add_new(p->dynamic,key,&copy):zend_hash_index_add_new(p->dynamic,index,&copy);
+                if(!added){zval_ptr_dtor(&copy);return 0;}
+            }ZEND_HASH_FOREACH_END();
+        }
+    }
+    return !EG(exception);
+}
+static int pr_object_matches(void){
+    for(uint32_t i=0;i<persistent_objects_count;i++){
+        pr_boot_object *p=&persistent_objects[i];zend_object *obj=p->obj;
+        if(obj->handlers!=zend_get_std_object_handlers()||obj->ce->default_properties_count!=p->slots)return 0;
+        for(uint32_t k=0;k<p->slots;k++){
+            if(!pr_global_value_same(&p->values[k],pr_global_value(OBJ_PROP_NUM(obj,k))))return 0;
+        }
+        uint32_t seen=0;
+        if(obj->properties){
+            zend_string *key;zend_ulong index;zval *value;
+            ZEND_HASH_FOREACH_KEY_VAL(obj->properties,index,key,value){
+                if(Z_TYPE_P(value)==IS_INDIRECT)continue;
+                if(!p->dynamic)return 0;
+                zval *before=key?zend_hash_find(p->dynamic,key):zend_hash_index_find(p->dynamic,index);
+                if(!before||!pr_global_value_same(before,pr_global_value(value)))return 0;
+                seen++;
+            }ZEND_HASH_FOREACH_END();
+        }
+        if(seen!=(p->dynamic?zend_hash_num_elements(p->dynamic):0))return 0;
+    }
+    return 1;
+}
 static void pr_runtime_release(void){
+    pr_object_release();
     if(persistent_global_baseline){
         zend_hash_destroy(persistent_global_baseline);
         FREE_HASHTABLE(persistent_global_baseline);
@@ -962,7 +1050,8 @@ static int pr_http_new_resources_retained(zend_long floor) {
             // to SAPI; neither is an escaped userland resource.
             if(body&&s&&(s==body||s->enclosing_stream==body))continue;
         }
-        fprintf(stderr,"SAKER_NATIVE_RESOURCE_RETAINED type=%d\n",r->type);
+        const char *type=zend_rsrc_list_get_rsrc_type(r);
+        fprintf(stderr,"SAKER_NATIVE_RESOURCE_RETAINED type=%d kind=%s\n",r->type,type?type:"unknown");
         return 1;
     } ZEND_HASH_FOREACH_END();
     return 0;
@@ -1170,7 +1259,7 @@ static int pr_native_http_execute(const pr_request *req,pr_response *res) {
             pr_http_clear_globals();
             if(pr_http_unsupported_state()||pr_session_dirty()||EG(exception))goto finished;
             pr_http_end_sapi();
-            if(!pr_global_snapshot())goto finished;
+            if(!pr_global_snapshot()||!pr_object_snapshot())goto finished;
         }
         const zend_long resource_floor=EG(regular_list).nNextFreeElement;
         // Standard multipart POST is parsed by PHP's RFC1867 handler via
@@ -1249,6 +1338,8 @@ static int pr_native_http_execute(const pr_request *req,pr_response *res) {
             fprintf(stderr,"SAKER_NATIVE_RECYCLE stage=runtime-state\n");recycle=1;
         }else if(good&&!pr_global_matches()){
             fprintf(stderr,"SAKER_NATIVE_RECYCLE stage=bootstrap-globals\n");recycle=1;
+        }else if(good&&!pr_object_matches()){
+            fprintf(stderr,"SAKER_NATIVE_RECYCLE stage=bootstrap-objects\n");recycle=1;
         }
         EG(error_reporting)=persistent_error_reporting;
         EG(exit_status)=0;
