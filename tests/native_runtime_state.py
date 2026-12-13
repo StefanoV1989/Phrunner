@@ -83,9 +83,12 @@ phrunner_on_request(static function() use($boot,$state,$nested,$peer,$closures,$
         ini_set('serialize_precision','3');
         ini_set('default_mimetype','');
         Locale::setDefault('ja_JP');
+        ini_set('error_log',getenv('SAKER_STATE_LOG'));
+        error_log('fixture-mutated-log');
         date_default_timezone_set('Asia/Tokyo');
         strtok('private:token',':');
     }
+    if($path==='/log-clean') error_log('fixture-clean-log');
     if($path==='/unreviewed-ini') ini_set('default_socket_timeout','123');
     if($path==='/handler-safe') set_error_handler(static fn()=>true,E_USER_WARNING);
     if($path==='/handler') { $private='private'; set_error_handler(static fn()=>$private==='private'); }
@@ -140,6 +143,7 @@ phrunner_on_request(static function() use($boot,$state,$nested,$peer,$closures,$
     $row=['boot'=>$boot,'precision'=>ini_get('precision'),'serialize'=>ini_get('serialize_precision'),
         'locale'=>Locale::getDefault(),'locale_ini'=>ini_get('intl.default_locale'),
         'has_handler'=>get_error_handler()!==null,
+        'error_log'=>ini_get('error_log'),
         'mime'=>ini_get('default_mimetype'),'socket_timeout'=>ini_get('default_socket_timeout'),
         'tz'=>date_default_timezone_get(),'token'=>$path==='/mutate'?null:strtok(':'),
         'retained'=>isset($GLOBALS['retained_database']),
@@ -160,6 +164,8 @@ phrunner_on_request(static function() use($boot,$state,$nested,$peer,$closures,$
 ''')
     env=dict(os.environ,SAKER_STATE_DB=str(db));env.pop('PHRUNNER_EXPERIMENTAL_PERSISTENT_BOOTSTRAP',None)
     for mode in ('classic','native','native-opaque'):
+        log_target=base/(mode+'-request-error.log')
+        env['SAKER_STATE_LOG']=str(log_target)
         env['SAKER_OPAQUE_FIXTURE']='1' if mode=='native-opaque' else '0'
         with socket.socket() as sk:
             sk.bind(('127.0.0.1',0));port=sk.getsockname()[1]
@@ -193,6 +199,12 @@ phrunner_on_request(static function() use($boot,$state,$nested,$peer,$closures,$
                 clean=req('/')
                 assert changed['locale']=='ja_JP' and changed['locale_ini']=='ja_JP',changed
                 assert clean['locale']==first['locale'] and clean['locale_ini']==first['locale_ini'],(first,clean)
+                assert changed['error_log']==str(log_target) and clean['error_log']==first['error_log'],(changed,clean)
+                clean_log=req('/log-clean')
+                assert clean_log['error_log']==first['error_log'],clean_log
+                assert (clean_log['boot']==clean['boot'])==(mode=='native'),clean_log
+                logged=log_target.read_text()
+                assert 'fixture-mutated-log' in logged and 'fixture-clean-log' not in logged,logged
                 assert changed['mime']=='' and clean['mime']==first['mime'],(changed,clean)
                 assert clean['precision']=='12' and clean['serialize']==first['serialize'] and clean['tz']=='UTC' and clean['token'] is False,clean
                 assert (clean['boot']==changed['boot']==first['boot'])==(mode=='native'),clean

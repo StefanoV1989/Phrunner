@@ -742,7 +742,7 @@ static int pr_ini_equal(zend_string *a,zend_string *b){
     return a==b||(a&&b&&zend_string_equals(a,b));
 }
 static int pr_ini_safe_restore(zend_string *name){
-    static const char *safe[]={"precision","serialize_precision","default_charset","default_mimetype","display_errors","log_errors","error_reporting","memory_limit","date.timezone","intl.default_locale"};
+    static const char *safe[]={"precision","serialize_precision","default_charset","default_mimetype","display_errors","log_errors","error_log","error_reporting","memory_limit","date.timezone","intl.default_locale"};
     if(ZSTR_LEN(name)>=8&&!memcmp(ZSTR_VAL(name),"session.",8))return 1;
     for(size_t i=0;i<sizeof(safe)/sizeof(safe[0]);i++)
         if(zend_string_equals_cstr(name,safe[i],strlen(safe[i])))return 1;
@@ -1528,6 +1528,17 @@ static int pr_runtime_restore(void){
     }
     pr_runtime_try_pop_error_handler();
     if(!pr_runtime_same_handler(&EG(user_error_handler),&persistent_error_handler)){
+        fprintf(stderr,"SAKER_NATIVE_HANDLER_SHAPE baseline=%u current=%u stack=%d mask-stack=%d\n",
+            (unsigned)Z_TYPE(persistent_error_handler),(unsigned)Z_TYPE(EG(user_error_handler)),
+            zend_stack_count(&EG(user_error_handlers)),zend_stack_count(&EG(user_error_handlers_error_reporting)));
+        zval *handler=&EG(user_error_handler);
+        if(Z_TYPE_P(handler)==IS_OBJECT)
+            fprintf(stderr,"SAKER_NATIVE_HANDLER_OWNER class=%s\n",ZSTR_VAL(Z_OBJCE_P(handler)->name));
+        else if(Z_TYPE_P(handler)==IS_ARRAY){
+            zval *receiver=zend_hash_index_find(Z_ARRVAL_P(handler),0);
+            if(receiver&&Z_TYPE_P(receiver)==IS_OBJECT)
+                fprintf(stderr,"SAKER_NATIVE_HANDLER_OWNER class=%s\n",ZSTR_VAL(Z_OBJCE_P(receiver)->name));
+        }
         fprintf(stderr,"SAKER_NATIVE_RUNTIME_UNRESTORABLE reason=error-handler\n");return 0;
     }
     if(!pr_runtime_same_handler(&EG(user_exception_handler),&persistent_exception_handler)){
