@@ -12,6 +12,7 @@
 #include <sapi/embed/php_embed.h>
 #include <Zend/zend_signal.h>
 #include <Zend/zend_exceptions.h>
+#include <Zend/zend_execute.h>
 #include <Zend/zend_ini.h>
 #include <TSRM/TSRM.h>
 #include <stdlib.h>
@@ -555,7 +556,82 @@ static __thread uint64_t persistent_generation;
 static __thread unsigned persistent_count;
 static __thread zend_long persistent_timeout;
 static __thread int persistent_http_idle;
-static __thread uint32_t persistent_shutdown_count;
+static __thread HashTable *persistent_boot_shutdown;
+static __thread zend_function *persistent_boundary_function;
+static __thread int persistent_error_reporting;
+
+// Keep a real internal-function frame below the userland call. Otherwise
+// zend_call_function converts the top-level unwind-exit into zend_bailout.
+// Never install an application-visible replacement for exit()/die().
+static zend_execute_data *pr_http_enter_boundary(void){
+    ZEND_ASSERT(!EG(current_execute_data));
+    zend_execute_data *frame=zend_vm_stack_push_call_frame(ZEND_CALL_TOP_FUNCTION,persistent_boundary_function,0,NULL);
+    frame->prev_execute_data=NULL;
+    frame->opline=NULL;
+    frame->return_value=NULL;
+    frame->symbol_table=NULL;
+    EG(current_execute_data)=frame;
+    return frame;
+}
+static void pr_http_leave_boundary(zend_execute_data *frame){
+    EG(current_execute_data)=NULL;
+    zend_vm_stack_free_call_frame(frame);
+}
+static int pr_http_consume_exit(void){
+    if(!EG(exception)||!zend_is_unwind_exit(EG(exception)))return 0;
+    zend_clear_exception();
+    EG(exit_status)=0;
+    return 1;
+}
+static void pr_http_clear_last_error(void){
+    if(PG(last_error_message)){zend_string_release(PG(last_error_message));PG(last_error_message)=NULL;}
+    if(PG(last_error_file)){zend_string_release(PG(last_error_file));PG(last_error_file)=NULL;}
+    PG(last_error_type)=0;PG(last_error_lineno)=0;
+}
+static int pr_http_clone_shutdown(void){
+    if(BG(user_shutdown_function_names))return 0;
+    if(!persistent_boot_shutdown)return 1;
+    zend_string *key;php_shutdown_function_entry *source;
+    ZEND_HASH_FOREACH_STR_KEY_PTR(persistent_boot_shutdown,key,source){
+        php_shutdown_function_entry copy=*source;
+        zend_fcc_addref(&copy.fci_cache);
+        copy.params=copy.param_count?safe_emalloc(copy.param_count,sizeof(zval),0):NULL;
+        for(uint32_t i=0;i<copy.param_count;i++)ZVAL_COPY(&copy.params[i],&source->params[i]);
+        bool ok=key?register_user_shutdown_function(ZSTR_VAL(key),ZSTR_LEN(key),&copy):append_user_shutdown_function(&copy);
+        if(!ok){
+            zend_fcc_dtor(&copy.fci_cache);
+            for(uint32_t i=0;i<copy.param_count;i++)zval_ptr_dtor(&copy.params[i]);
+            if(copy.params)efree(copy.params);
+            return 0;
+        }
+    }ZEND_HASH_FOREACH_END();
+    return !EG(exception);
+}
+static int pr_http_shutdown_entry(zval *value){
+    php_shutdown_function_entry *entry=Z_PTR_P(value);
+    zend_call_known_fcc(&entry->fci_cache,NULL,entry->param_count,entry->params,NULL);
+    return EG(exception)?ZEND_HASH_APPLY_STOP:ZEND_HASH_APPLY_KEEP;
+}
+static int pr_http_run_shutdown(void){
+    if(!BG(user_shutdown_function_names))return 1;
+    zend_execute_data *frame=pr_http_enter_boundary();
+    // Unlike php_call_shutdown_functions(), do not swallow a true bailout.
+    zend_hash_apply(BG(user_shutdown_function_names),pr_http_shutdown_entry);
+    int ok=!EG(exception)||pr_http_consume_exit();
+    pr_http_leave_boundary(frame);
+    if(!ok)return 0;
+    php_free_shutdown_functions();
+    return !EG(exception)&&!BG(user_shutdown_function_names);
+}
+static void pr_http_free_shutdown_templates(void){
+    // A generation teardown is not another logical HTTP request.
+    php_free_shutdown_functions();
+    if(persistent_boot_shutdown){
+        BG(user_shutdown_function_names)=persistent_boot_shutdown;
+        persistent_boot_shutdown=NULL;
+        php_free_shutdown_functions();
+    }
+}
 
 // Store only the session module's INI values, not PHP objects or user data.
 // The baseline is owned by this Zend generation. No global INI mutations.
@@ -609,8 +685,11 @@ static int pr_session_finish(void){
     if(EG(exception))return 0;
     if(session_module_entry.request_shutdown_func(MODULE_PERSISTENT,session_module_entry.module_number)!=SUCCESS)return 0;
     zend_hash_str_del(&EG(symbol_table),"_SESSION",sizeof("_SESSION")-1);
-    // SID is request-specific in PHP 8.4/8.5; never retain it across users.
-    zend_hash_str_del(EG(zend_constants),"SID",sizeof("SID")-1);
+    // Zend caches constant addresses in compiled opcodes. PHP itself
+    // updates SID in place; deleting its hash entry would leave stale
+    // pointers. Cookie-only sessions keep the value empty between calls.
+    zval *sid=zend_get_constant_str("SID",sizeof("SID")-1);
+    if(sid){zval_ptr_dtor(sid);ZVAL_EMPTY_STRING(sid);}
     if(EG(exception)||pr_session_dirty())return 0;
     return 1;
 }
@@ -622,9 +701,6 @@ static int pr_session_begin(void){
         !EG(exception)&&!pr_session_dirty();
 }
 
-static uint32_t pr_shutdown_count(void) {
-    return BG(user_shutdown_function_names)?zend_hash_num_elements(BG(user_shutdown_function_names)):0;
-}
 static void pr_http_clear_globals(void) {
     static const char *names[]={"_GET","_POST","_COOKIE","_SERVER","_FILES","_ENV","_REQUEST"};
     for(size_t i=0;i<sizeof(names)/sizeof(names[0]);i++)
@@ -649,7 +725,7 @@ static int pr_http_input_retained(void) {
     return 0;
 }
 static int pr_http_unsupported_state(void) {
-    return pr_shutdown_count()!=persistent_shutdown_count||pr_http_input_retained();
+    return pr_http_input_retained();
 }
 // Resource IDs in the live Zend regular list are monotonic within the
 // generation. Only resources allocated during this logical request are
@@ -704,6 +780,8 @@ void pr_persistent_shutdown(void) {
     zend_first_try {
         pr_http_neutral_sapi();
         pr_session_release_ini();
+        if(persistent_native_http)pr_http_free_shutdown_templates();
+        persistent_boundary_function=NULL;
         memset(&persistent_dispatch_fcc,0,sizeof(persistent_dispatch_fcc));
         if (!Z_ISUNDEF(persistent_dispatch)) zval_ptr_dtor(&persistent_dispatch);
         ZVAL_UNDEF(&persistent_dispatch);
@@ -835,7 +913,15 @@ bootstrap_done:;
     // A Zend request spans the worker generation, not the logical request.
     // Stop the bootstrap timer before waiting idle for the next HTTP job.
     persistent_timeout=INI_INT("max_execution_time");
-    persistent_shutdown_count=pr_shutdown_count();
+    if(persistent_native_http){
+        persistent_boundary_function=zend_hash_str_find_ptr(EG(function_table),"phrunner_on_request",sizeof("phrunner_on_request")-1);
+        if(!persistent_boundary_function||persistent_boundary_function->type!=ZEND_INTERNAL_FUNCTION){
+            pr_persistent_shutdown();return 0;
+        }
+        persistent_boot_shutdown=BG(user_shutdown_function_names);
+        BG(user_shutdown_function_names)=NULL;
+        persistent_error_reporting=EG(error_reporting);
+    }
     zend_unset_timeout();
     persistent_generation=generation;
     persistent_count=0;
@@ -864,7 +950,10 @@ static int pr_native_http_execute(const pr_request *req,pr_response *res) {
         // sapi_activate/php_hash_environment. No parallel custom parser.
         // Native session upload-progress callbacks are not supported here.
         // Disable them while SAPI parses input, then restore the setting.
-        if(!pr_session_begin())goto finished;
+        if(!pr_session_begin()||!pr_http_clone_shutdown())goto finished;
+        EG(exit_status)=0;
+        EG(error_reporting)=persistent_error_reporting;
+        pr_http_clear_last_error();
         const bool upload_progress=PS(rfc1867_enabled);
         PS(rfc1867_enabled)=false;
         SG(server_context)=&context;
@@ -900,21 +989,26 @@ static int pr_native_http_execute(const pr_request *req,pr_response *res) {
         zval arg,result;ZVAL_COPY(&arg,&persistent_handler);ZVAL_UNDEF(&result);
         // The owning closure remains live for this generation; cache is
         // cleared before destroying it. No per-request callable resolution.
+        zend_execute_data *frame=pr_http_enter_boundary();
         zend_call_known_fcc(&persistent_dispatch_fcc,&result,1,&arg,NULL);
-        good=!EG(exception)&&Z_TYPE(result)==IS_TRUE;
+        good=EG(exception)?pr_http_consume_exit():Z_TYPE(result)==IS_TRUE;
+        pr_http_leave_boundary(frame);
         zval_ptr_dtor(&arg);
         if(!Z_ISUNDEF(result))zval_ptr_dtor(&result);
-        if(!good||pr_http_unsupported_state()||!pr_session_files_only()||!pr_session_finish()){good=0;goto finished;}
+        if(!good||!pr_http_run_shutdown()||pr_http_unsupported_state()||!pr_session_files_only()||!pr_session_finish()){good=0;goto finished;}
         // Buffered output only, no streaming claim.
         php_output_end_all();
         if(sapi_send_headers()==FAILURE||EG(exception)||res->failed||
-           pr_http_unsupported_state()||pr_session_dirty()||!pr_session_files_only()||INI_INT("max_execution_time")!=persistent_timeout){good=0;goto finished;}
+           BG(user_shutdown_function_names)||pr_http_unsupported_state()||pr_session_dirty()||!pr_session_files_only()||INI_INT("max_execution_time")!=persistent_timeout){good=0;goto finished;}
         php_output_deactivate();
         pr_http_clear_globals();
-        if(EG(exception)||pr_http_unsupported_state()||pr_session_dirty()||
+        if(EG(exception)||BG(user_shutdown_function_names)||pr_http_unsupported_state()||pr_session_dirty()||
            pr_http_new_resources_retained(resource_floor)){good=0;goto finished;}
         pr_http_end_sapi();
         good=pr_session_restore_ini()&&!EG(exception)&&!res->failed;
+        EG(error_reporting)=persistent_error_reporting;
+        EG(exit_status)=0;
+        pr_http_clear_last_error();
 finished:
         zend_unset_timeout();
         if(EG(exception)){zend_clear_exception();good=0;}
