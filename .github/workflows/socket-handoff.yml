@@ -698,10 +698,21 @@ jobs:
           cargo test --release --bin phrunner persistent_watch::
           python3 -u tests/persistent.py
           python3 -u tests/inline_persistent.py
-          python3 -u tests/native_http.py
-          python3 -u tests/native_sessions.py
-          python3 -u tests/native_termination.py
-          python3 -u tests/native_runtime_state.py
+          # Run independent native fixtures even when one fails, retaining
+          # a failing checkpoint and avoiding repeated compile-only cycles.
+          failures=0
+          for fixture in native_http native_sessions native_termination native_runtime_state; do
+            echo "::group::${fixture}"
+            if ! python3 -u "tests/${fixture}.py"; then
+              echo "::error::Native fixture ${fixture} failed"
+              failures=1
+              for log in benchmark-results/native-*/*.log; do
+                if [ -f "$log" ]; then echo "=== $log ==="; tail -n 80 "$log"; fi
+              done
+            fi
+            echo "::endgroup::"
+          done
+          test "$failures" -eq 0
           python3 -u benchmarks/persistent_native.py --smoke
       - name: Probe actual Laravel 13.34.0 (not a production compatibility gate)
         run: |

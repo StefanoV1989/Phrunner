@@ -883,6 +883,18 @@ static int pr_runtime_has_db_objects(void){
     }
     return 0;
 }
+static int pr_http_release_default_context(void){
+    // file_get_contents()/fopen() lazily create the extension-owned
+    // default stream context. Drop its ownership before the resource
+    // floor check; any user-retained reference is still caught there.
+    // A bootstrap context is not discarded here.
+    if(FG(default_context)&&FG(default_context)!=persistent_default_context){
+        php_stream_context *context=FG(default_context);
+        FG(default_context)=NULL;
+        if(zend_list_delete(context->res)!=SUCCESS)return 0;
+    }
+    return !EG(exception);
+}
 static int pr_runtime_restore(void){
     if(!pr_runtime_restore_ini())return 0;
     if(!pr_runtime_same_handler(&EG(user_error_handler),&persistent_error_handler)||
@@ -942,8 +954,15 @@ static int pr_http_new_resources_retained(zend_long floor) {
         if(index<(zend_ulong)floor||Z_TYPE_P(v)!=IS_RESOURCE)continue;
         zend_resource *r=Z_RES_P(v);
         if(r->type<0)continue;
-        if((r->type==php_file_le_stream()||r->type==php_file_le_pstream())&&
-           r->ptr==SG(request_info).request_body)continue;
+        if(r->type==php_file_le_stream()||r->type==php_file_le_pstream()){
+            php_stream *s=(php_stream *)r->ptr;
+            php_stream *body=SG(request_info).request_body;
+            // A php://input backing TEMP stream owns an enclosed MEMORY
+            // or STDIO stream with its own Zend resource ID. Both belong
+            // to SAPI; neither is an escaped userland resource.
+            if(body&&s&&(s==body||s->enclosing_stream==body))continue;
+        }
+        fprintf(stderr,"SAKER_NATIVE_RESOURCE_RETAINED type=%d\n",r->type);
         return 1;
     } ZEND_HASH_FOREACH_END();
     return 0;
@@ -1138,6 +1157,7 @@ bootstrap_done:;
 static int pr_native_http_execute(const pr_request *req,pr_response *res) {
     pr_context context={req,res,0,0,0};
     volatile int good=0,recycle=0;
+    const char *volatile stage="bootstrap-http-cleanup";
     pr_diagnostic_mode=req->diagnostic_mode;
     pr_diagnostic_response=pr_diagnostic_mode?res:NULL;
     zend_first_try {
@@ -1157,6 +1177,7 @@ static int pr_native_http_execute(const pr_request *req,pr_response *res) {
         // sapi_activate/php_hash_environment. No parallel custom parser.
         // Native session upload-progress callbacks are not supported here.
         // Disable them while SAPI parses input, then restore the setting.
+        stage="session-init/shutdown-clone";
         if(!pr_session_begin()||!pr_http_clone_shutdown())goto finished;
         EG(exit_status)=0;
         EG(error_reporting)=persistent_error_reporting;
@@ -1187,6 +1208,7 @@ static int pr_native_http_execute(const pr_request *req,pr_response *res) {
         }else if(PG(output_buffering)){
             php_output_start_user(NULL,PG(output_buffering)>1?PG(output_buffering):0,PHP_OUTPUT_HANDLER_STDFLAGS);
         }else if(PG(implicit_flush))php_output_set_implicit_flush(1);
+        stage="http-environment";
         php_hash_environment();
         PS(rfc1867_enabled)=upload_progress;
         // Cached opcodes may fetch an auto-global without compiling again.
@@ -1196,24 +1218,38 @@ static int pr_native_http_execute(const pr_request *req,pr_response *res) {
         zval arg,result;ZVAL_COPY(&arg,&persistent_handler);ZVAL_UNDEF(&result);
         // The owning closure remains live for this generation; cache is
         // cleared before destroying it. No per-request callable resolution.
+        stage="dispatch";
         zend_execute_data *frame=pr_http_enter_boundary();
         zend_call_known_fcc(&persistent_dispatch_fcc,&result,1,&arg,NULL);
         good=EG(exception)?pr_http_consume_exit():Z_TYPE(result)==IS_TRUE;
         pr_http_leave_boundary(frame);
         zval_ptr_dtor(&arg);
         if(!Z_ISUNDEF(result))zval_ptr_dtor(&result);
-        if(!good||!pr_http_run_shutdown()||pr_http_unsupported_state()||!pr_session_files_only()||!pr_session_finish()){good=0;goto finished;}
+        if(!good)goto finished;
+        stage="shutdown-callbacks";
+        if(!pr_http_run_shutdown()){good=0;goto finished;}
+        stage="session-finish";
+        if(pr_http_unsupported_state()||!pr_session_files_only()||!pr_session_finish()){good=0;goto finished;}
+        stage="output-finish";
         // Buffered output only, no streaming claim.
         php_output_end_all();
         if(sapi_send_headers()==FAILURE||EG(exception)||res->failed||
            BG(user_shutdown_function_names)||pr_http_unsupported_state()||pr_session_dirty()||!pr_session_files_only()||INI_INT("max_execution_time")!=persistent_timeout){good=0;goto finished;}
+        stage="request-cleanup";
         php_output_deactivate();
         pr_http_clear_globals();
         if(EG(exception)||BG(user_shutdown_function_names)||pr_http_unsupported_state()||pr_session_dirty()||
+           !pr_http_release_default_context()||
            pr_http_new_resources_retained(resource_floor)){good=0;goto finished;}
+        stage="sapi-deactivate";
         pr_http_end_sapi();
+        stage="session-ini-restore";
         good=pr_session_restore_ini()&&!EG(exception)&&!res->failed;
-        if(good&&(!pr_runtime_restore()||!pr_global_matches()))recycle=1;
+        if(good&&!pr_runtime_restore()){
+            fprintf(stderr,"SAKER_NATIVE_RECYCLE stage=runtime-state\n");recycle=1;
+        }else if(good&&!pr_global_matches()){
+            fprintf(stderr,"SAKER_NATIVE_RECYCLE stage=bootstrap-globals\n");recycle=1;
+        }
         EG(error_reporting)=persistent_error_reporting;
         EG(exit_status)=0;
         pr_http_clear_last_error();
@@ -1230,6 +1266,7 @@ finished:
     SG(server_context)=NULL;
     pr_diagnostic_response=NULL;pr_diagnostic_mode=0;
     if(!good){
+        fprintf(stderr,"SAKER_NATIVE_REQUEST_REJECTED stage=%s\n",(const char *)stage);
         pr_persistent_shutdown();
         res->failed=1;res->execution_failed=1;
         return -1;

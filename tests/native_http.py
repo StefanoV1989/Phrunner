@@ -75,7 +75,7 @@ phrunner_on_request(static function() use ($boot,$route) {
                 for _ in range(100):
                     assert p.poll() is None,p.returncode
                     try:
-                        s,h,a=req();assert s==200;break
+                        s,h,a=req();assert s==200,(mode,s,a);break
                     except OSError:time.sleep(.1)
                 else:raise RuntimeError('not ready')
                 s,h,b=req('/?q[]=one&q[]=two','POST',{'Content-Type':'application/x-www-form-urlencoded','Cookie':'sid=one','Authorization':'Basic dXNlcjpwYXNz','X-Private':'one'},b'field=secret')
