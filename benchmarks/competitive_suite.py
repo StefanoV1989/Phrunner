@@ -23,4 +23,7 @@ else:
     key='SAKER_SYMFONY_LOCAL'
     env=dict(APP_ENV='prod',APP_DEBUG='0')
 suite=dict(callback=True,probes=probes,workloads=[dict(name='routing-state',path='/probe?bench=1',expected=workload)],json_markers=dict(boot='boot',autoload='autoload'),environment=env,local_env={key:'1'},warm_env={key:'0'})
+if '--official-symfony' in sys.argv[3:]:
+    assert framework=='symfony'
+    suite['official_symfony']=True
 pathlib.Path(sys.argv[2]).write_text(json.dumps(suite,indent=2))

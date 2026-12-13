@@ -52,7 +52,9 @@ jobs:
           PHP_BIN="$PWD/.build/php/bin/php"
           COMPOSER_BIN="$(command -v composer)"
           failures=0
-          for framework in laravel symfony; do
+          frameworks=(laravel symfony)
+          if [[ "${{ contains(github.event.head_commit.message, '[official-symfony]') }}" == "true" ]]; then frameworks=(symfony); fi
+          for framework in "${frameworks[@]}"; do
             case "$framework" in
               laravel) package=laravel/framework; version=13.46.0 ;;
               symfony) package=symfony/framework-bundle; version=8.2.1 ;;
@@ -60,13 +62,26 @@ jobs:
             base="$RUNNER_TEMP/competitive-$framework"
             mkdir -p "$base/vendor-source" "competitive-results/$framework"
             printf '{"name":"saker/competitive-fixture","require":{"%s":"%s"},"config":{"platform":{"php":"8.5.13"}}}\n' "$package" "$version" > "$base/vendor-source/composer.json"
+            suite_extra=()
+            if [[ "$framework" == symfony && "${{ contains(github.event.head_commit.message, '[official-symfony]') }}" == "true" ]]; then
+              python3 - "$base/vendor-source/composer.json" <<'PY'
+          import json,sys,pathlib
+          p=pathlib.Path(sys.argv[1])
+          d=json.loads(p.read_text())
+          d['require']['symfony/runtime']='8.2.1'
+          d['config']['allow-plugins']={'symfony/runtime':True}
+          p.write_text(json.dumps(d))
+          PY
+              suite_extra=(--official-symfony)
+            fi
             "$PHP_BIN" -c "$PWD/php.ini" "$COMPOSER_BIN" --working-dir="$base/vendor-source" install --no-dev --no-interaction --no-scripts --prefer-dist
+            if [[ "${#suite_extra[@]}" -gt 0 ]]; then test -f "$base/vendor-source/vendor/autoload_runtime.php"; fi
             "$PHP_BIN" -c "$PWD/php.ini" "$COMPOSER_BIN" --working-dir="$base/vendor-source" check-platform-reqs --no-dev
             cp "$base/vendor-source/composer.lock" "competitive-results/$framework/composer.lock"
             python3 "tests/${framework}_native_lifecycle.py" --vendor "$base/vendor-source/vendor" --export-app "$base/app" --output "competitive-results/$framework/fixture"
             chmod -R a+rwX "$base/app/storage"
             if [ -d "$base/app/bootstrap/cache" ]; then chmod -R a+rwX "$base/app/bootstrap/cache"; fi
-            python3 benchmarks/competitive_suite.py "$framework" "$base/suite.json"
+            python3 benchmarks/competitive_suite.py "$framework" "$base/suite.json" "${suite_extra[@]}"
             extra=()
             if [[ "${{ contains(github.event.head_commit.message, '[callback-soak]') }}" == "true" ]]; then
               if [[ "$framework" == laravel ]]; then

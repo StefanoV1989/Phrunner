@@ -50,6 +50,11 @@ final class FixtureKernel extends Kernel {
         parent::__construct('prod',false);
         $this->fixtureBoot=bin2hex(random_bytes(8));
     }
+    public function __clone() {
+        parent::__clone();
+        // The official Symfony local worker runner clones the kernel after shutdown.
+        $this->fixtureBoot=bin2hex(random_bytes(8));
+    }
     public function getProjectDir():string {return __DIR__;}
     public function getCacheDir():string {return __DIR__.'/storage/framework/cache';}
     public function getLogDir():string {return __DIR__.'/storage/logs';}
@@ -85,6 +90,13 @@ final class FixtureKernel extends Kernel {
 ''')
     (app/'public/index.php').write_text(r'''<?php
 use Symfony\Component\HttpFoundation\Request;
+if (getenv('SAKER_COMPARE_SYMFONY_RUNTIME') === '1') {
+    // Standard Symfony Runtime entrypoint, not our diagnostic worker trampoline.
+    // Composer's generated runtime autoloader re-includes this front controller.
+    require_once dirname(__DIR__).'/vendor/autoload_runtime.php';
+    require_once dirname(__DIR__).'/Kernel.php';
+    return static fn()=>new FixtureKernel(bin2hex(random_bytes(8)));
+}
 require_once dirname(__DIR__).'/compat.php';
 if (getenv('SAKER_COMPARE_CALLBACK') === '1') {
     require_once dirname(__DIR__).'/vendor/autoload.php';
