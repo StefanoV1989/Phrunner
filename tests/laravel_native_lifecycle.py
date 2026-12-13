@@ -29,7 +29,11 @@ with tempfile.TemporaryDirectory(prefix='saker-laravel-native-') as td:
     for d in ['public','bootstrap/cache','config','routes','storage/logs','storage/framework/cache/data','storage/framework/sessions','storage/framework/views']:
         (app/d).mkdir(parents=True,exist_ok=True)
     (app/'vendor').symlink_to(vendor,target_is_directory=True)
-    (app/'composer.json').write_text(json.dumps({'name':'saker/laravel-fixture','require':{'laravel/framework':framework_version}}))
+    manifest={'name':'saker/laravel-fixture','require':{'laravel/framework':framework_version}}
+    if any(p['name']=='laravel/octane' for p in packages):
+        # Same dependency tree for all arms; enable Octane provider only in its own arm.
+        manifest['extra']={'laravel':{'dont-discover':['laravel/octane']}}
+    (app/'composer.json').write_text(json.dumps(manifest))
     (app/'compat.php').write_bytes((ROOT/'compat/phrunner.php').read_bytes())
     shutil.copytree(ROOT/'adapters/php/src',app/'saker-callback')
     (app/'.phrunner-generation').write_text('fixture')
@@ -39,7 +43,11 @@ use Illuminate\Support\Facades\Route;
 use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\Cookie;
 use Illuminate\Auth\GenericUser;
-return Application::configure(basePath: dirname(__DIR__))
+$builder=Application::configure(basePath: dirname(__DIR__));
+if (getenv('SAKER_COMPARE_OCTANE')==='1') {
+    $builder->withProviders([\Laravel\Octane\OctaneServiceProvider::class]);
+}
+$app=$builder
     ->withRouting(using: static function () {
         Route::match(['GET','POST'],'/probe', static function () {
             $identity = request()->header('X-Fixture-Identity');
@@ -63,10 +71,23 @@ return Application::configure(basePath: dirname(__DIR__))
             return response()->json($data);
         });
     })->create();
+if (getenv('SAKER_COMPARE_OCTANE')==='1') {
+    $app->instance('fixture.boot',bin2hex(random_bytes(8)));
+    $app->instance('fixture.autoload',SAKER_FIXTURE_OCTANE_AUTOLOAD);
+    $app->scoped('fixture.scope',static fn()=>request()->header('X-Fixture-Identity'));
+}
+return $app;
 ''')
     front=r'''<?php
 use Illuminate\Http\Request;
 use Illuminate\Contracts\Http\Kernel;
+if (getenv('SAKER_COMPARE_OCTANE')==='1') {
+    // Execute the upstream Octane worker unchanged (including sandbox clone,
+    // request events, cleanup and operationReleased).
+    define('SAKER_FIXTURE_OCTANE_AUTOLOAD',bin2hex(random_bytes(8)));
+    require dirname(__DIR__).'/vendor/laravel/octane/bin/frankenphp-worker.php';
+    return;
+}
 require_once dirname(__DIR__).'/compat.php';
 function fixture_application(string $autoload) {
     $app=require dirname(__DIR__).'/bootstrap/app.php';

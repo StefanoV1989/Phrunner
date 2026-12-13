@@ -27,6 +27,8 @@ if CALLBACK_MODES:
     MODES+=['fpm-adapter']+CALLBACK_MODES
 if S.get('official_symfony'):
     MODES+=['franken-worker-symfony-local','franken-worker-symfony-warm']
+if S.get('official_octane'):
+    MODES+=['franken-worker-octane']
 if S.get('pool'):
     MODES+=['saker-classic-pool','saker-native-local-pool','saker-native-warm-pool']
 if S.get('pool') and S.get('callback'):
@@ -82,6 +84,10 @@ def start(mode,workers,config):
         env['SAKER_COMPARE_SYMFONY_RUNTIME']='1' if mode.startswith('franken-worker-symfony-') else '0'
         if mode.startswith('franken-worker-symfony-'):
             env.update(FRANKENPHP_RESET_KERNEL='0' if warm else '1',FRANKENPHP_LOOP_MAX='10000',APP_RUNTIME='Symfony\\Component\\Runtime\\SymfonyRuntime')
+    if S.get('official_octane'):
+        env['SAKER_COMPARE_OCTANE']='1' if mode=='franken-worker-octane' else '0'
+        if mode=='franken-worker-octane':
+            env.update(APP_BASE_PATH='/app',MAX_REQUESTS='10000',OCTANE_SERVER='frankenphp')
     if mode.endswith('-pool'):env.update(S['pool'])
     base=['docker','run','-d','--name',N,'--network','host','--cpuset-cpus='+CPUS,'--memory=2g','--pids-limit=512',
           '-v',str(APP)+':/app']
@@ -124,7 +130,7 @@ def probe(mode):
     a={x.get('autoload') for x in seen}; b={x.get('boot') for x in seen}
     assert None not in a,'missing autoload marker'
     persistent='native' in mode or 'worker' in mode or 'callback' in mode
-    reused=len(a)==1 and ('warm' not in mode or (None not in b and len(b)==1))
+    reused=len(a)==1 and (('warm' not in mode and mode!='franken-worker-octane') or (None not in b and len(b)==1))
     if mode=='franken-worker-symfony-local':
         reused=reused and None not in b and len(b)==len(seen)
     return dict(autoload_generations=len(a),boot_generations=len(b),reuse_validated=persistent and reused,classification=('persistent' if reused else 'recycled-fallback') if persistent else 'classic')
@@ -287,7 +293,7 @@ try:
                     if not states[mode].get('timing_failed'):
                         rows.extend(batch)
                     save()
-        report=['# Competitive framework screening', '', 'Matched within the same framework, JIT disabled; franken-worker-local/warm are diagnostic shims; franken-worker-symfony-local/warm use the official Symfony Runtime (10000-request limit matched to Saker). Native fallback is explicitly non-persistent. Raw Docker memory includes cache.','', '| Runtime | Endpoint | C | RPS median | p95 ms | p99 ms | CPU % | RAM MiB | Class |','|---|---|---:|---:|---:|---:|---:|---:|---|']
+        report=['# Competitive framework screening', '', 'Matched within the same framework, JIT disabled; franken-worker-local/warm are diagnostic shims; franken-worker-symfony-local/warm use official Symfony Runtime; franken-worker-octane uses the official Octane sandbox worker (10000-request limit matched to Saker for official arms). Native fallback is explicitly non-persistent. Raw Docker memory includes cache.','', '| Runtime | Endpoint | C | RPS median | p95 ms | p99 ms | CPU % | RAM MiB | Class |','|---|---|---:|---:|---:|---:|---:|---:|---|']
         for mode in MODES:
             for case in S['workloads']:
                 for c in args.concurrency:
@@ -301,6 +307,8 @@ try:
             with open(os.environ['GITHUB_STEP_SUMMARY'],'a') as f:f.write(text)
         print(text,flush=True)
         assert all(not states[m].get('timing_failed') for m in ('fpm','franken-classic','saker-classic')),'mandatory reference load failed'
+        if S.get('official_octane'):
+            assert states['franken-worker-octane']['accepted'] and not states['franken-worker-octane'].get('timing_failed'),'official Octane worker comparison incomplete'
         if S.get('official_symfony'):
             assert all(states[m]['accepted'] and not states[m].get('timing_failed') for m in ('franken-worker-symfony-local','franken-worker-symfony-warm')),'official Symfony worker comparison incomplete'
         if S.get('callback'):

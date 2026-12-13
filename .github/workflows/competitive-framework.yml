@@ -54,6 +54,7 @@ jobs:
           failures=0
           frameworks=(laravel symfony)
           if [[ "${{ contains(github.event.head_commit.message, '[official-symfony]') }}" == "true" ]]; then frameworks=(symfony); fi
+          if [[ "${{ contains(github.event.head_commit.message, '[official-octane]') }}" == "true" ]]; then frameworks=(laravel); fi
           for framework in "${frameworks[@]}"; do
             case "$framework" in
               laravel) package=laravel/framework; version=13.46.0 ;;
@@ -74,8 +75,19 @@ jobs:
           PY
               suite_extra=(--official-symfony)
             fi
+            if [[ "$framework" == laravel && "${{ contains(github.event.head_commit.message, '[official-octane]') }}" == "true" ]]; then
+              python3 - "$base/vendor-source/composer.json" <<'PY'
+          import json,sys,pathlib
+          p=pathlib.Path(sys.argv[1])
+          d=json.loads(p.read_text())
+          d['require']['laravel/octane']='2.27.0'
+          p.write_text(json.dumps(d))
+          PY
+              suite_extra=(--official-octane)
+            fi
             "$PHP_BIN" -c "$PWD/php.ini" "$COMPOSER_BIN" --working-dir="$base/vendor-source" install --no-dev --no-interaction --no-scripts --prefer-dist
-            if [[ "${#suite_extra[@]}" -gt 0 ]]; then test -f "$base/vendor-source/vendor/autoload_runtime.php"; fi
+            if [[ "${suite_extra[0]:-}" == --official-symfony ]]; then test -f "$base/vendor-source/vendor/autoload_runtime.php"; fi
+            if [[ "${suite_extra[0]:-}" == --official-octane ]]; then test -f "$base/vendor-source/vendor/laravel/octane/bin/frankenphp-worker.php"; fi
             "$PHP_BIN" -c "$PWD/php.ini" "$COMPOSER_BIN" --working-dir="$base/vendor-source" check-platform-reqs --no-dev
             cp "$base/vendor-source/composer.lock" "competitive-results/$framework/composer.lock"
             python3 "tests/${framework}_native_lifecycle.py" --vendor "$base/vendor-source/vendor" --export-app "$base/app" --output "competitive-results/$framework/fixture"
@@ -83,6 +95,7 @@ jobs:
             if [ -d "$base/app/bootstrap/cache" ]; then chmod -R a+rwX "$base/app/bootstrap/cache"; fi
             python3 benchmarks/competitive_suite.py "$framework" "$base/suite.json" "${suite_extra[@]}"
             extra=()
+            if [[ "${suite_extra[0]:-}" == --official-octane ]]; then extra=(--concurrency 1 25 64 100); fi
             if [[ "${{ contains(github.event.head_commit.message, '[callback-soak]') }}" == "true" ]]; then
               if [[ "$framework" == laravel ]]; then
                 extra=(--soak-modes saker-callback-local saker-callback-warm)
