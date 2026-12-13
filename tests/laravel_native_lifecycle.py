@@ -31,6 +31,7 @@ with tempfile.TemporaryDirectory(prefix='saker-laravel-native-') as td:
     (app/'vendor').symlink_to(vendor,target_is_directory=True)
     (app/'composer.json').write_text(json.dumps({'name':'saker/laravel-fixture','require':{'laravel/framework':framework_version}}))
     (app/'compat.php').write_bytes((ROOT/'compat/phrunner.php').read_bytes())
+    shutil.copytree(ROOT/'adapters/php/src',app/'saker-callback')
     (app/'.phrunner-generation').write_text('fixture')
     (app/'bootstrap/app.php').write_text(r'''<?php
 use Illuminate\Foundation\Application;
@@ -40,20 +41,26 @@ use Illuminate\Support\Facades\Cookie;
 use Illuminate\Auth\GenericUser;
 return Application::configure(basePath: dirname(__DIR__))
     ->withRouting(using: static function () {
-        Route::get('/probe', static function () {
+        Route::match(['GET','POST'],'/probe', static function () {
             $identity = request()->header('X-Fixture-Identity');
             if ($identity !== null) {
                 Auth::guard()->setUser(new GenericUser(['id'=>$identity]));
                 Cookie::queue('fixture', $identity);
             }
-            return response()->json([
+            $data = [
                 'identity'=>Auth::id(),
                 'scope'=>app('fixture.scope'),
                 'cookie'=>Cookie::queued('fixture')?->getValue(),
                 'header'=>request()->header('X-Fixture-Identity'),
                 'boot'=>request()->query('bench')==='1'?null:app('fixture.boot'),
                 'autoload'=>request()->query('bench')==='1'?null:app('fixture.autoload'),
-            ]);
+            ];
+            if (request()->query('bench') !== '1') {
+                $data['query']=request()->query('canary');
+                $data['body']=request()->input('payload');
+                $data['auth']=request()->header('Authorization');
+            }
+            return response()->json($data);
         });
     })->create();
 ''')
@@ -67,6 +74,14 @@ function fixture_application(string $autoload) {
     $app->instance('fixture.autoload',$autoload);
     $app->scoped('fixture.scope',static fn()=>request()->header('X-Fixture-Identity'));
     return $app;
+}
+if (getenv('SAKER_COMPARE_CALLBACK') === '1') {
+    require_once dirname(__DIR__).'/vendor/autoload.php';
+    require_once dirname(__DIR__).'/saker-callback/Http.php';
+    require_once dirname(__DIR__).'/saker-callback/Laravel.php';
+    $id=bin2hex(random_bytes(8));
+    if (\Saker\Callback\Laravel::serve(static fn()=>fixture_application($id),
+        warm:getenv('SAKER_FIXTURE_LOCAL_APP')!=='1')) return;
 }
 $warm=phrunner_run_once(static function(){
     require_once dirname(__DIR__).'/vendor/autoload.php';

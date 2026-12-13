@@ -8,7 +8,12 @@ for identity in ('alpha',None,'beta',None,'gamma',None,'delta',None):
     headers={}
     if identity:headers={'X-Fixture-Identity':identity,'Cookie':'fixture='+identity}
     if framework=='laravel':fields['scope']=identity
-    probes.append(dict(path='/probe',headers=headers,expected_json=fields))
+    fields.update(query=identity,body=identity,auth=('Bearer synthetic-'+identity) if identity else None)
+    case=dict(path='/probe',headers=headers,expected_json=fields)
+    if identity:
+        case.update(path='/probe?canary='+identity,method='POST',body=json.dumps({'payload':identity}))
+        headers.update({'Authorization':'Bearer synthetic-'+identity,'Content-Type':'application/json'})
+    probes.append(case)
 if framework=='laravel':
     workload='{"identity":null,"scope":null,"cookie":null,"header":null,"boot":null,"autoload":null}'
     key='SAKER_FIXTURE_LOCAL_APP'
@@ -17,5 +22,5 @@ else:
     workload='{"identity":null,"header":null,"cookie":null,"boot":null,"autoload":null}'
     key='SAKER_SYMFONY_LOCAL'
     env=dict(APP_ENV='prod',APP_DEBUG='0')
-suite=dict(probes=probes,workloads=[dict(name='routing-state',path='/probe?bench=1',expected=workload)],json_markers=dict(boot='boot',autoload='autoload'),environment=env,local_env={key:'1'},warm_env={key:'0'})
+suite=dict(callback=True,probes=probes,workloads=[dict(name='routing-state',path='/probe?bench=1',expected=workload)],json_markers=dict(boot='boot',autoload='autoload'),environment=env,local_env={key:'1'},warm_env={key:'0'})
 pathlib.Path(sys.argv[2]).write_text(json.dumps(suite,indent=2))

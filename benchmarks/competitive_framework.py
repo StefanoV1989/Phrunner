@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Matched current-framework screening. Franken worker shim is diagnostic, not Octane/Runtime."""
-import argparse, http.client, json, os, pathlib, re, statistics, subprocess as sp, tempfile, time
+import argparse, concurrent.futures, http.client, json, os, pathlib, re, statistics, subprocess as sp, tempfile, time
 P=argparse.ArgumentParser()
 P.add_argument('--app',type=pathlib.Path,required=True)
 P.add_argument('--suite',type=pathlib.Path,required=True)
@@ -21,8 +21,12 @@ CPUS=','.join(map(str,sorted(os.sched_getaffinity(0))[:4]))
 N='saker-competitive-app'
 PORT=18080
 MODES=['fpm','franken-classic','saker-classic','saker-native-local','saker-native-warm','franken-worker-local','franken-worker-warm']
+if S.get('callback'):
+    MODES+=['fpm-adapter','saker-callback-local','saker-callback-warm']
 if S.get('pool'):
     MODES+=['saker-classic-pool','saker-native-local-pool','saker-native-warm-pool']
+if S.get('pool') and S.get('callback'):
+    MODES+=['saker-callback-local-pool','saker-callback-warm-pool']
 rows=[]; states={}
 def run(a,**kw):return sp.run(a,check=True,text=True,**kw)
 def out(a):return sp.check_output(a,text=True)
@@ -62,15 +66,16 @@ def start(mode,workers,config):
     warm='warm' in mode
     env.update(S['warm_env'] if warm else S['local_env'])
     env['SAKER_COMPARE_FRANKEN_WORKER']='1' if mode.startswith('franken-worker') else '0'
+    env['SAKER_COMPARE_CALLBACK']='1' if 'callback' in mode or mode=='fpm-adapter' else '0'
     if mode.endswith('-pool'):env.update(S['pool'])
     base=['docker','run','-d','--name',N,'--network','host','--cpuset-cpus='+CPUS,'--memory=2g','--pids-limit=512',
           '-v',str(APP)+':/app']
     for k,v in env.items():base+=['-e',k+'='+str(v)]
     if mode.startswith('saker'):
         p=config/'saker.toml'
-        p.write_text('[server]\nlisten="127.0.0.1:18080"\nphp_threads='+str(workers)+'\nmax_inflight=256\n[application]\nroot="/app"\npublic="'+PUBLIC+'"\n[php]\nini="/opt/phrunner/php.ini"\nentrypoints=["/index.php"]\npersistent='+str('native' in mode).lower()+'\n')
+        p.write_text('[server]\nlisten="127.0.0.1:18080"\nphp_threads='+str(workers)+'\nmax_inflight=256\n[application]\nroot="/app"\npublic="'+PUBLIC+'"\n[php]\nini="/opt/phrunner/php.ini"\nentrypoints=["/index.php"]\npersistent='+str('native' in mode or 'callback' in mode).lower()+'\n')
         base+=['-v',str(BIN)+':/opt/phrunner:ro','-v',str(p)+':/etc/saker.toml:ro','saker-competitive-native','/opt/phrunner/phrunner','--config','/etc/saker.toml']
-    elif mode=='fpm':
+    elif mode in ('fpm','fpm-adapter'):
         p=config/'fpm.conf';p.write_text('[www]\nlisten=127.0.0.1:19000\npm=static\npm.max_children='+str(workers)+'\npm.max_requests=0\nclear_env=no\ncatch_workers_output=yes\naccess.log=/dev/null\n')
         q=config/'nginx.conf';q.write_text((ROOT/'benchmark-preflight/docker/nginx.conf').read_text().replace('/app/public','/app/'+PUBLIC))
         base+=['-v',str(p)+':/usr/local/etc/php-fpm.d/zzzz-benchmark.conf:ro','-v',str(q)+':/etc/nginx/nginx.conf:ro','saker-competitive-fpm']
@@ -103,7 +108,7 @@ def probe(mode):
     check_db()
     a={x.get('autoload') for x in seen}; b={x.get('boot') for x in seen}
     assert None not in a,'missing autoload marker'
-    persistent='native' in mode or 'worker' in mode
+    persistent='native' in mode or 'worker' in mode or 'callback' in mode
     reused=len(a)==1 and ('warm' not in mode or (None not in b and len(b)==1))
     return dict(autoload_generations=len(a),boot_generations=len(b),reuse_validated=persistent and reused,classification=('persistent' if reused else 'recycled-fallback') if persistent else 'classic')
 def snapshot():
@@ -141,7 +146,7 @@ try:
                 start(mode,1,config)
                 state=probe(mode)
                 for case in S['workloads']:verify(case)
-                if mode.startswith('franken-worker') and not state['reuse_validated']:raise AssertionError('worker reuse not validated')
+                if (mode.startswith('franken-worker') or 'callback' in mode) and not state['reuse_validated']:raise AssertionError('worker reuse not validated')
                 states[mode]=dict(state,accepted=True)
             except (AssertionError,RuntimeError,OSError,ValueError,KeyError,http.client.HTTPException,sp.CalledProcessError) as e:
                 states[mode]=dict(accepted=False,reason=str(e))
@@ -159,6 +164,10 @@ try:
                     start(mode,4,config)
                     for case in S['probes']:verify(case)
                     check_db()
+                    # Exercise alternating per-request canaries concurrently on the actual 4-worker runtime.
+                    if S.get('callback'):
+                        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as executor:
+                            list(executor.map(verify,S['probes']*8))
                     for case in S['workloads']:
                         verify(case)
                         for c in args.concurrency:
@@ -171,6 +180,9 @@ try:
                             verify(case);check_db()
                             batch.append(dict(runtime=mode,classification=states[mode]['classification'],round=rnd,endpoint=case['name'],concurrency=c,cpu_pct=(cpu1-cpu0)/(t1-t0)*100,ram_mib=ram/1048576,**row))
                     for case in S['probes']:verify(case)
+                    if S.get('callback'):
+                        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as executor:
+                            list(executor.map(verify,S['probes']*8))
                     check_db()
                 except (AssertionError,RuntimeError,OSError,ValueError,KeyError,http.client.HTTPException,sp.CalledProcessError) as e:
                     states[mode]['timing_failed']=str(e)
@@ -200,6 +212,10 @@ try:
             with open(os.environ['GITHUB_STEP_SUMMARY'],'a') as f:f.write(text)
         print(text,flush=True)
         assert all(not states[m].get('timing_failed') for m in ('fpm','franken-classic','saker-classic')),'mandatory reference load failed'
+        if S.get('callback'):
+            required=['fpm-adapter']
+            assert all(states[m]['accepted'] and not states[m].get('timing_failed') for m in required),'adapter classic fallback failed'
+            assert any(states[m]['accepted'] and not states[m].get('timing_failed') for m in ('saker-callback-local','saker-callback-warm')),'no correct reusable callback adapter'
 finally:
     compat.write_text(original)
     remove()

@@ -29,6 +29,7 @@ with tempfile.TemporaryDirectory(prefix='saker-symfony-native-') as td:
     (app/'vendor').symlink_to(vendor,target_is_directory=True)
     (app/'composer.json').write_text(json.dumps({'name':'saker/symfony-fixture','require':{'symfony/framework-bundle':version}}))
     (app/'compat.php').write_bytes((ROOT/'compat/phrunner.php').read_bytes())
+    shutil.copytree(ROOT/'adapters/php/src',app/'saker-callback')
     (app/'.phrunner-generation').write_text('fixture')
     (app/'Kernel.php').write_text(r'''<?php
 use Symfony\Bundle\FrameworkBundle\Kernel\MicroKernelTrait;
@@ -58,19 +59,25 @@ final class FixtureKernel extends Kernel {
             ->tag('kernel.reset',['method'=>'reset']);
     }
     private function configureRoutes(RoutingConfigurator $routes):void {
-        $routes->add('probe','/probe')->controller([$this,'probe'])->methods(['GET']);
+        $routes->add('probe','/probe')->controller([$this,'probe'])->methods(['GET','POST']);
     }
     public function probe(Request $request):JsonResponse {
         $state=$this->getContainer()->get('fixture.state');
         $identity=$request->headers->get('X-Fixture-Identity');
         if($identity!==null) $state->identity=$identity;
-        $response=new JsonResponse([
+        $data=[
             'identity'=>$state->identity,
             'header'=>$identity,
             'cookie'=>$request->cookies->get('fixture'),
             'boot'=>$request->query->get('bench')==='1'?null:$this->fixtureBoot,
             'autoload'=>$request->query->get('bench')==='1'?null:$this->fixtureAutoload,
-        ]);
+        ];
+        if($request->query->get('bench')!=='1') {
+            $data['query']=$request->query->get('canary');
+            $data['body']=$request->getPayload()->get('payload');
+            $data['auth']=$request->headers->get('Authorization');
+        }
+        $response=new JsonResponse($data);
         if($identity!==null) $response->headers->setCookie(Cookie::create('fixture',$identity));
         return $response;
     }
@@ -79,6 +86,15 @@ final class FixtureKernel extends Kernel {
     (app/'public/index.php').write_text(r'''<?php
 use Symfony\Component\HttpFoundation\Request;
 require_once dirname(__DIR__).'/compat.php';
+if (getenv('SAKER_COMPARE_CALLBACK') === '1') {
+    require_once dirname(__DIR__).'/vendor/autoload.php';
+    require_once dirname(__DIR__).'/Kernel.php';
+    require_once dirname(__DIR__).'/saker-callback/Http.php';
+    require_once dirname(__DIR__).'/saker-callback/Symfony.php';
+    $id=bin2hex(random_bytes(8));
+    if (\Saker\Callback\Symfony::serve(static fn()=>new FixtureKernel($id),
+        warm:getenv('SAKER_SYMFONY_LOCAL')!=='1')) return;
+}
 $warm=phrunner_run_once(static function(){
     require_once dirname(__DIR__).'/vendor/autoload.php';
     require_once dirname(__DIR__).'/Kernel.php';
