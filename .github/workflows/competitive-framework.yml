@@ -67,7 +67,15 @@ jobs:
             chmod -R a+rwX "$base/app/storage"
             if [ -d "$base/app/bootstrap/cache" ]; then chmod -R a+rwX "$base/app/bootstrap/cache"; fi
             python3 benchmarks/competitive_suite.py "$framework" "$base/suite.json"
-            if ! python3 -u benchmarks/competitive_framework.py --app "$base/app" --suite "$base/suite.json" --binary-dir "$RUNNER_TEMP/saker-bin" --output "competitive-results/$framework"; then failures=1; fi
+            extra=()
+            if [[ "${{ contains(github.event.head_commit.message, '[callback-soak]') }}" == "true" ]]; then
+              if [[ "$framework" == laravel ]]; then
+                extra=(--soak-modes saker-callback-local saker-callback-warm)
+              else
+                extra=(--soak-modes saker-callback-warm franken-worker-warm)
+              fi
+            fi
+            if ! python3 -u benchmarks/competitive_framework.py --app "$base/app" --suite "$base/suite.json" --binary-dir "$RUNNER_TEMP/saker-bin" --output "competitive-results/$framework" "${extra[@]}"; then failures=1; fi
           done
           test "$failures" -eq 0
       - uses: actions/upload-artifact@v4

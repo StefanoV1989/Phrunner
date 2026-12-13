@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Matched current-framework screening. Franken worker shim is diagnostic, not Octane/Runtime."""
-import argparse, concurrent.futures, http.client, json, os, pathlib, re, statistics, subprocess as sp, tempfile, time
+import argparse, concurrent.futures, http.client, json, os, pathlib, re, statistics, subprocess as sp, tempfile, threading, time
 P=argparse.ArgumentParser()
 P.add_argument('--app',type=pathlib.Path,required=True)
 P.add_argument('--suite',type=pathlib.Path,required=True)
@@ -9,6 +9,7 @@ P.add_argument('--output',type=pathlib.Path,required=True)
 P.add_argument('--repeats',type=int,default=3)
 P.add_argument('--seconds',type=int,default=3)
 P.add_argument('--concurrency',type=int,nargs='+',default=[25,64])
+P.add_argument('--soak-modes',nargs='+',default=None,help='focused order and sustained-load diagnostic instead of the full matrix')
 args=P.parse_args()
 ROOT=pathlib.Path(__file__).resolve().parents[1]
 APP=args.app.resolve(); BIN=args.binary_dir.resolve(); OUT=args.output.resolve(); OUT.mkdir(parents=True,exist_ok=True)
@@ -133,6 +134,75 @@ def load(case,c,seconds,label):
 def save():
     (OUT/'states.json').write_text(json.dumps(states,indent=2))
     (OUT/'samples.json').write_text(json.dumps(rows,indent=2))
+def soak(config):
+    """Diagnostic, not a replacement for paired repeated competitive results."""
+    assert args.soak_modes and set(args.soak_modes)<=set(MODES)
+    assert len(S['workloads'])==1,'focused diagnostic requires one workload'
+    case=S['workloads'][0]
+    samples=[]
+    def save_soak():
+        (OUT/'soak-samples.json').write_text(json.dumps(samples,indent=2))
+    def checked_window(mode,label,c,seconds,markers):
+        done=threading.Event()
+        seen=[]
+        def canaries():
+            while not done.is_set():
+                for probe_case in S['probes']:
+                    if done.is_set():break
+                    seen.append(verify(probe_case))
+                done.wait(.1)
+        cpu0,mem0,t0=snapshot()
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as ex:
+            future=ex.submit(canaries)
+            try:
+                row=load(case,c,seconds,label)
+            finally:
+                done.set()
+            future.result()
+        cpu1,mem1,t1=snapshot()
+        assert seen and cpu1>=cpu0 and t1>t0
+        markers.extend(seen)
+        verify(case);check_db()
+        row.update(runtime=mode,label=label,concurrency=c,seconds=seconds,canaries=len(seen),
+            cpu_pct=(cpu1-cpu0)/(t1-t0)*100,memory_before_mib=mem0/1048576,
+            memory_after_mib=mem1/1048576,autoload_generations=len({m.get('autoload') for m in markers}),
+            boot_generations=len({m.get('boot') for m in markers}))
+        samples.append(row);save_soak()
+        print('SAKER_CALLBACK_DIAGNOSTIC',json.dumps(row),flush=True)
+    for mode in args.soak_modes:
+        assert states[mode]['accepted'] and states[mode]['reuse_validated'],(mode,states[mode])
+        for phase,windows in [('25-first',[(25,8),(64,8)]),('64-first',[(64,8),(25,8)]),
+                ('sustained',[(64,10)]*6)]:
+            label='diagnostic-'+mode+'-'+phase
+            markers=[]
+            try:
+                start(mode,4,config)
+                with concurrent.futures.ThreadPoolExecutor(max_workers=8) as executor:
+                    markers.extend(executor.map(verify,S['probes']*8))
+                for i,(c,seconds) in enumerate(windows):
+                    # Equal warmup for each order/soak window.
+                    load(case,c,2,label+'-'+str(i)+'-warm')
+                    checked_window(mode,label+'-'+str(i),c,seconds,markers)
+                markers.extend(verify(p) for p in S['probes'])
+                check_db()
+            finally:
+                log=stop(label)
+            auto={m.get('autoload') for m in markers}
+            assert None not in auto
+            if mode.startswith('saker-callback'):
+                rotations=[l for l in log.splitlines() if l.startswith('SAKER_PERSISTENT_ROTATE ')]
+                assert all(l=='SAKER_PERSISTENT_ROTATE reason=request-limit requests=10000' for l in rotations),rotations
+                assert len(auto)<=4+len(rotations),(mode,phase,len(auto),len(rotations))
+                assert 'SAKER_NATIVE_RECYCLE' not in log and 'SAKER_NATIVE_REQUEST_REJECTED' not in log
+                if 'warm' in mode:
+                    boots={}
+                    for m in markers:
+                        assert m.get('boot') is not None
+                        boots.setdefault(m['autoload'],set()).add(m['boot'])
+                    assert all(len(b)==1 for b in boots.values()),(mode,phase,'warm boot changed within generation')
+                print('SAKER_CALLBACK_ROTATION_CHECK',mode,phase,len(auto),len(rotations),flush=True)
+    print('SAKER_CALLBACK_SOAK_OK',len(samples),flush=True)
+
 # A fixture-only compatibility trampoline. Not an official framework worker adapter.
 compat=APP/S.get('compat','compat.php')
 original=compat.read_text()
@@ -162,6 +232,9 @@ try:
                 stop('probe-'+mode); save()
             print('COMPETITIVE_PROBE',mode,json.dumps(states[mode]),flush=True)
         assert states['fpm']['accepted'] and states['franken-classic']['accepted'] and states['saker-classic']['accepted'],'mandatory classic reference failed'
+        if args.soak_modes:
+            soak(config)
+            raise SystemExit(0)
         for rnd in range(args.repeats):
             order=MODES[rnd%len(MODES):]+MODES[:rnd%len(MODES)]
             for mode in order:
