@@ -1,0 +1,21 @@
+#!/usr/bin/env python3
+import json, pathlib, sys
+framework=sys.argv[1]
+assert framework in ('laravel','symfony')
+probes=[]
+for identity in ('alpha',None,'beta',None,'gamma',None,'delta',None):
+    fields=dict(identity=identity,header=identity,cookie=identity)
+    headers={}
+    if identity:headers={'X-Fixture-Identity':identity,'Cookie':'fixture='+identity}
+    if framework=='laravel':fields['scope']=identity
+    probes.append(dict(path='/probe',headers=headers,expected_json=fields))
+if framework=='laravel':
+    workload='{"identity":null,"scope":null,"cookie":null,"header":null,"boot":null,"autoload":null}'
+    key='SAKER_FIXTURE_LOCAL_APP'
+    env=dict(APP_ENV='testing',APP_DEBUG='false',APP_KEY='base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=',SESSION_DRIVER='array',CACHE_STORE='array',LOG_CHANNEL='stderr')
+else:
+    workload='{"identity":null,"header":null,"cookie":null,"boot":null,"autoload":null}'
+    key='SAKER_SYMFONY_LOCAL'
+    env=dict(APP_ENV='prod',APP_DEBUG='0')
+suite=dict(probes=probes,workloads=[dict(name='routing-state',path='/probe?bench=1',expected=workload)],json_markers=dict(boot='boot',autoload='autoload'),environment=env,local_env={key:'1'},warm_env={key:'0'})
+pathlib.Path(sys.argv[2]).write_text(json.dumps(suite,indent=2))

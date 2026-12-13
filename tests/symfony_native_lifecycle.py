@@ -2,6 +2,7 @@
 """Actual Symfony FrameworkBundle: classic, warm kernel, request-local kernel.
 Exploratory native compatibility; an isolated recycled response is not reuse.
 """
+import shutil
 import argparse,http.client,json,os,pathlib,signal,socket,subprocess,tempfile,time
 ROOT=pathlib.Path(__file__).resolve().parents[1]
 p=argparse.ArgumentParser()
@@ -9,6 +10,7 @@ p.add_argument('--vendor',required=True,type=pathlib.Path)
 p.add_argument('--binary',type=pathlib.Path,default=ROOT/'target/release/phrunner')
 p.add_argument('--output',type=pathlib.Path,default=ROOT/'benchmark-results/symfony-native')
 p.add_argument('--probe',action='store_true')
+p.add_argument('--export-app',type=pathlib.Path,help='export the identical real framework fixture without starting the server')
 args=p.parse_args()
 vendor=args.vendor.resolve()
 assert (vendor/'autoload.php').is_file()
@@ -66,8 +68,8 @@ final class FixtureKernel extends Kernel {
             'identity'=>$state->identity,
             'header'=>$identity,
             'cookie'=>$request->cookies->get('fixture'),
-            'boot'=>$this->fixtureBoot,
-            'autoload'=>$this->fixtureAutoload,
+            'boot'=>$request->query->get('bench')==='1'?null:$this->fixtureBoot,
+            'autoload'=>$request->query->get('bench')==='1'?null:$this->fixtureAutoload,
         ]);
         if($identity!==null) $response->headers->setCookie(Cookie::create('fixture',$identity));
         return $response;
@@ -94,6 +96,9 @@ phrunner_on_request(static function() use($warm){
     $kernel->terminate($request,$response);
 },native_http:true);
 ''')
+    if args.export_app:
+        shutil.copytree(app,args.export_app)
+        raise SystemExit(0)
     results={}
     identities=['alpha',None,'beta',None,'gamma',None]
     for mode in ('classic','warm','local'):

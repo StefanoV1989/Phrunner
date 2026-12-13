@@ -4,6 +4,7 @@ Use a Composer vendor tree resolved against supported Laravel 13 releases.
 This is an exploratory compatibility test, NOT a certified integration.
 No framework source, runtime adapter or Laravel-specific server code.
 """
+import shutil
 import argparse,http.client,json,os,pathlib,signal,socket,subprocess,tempfile,time
 ROOT=pathlib.Path(__file__).resolve().parents[1]
 p=argparse.ArgumentParser()
@@ -11,6 +12,7 @@ p.add_argument('--vendor',required=True,type=pathlib.Path)
 p.add_argument('--binary',type=pathlib.Path,default=ROOT/'target/release/phrunner')
 p.add_argument('--output',type=pathlib.Path,default=ROOT/'benchmark-results/laravel-native')
 p.add_argument('--probe',action='store_true',help='report native failures without treating them as a successful compatibility gate')
+p.add_argument('--export-app',type=pathlib.Path,help='export the identical real framework fixture without starting the server')
 args=p.parse_args()
 vendor=args.vendor.resolve()
 assert (vendor/'autoload.php').is_file() and (vendor/'laravel/framework/src/Illuminate/Foundation/Application.php').is_file()
@@ -49,8 +51,8 @@ return Application::configure(basePath: dirname(__DIR__))
                 'scope'=>app('fixture.scope'),
                 'cookie'=>Cookie::queued('fixture')?->getValue(),
                 'header'=>request()->header('X-Fixture-Identity'),
-                'boot'=>app('fixture.boot'),
-                'autoload'=>app('fixture.autoload'),
+                'boot'=>request()->query('bench')==='1'?null:app('fixture.boot'),
+                'autoload'=>request()->query('bench')==='1'?null:app('fixture.autoload'),
             ]);
         });
     })->create();
@@ -83,6 +85,9 @@ phrunner_on_request(static function() use($warm) {
 },native_http:true);
 '''
     (app/'public/index.php').write_text(front)
+    if args.export_app:
+        shutil.copytree(app,args.export_app)
+        raise SystemExit(0)
     results={}
     for mode in ['classic','warm','local']:
         with socket.socket() as s:
