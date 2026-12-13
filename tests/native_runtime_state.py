@@ -11,6 +11,7 @@ with tempfile.TemporaryDirectory() as td:
     with sqlite3.connect(db) as conn:conn.execute('CREATE TABLE fixture(value TEXT)')
     (app/'public/index.php').write_text(r'''<?php
 require_once dirname(__DIR__).'/compat.php';
+$catalog=phrunner_run_once(static fn()=>['route'=>'original']);
 $boot=phrunner_run_once(static function(){
     ini_set('precision','12');
     date_default_timezone_set('UTC');
@@ -26,6 +27,9 @@ phrunner_on_request(static function() use($boot){
         strtok('private:token',':');
     }
     if($path==='/handler') set_error_handler(static fn()=>true);
+    if($path==='/global') $GLOBALS['private_fixture_identity']='private';
+    if($path==='/catalog') $GLOBALS['catalog']['route']='mutated';
+    if($path==='/unset-catalog') unset($GLOBALS['catalog']);
     if($path==='/db'){
         $pdo=new PDO('sqlite:'.getenv('SAKER_STATE_DB'));
         $pdo->beginTransaction();
@@ -34,7 +38,9 @@ phrunner_on_request(static function() use($boot){
     }
     $row=['boot'=>$boot,'precision'=>ini_get('precision'),'serialize'=>ini_get('serialize_precision'),
         'tz'=>date_default_timezone_get(),'token'=>$path==='/mutate'?null:strtok(':'),
-        'retained'=>isset($GLOBALS['retained_database'])];
+        'retained'=>isset($GLOBALS['retained_database']),
+        'global'=>isset($GLOBALS['private_fixture_identity']),
+        'catalog'=>$GLOBALS['catalog']['route']??null];
     echo json_encode($row);
 },native_http:true);
 ''')
@@ -67,6 +73,12 @@ phrunner_on_request(static function() use($boot){
                 h=req('/handler');after=req('/')
                 assert h['boot']!=after['boot'],(h,after)
                 if mode=='native':assert h['boot']==clean['boot'],h
+                for path,field,expected in (
+                    ('/global','global',True),('/catalog','catalog','mutated'),
+                    ('/unset-catalog','catalog',None)):
+                    dirty=req(path);assert dirty[field]==expected,dirty
+                    clean=req('/')
+                    assert clean['boot']!=dirty['boot'] and not clean['global'] and clean['catalog']=='original',clean
                 dirty=req('/db');assert dirty['retained'],dirty
                 clean=req('/');assert not clean['retained'] and clean['boot']!=dirty['boot'],clean
                 with sqlite3.connect(db,timeout=1) as conn:
@@ -79,4 +91,4 @@ phrunner_on_request(static function() use($boot){
                 try:proc.wait(timeout=20)
                 except subprocess.TimeoutExpired:proc.kill();proc.wait()
             assert proc.returncode==0,(mode,proc.returncode)
-print('SAKER_NATIVE_RUNTIME_STATE_OK ini, timezone, tokenizer, handler recycle and rollback',flush=True)
+print('SAKER_NATIVE_RUNTIME_STATE_OK ini, timezone, tokenizer, handler/global recycle and rollback',flush=True)

@@ -754,7 +754,66 @@ static int pr_runtime_snapshot(void){
     }
     return 1;
 }
+// A generation may intentionally retain read-only bootstrap globals.
+// Keep a bounded shallow baseline, not a copy of the entire object graph.
+// PHP arrays are copy-on-write: retaining their original value detects
+// top-level array writes without deep-copying a large route catalog.
+// Object internals and nested references are NOT frozen by this guard.
+static __thread HashTable *persistent_global_baseline;
+static zval *pr_global_value(zval *value){
+    if(Z_TYPE_P(value)==IS_INDIRECT)value=Z_INDIRECT_P(value);
+    ZVAL_DEREF(value);
+    return value;
+}
+static int pr_global_snapshot(void){
+    if(persistent_global_baseline)return 0;
+    if(zend_hash_num_elements(&EG(symbol_table))>4096)return 0;
+    ALLOC_HASHTABLE(persistent_global_baseline);
+    zend_hash_init(persistent_global_baseline,zend_hash_num_elements(&EG(symbol_table)),NULL,ZVAL_PTR_DTOR,0);
+    zend_ulong index;zend_string *key;zval *value;
+    ZEND_HASH_FOREACH_KEY_VAL(&EG(symbol_table),index,key,value){
+        value=pr_global_value(value);
+        if(Z_TYPE_P(value)==IS_UNDEF)continue;
+        zval copy;ZVAL_COPY(&copy,value);
+        zval *added=key?zend_hash_add_new(persistent_global_baseline,key,&copy):
+            zend_hash_index_add_new(persistent_global_baseline,index,&copy);
+        if(!added){zval_ptr_dtor(&copy);return 0;}
+    }ZEND_HASH_FOREACH_END();
+    return !EG(exception);
+}
+static int pr_global_value_same(zval *a,zval *b){
+    if(Z_TYPE_P(a)!=Z_TYPE_P(b))return 0;
+    switch(Z_TYPE_P(a)){
+        case IS_NULL:case IS_FALSE:case IS_TRUE:return 1;
+        case IS_LONG:return Z_LVAL_P(a)==Z_LVAL_P(b);
+        case IS_DOUBLE:return Z_DVAL_P(a)==Z_DVAL_P(b);
+        case IS_STRING:return zend_string_equals(Z_STR_P(a),Z_STR_P(b));
+        case IS_ARRAY:return Z_ARRVAL_P(a)==Z_ARRVAL_P(b);
+        case IS_OBJECT:return Z_OBJ_P(a)==Z_OBJ_P(b);
+        case IS_RESOURCE:return Z_RES_P(a)==Z_RES_P(b);
+        default:return 0;
+    }
+}
+static int pr_global_matches(void){
+    if(!persistent_global_baseline)return 0;
+    uint32_t seen=0;
+    zend_ulong index;zend_string *key;zval *value;
+    ZEND_HASH_FOREACH_KEY_VAL(&EG(symbol_table),index,key,value){
+        value=pr_global_value(value);
+        if(Z_TYPE_P(value)==IS_UNDEF)continue;
+        zval *before=key?zend_hash_find(persistent_global_baseline,key):
+            zend_hash_index_find(persistent_global_baseline,index);
+        if(!before||!pr_global_value_same(before,value))return 0;
+        seen++;
+    }ZEND_HASH_FOREACH_END();
+    return seen==zend_hash_num_elements(persistent_global_baseline);
+}
 static void pr_runtime_release(void){
+    if(persistent_global_baseline){
+        zend_hash_destroy(persistent_global_baseline);
+        FREE_HASHTABLE(persistent_global_baseline);
+        persistent_global_baseline=NULL;
+    }
     for(size_t i=0;i<persistent_runtime_ini_count;i++)if(persistent_runtime_ini[i].value)zend_string_release(persistent_runtime_ini[i].value);
     persistent_runtime_ini_count=0;
     if(persistent_timezone){efree(persistent_timezone);persistent_timezone=NULL;}
@@ -1076,6 +1135,7 @@ static int pr_native_http_execute(const pr_request *req,pr_response *res) {
             pr_http_clear_globals();
             if(pr_http_unsupported_state()||pr_session_dirty()||EG(exception))goto finished;
             pr_http_end_sapi();
+            if(!pr_global_snapshot())goto finished;
         }
         const zend_long resource_floor=EG(regular_list).nNextFreeElement;
         // Standard multipart POST is parsed by PHP's RFC1867 handler via
@@ -1138,7 +1198,7 @@ static int pr_native_http_execute(const pr_request *req,pr_response *res) {
            pr_http_new_resources_retained(resource_floor)){good=0;goto finished;}
         pr_http_end_sapi();
         good=pr_session_restore_ini()&&!EG(exception)&&!res->failed;
-        if(good&&!pr_runtime_restore())recycle=1;
+        if(good&&(!pr_runtime_restore()||!pr_global_matches()))recycle=1;
         EG(error_reporting)=persistent_error_reporting;
         EG(exit_status)=0;
         pr_http_clear_last_error();

@@ -1,0 +1,84 @@
+# Persistent HTTP: framework-neutral contract (experimental)
+
+Saker's PHP runtime must not recognize application framework names, import a
+framework, use framework-specific reset rules, install a framework adapter,
+or require the application to run a worker loop. Laravel, Symfony, Ariel,
+CakePHP and ordinary PHP are compatibility targets, not runtime dependencies.
+
+## Two calls, ordinary PHP
+
+The existing portable interface is still the only application-facing interface:
+
+~~~php
+require __DIR__.'/../compat.php';
+
+$warm = phrunner_run_once(static function () {
+    require __DIR__.'/../vendor/autoload.php';
+
+    // Only request-independent preparation goes here:
+    // configuration, immutable route definitions, compiled catalog, etc.
+    return require __DIR__.'/../bootstrap/warm.php';
+});
+
+phrunner_on_request(static function () use ($warm) {
+    // Ordinary request-local processing via PHP superglobals, middleware,
+    // controllers, models, echo/header/status. No explicit HTTP request
+    // array or server loop. The app's existing lifecycle can be called here.
+    $warm->dispatch();
+}, native_http: true);
+~~~
+
+This is schematic, not a working integration for a particular framework.
+The warm object in this example must not retain request-specific mutable
+state. Composer autoload registration, independent bootstrapping and
+immutable route definitions should remain warm if possible.
+
+## Two distinct guarantees
+
+* Classic Saker: normal Zend request startup/shutdown on each request.
+  The code/OPcache and server-owned physical database pools can be reused;
+  application instances and request state are not intentionally kept alive.
+  This remains the default for arbitrary existing PHP.
+* Experimental persistent native HTTP: ordinary PHP request I/O and
+  server-owned scheduling, but one Zend execution context per generation.
+  Reuse only deliberately request-independent state. Construct fresh mutable
+  request objects/containers as needed. Application lifecycle methods can be
+  used without patching the framework, but no generic engine can infer all
+  mutations in arbitrary existing PHP objects, static properties, references,
+  extension state or application-specific service graphs.
+
+If a framework cannot safely retain its full application bootstrap, keep
+autoload/compiled code/immutable configuration warm, and build the necessary
+mutable request state in the request callback. Measure that version honestly;
+do not compare a leaking warm application with a safe classic one.
+
+The native guard now records a bounded shallow snapshot of bootstrap globals.
+New/deleted/replaced globals and changed top-level scalar or copy-on-write
+array values trigger a full context recycle before the next request. This is
+not a deep object snapshot: mutating a nested reference, object property or
+function/class static can still evade it. Existing request-resource, session,
+runtime configuration and database guards are also not a proof of universal
+isolation. Never advertise production compatibility on this basis alone.
+
+## Acceptance, not adapters
+
+The framework fixtures must remain in tests/examples, never native/ or src/.
+For each framework, use the real upstream application and public lifecycle,
+and compare against the classic entry point with identical behavior:
+
+- Test request/response, identity and auth, cookies/session, middleware,
+  request-scoped services, exceptions and transaction cleanup.
+- Assert whether the expected bootstrap state actually stays warm.
+- Test deliberate contamination and concurrent requests.
+- Check deployment/reload and long-run memory behavior.
+- If a naive warm-container example fails, keep the failure as evidence and
+  test a safer request-local lifecycle. Do not add framework-name branches
+  to the runtime to make one fixture pass.
+- Publish only passing integration examples; report the amount of bootstrap
+  actually retained and compare measured throughput, p95/p99, CPU and RAM.
+
+Ariel is private: verify its integration in its own repository; do not copy
+proprietary source into this public repository.
+
+Status: design and candidate implementation, not a production-ready promise.
+C1-C4 and this new guard have not yet passed grouped CI.
