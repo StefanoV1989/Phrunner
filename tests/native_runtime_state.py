@@ -232,6 +232,6 @@ phrunner_on_request(static function() use($boot,$state,$nested,$peer,$closures,$
                 assert proc.returncode==0,(mode,proc.returncode)
         if mode=='native':
             diagnostics=(OUT/(mode+'.log')).read_text()
-            assert 'SAKER_NATIVE_RUNTIME_UNRESTORABLE reason=error-handler\\n' in diagnostics,diagnostics
-            assert 'SAKER_NATIVE_RUNTIME_UNRESTORABLE reason=database-object\\n' in diagnostics,diagnostics
+            assert 'SAKER_NATIVE_RUNTIME_UNRESTORABLE reason=error-handler\n' in diagnostics,diagnostics
+            assert 'SAKER_NATIVE_RUNTIME_UNRESTORABLE reason=database-object\n' in diagnostics,diagnostics
 print('SAKER_NATIVE_RUNTIME_STATE_OK ini, timezone, tokenizer, handler/global recycle, plain property/class/function static and simple request-object restore, complex object recycle and rollback',flush=True)
