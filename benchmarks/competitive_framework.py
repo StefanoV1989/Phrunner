@@ -79,7 +79,7 @@ def start(mode,workers,config):
         worker=mode.startswith('franken-worker')
         # One spare Caddy PHP thread for worker control/non-worker requests.
         threads=workers+int(worker)
-        p.write_text('{\n auto_https off\n admin off\n frankenphp {\n num_threads '+str(threads)+'\n max_threads '+str(threads)+'\n'+(' worker /app/'+PUBLIC+'/index.php '+str(workers)+'\n' if worker else '')+' }\n}\nhttp://127.0.0.1:18080 {\n root * /app/'+PUBLIC+'\n php_server\n}\n')
+        p.write_text('{\n auto_https off\n admin off\n frankenphp {\n num_threads '+str(1 if worker else workers)+'\n max_threads '+str(threads)+'\n'+(' worker /app/'+PUBLIC+'/index.php '+str(workers)+'\n' if worker else '')+' }\n}\nhttp://127.0.0.1:18080 {\n root * /app/'+PUBLIC+'\n php_server\n}\n')
         base+=['-v',str(p)+':/etc/caddy/Caddyfile:ro','saker-competitive-franken']
     run(base,capture_output=True)
     import socket
@@ -157,6 +157,8 @@ try:
                 batch=[]
                 try:
                     start(mode,4,config)
+                    for case in S['probes']:verify(case)
+                    check_db()
                     for case in S['workloads']:
                         verify(case)
                         for c in args.concurrency:
@@ -168,6 +170,8 @@ try:
                             assert cpu1>=cpu0 and t1>t0
                             verify(case);check_db()
                             batch.append(dict(runtime=mode,classification=states[mode]['classification'],round=rnd,endpoint=case['name'],concurrency=c,cpu_pct=(cpu1-cpu0)/(t1-t0)*100,ram_mib=ram/1048576,**row))
+                    for case in S['probes']:verify(case)
+                    check_db()
                 except (AssertionError,RuntimeError,OSError,ValueError,KeyError,http.client.HTTPException,sp.CalledProcessError) as e:
                     states[mode]['timing_failed']=str(e)
                 finally:
