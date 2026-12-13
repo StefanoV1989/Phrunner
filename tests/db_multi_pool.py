@@ -55,8 +55,8 @@ def env_for(names):
     for i,name in enumerate(names,1):
         pw=password(name)
         m=f'PHRUNNER_MYSQL_POOL_{i}_';p=f'PHRUNNER_PG_POOL_{i}_'
-        env.update({m+'NAME':'mysql_'+name,m+'MAX':'1',m+'IDLE_SECONDS':'5',m+'UPSTREAM':'127.0.0.1:13306',m+'USER':name,m+'DB':name,m+'PASSWORD':pw,m+'RSA_PUBLIC_KEY':rsa,
-            p+'NAME':'pg_'+name,p+'MAX':'1',p+'IDLE_SECONDS':'5',p+'DSN':f'host=127.0.0.1 port=15432 dbname={name} user={name} password={pw} sslmode=disable connect_timeout=5'})
+        env.update({m+'NAME':'mysql_'+name,m+'MAX':'1',m+'IDLE_SECONDS':'5',m+'KEEPALIVE_SECONDS':'0',m+'UPSTREAM':'127.0.0.1:13306',m+'USER':name,m+'DB':name,m+'PASSWORD':pw,m+'RSA_PUBLIC_KEY':rsa,
+            p+'NAME':'pg_'+name,p+'MAX':'1',p+'IDLE_SECONDS':'5',p+'KEEPALIVE_SECONDS':'0',p+'DSN':f'host=127.0.0.1 port=15432 dbname={name} user={name} password={pw} sslmode=disable connect_timeout=5'})
     for k,v in env.items():
         assert '\x00' not in k and '\x00' not in v,f'invalid fixture environment field {k}'
     return env

@@ -33,6 +33,7 @@ __attribute__((constructor)) static void init_trace(void) {
 #define COUNT(x) do { if(enabled) atomic_fetch_add_explicit(&(x),1,memory_order_relaxed); } while(0)
 
 PGconn *__real_PQconnectdb(const char *);
+PGconn *__real_PQconnectStartParams(const char *const *,const char *const *,int);
 void __real_PQfinish(PGconn *);
 PQnoticeProcessor __real_PQsetNoticeProcessor(PGconn *,PQnoticeProcessor,void *);
 extern int pr_pg_configure(size_t,size_t,size_t);
@@ -196,6 +197,55 @@ static int reset_session(PGconn *conn){
     PQsetErrorVerbosity(conn,PQERRORS_DEFAULT);
     PQsetErrorContextVisibility(conn,PQSHOW_CONTEXT_ERRORS);
     return idle_healthy(conn);
+}
+// Called only for a Rust-reserved idle handle; no PHP-owned callback or
+// application query can run on it. Consume exactly our one SELECT 1 result.
+int pr_pg_probe_idle(uintptr_t ptr,uint64_t timeout_ms){
+    PGconn *conn=(PGconn *)ptr;
+    int64_t now=monotonic_ms();if(!conn||now<0||!timeout_ms||timeout_ms>10000||!idle_healthy(conn))return 0;
+    int64_t deadline=now+(int64_t)timeout_ms;
+    if(PQsetnonblocking(conn,1)||!PQsendQuery(conn,"SELECT 1"))return 0;
+    for(;;){int f=PQflush(conn);if(f==0)break;if(f<0||!wait_io(conn,POLLOUT,deadline))return 0;}
+    int count=0;
+    for(;;){
+        int64_t current=monotonic_ms();
+        if(current<0||current>=deadline||!PQconsumeInput(conn))return 0;
+        if(PQisBusy(conn)){if(!wait_io(conn,POLLIN,deadline))return 0;continue;}
+        PGresult *r=PQgetResult(conn);if(!r)break;
+        int ok=PQresultStatus(r)==PGRES_TUPLES_OK&&PQntuples(r)==1&&PQnfields(r)==1&&
+            !PQgetisnull(r,0,0)&&PQgetlength(r,0,0)==1&&PQgetvalue(r,0,0)[0]=='1';
+        PQclear(r);if(!ok||++count!=1)return 0;
+    }
+    return count==1&&!PQsetnonblocking(conn,0)&&idle_healthy(conn);
+}
+// Reconnect using only the already validated immutable administrator profile.
+// Numeric loopback address; no SQL replay or PHP callback registration.
+uintptr_t pr_pg_reconnect_idle(size_t id,uint64_t timeout_ms){
+    int64_t now=monotonic_ms();if(!id||id>pool_count||now<0||!timeout_ms||timeout_ms>10000||!compatible_environment())return 0;
+    int64_t deadline=now+(int64_t)timeout_ms;
+    const char *keys[8],*values[8];size_t n=0;
+    for(PQconninfoOption *p=pool_options[id-1];p->keyword;p++)if(p->val){
+        if(n>=7)return 0;keys[n]=p->keyword;values[n++]=p->val;
+    }
+    keys[n]=NULL;values[n]=NULL;
+    PGconn *conn=__real_PQconnectStartParams(keys,values,0);if(!conn)return 0;
+    PostgresPollingStatusType state=PGRES_POLLING_WRITING;
+    for(;;){
+        int64_t current=monotonic_ms();if(current<0||current>=deadline)goto fail;
+        if(state==PGRES_POLLING_OK)break;
+        if(state==PGRES_POLLING_FAILED)goto fail;
+        if(state==PGRES_POLLING_READING&&!wait_io(conn,POLLIN,deadline))goto fail;
+        if(state==PGRES_POLLING_WRITING&&!wait_io(conn,POLLOUT,deadline))goto fail;
+        state=PQconnectPoll(conn);
+    }
+    const char *addr=PQhostaddr(conn);
+    if(!addr||(strcmp(addr,"127.0.0.1")&&strcmp(addr,"::1"))||PQsslInUse(conn)||
+       !PQconnectionUsedPassword(conn)||PQsetnonblocking(conn,0))goto fail;
+    __real_PQsetNoticeProcessor(conn,quiet_notice,NULL);
+    if(!idle_healthy(conn))goto fail;
+    return (uintptr_t)conn;
+fail:
+    __real_PQfinish(conn);return 0;
 }
 PGconn *__wrap_PQconnectdb(const char *info) {
     COUNT(sync_calls);

@@ -22,6 +22,18 @@ if($path==='/pgsql'){
     $r=pg_fetch_row(pg_query_params($c,'SELECT pg_backend_pid(), $1::int+1',[41]));
     pg_close($c);echo json_encode(['pid'=>(int)$r[0],'value'=>(int)$r[1]]);return;
 }
+if($path==='/idle-config'){
+    $admin=db(';application_name=independent');
+    $admin->exec(($_GET['reset']??'')==='1'
+        ? "ALTER ROLE phrunner_ci IN DATABASE phrunner_ci RESET idle_session_timeout"
+        : "ALTER ROLE phrunner_ci IN DATABASE phrunner_ci SET idle_session_timeout='4s'");
+    echo '{"ok":true}';return;
+}
+if($path==='/idle-inspect'){
+    $admin=db(';application_name=independent');
+    $ids=$admin->query("SELECT pid FROM pg_stat_activity WHERE datname=current_database() AND usename=current_user AND application_name='' AND pid<>pg_backend_pid()")->fetchAll(PDO::FETCH_COLUMN);
+    echo json_encode(array_map('intval',$ids));return;
+}
 if($path==='/kill'){
     $admin=db(';application_name=independent');
     $target=(int)($_GET['pid']??0);
@@ -55,7 +67,7 @@ $row=$p->query("SELECT pg_backend_pid() AS pid, current_setting('application_nam
 $q=$p->prepare('SELECT ?::int+1');$q->execute([41]);$row['value']=(int)$q->fetchColumn();
 $row['pid']=(int)$row['pid'];echo json_encode($row);
 ''')
-    env=dict(os.environ,PHRUNNER_PG_POOL_DSN='host=127.0.0.1 port=15432 dbname=phrunner_ci user=phrunner_ci password=phrunner-ci-test-only sslmode=disable connect_timeout=5',PHRUNNER_PG_POOL_SIZE='2')
+    env=dict(os.environ,PHRUNNER_PG_POOL_DSN='host=127.0.0.1 port=15432 dbname=phrunner_ci user=phrunner_ci password=phrunner-ci-test-only sslmode=disable connect_timeout=5',PHRUNNER_PG_POOL_SIZE='2',PHRUNNER_NATIVE_PG_KEEPALIVE_SECONDS='0')
     log=OUT/'native-pdo-server.log'
     with log.open('wb') as f:
         p=subprocess.Popen([str(ROOT/'target/release/phrunner'),str(app),'18125','4','32'],cwd=ROOT,env=env,stdout=f,stderr=subprocess.STDOUT)
@@ -103,3 +115,42 @@ $row['pid']=(int)$row['pid'];echo json_encode($row);
     assert m and int(m[2])>=200 and int(m[4])>=1 and int(m[5])>=1,data[-2000:]
     print('POSTGRES_LIBPQ_NATIVE_PDO_OK exclusive reuse rollback discard prepared temp locks listen auth saturation recovery pgsql drain',flush=True)
     print(m[0],flush=True)
+
+    # A separate process and explicit short policy test autonomous maintenance
+    # against actual PostgreSQL idle-session timeout, not just HTTP checkout.
+    kaenv=dict(env,PHRUNNER_PG_POOL_SIZE='1',PHRUNNER_NATIVE_PG_KEEPALIVE_SECONDS='1',
+        PHRUNNER_NATIVE_PG_KEEPALIVE_TIMEOUT_MS='700',PHRUNNER_NATIVE_PG_KEEPALIVE_WARM='1')
+    kalog=OUT/'native-pdo-keepalive.log'
+    with kalog.open('wb') as f:
+        p=subprocess.Popen([str(ROOT/'target/release/phrunner'),str(app),'18125','4','32'],cwd=ROOT,env=kaenv,stdout=f,stderr=subprocess.STDOUT)
+        try:
+            for _ in range(100):
+                assert p.poll() is None
+                try:
+                    if request('/idle-config')=={'ok':True}:break
+                except OSError:time.sleep(.1)
+            else:raise AssertionError('keepalive fixture not ready')
+            old=clean()
+            # No HTTP traffic here; 4-second server-side idle timeout.
+            time.sleep(6)
+            assert request('/idle-inspect')==[old], 'scheduled SELECT 1 did not preserve physical session'
+            assert clean()==old
+            assert request('/kill?pid='+str(old))=={'ok':True}
+            # Inspect from a nonmatching stock connection before pooled checkout.
+            time.sleep(3)
+            ids=request('/idle-inspect')
+            assert len(ids)==1 and ids[0]!=old,ids
+            assert clean()==ids[0]
+            print('POSTGRES_LIBPQ_SCHEDULED_KEEPALIVE_OK timer, idle timeout, autonomous reconnect',flush=True)
+        finally:
+            if p.poll() is None:
+                try:assert request('/idle-config?reset=1')=={'ok':True}
+                finally:p.send_signal(signal.SIGINT)
+            try:p.wait(timeout=25)
+            except subprocess.TimeoutExpired:p.kill();p.wait()
+            f.flush()
+            print(kalog.read_text(errors='replace')[-3000:],flush=True)
+        assert p.returncode==0,p.returncode
+    data=kalog.read_text(errors='replace')
+    assert re.search(r'POSTGRES_LIBPQ_KEEPALIVE index=1 ok=[1-9]\d* failed=[1-9]\d* reconnected=[1-9]\d*',data),data[-2000:]
+    assert re.search(r'POSTGRES_LIBPQ_POOL_STATS .*drained=true',data),data[-2000:]

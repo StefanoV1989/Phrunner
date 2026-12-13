@@ -3,13 +3,14 @@
 use std::{collections::HashMap,sync::{Arc,Condvar,Mutex,OnceLock,atomic::{AtomicBool,Ordering}},thread::{self,JoinHandle},time::{Duration,Instant}};
 #[derive(Default)]
 struct State {
-    idle:Vec<(usize,Instant)>,active:HashMap<usize,bool>,total:usize,
+    idle:Vec<(usize,Instant,Option<Instant>)>,active:HashMap<usize,bool>,total:usize,
     created:u64,reused:u64,reset:u64,discarded:u64,saturated:u64,expired:u64,
+    probe_ok:u64,probe_failed:u64,probe_reconnected:u64,
 }
-struct Pool{max:usize,ttl:Duration,state:Mutex<State>,ready:Condvar}
+struct Pool{max:usize,ttl:Duration,keepalive:Option<phrunner::db_profiles::KeepAlive>,state:Mutex<State>,ready:Condvar}
 static POOLS:OnceLock<Mutex<Vec<Arc<Pool>>>>=OnceLock::new();
 static STOP:AtomicBool=AtomicBool::new(false);
-static REAPER:Mutex<Option<JoinHandle<()>>>=Mutex::new(None);
+static REAPER:Mutex<Vec<JoinHandle<()>>>=Mutex::new(Vec::new());
 fn registry()->&'static Mutex<Vec<Arc<Pool>>>{POOLS.get_or_init(||Mutex::new(Vec::new()))}
 fn pool(id:usize)->Option<Arc<Pool>>{registry().lock().ok()?.get(id.checked_sub(1)?).cloned()}
 fn all()->Vec<Arc<Pool>>{POOLS.get().and_then(|p|p.lock().ok().map(|v|v.clone())).unwrap_or_default()}
@@ -17,28 +18,100 @@ fn all()->Vec<Arc<Pool>>{POOLS.get().and_then(|p|p.lock().ok().map(|v|v.clone())
     if !(1..=16).contains(&id)||!(1..=256).contains(&max)||!(1..=3600).contains(&idle_seconds){return 0}
     let Ok(mut pools)=registry().lock()else{return 0};
     if id!=pools.len()+1{return 0}
-    pools.push(Arc::new(Pool{max,ttl:Duration::from_secs(idle_seconds as u64),state:Mutex::new(State::default()),ready:Condvar::new()}));1
+    let index=phrunner::db_profiles::multi().then_some(id);
+    let Ok(keepalive)=phrunner::db_profiles::pg_keepalive(index,max)else{return 0};
+    pools.push(Arc::new(Pool{max,ttl:Duration::from_secs(idle_seconds as u64),keepalive,state:Mutex::new(State::default()),ready:Condvar::new()}));1
 }
-extern "C"{fn pr_pg_close_physical(conn:usize);}
+extern "C"{
+    fn pr_pg_close_physical(conn:usize);
+    fn pr_pg_probe_idle(conn:usize,timeout_ms:u64)->i32;
+    fn pr_pg_reconnect_idle(id:usize,timeout_ms:u64)->usize;
+}
 fn expire(p:&Pool,s:&mut State){
     // Keep capacity counted until physical close completes. No concurrent
     // checkout can create a replacement before destruction of this socket.
     let before=s.idle.len();
-    s.idle.retain(|(conn,since)|{if since.elapsed()>=p.ttl{unsafe{pr_pg_close_physical(*conn)};false}else{true}});
+    let mut surplus=before.saturating_sub(p.keepalive.map_or(0,|policy|policy.warm));
+    s.idle.sort_by_key(|(_,since,_)|*since);
+    s.idle.retain(|(conn,since,_)|{
+        if surplus>0&&since.elapsed()>=p.ttl{surplus-=1;unsafe{pr_pg_close_physical(*conn)};false}else{true}
+    });
     let n=before-s.idle.len();s.total-=n;s.expired+=n as u64;if n>0{p.ready.notify_all();}
 }
+// Reserve an idle handle without reducing total: checkout cannot allocate
+// beyond max while a physical handle is being probed or reconnected.
+fn remaining_ms(deadline:Instant)->u64{
+    deadline.saturating_duration_since(Instant::now()).as_millis() as u64
+}
+fn keepalive_tick(id:usize,p:&Pool,policy:phrunner::db_profiles::KeepAlive){
+    let tick=Instant::now();
+    let deadline=tick+policy.deadline;
+    for _ in 0..p.max{
+        let left=remaining_ms(deadline);
+        if STOP.load(Ordering::Acquire)||left==0{return}
+        let candidate={
+            let Ok(mut s)=p.state.lock()else{return};
+            let index=s.idle.iter().position(|(_,since,last)|*since<=tick&&last.is_none_or(|t|t<tick));
+            index.map(|i|s.idle.remove(i))
+        };
+        let Some((conn,since,_))=candidate else{break};
+        let left=remaining_ms(deadline);
+        let ok=left>0&&unsafe{pr_pg_probe_idle(conn,left)}!=0;
+        if !ok{unsafe{pr_pg_close_physical(conn)};}
+        if let Ok(mut s)=p.state.lock(){
+            if ok{s.idle.push((conn,since,Some(Instant::now())));s.probe_ok+=1}
+            else{s.total-=1;s.probe_failed+=1}
+            p.ready.notify_one();
+        }else{if ok{unsafe{pr_pg_close_physical(conn)};}return}
+    }
+    if STOP.load(Ordering::Acquire)||remaining_ms(deadline)==0||policy.warm==0{return}
+    // Lazy until the first real successful connection. Only one new
+    // connection attempt per timer interval (bounded retry backoff).
+    {
+        let Ok(mut s)=p.state.lock()else{return};
+        if s.created==0||s.idle.len()>=policy.warm||s.total>=p.max{return}
+        s.total+=1;
+    }
+    let left=remaining_ms(deadline);
+    let conn=if left>0{unsafe{pr_pg_reconnect_idle(id,left)}}else{0};
+    if let Ok(mut s)=p.state.lock(){
+        if conn==0{s.total-=1;}
+        else{let now=Instant::now();s.idle.push((conn,now,Some(now)));s.created+=1;s.probe_reconnected+=1;}
+        p.ready.notify_one();
+    }else if conn!=0{unsafe{pr_pg_close_physical(conn)};}
+}
 pub fn start_reaper()->std::io::Result<()>{
-    let pools=all();if pools.is_empty()||!phrunner::db_profiles::multi(){return Ok(())}
-    let mut slot=REAPER.lock().map_err(|_|std::io::Error::other("PG reaper lock"))?;
-    if slot.is_some(){return Err(std::io::Error::other("PG reaper already started"))}
+    let pools=all();if pools.is_empty(){return Ok(())}
+    let indexed=phrunner::db_profiles::multi();
+    let mut threads=REAPER.lock().map_err(|_|std::io::Error::other("PG reaper lock"))?;
+    if !threads.is_empty(){return Err(std::io::Error::other("PG reaper already started"))}
     STOP.store(false,Ordering::Release);
-    *slot=Some(thread::Builder::new().name("saker-pg-idle".into()).spawn(move||{
-        while !STOP.load(Ordering::Acquire){
-            thread::park_timeout(Duration::from_secs(1));
-            if STOP.load(Ordering::Acquire){break}
-            for p in &pools{if let Ok(mut s)=p.state.lock(){expire(p,&mut s);}}
-        }
-    })?);Ok(())
+    for (index,p) in pools.into_iter().enumerate(){
+        if !indexed&&p.keepalive.is_none(){continue}
+        let result=thread::Builder::new().name(format!("saker-pg-idle-{}",index+1)).spawn(move||{
+            let mut next=p.keepalive.map(|policy|Instant::now()+policy.interval);
+            while !STOP.load(Ordering::Acquire){
+                let delay=next.map_or(Duration::from_secs(1),|at|at.saturating_duration_since(Instant::now()).min(Duration::from_secs(1)));
+                thread::park_timeout(delay);
+                if STOP.load(Ordering::Acquire){break}
+                if let Ok(mut s)=p.state.lock(){expire(&p,&mut s);}
+                if let (Some(at),Some(policy))=(next,p.keepalive){
+                    if Instant::now()>=at{
+                        keepalive_tick(index+1,&p,policy);
+                        // Skip missed ticks; do not run catch-up bursts.
+                        next=Some(Instant::now()+policy.interval);
+                    }
+                }
+            }
+        });
+        match result{Ok(t)=>threads.push(t),Err(e)=>{
+            STOP.store(true,Ordering::Release);
+            for t in threads.iter(){t.thread().unpark();}
+            for t in threads.drain(..){let _=t.join();}
+            return Err(e)
+        }}
+    }
+    Ok(())
 }
 #[no_mangle] pub unsafe extern "C" fn pr_pg_checkout(id:usize,out:*mut usize)->i32{
     if out.is_null(){return 0}
@@ -47,7 +120,7 @@ pub fn start_reaper()->std::io::Result<()>{
     let Ok(mut s)=p.state.lock()else{return 0};
     loop{
         expire(&p,&mut s);
-        if let Some((conn,_))=s.idle.pop(){s.active.insert(conn,false);*out=conn;return 2}
+        if let Some((conn,_,_))=s.idle.pop(){s.active.insert(conn,false);*out=conn;return 2}
         if s.total<p.max{s.total+=1;return 1}
         let left=deadline.saturating_duration_since(Instant::now());
         if left.is_zero(){s.saturated+=1;return 0}
@@ -73,18 +146,19 @@ pub fn start_reaper()->std::io::Result<()>{
 }
 #[no_mangle] pub extern "C" fn pr_pg_return(id:usize,conn:usize){
     if let Some(p)=pool(id){if let Ok(mut s)=p.state.lock(){
-        if conn==0{s.total-=1;s.discarded+=1}else{s.idle.push((conn,Instant::now()));s.reset+=1}
+        if conn==0{s.total-=1;s.discarded+=1}else{s.idle.push((conn,Instant::now(),None));s.reset+=1}
         p.ready.notify_one();
     }}
 }
 pub fn shutdown(){
     STOP.store(true,Ordering::Release);
-    if let Ok(mut reaper)=REAPER.lock(){if let Some(t)=reaper.take(){t.thread().unpark();let _=t.join();}}
+    if let Ok(mut threads)=REAPER.lock(){for t in threads.iter(){t.thread().unpark();}for t in threads.drain(..){let _=t.join();}}
     for (i,p) in all().iter().enumerate(){if let Ok(mut s)=p.state.lock(){
         let idle=std::mem::take(&mut s.idle);
-        for (conn,_) in idle{unsafe{pr_pg_close_physical(conn)};s.total-=1;}
+        for (conn,_,_) in idle{unsafe{pr_pg_close_physical(conn)};s.total-=1;}
         if phrunner::db_profiles::multi(){eprintln!("POSTGRES_LIBPQ_POOL_PROFILE index={}",i+1);}
         eprintln!("POSTGRES_LIBPQ_POOL_STATS created={} reused={} reset={} discarded={} saturated={} drained={}",s.created,s.reused,s.reset,s.discarded,s.saturated,s.total==0&&s.active.is_empty());
         eprintln!("POSTGRES_LIBPQ_POOL_EXPIRED {}",s.expired);
+        eprintln!("POSTGRES_LIBPQ_KEEPALIVE index={} ok={} failed={} reconnected={}",i+1,s.probe_ok,s.probe_failed,s.probe_reconnected);
     }}
 }
