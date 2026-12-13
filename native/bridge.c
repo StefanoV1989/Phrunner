@@ -1477,16 +1477,39 @@ static int pr_http_release_default_context(void){
     return !EG(exception);
 }
 static int pr_runtime_restore(void){
-    if(!pr_runtime_restore_ini())return 0;
-    if(!pr_runtime_same_handler(&EG(user_error_handler),&persistent_error_handler)||
-       !pr_runtime_same_handler(&EG(user_exception_handler),&persistent_exception_handler)||
-       zend_stack_count(&EG(user_error_handlers))!=persistent_error_handler_depth||
-       zend_stack_count(&EG(user_exception_handlers))!=persistent_exception_handler_depth||
-       EG(user_error_handler_error_reporting)!=persistent_error_handler_mask||
-       zend_hash_num_elements(&BG(putenv_ht))!=persistent_env_count||
-       BG(user_tick_functions)!=persistent_ticks||FG(default_context)!=persistent_default_context||
-       FG(stream_wrappers)!=persistent_stream_wrappers)return 0;
-    if(!persistent_date_globals)return 0;
+    if(!pr_runtime_restore_ini()){
+        fprintf(stderr,"SAKER_NATIVE_RUNTIME_UNRESTORABLE reason=ini\n");return 0;
+    }
+    if(!pr_runtime_same_handler(&EG(user_error_handler),&persistent_error_handler)){
+        fprintf(stderr,"SAKER_NATIVE_RUNTIME_UNRESTORABLE reason=error-handler\n");return 0;
+    }
+    if(!pr_runtime_same_handler(&EG(user_exception_handler),&persistent_exception_handler)){
+        fprintf(stderr,"SAKER_NATIVE_RUNTIME_UNRESTORABLE reason=exception-handler\n");return 0;
+    }
+    if(zend_stack_count(&EG(user_error_handlers))!=persistent_error_handler_depth){
+        fprintf(stderr,"SAKER_NATIVE_RUNTIME_UNRESTORABLE reason=error-handler-stack\n");return 0;
+    }
+    if(zend_stack_count(&EG(user_exception_handlers))!=persistent_exception_handler_depth){
+        fprintf(stderr,"SAKER_NATIVE_RUNTIME_UNRESTORABLE reason=exception-handler-stack\n");return 0;
+    }
+    if(EG(user_error_handler_error_reporting)!=persistent_error_handler_mask){
+        fprintf(stderr,"SAKER_NATIVE_RUNTIME_UNRESTORABLE reason=error-handler-mask\n");return 0;
+    }
+    if(zend_hash_num_elements(&BG(putenv_ht))!=persistent_env_count){
+        fprintf(stderr,"SAKER_NATIVE_RUNTIME_UNRESTORABLE reason=environment\n");return 0;
+    }
+    if(BG(user_tick_functions)!=persistent_ticks){
+        fprintf(stderr,"SAKER_NATIVE_RUNTIME_UNRESTORABLE reason=tick-functions\n");return 0;
+    }
+    if(FG(default_context)!=persistent_default_context){
+        fprintf(stderr,"SAKER_NATIVE_RUNTIME_UNRESTORABLE reason=default-stream-context\n");return 0;
+    }
+    if(FG(stream_wrappers)!=persistent_stream_wrappers){
+        fprintf(stderr,"SAKER_NATIVE_RUNTIME_UNRESTORABLE reason=stream-wrappers\n");return 0;
+    }
+    if(!persistent_date_globals){
+        fprintf(stderr,"SAKER_NATIVE_RUNTIME_UNRESTORABLE reason=date-globals\n");return 0;
+    }
     char **timezone=&persistent_date_globals->timezone;
     if((*timezone==NULL)!=(persistent_timezone==NULL)||
        (*timezone&&persistent_timezone&&strcmp(*timezone,persistent_timezone))){
@@ -1500,7 +1523,13 @@ static int pr_runtime_restore(void){
     JSON_G(encode_max_depth)=persistent_json_max_depth;
     PCRE_G(error_code)=persistent_pcre_error;
     zval_ptr_dtor(&BG(last_http_headers));ZVAL_UNDEF(&BG(last_http_headers));
-    return !EG(exception)&&!pr_runtime_has_db_objects();
+    if(EG(exception)){
+        fprintf(stderr,"SAKER_NATIVE_RUNTIME_UNRESTORABLE reason=exception\n");return 0;
+    }
+    if(pr_runtime_has_db_objects()){
+        fprintf(stderr,"SAKER_NATIVE_RUNTIME_UNRESTORABLE reason=database-object\n");return 0;
+    }
+    return 1;
 }
 
 static void pr_http_clear_globals(void) {
@@ -1551,6 +1580,7 @@ static int pr_http_new_resources_retained(zend_long floor) {
             if(body&&s&&(s==body||s->enclosing_stream==body))continue;
             if(r->type==php_file_le_stream()&&s&&s->ops&&s->ops->label&&
                !strcmp(s->ops->label,"Output")){
+                fprintf(stderr,"SAKER_NATIVE_RETAINED_STREAM kind=Output refs=%u\n",GC_REFCOUNT(r));
                 output_only=1;continue;
             }
             if(s&&s->ops&&s->ops->label)
