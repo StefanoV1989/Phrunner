@@ -87,7 +87,9 @@ phrunner_on_request(static function() use($boot,$state,$nested,$peer,$closures,$
         strtok('private:token',':');
     }
     if($path==='/unreviewed-ini') ini_set('default_socket_timeout','123');
-    if($path==='/handler') set_error_handler(static fn()=>true);
+    if($path==='/handler-safe') set_error_handler(static fn()=>true,E_USER_WARNING);
+    if($path==='/handler') { $private='private'; set_error_handler(static fn()=>$private==='private'); }
+    if($path==='/handler-stack') { set_error_handler(static fn()=>true); set_error_handler(static fn()=>false); }
     if($path==='/object') $state->setIdentity('private');
     if($path==='/object-array') $state->routes[]='private';
     if($path==='/object-graph') $state->payload=(object)['identity'=>'private'];
@@ -137,6 +139,7 @@ phrunner_on_request(static function() use($boot,$state,$nested,$peer,$closures,$
     $payload=$state->payload instanceof Closure?'closure':null;
     $row=['boot'=>$boot,'precision'=>ini_get('precision'),'serialize'=>ini_get('serialize_precision'),
         'locale'=>Locale::getDefault(),'locale_ini'=>ini_get('intl.default_locale'),
+        'has_handler'=>get_error_handler()!==null,
         'mime'=>ini_get('default_mimetype'),'socket_timeout'=>ini_get('default_socket_timeout'),
         'tz'=>date_default_timezone_get(),'token'=>$path==='/mutate'?null:strtok(':'),
         'retained'=>isset($GLOBALS['retained_database']),
@@ -196,9 +199,15 @@ phrunner_on_request(static function() use($boot,$state,$nested,$peer,$closures,$
                 unreviewed=req('/unreviewed-ini');restored=req('/')
                 assert unreviewed['socket_timeout']=='123' and restored['socket_timeout']==first['socket_timeout'],(unreviewed,restored)
                 assert unreviewed['boot']!=restored['boot'],(unreviewed,restored)
+                safe=req('/handler-safe');after_safe=req('/')
+                assert safe['has_handler'] and not after_safe['has_handler'],(safe,after_safe)
+                assert (safe['boot']==after_safe['boot'])==(mode=='native'),(safe,after_safe)
                 h=req('/handler');after=req('/')
+                assert h['has_handler'] and not after['has_handler'],(h,after)
                 assert h['boot']!=after['boot'],(h,after)
-                if mode=='native':assert h['boot']==restored['boot'],h
+                if mode=='native':assert h['boot']==after_safe['boot']==restored['boot'],h
+                stacked=req('/handler-stack');after_stack=req('/')
+                assert stacked['has_handler'] and not after_stack['has_handler'] and stacked['boot']!=after_stack['boot'],(stacked,after_stack)
                 for path,field,expected in (
                     ('/global','global',True),('/catalog','catalog','mutated'),
                     ('/unset-catalog','catalog',None)):

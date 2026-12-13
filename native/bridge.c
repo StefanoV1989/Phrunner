@@ -1498,10 +1498,35 @@ static int pr_http_release_default_context(void){
     }
     return !EG(exception);
 }
+// Only undo a single handler registration over an empty bootstrap stack.
+// Follow Zend restore_error_handler ownership transfer, but preflight the
+// discarded callable graph before releasing it. Never invoke the handler.
+static void pr_runtime_try_pop_error_handler(void){
+    if(persistent_error_handler_depth!=0||Z_TYPE(persistent_error_handler)!=IS_UNDEF||
+       zend_stack_count(&EG(user_error_handlers))!=1||
+       zend_stack_count(&EG(user_error_handlers_error_reporting))!=1)return;
+    zval *saved=zend_stack_top(&EG(user_error_handlers));
+    if(!saved||Z_TYPE_P(saved)!=IS_UNDEF||
+       zend_stack_int_top(&EG(user_error_handlers_error_reporting))!=persistent_error_handler_mask)return;
+    size_t budget=65536;
+    if(Z_TYPE(EG(user_error_handler))!=IS_UNDEF&&
+       !pr_plain_restore_value(&EG(user_error_handler),0,&budget))return;
+    zval discard;ZVAL_COPY_VALUE(&discard,&EG(user_error_handler));
+    ZVAL_UNDEF(&EG(user_error_handler));
+    bool gc_was_enabled=gc_enabled();
+    gc_enable(false);
+    zval_ptr_dtor(&discard);
+    gc_enable(gc_was_enabled);
+    EG(user_error_handler_error_reporting)=zend_stack_int_top(&EG(user_error_handlers_error_reporting));
+    zend_stack_del_top(&EG(user_error_handlers_error_reporting));
+    ZVAL_COPY_VALUE(&EG(user_error_handler),saved);
+    zend_stack_del_top(&EG(user_error_handlers));
+}
 static int pr_runtime_restore(void){
     if(!pr_runtime_restore_ini()){
         fprintf(stderr,"SAKER_NATIVE_RUNTIME_UNRESTORABLE reason=ini\n");return 0;
     }
+    pr_runtime_try_pop_error_handler();
     if(!pr_runtime_same_handler(&EG(user_error_handler),&persistent_error_handler)){
         fprintf(stderr,"SAKER_NATIVE_RUNTIME_UNRESTORABLE reason=error-handler\n");return 0;
     }
