@@ -715,6 +715,16 @@ static __thread zval persistent_error_handler,persistent_exception_handler;
 static __thread int persistent_error_handler_depth,persistent_exception_handler_depth;
 static __thread int persistent_error_handler_mask;
 static __thread char *persistent_timezone;
+static __thread zend_date_globals *persistent_date_globals;
+
+// ext/date's private globals ID is not exported through php_date.h.
+// Resolve the registered module's public ZTS globals descriptor once on
+// this PHP thread. No extern declaration of a private symbol.
+static zend_date_globals *pr_date_globals(void){
+    zend_module_entry *m=zend_hash_str_find_ptr(&module_registry,"date",sizeof("date")-1);
+    if(!m||!m->module_started||!m->globals_id_ptr||m->globals_size!=sizeof(zend_date_globals))return NULL;
+    return TSRMG_BULK(*m->globals_id_ptr,zend_date_globals *);
+}
 static __thread uint32_t persistent_env_count;
 static __thread zend_llist *persistent_ticks;
 static __thread php_stream_context *persistent_default_context;
@@ -737,7 +747,9 @@ static int pr_runtime_snapshot(void){
     persistent_error_handler_depth=zend_stack_count(&EG(user_error_handlers));
     persistent_exception_handler_depth=zend_stack_count(&EG(user_exception_handlers));
     persistent_error_handler_mask=EG(user_error_handler_error_reporting);
-    persistent_timezone=DATEG(timezone)?estrdup(DATEG(timezone)):NULL;
+    persistent_date_globals=pr_date_globals();
+    if(!persistent_date_globals)return 0;
+    persistent_timezone=persistent_date_globals->timezone?estrdup(persistent_date_globals->timezone):NULL;
     persistent_env_count=zend_hash_num_elements(&BG(putenv_ht));
     persistent_ticks=BG(user_tick_functions);
     persistent_default_context=FG(default_context);
@@ -817,6 +829,7 @@ static void pr_runtime_release(void){
     for(size_t i=0;i<persistent_runtime_ini_count;i++)if(persistent_runtime_ini[i].value)zend_string_release(persistent_runtime_ini[i].value);
     persistent_runtime_ini_count=0;
     if(persistent_timezone){efree(persistent_timezone);persistent_timezone=NULL;}
+    persistent_date_globals=NULL;
     zval_ptr_dtor(&persistent_error_handler);ZVAL_UNDEF(&persistent_error_handler);
     zval_ptr_dtor(&persistent_exception_handler);ZVAL_UNDEF(&persistent_exception_handler);
     memset(persistent_db_classes,0,sizeof(persistent_db_classes));
@@ -880,10 +893,12 @@ static int pr_runtime_restore(void){
        zend_hash_num_elements(&BG(putenv_ht))!=persistent_env_count||
        BG(user_tick_functions)!=persistent_ticks||FG(default_context)!=persistent_default_context||
        FG(stream_wrappers)!=persistent_stream_wrappers)return 0;
-    if((DATEG(timezone)==NULL)!=(persistent_timezone==NULL)||
-       (DATEG(timezone)&&persistent_timezone&&strcmp(DATEG(timezone),persistent_timezone))){
-        if(DATEG(timezone))efree(DATEG(timezone));
-        DATEG(timezone)=persistent_timezone?estrdup(persistent_timezone):NULL;
+    if(!persistent_date_globals)return 0;
+    char **timezone=&persistent_date_globals->timezone;
+    if((*timezone==NULL)!=(persistent_timezone==NULL)||
+       (*timezone&&persistent_timezone&&strcmp(*timezone,persistent_timezone))){
+        if(*timezone)efree(*timezone);
+        *timezone=persistent_timezone?estrdup(persistent_timezone):NULL;
     }
     if(BG(strtok_string)){zend_string_release(BG(strtok_string));BG(strtok_string)=NULL;}
     BG(strtok_last)=NULL;BG(strtok_len)=0;
