@@ -21,12 +21,13 @@ CPUS=','.join(map(str,sorted(os.sched_getaffinity(0))[:4]))
 N='saker-competitive-app'
 PORT=18080
 MODES=['fpm','franken-classic','saker-classic','saker-native-local','saker-native-warm','franken-worker-local','franken-worker-warm']
-if S.get('callback'):
-    MODES+=['fpm-adapter','saker-callback-local','saker-callback-warm']
+CALLBACK_MODES=['saker-callback-'+m for m in S.get('callback_modes',['local','warm'])] if S.get('callback') else []
+if CALLBACK_MODES:
+    MODES+=['fpm-adapter']+CALLBACK_MODES
 if S.get('pool'):
     MODES+=['saker-classic-pool','saker-native-local-pool','saker-native-warm-pool']
 if S.get('pool') and S.get('callback'):
-    MODES+=['saker-callback-local-pool','saker-callback-warm-pool']
+    MODES += [m+'-pool' for m in CALLBACK_MODES]
 rows=[]; states={}
 def run(a,**kw):return sp.run(a,check=True,text=True,**kw)
 def out(a):return sp.check_output(a,text=True)
@@ -215,7 +216,7 @@ try:
         if S.get('callback'):
             required=['fpm-adapter']
             assert all(states[m]['accepted'] and not states[m].get('timing_failed') for m in required),'adapter classic fallback failed'
-            assert any(states[m]['accepted'] and not states[m].get('timing_failed') for m in ('saker-callback-local','saker-callback-warm')),'no correct reusable callback adapter'
+            assert any(states[m]['accepted'] and not states[m].get('timing_failed') for m in CALLBACK_MODES),'no correct reusable callback adapter'
 finally:
     compat.write_text(original)
     remove()
