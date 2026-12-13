@@ -41,7 +41,12 @@ class FixtureState {
     }
 }
 $state=phrunner_run_once(static fn()=>new FixtureState());
-$nested=phrunner_run_once(static fn()=> (object)['child'=>(object)['value'=>'original']]);
+$nested=phrunner_run_once(static function(){
+    $child=(object)['value'=>'original'];
+    $root=(object)['child'=>$child,'second'=>$child];
+    $child->parent=$root;
+    return $root;
+});
 $peer=phrunner_run_once(static fn()=>new FixtureState());
 $closures=phrunner_run_once(static function(){
     $shared='original';
@@ -103,6 +108,14 @@ phrunner_on_request(static function() use($boot,$state,$nested,$peer,$closures){
     }
     if($path==='/nested') $nested->child->value='private';
     if($path==='/dynamic') $nested->extra='private';
+    if($path==='/dynamic-unset') unset($nested->child->value);
+    if($path==='/graph-replace') $nested->child=(object)['value'=>'private'];
+    if($path==='/extension-errors'){
+        json_decode('{');
+        preg_match('/./u',"\xff");
+    }
+    $json_error=json_last_error();
+    $pcre_error=preg_last_error();
     if($path==='/global') $GLOBALS['private_fixture_identity']='private';
     if($path==='/catalog') $GLOBALS['catalog']['route']='mutated';
     if($path==='/unset-catalog') unset($GLOBALS['catalog']);
@@ -122,7 +135,10 @@ phrunner_on_request(static function() use($boot,$state,$nested,$peer,$closures){
         'function_static'=>fixture_counter(),'method_static'=>FixtureState::counter(),'lazy_static'=>fixture_lazy_counter(),
         'closure_static'=>$closures[0](),'closure_shared'=>$closures[2](),
         'static'=>FixtureState::$staticIdentity,'static_routes'=>FixtureState::$staticRoutes,
-        'nested'=>$nested->child->value,'dynamic'=>$nested->extra??null];
+        'nested'=>$nested->child->value??null,'dynamic'=>$nested->extra??null,
+        'shared_graph'=>$nested->child===$nested->second,
+        'cycle_graph'=>($nested->second->parent??null)===$nested,
+        'json_error'=>$json_error,'pcre_error'=>$pcre_error];
     echo json_encode($row);
 },native_http:true);
 ''')
@@ -171,9 +187,13 @@ phrunner_on_request(static function() use($boot,$state,$nested,$peer,$closures){
                     ('/object-destructor','payload',{'identity':'private'},False),
                     ('/object-cycle','payload',{'identity':'private'},False),
                     ('/object-alias','alias','private',False),
-                    ('/nested','nested','private',False),('/dynamic','dynamic','private',False)):
+                    ('/nested','nested','private',True),('/dynamic','dynamic','private',True),
+                    ('/dynamic-unset','nested',None,True),('/graph-replace','nested','private',True),
+                    ('/extension-errors','json_error',4,True)):
                     dirty=req(path);assert dirty[field]==expected,dirty
+                    if path=='/extension-errors':assert dirty['pcre_error']==4,dirty
                     clean=req('/')
+                    assert clean['shared_graph'] and clean['cycle_graph'] and clean['json_error']==0 and clean['pcre_error']==0,clean
                     assert (clean['boot']==dirty['boot'])==(mode=='native' and restore),(path,mode,dirty,clean)
                     assert clean['identity'] is None and clean['routes']==['original'] and clean['nested']=='original' and clean['dynamic'] is None and clean['payload'] is None and clean['alias']=='original' and clean['static'] is None and clean['static_routes']==['original'] and clean['closure_static']==0 and clean['closure_shared']=='original' and clean['function_static']==0 and clean['method_static']==0 and clean['lazy_static']==1 and dirty['lazy_static']==1,clean
                 dirty=req('/db');assert dirty['retained'],dirty

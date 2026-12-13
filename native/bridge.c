@@ -9,6 +9,8 @@
 #include <ext/standard/php_filestat.h>
 #include <ext/session/php_session.h>
 #include <ext/date/php_date.h>
+#include <ext/json/php_json.h>
+#include <ext/pcre/php_pcre.h>
 #include <ext/standard/file.h>
 #include <Zend/zend_objects_API.h>
 #include <Zend/zend_lazy_objects.h>
@@ -718,6 +720,9 @@ static __thread zval persistent_error_handler,persistent_exception_handler;
 static __thread int persistent_error_handler_depth,persistent_exception_handler_depth;
 static __thread int persistent_error_handler_mask;
 static __thread char *persistent_timezone;
+static __thread php_json_error_code persistent_json_error;
+static __thread int persistent_json_depth,persistent_json_max_depth;
+static __thread php_pcre_error_code persistent_pcre_error;
 static __thread zend_date_globals *persistent_date_globals;
 
 // ext/date's private globals ID is not exported through php_date.h.
@@ -753,6 +758,11 @@ static int pr_runtime_snapshot(void){
     persistent_date_globals=pr_date_globals();
     if(!persistent_date_globals)return 0;
     persistent_timezone=persistent_date_globals->timezone?estrdup(persistent_date_globals->timezone):NULL;
+    // Snapshot scalar fields only, never copy allocator or cache pointers.
+    persistent_json_error=JSON_G(error_code);
+    persistent_json_depth=JSON_G(encoder_depth);
+    persistent_json_max_depth=JSON_G(encode_max_depth);
+    persistent_pcre_error=PCRE_G(error_code);
     persistent_env_count=zend_hash_num_elements(&BG(putenv_ht));
     persistent_ticks=BG(user_tick_functions);
     persistent_default_context=FG(default_context);
@@ -831,7 +841,7 @@ static int pr_global_matches(void){
 // slots are eligible for the bounded, non-callback restore below.
 #define PR_BOOT_OBJECT_MAX 8192
 #define PR_BOOT_PROPERTY_MAX 65536
-typedef struct {zend_object *obj;uint32_t slots;zval *values;bool *direct;bool lazy;HashTable *dynamic;} pr_boot_object;
+typedef struct {zend_object *obj;uint32_t slots;zval *values;bool *direct;bool lazy;bool dynamic_aliased;HashTable *dynamic;} pr_boot_object;
 static __thread pr_boot_object *persistent_objects;
 static __thread uint32_t persistent_objects_count;
 static __thread HashTable *persistent_object_ids;
@@ -896,6 +906,7 @@ static int pr_object_snapshot(void){
                     ALLOC_HASHTABLE(p->dynamic);
                     zend_hash_init(p->dynamic,8,NULL,ZVAL_PTR_DTOR,0);
                 }
+                if(Z_TYPE_P(value)==IS_REFERENCE)p->dynamic_aliased=true;
                 value=pr_global_value(value);zval copy;ZVAL_COPY(&copy,value);
                 zval *added=key?zend_hash_add_new(p->dynamic,key,&copy):zend_hash_index_add_new(p->dynamic,index,&copy);
                 if(!added){zval_ptr_dtor(&copy);return 0;}
@@ -969,18 +980,38 @@ static int pr_object_preflight(size_t *budget){
                 return 0;
             }
         }
-        uint32_t seen=0;
+        // Preserve indirect declared-property entries. Only change
+        // dynamic entries in an unshared, non-lazy standard object table.
+        bool changed=false;
+        if(p->dynamic_aliased)return 0;
         if(obj->properties){
             zend_string *key;zend_ulong index;zval *value;
             ZEND_HASH_FOREACH_KEY_VAL(obj->properties,index,key,value){
                 if(Z_TYPE_P(value)==IS_INDIRECT)continue;
-                if(!p->dynamic)return 0;
-                zval *before=key?zend_hash_find(p->dynamic,key):zend_hash_index_find(p->dynamic,index);
-                if(!before||!pr_global_value_same(before,pr_global_value(value)))return 0;
-                seen++;
+                if(Z_TYPE_P(value)==IS_REFERENCE)return 0;
+                zval *before=p->dynamic?(key?zend_hash_find(p->dynamic,key):
+                    zend_hash_index_find(p->dynamic,index)):NULL;
+                if(before&&pr_global_value_same(before,value))continue;
+                changed=true;
+                if(!pr_plain_restore_value(value,0,budget)||
+                   (before&&!pr_plain_restore_value(before,0,budget)))return 0;
             }ZEND_HASH_FOREACH_END();
         }
-        if(seen!=(p->dynamic?zend_hash_num_elements(p->dynamic):0))return 0;
+        if(p->dynamic){
+            if(!obj->properties)return 0;
+            zend_string *key;zend_ulong index;zval *before;
+            ZEND_HASH_FOREACH_KEY_VAL(p->dynamic,index,key,before){
+                zval *value=key?zend_hash_find(obj->properties,key):
+                    zend_hash_index_find(obj->properties,index);
+                if(value){
+                    if(Z_TYPE_P(value)==IS_INDIRECT||Z_TYPE_P(value)==IS_REFERENCE)return 0;
+                    continue;
+                }
+                changed=true;
+                if(!pr_plain_restore_value(before,0,budget))return 0;
+            }ZEND_HASH_FOREACH_END();
+        }
+        if(changed&&(p->lazy||!obj->properties||GC_REFCOUNT(obj->properties)!=1))return 0;
     }
     return 1;
 }
@@ -995,6 +1026,28 @@ static void pr_object_apply(void){
             zval_ptr_dtor(raw);
             ZVAL_COPY(raw,&p->values[k]);
             Z_PROP_FLAG_P(raw)=0;
+        }
+        HashTable *table=p->obj->properties;
+        if(!table)continue;
+        // Delete newly added dynamic entries first, then restore changed
+        // and deleted originals in a separate pass. No magic methods.
+        zend_string *key;zend_ulong index;zval *value;
+        ZEND_HASH_FOREACH_KEY_VAL(table,index,key,value){
+            if(Z_TYPE_P(value)==IS_INDIRECT)continue;
+            zval *before=p->dynamic?(key?zend_hash_find(p->dynamic,key):
+                zend_hash_index_find(p->dynamic,index)):NULL;
+            if(before)continue;
+            if(key)zend_hash_del(table,key);else zend_hash_index_del(table,index);
+        }ZEND_HASH_FOREACH_END();
+        if(p->dynamic){
+            zval *before;
+            ZEND_HASH_FOREACH_KEY_VAL(p->dynamic,index,key,before){
+                value=key?zend_hash_find(table,key):zend_hash_index_find(table,index);
+                if(value&&pr_global_value_same(before,value))continue;
+                zval copy;ZVAL_COPY(&copy,before);
+                if(key)zend_hash_update(table,key,&copy);
+                else zend_hash_index_update(table,index,&copy);
+            }ZEND_HASH_FOREACH_END();
         }
     }
 }
@@ -1376,6 +1429,10 @@ static int pr_runtime_restore(void){
     }
     if(BG(strtok_string)){zend_string_release(BG(strtok_string));BG(strtok_string)=NULL;}
     BG(strtok_last)=NULL;BG(strtok_len)=0;
+    JSON_G(error_code)=persistent_json_error;
+    JSON_G(encoder_depth)=persistent_json_depth;
+    JSON_G(encode_max_depth)=persistent_json_max_depth;
+    PCRE_G(error_code)=persistent_pcre_error;
     zval_ptr_dtor(&BG(last_http_headers));ZVAL_UNDEF(&BG(last_http_headers));
     return !EG(exception)&&!pr_runtime_has_db_objects();
 }
