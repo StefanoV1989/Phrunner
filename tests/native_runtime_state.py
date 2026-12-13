@@ -81,9 +81,11 @@ phrunner_on_request(static function() use($boot,$state,$nested,$peer,$closures,$
     if($path==='/mutate'){
         ini_set('precision','4');
         ini_set('serialize_precision','3');
+        ini_set('default_mimetype','');
         date_default_timezone_set('Asia/Tokyo');
         strtok('private:token',':');
     }
+    if($path==='/unreviewed-ini') ini_set('default_socket_timeout','123');
     if($path==='/handler') set_error_handler(static fn()=>true);
     if($path==='/object') $state->setIdentity('private');
     if($path==='/object-array') $state->routes[]='private';
@@ -129,6 +131,7 @@ phrunner_on_request(static function() use($boot,$state,$nested,$peer,$closures,$
         $GLOBALS['retained_database']=$pdo;
     }
     $row=['boot'=>$boot,'precision'=>ini_get('precision'),'serialize'=>ini_get('serialize_precision'),
+        'mime'=>ini_get('default_mimetype'),'socket_timeout'=>ini_get('default_socket_timeout'),
         'tz'=>date_default_timezone_get(),'token'=>$path==='/mutate'?null:strtok(':'),
         'retained'=>isset($GLOBALS['retained_database']),
         'global'=>isset($GLOBALS['private_fixture_identity']),
@@ -177,13 +180,17 @@ phrunner_on_request(static function() use($boot,$state,$nested,$peer,$closures,$
                     print('SAKER_OPAQUE_BOOTSTRAP_RECYCLE_OK',flush=True)
                     continue
                 changed=req('/mutate')
+                assert changed['mime']=='' and clean['mime']==first['mime'],(changed,clean)
                 assert changed['precision']=='4' and changed['serialize']=='3' and changed['tz']=='Asia/Tokyo',changed
                 clean=req('/')
                 assert clean['precision']=='12' and clean['serialize']==first['serialize'] and clean['tz']=='UTC' and clean['token'] is False,clean
                 assert (clean['boot']==changed['boot']==first['boot'])==(mode=='native'),clean
+                unreviewed=req('/unreviewed-ini');restored=req('/')
+                assert unreviewed['socket_timeout']=='123' and restored['socket_timeout']==first['socket_timeout'],(unreviewed,restored)
+                assert unreviewed['boot']!=restored['boot'],(unreviewed,restored)
                 h=req('/handler');after=req('/')
                 assert h['boot']!=after['boot'],(h,after)
-                if mode=='native':assert h['boot']==clean['boot'],h
+                if mode=='native':assert h['boot']==restored['boot'],h
                 for path,field,expected in (
                     ('/global','global',True),('/catalog','catalog','mutated'),
                     ('/unset-catalog','catalog',None)):
@@ -232,6 +239,7 @@ phrunner_on_request(static function() use($boot,$state,$nested,$peer,$closures,$
                 assert proc.returncode==0,(mode,proc.returncode)
         if mode=='native':
             diagnostics=(OUT/(mode+'.log')).read_text()
+            assert 'SAKER_NATIVE_INI_UNRESTORABLE reason=unreviewed name=default_socket_timeout\n' in diagnostics,diagnostics
             assert 'SAKER_NATIVE_RUNTIME_UNRESTORABLE reason=error-handler\n' in diagnostics,diagnostics
             assert 'SAKER_NATIVE_RUNTIME_UNRESTORABLE reason=database-object\n' in diagnostics,diagnostics
 print('SAKER_NATIVE_RUNTIME_STATE_OK ini, timezone, tokenizer, handler/global recycle, plain property/class/function static and simple request-object restore, complex object recycle and rollback',flush=True)

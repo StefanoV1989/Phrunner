@@ -742,7 +742,7 @@ static int pr_ini_equal(zend_string *a,zend_string *b){
     return a==b||(a&&b&&zend_string_equals(a,b));
 }
 static int pr_ini_safe_restore(zend_string *name){
-    static const char *safe[]={"precision","serialize_precision","default_charset","display_errors","log_errors","error_reporting","memory_limit","date.timezone"};
+    static const char *safe[]={"precision","serialize_precision","default_charset","default_mimetype","display_errors","log_errors","error_reporting","memory_limit","date.timezone"};
     if(ZSTR_LEN(name)>=8&&!memcmp(ZSTR_VAL(name),"session.",8))return 1;
     for(size_t i=0;i<sizeof(safe)/sizeof(safe[0]);i++)
         if(zend_string_equals_cstr(name,safe[i],strlen(safe[i])))return 1;
@@ -991,7 +991,7 @@ static int pr_object_preflight(size_t *budget){
                !pr_plain_restore_value(&p->values[k],0,budget)||
                !pr_plain_restore_value(raw,0,budget)){
                 // Type name only; no property values, credentials or IDs.
-                fprintf(stderr,"SAKER_NATIVE_OBJECT_UNRESTORABLE class=%s\n",ZSTR_VAL(obj->ce->name));
+                fprintf(stderr,"SAKER_NATIVE_OBJECT_UNRESTORABLE class=%s slot=%u before=%u current=%u\n",ZSTR_VAL(obj->ce->name),k,(unsigned)Z_TYPE(p->values[k]),(unsigned)Z_TYPE_P(current));
                 return 0;
             }
         }
@@ -1425,13 +1425,17 @@ static int pr_runtime_restore_ini(void){
             for(size_t i=0;i<persistent_runtime_ini_count;i++)
                 if(persistent_runtime_ini[i].entry==entry){baseline=true;break;}
             if(baseline)continue;
-            if(!pr_ini_equal(entry->value,entry->orig_value)&&!pr_ini_safe_restore(entry->name)){ok=0;break;}
+            if(!pr_ini_equal(entry->value,entry->orig_value)&&!pr_ini_safe_restore(entry->name)){
+                fprintf(stderr,"SAKER_NATIVE_INI_UNRESTORABLE reason=unreviewed name=%s\n",ZSTR_VAL(entry->name));ok=0;break;
+            }
             if(count==PR_RUNTIME_INI_MAX){ok=0;break;}
             restore[count++]=zend_string_copy(entry->name);
         }ZEND_HASH_FOREACH_END();
     }
     for(size_t i=0;i<count;i++){
-        if(ok&&zend_restore_ini_entry(restore[i],ZEND_INI_STAGE_RUNTIME)!=SUCCESS)ok=0;
+        if(ok&&zend_restore_ini_entry(restore[i],ZEND_INI_STAGE_RUNTIME)!=SUCCESS){
+            fprintf(stderr,"SAKER_NATIVE_INI_UNRESTORABLE reason=restore-failed name=%s\n",ZSTR_VAL(restore[i]));ok=0;
+        }
         zend_string_release(restore[i]);
     }
     if(!ok||EG(exception))return 0;
@@ -1439,7 +1443,9 @@ static int pr_runtime_restore_ini(void){
         pr_runtime_ini *p=&persistent_runtime_ini[i];
         if(pr_ini_equal(p->entry->value,p->value))continue;
         if(!p->value||!pr_ini_safe_restore(p->entry->name)||
-           zend_alter_ini_entry(p->entry->name,p->value,ZEND_INI_USER,ZEND_INI_STAGE_RUNTIME)!=SUCCESS)return 0;
+           zend_alter_ini_entry(p->entry->name,p->value,ZEND_INI_USER,ZEND_INI_STAGE_RUNTIME)!=SUCCESS){
+            fprintf(stderr,"SAKER_NATIVE_INI_UNRESTORABLE reason=baseline name=%s\n",ZSTR_VAL(p->entry->name));return 0;
+        }
     }
     return !EG(exception);
 }
