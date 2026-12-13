@@ -43,6 +43,21 @@ class FixtureState {
 $state=phrunner_run_once(static fn()=>new FixtureState());
 $nested=phrunner_run_once(static fn()=> (object)['child'=>(object)['value'=>'original']]);
 $peer=phrunner_run_once(static fn()=>new FixtureState());
+$closures=phrunner_run_once(static function(){
+    $shared='original';
+    return [
+        static function(bool $increment=false):int {
+            static $count=0;
+            if($increment)++$count;
+            return $count;
+        },
+        static function(?string $next=null) use(&$shared):string {
+            if($next!==null)$shared=$next;
+            return $shared;
+        },
+        static function() use(&$shared):string {return $shared;},
+    ];
+});
 phrunner_run_once(static function(){
     FixtureState::$staticIdentity=null;
     FixtureState::$staticRoutes=['original'];
@@ -54,7 +69,7 @@ $boot=phrunner_run_once(static function(){
     date_default_timezone_set('UTC');
     return bin2hex(random_bytes(8));
 });
-phrunner_on_request(static function() use($boot,$state,$nested,$peer){
+phrunner_on_request(static function() use($boot,$state,$nested,$peer,$closures){
     header('Content-Type: application/json');
     $path=parse_url($_SERVER['REQUEST_URI'],PHP_URL_PATH);
     if($path==='/mutate'){
@@ -75,6 +90,8 @@ phrunner_on_request(static function() use($boot,$state,$nested,$peer){
     }
     if($path==='/function-static') fixture_counter(true);
     if($path==='/method-static') FixtureState::counter(true);
+    if($path==='/closure-static') $closures[0](true);
+    if($path==='/closure-shared') $closures[1]('private');
     if($path==='/existing-object') $state->payload=$peer;
     if($path==='/existing-array') $state->payload=[$peer,$state];
     if($path==='/static') FixtureState::$staticIdentity='private';
@@ -103,6 +120,7 @@ phrunner_on_request(static function() use($boot,$state,$nested,$peer){
         'identity'=>$state->identity(),'routes'=>$state->routes,
         'payload'=>is_array($state->payload)?count($state->payload):($state->payload===$peer?'peer':(is_object($state->payload)?['identity'=>$state->payload->identity]:$state->payload)),'alias'=>$state->alias,
         'function_static'=>fixture_counter(),'method_static'=>FixtureState::counter(),'lazy_static'=>fixture_lazy_counter(),
+        'closure_static'=>$closures[0](),'closure_shared'=>$closures[2](),
         'static'=>FixtureState::$staticIdentity,'static_routes'=>FixtureState::$staticRoutes,
         'nested'=>$nested->child->value,'dynamic'=>$nested->extra??null];
     echo json_encode($row);
@@ -148,6 +166,7 @@ phrunner_on_request(static function() use($boot,$state,$nested,$peer){
                     ('/existing-object','payload','peer',True),('/existing-array','payload',2,True),
                     ('/static','static','private',True),('/static-array','static_routes',['original','private'],True),
                     ('/function-static','function_static',1,True),('/method-static','method_static',1,True),
+                    ('/closure-static','closure_static',1,True),('/closure-shared','closure_shared','private',True),
                     ('/object-graph','payload',{'identity':'private'},True),
                     ('/object-destructor','payload',{'identity':'private'},False),
                     ('/object-cycle','payload',{'identity':'private'},False),
@@ -156,7 +175,7 @@ phrunner_on_request(static function() use($boot,$state,$nested,$peer){
                     dirty=req(path);assert dirty[field]==expected,dirty
                     clean=req('/')
                     assert (clean['boot']==dirty['boot'])==(mode=='native' and restore),(path,mode,dirty,clean)
-                    assert clean['identity'] is None and clean['routes']==['original'] and clean['nested']=='original' and clean['dynamic'] is None and clean['payload'] is None and clean['alias']=='original' and clean['static'] is None and clean['static_routes']==['original'] and clean['function_static']==0 and clean['method_static']==0 and clean['lazy_static']==1 and dirty['lazy_static']==1,clean
+                    assert clean['identity'] is None and clean['routes']==['original'] and clean['nested']=='original' and clean['dynamic'] is None and clean['payload'] is None and clean['alias']=='original' and clean['static'] is None and clean['static_routes']==['original'] and clean['closure_static']==0 and clean['closure_shared']=='original' and clean['function_static']==0 and clean['method_static']==0 and clean['lazy_static']==1 and dirty['lazy_static']==1,clean
                 dirty=req('/db');assert dirty['retained'],dirty
                 clean=req('/');assert not clean['retained'] and clean['boot']!=dirty['boot'],clean
                 with sqlite3.connect(db,timeout=1) as conn:

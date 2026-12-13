@@ -13,6 +13,7 @@
 #include <Zend/zend_objects_API.h>
 #include <Zend/zend_lazy_objects.h>
 #include <Zend/zend_gc.h>
+#include <Zend/zend_closures.h>
 #include <strings.h>
 #include <sapi/embed/php_embed.h>
 #include <Zend/zend_signal.h>
@@ -834,6 +835,7 @@ typedef struct {zend_object *obj;uint32_t slots;zval *values;bool *direct;bool l
 static __thread pr_boot_object *persistent_objects;
 static __thread uint32_t persistent_objects_count;
 static __thread HashTable *persistent_object_ids;
+static __thread HashTable *persistent_closures;
 static void pr_object_release(void){
     if(persistent_object_ids){
         zend_hash_destroy(persistent_object_ids);FREE_HASHTABLE(persistent_object_ids);
@@ -914,7 +916,9 @@ static int pr_plain_restore_value(zval *v,unsigned depth,size_t *budget){
         case IS_LONG:case IS_DOUBLE:case IS_STRING:return 1;
         case IS_OBJECT:{
             zend_object *obj=Z_OBJ_P(v);
-            if(persistent_object_ids&&zend_hash_index_exists(persistent_object_ids,(zend_ulong)(uintptr_t)obj))return 1;
+            zend_ulong id=(zend_ulong)(uintptr_t)obj;
+            if((persistent_object_ids&&zend_hash_index_exists(persistent_object_ids,id))||
+               (persistent_closures&&zend_hash_index_exists(persistent_closures,id)))return 1;
             // Request-created ordinary objects can be released only if
             // their entire reachable graph is callback-free. Depth/budget
             // also reject cycles; no manual object-store deletion.
@@ -1076,17 +1080,32 @@ static void pr_static_apply(void){
 // a call returns. An escaped alias or typed reference is not restorable.
 // Preserve the runtime hash table and bucket offsets used by compiled
 // opcodes, including shared inherited method tables and fake closures.
-typedef struct {HashTable *table;HashTable *values;} pr_function_static;
+typedef struct {HashTable *table;HashTable *values;HashTable *refs;} pr_function_static;
+typedef struct {zval owner;uint32_t count;} pr_static_ref;
+static __thread HashTable *persistent_static_refs;
 static __thread HashTable *persistent_function_statics;
 static void pr_function_static_dtor(zval *entry){
     pr_function_static *p=Z_PTR_P(entry);
     if(p->values){zend_hash_destroy(p->values);FREE_HASHTABLE(p->values);}
+    if(p->refs){zend_hash_destroy(p->refs);FREE_HASHTABLE(p->refs);}
     efree(p);
 }
+static void pr_static_ref_dtor(zval *entry){
+    pr_static_ref *p=Z_PTR_P(entry);zval_ptr_dtor(&p->owner);efree(p);
+}
+static void pr_closure_dtor(zval *entry){OBJ_RELEASE((zend_object *)Z_PTR_P(entry));}
 static void pr_function_static_release(void){
     if(persistent_function_statics){
         zend_hash_destroy(persistent_function_statics);FREE_HASHTABLE(persistent_function_statics);
         persistent_function_statics=NULL;
+    }
+    if(persistent_static_refs){
+        zend_hash_destroy(persistent_static_refs);FREE_HASHTABLE(persistent_static_refs);
+        persistent_static_refs=NULL;
+    }
+    if(persistent_closures){
+        zend_hash_destroy(persistent_closures);FREE_HASHTABLE(persistent_closures);
+        persistent_closures=NULL;
     }
 }
 static HashTable *pr_function_runtime_table(zend_function *fn){
@@ -1110,9 +1129,22 @@ static int pr_function_snapshot_one(zend_function *fn,size_t *budget){
     ALLOC_HASHTABLE(p->values);zend_hash_init(p->values,count,NULL,ZVAL_PTR_DTOR,0);
     zend_string *key;zval *raw;
     ZEND_HASH_FOREACH_STR_KEY_VAL(table,key,raw){
-        if(!key||Z_TYPE_P(raw)==IS_INDIRECT||
-           (Z_TYPE_P(raw)==IS_REFERENCE&&!pr_static_unique_ref(raw))){
-            zend_hash_destroy(p->values);FREE_HASHTABLE(p->values);efree(p);return 0;
+        if(!key||Z_TYPE_P(raw)==IS_INDIRECT){
+            zval entry;ZVAL_PTR(&entry,p);pr_function_static_dtor(&entry);return 0;
+        }
+        if(Z_TYPE_P(raw)==IS_REFERENCE){
+            zend_reference *r=Z_REF_P(raw);
+            if(!p->refs){
+                ALLOC_HASHTABLE(p->refs);zend_hash_init(p->refs,8,NULL,NULL,0);
+            }
+            zend_hash_add_ptr(p->refs,key,r);
+            zend_ulong refid=(zend_ulong)(uintptr_t)r;
+            if(!zend_hash_index_exists(persistent_static_refs,refid)){
+                pr_static_ref *record=emalloc(sizeof(*record));
+                ZVAL_COPY(&record->owner,raw);
+                record->count=GC_REFCOUNT(r);
+                zend_hash_index_add_ptr(persistent_static_refs,refid,record);
+            }
         }
         zval copy;ZVAL_COPY(&copy,pr_global_value(raw));
         zend_hash_add_new(p->values,key,&copy);
@@ -1123,6 +1155,10 @@ static int pr_function_snapshot_one(zend_function *fn,size_t *budget){
 static int pr_function_snapshot(void){
     ALLOC_HASHTABLE(persistent_function_statics);
     zend_hash_init(persistent_function_statics,32,NULL,pr_function_static_dtor,0);
+    ALLOC_HASHTABLE(persistent_static_refs);
+    zend_hash_init(persistent_static_refs,32,NULL,pr_static_ref_dtor,0);
+    ALLOC_HASHTABLE(persistent_closures);
+    zend_hash_init(persistent_closures,32,NULL,pr_closure_dtor,0);
     size_t budget=65536;zend_function *fn;zend_class_entry *ce;
     ZEND_HASH_FOREACH_PTR(EG(function_table),fn){
         if(!pr_function_snapshot_one(fn,&budget))return 0;
@@ -1133,6 +1169,18 @@ static int pr_function_snapshot(void){
             if(!pr_function_snapshot_one(fn,&budget))return 0;
         }ZEND_HASH_FOREACH_END();
     }ZEND_HASH_FOREACH_END();
+    zend_objects_store *store=&EG(objects_store);
+    for(uint32_t i=1;i<store->top;i++){
+        zend_object *obj=store->object_buckets[i];
+        if(!obj||!IS_OBJ_VALID(obj)||obj->ce!=zend_ce_closure)continue;
+        if(zend_hash_num_elements(persistent_closures)>=8192)return 0;
+        GC_ADDREF(obj);
+        zend_hash_index_add_ptr(persistent_closures,(zend_ulong)(uintptr_t)obj,obj);
+        // Fake closures may share named-function runtime tables; dedupe
+        // by table identity, never rewrite the compiled op_array.
+        fn=(zend_function *)zend_get_closure_method_def(obj);
+        if(!pr_function_snapshot_one(fn,&budget))return 0;
+    }
     return !EG(exception);
 }
 // Build a temporary table of unique runtime tables for this boundary.
@@ -1150,12 +1198,29 @@ static int pr_function_plan_one(zend_function *fn,HashTable *plan,size_t *budget
     ZEND_HASH_FOREACH_STR_KEY_VAL(table,key,raw){
         zval *old=key?zend_hash_find(before,key):NULL;
         if(!old||Z_TYPE_P(old)==IS_REFERENCE||Z_TYPE_P(old)==IS_INDIRECT||
-           Z_TYPE_P(raw)==IS_INDIRECT||
-           (Z_TYPE_P(raw)==IS_REFERENCE&&!pr_static_unique_ref(raw)))return 0;
+           Z_TYPE_P(raw)==IS_INDIRECT)return 0;
+        zend_reference *original=p&&p->refs?zend_hash_find_ptr(p->refs,key):NULL;
+        if(original){
+            pr_static_ref *record=zend_hash_index_find_ptr(persistent_static_refs,(zend_ulong)(uintptr_t)original);
+            if(!record||Z_TYPE_P(raw)!=IS_REFERENCE||Z_REF_P(raw)!=original||
+               GC_REFCOUNT(original)!=record->count)return 0;
+            // Shared untyped scalar cells may be restored in place when
+            // their identity and owning reference count are unchanged.
+            // Other shared/typed reference mutations require recycle.
+            if(ZEND_REF_HAS_TYPE_SOURCES(original)||
+               record->count>2){
+                zval *current=pr_global_value(raw);
+                if(!pr_global_value_same(old,current)){
+                    if(ZEND_REF_HAS_TYPE_SOURCES(original)||
+                       Z_TYPE_P(old)>IS_STRING||Z_TYPE_P(current)>IS_STRING||
+                       Z_TYPE_P(old)==IS_UNDEF||Z_TYPE_P(current)==IS_UNDEF)return 0;
+                }
+            }
+        }else if(Z_TYPE_P(raw)==IS_REFERENCE&&!pr_static_unique_ref(raw))return 0;
         zval *current=pr_global_value(raw);
         // First-use dynamic static initializers must return to their
         // original unbound NULL slot even if the resulting value is NULL.
-        if(!p||!pr_global_value_same(old,current)){
+        if(!p||(!original&&Z_TYPE_P(raw)==IS_REFERENCE)||!pr_global_value_same(old,current)){
             if(!pr_plain_restore_value(old,0,budget)||!pr_plain_restore_value(current,0,budget))return 0;
         }
     }ZEND_HASH_FOREACH_END();
@@ -1175,6 +1240,10 @@ static int pr_function_preflight(HashTable *plan,size_t *budget){
             if(!pr_function_plan_one(fn,plan,budget))return 0;
         }ZEND_HASH_FOREACH_END();
     }ZEND_HASH_FOREACH_END();
+    zend_object *obj;
+    ZEND_HASH_FOREACH_PTR(persistent_closures,obj){
+        if(!pr_function_plan_one((zend_function *)zend_get_closure_method_def(obj),plan,budget))return 0;
+    }ZEND_HASH_FOREACH_END();
     return 1;
 }
 static void pr_function_apply(HashTable *plan){
@@ -1186,10 +1255,11 @@ static void pr_function_apply(HashTable *plan){
         zend_string *key;zval *raw;
         ZEND_HASH_FOREACH_STR_KEY_VAL(table,key,raw){
             zval *old=zend_hash_find(before,key),*current=pr_global_value(raw);
-            if(p&&pr_global_value_same(old,current))continue;
-            // Preserve a boot-initialized unique ref cell, but remove
-            // first-use cells to reproduce initializer semantics.
-            zval *target=p?current:raw;
+            zend_reference *original=p&&p->refs?zend_hash_find_ptr(p->refs,key):NULL;
+            if(p&&(original||Z_TYPE_P(raw)!=IS_REFERENCE)&&pr_global_value_same(old,current))continue;
+            // Preserve original reference identity; a first-use static
+            // must return to the original unbound slot.
+            zval *target=original?current:raw;
             zval_ptr_dtor(target);ZVAL_COPY(target,old);
         }ZEND_HASH_FOREACH_END();
     }ZEND_HASH_FOREACH_END();
@@ -1340,7 +1410,10 @@ static int pr_http_unsupported_state(void) {
 // generation. Only resources allocated during this logical request are
 // checked; bootstrap resources may intentionally persist. The SAPI owns its
 // own input stream, which is released by pr_http_end_sapi below.
+// 0: clean, 1: unsafe retained resource, 2: output-only residue.
+// Output residue requires generation teardown, never warm reuse.
 static int pr_http_new_resources_retained(zend_long floor) {
+    int output_only=0;
     zend_ulong index;zval *v;
     ZEND_HASH_FOREACH_NUM_KEY_VAL(&EG(regular_list),index,v) {
         if(index<(zend_ulong)floor||Z_TYPE_P(v)!=IS_RESOURCE)continue;
@@ -1353,6 +1426,10 @@ static int pr_http_new_resources_retained(zend_long floor) {
             // or STDIO stream with its own Zend resource ID. Both belong
             // to SAPI; neither is an escaped userland resource.
             if(body&&s&&(s==body||s->enclosing_stream==body))continue;
+            if(r->type==php_file_le_stream()&&s&&s->ops&&s->ops->label&&
+               !strcmp(s->ops->label,"Output")){
+                output_only=1;continue;
+            }
             if(s&&s->ops&&s->ops->label)
                 fprintf(stderr,"SAKER_NATIVE_RETAINED_STREAM kind=%s refs=%u\n",s->ops->label,GC_REFCOUNT(r));
         }
@@ -1360,7 +1437,7 @@ static int pr_http_new_resources_retained(zend_long floor) {
         fprintf(stderr,"SAKER_NATIVE_RESOURCE_RETAINED type=%d kind=%s\n",r->type,type?type:"unknown");
         return 1;
     } ZEND_HASH_FOREACH_END();
-    return 0;
+    return output_only?2:0;
 }
 static void pr_http_end_sapi(void) {
     if(SG(request_info).request_body){
@@ -1634,17 +1711,21 @@ static int pr_native_http_execute(const pr_request *req,pr_response *res) {
         php_output_deactivate();
         pr_http_clear_globals();
         if(EG(exception)||BG(user_shutdown_function_names)||pr_http_unsupported_state()||pr_session_dirty()||
-           !pr_http_release_default_context()||
-           pr_http_new_resources_retained(resource_floor)){good=0;goto finished;}
+           !pr_http_release_default_context()){good=0;goto finished;}
+        int retained=pr_http_new_resources_retained(resource_floor);
+        if(retained==1){good=0;goto finished;}
+        if(retained==2){
+            fprintf(stderr,"SAKER_NATIVE_RECYCLE stage=output-resource\n");recycle=1;
+        }
         stage="sapi-deactivate";
         pr_http_end_sapi();
         stage="session-ini-restore";
         good=pr_session_restore_ini()&&!EG(exception)&&!res->failed;
-        if(good&&!pr_runtime_restore()){
+        if(good&&!recycle&&!pr_runtime_restore()){
             fprintf(stderr,"SAKER_NATIVE_RECYCLE stage=runtime-state\n");recycle=1;
-        }else if(good&&!pr_global_matches()){
+        }else if(good&&!recycle&&!pr_global_matches()){
             fprintf(stderr,"SAKER_NATIVE_RECYCLE stage=bootstrap-globals\n");recycle=1;
-        }else if(good&&!pr_boot_state_restore()){
+        }else if(good&&!recycle&&!pr_boot_state_restore()){
             fprintf(stderr,"SAKER_NATIVE_RECYCLE stage=bootstrap-objects\n");recycle=1;
         }
         EG(error_reporting)=persistent_error_reporting;

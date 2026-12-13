@@ -34,6 +34,12 @@ phrunner_on_request(static function() use ($boot,$route) {
             'name'=>$f['name'],'size'=>$f['size'],'field'=>$_POST['field']??null]);
         return;
     }
+    if ($path==='/retain-output') {
+        $GLOBALS['retained_output']=fopen('php://output','wb');
+        header('Content-Type: application/json');
+        fwrite($GLOBALS['retained_output'],json_encode(['boot'=>$boot,'output'=>true]));
+        return;
+    }
     if ($path==='/retain-resource') {
         $GLOBALS['retained_stream']=fopen('php://temp','w+b');
         fwrite($GLOBALS['retained_stream'],'private');
@@ -109,6 +115,8 @@ phrunner_on_request(static function() use ($boot,$route) {
                     s,h,after=req();assert s==200 and after['boot']!=clean['boot'] and after['files']==[]
                     assert req('/retain-resource')[0]==500
                     s,h,after2=req();assert s==200 and after2['boot']!=after['boot']
+                    s,h,output=req('/retain-output');assert s==200 and output['output'] and output['boot']==after2['boot']
+                    s,h,after2=req();assert s==200 and after2['boot']!=output['boot']
                     assert req('/failure')[0]==500
                     s,h,e=req();assert s==200 and e['boot']!=after2['boot']
                     assert req('/retain','POST',{'Content-Type':'application/json'},b'private')[0]==500
