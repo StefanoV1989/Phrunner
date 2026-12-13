@@ -92,6 +92,9 @@ phrunner_on_request(static function() use($boot,$state,$nested,$peer,$closures,$
     if($path==='/object-array') $state->routes[]='private';
     if($path==='/object-graph') $state->payload=(object)['identity'=>'private'];
     if($path==='/object-destructor') $state->payload=new FixtureDestructible();
+    if($path==='/object-closure') $state->payload=static fn()=>42;
+    if($path==='/object-closure-captured') { $private='private'; $state->payload=static fn()=>$private; }
+    if($path==='/object-closure-static') $state->payload=static function(){static $value=0;return ++$value;};
     if($path==='/object-opaque') $state->payload=new ArrayObject(['identity'=>'private']);
     if($path==='/opaque-mutate'&&$opaque!==null) $opaque->modify('+1 day');
     if($path==='/object-cycle') {
@@ -131,6 +134,7 @@ phrunner_on_request(static function() use($boot,$state,$nested,$peer,$closures,$
         $pdo->exec("INSERT INTO fixture VALUES ('uncommitted')");
         $GLOBALS['retained_database']=$pdo;
     }
+    $payload=$state->payload instanceof Closure?'closure':null;
     $row=['boot'=>$boot,'precision'=>ini_get('precision'),'serialize'=>ini_get('serialize_precision'),
         'locale'=>Locale::getDefault(),'locale_ini'=>ini_get('intl.default_locale'),
         'mime'=>ini_get('default_mimetype'),'socket_timeout'=>ini_get('default_socket_timeout'),
@@ -139,7 +143,7 @@ phrunner_on_request(static function() use($boot,$state,$nested,$peer,$closures,$
         'global'=>isset($GLOBALS['private_fixture_identity']),
         'catalog'=>$GLOBALS['catalog']['route']??null,
         'identity'=>$state->identity(),'routes'=>$state->routes,
-        'payload'=>is_array($state->payload)?count($state->payload):($state->payload===$peer?'peer':($state->payload instanceof ArrayObject?['identity'=>$state->payload['identity']]:(is_object($state->payload)?['identity'=>$state->payload->identity]:$state->payload))),'alias'=>$state->alias,
+        'payload'=>$payload??(is_array($state->payload)?count($state->payload):($state->payload===$peer?'peer':($state->payload instanceof ArrayObject?['identity'=>$state->payload['identity']]:(is_object($state->payload)?['identity'=>$state->payload->identity]:$state->payload)))),'alias'=>$state->alias,
         'function_static'=>fixture_counter(),'method_static'=>FixtureState::counter(),'lazy_static'=>fixture_lazy_counter(),
         'closure_static'=>$closures[0](),'closure_shared'=>$closures[2](),
         'static'=>FixtureState::$staticIdentity,'static_routes'=>FixtureState::$staticRoutes,
@@ -210,6 +214,9 @@ phrunner_on_request(static function() use($boot,$state,$nested,$peer,$closures,$
                     ('/object-graph','payload',{'identity':'private'},True),
                     ('/object-destructor','payload',{'identity':'private'},False),
                     ('/object-cycle','payload',{'identity':'private'},True),
+                    ('/object-closure','payload','closure',True),
+                    ('/object-closure-captured','payload','closure',False),
+                    ('/object-closure-static','payload','closure',False),
                     ('/object-opaque','payload',{'identity':'private'},False),
                     ('/object-alias','alias','private',False),
                     ('/nested','nested','private',True),('/dynamic','dynamic','private',True),

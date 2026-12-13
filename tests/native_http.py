@@ -11,6 +11,7 @@ with tempfile.TemporaryDirectory() as td:
     (app/'storage/logs').mkdir(parents=True)
     (app/'public/index.php').write_text(r'''<?php
 require_once dirname(__DIR__).'/compat.php';
+class FixtureOutputOwner { public mixed $stream; }
 $state=phrunner_run_once(static fn()=>[bin2hex(random_bytes(8)),require dirname(__DIR__).'/routes.php']);
 [$boot,$route]=$state;
 phrunner_on_request(static function() use ($boot,$route) {
@@ -36,6 +37,8 @@ phrunner_on_request(static function() use ($boot,$route) {
     }
     if ($path==='/retain-output') {
         $GLOBALS['retained_output']=fopen('php://output','wb');
+        $GLOBALS['retained_output_owner']=new FixtureOutputOwner();
+        $GLOBALS['retained_output_owner']->stream=$GLOBALS['retained_output'];
         header('Content-Type: application/json');
         fwrite($GLOBALS['retained_output'],json_encode(['boot'=>$boot,'output'=>true]));
         return;
@@ -146,4 +149,6 @@ phrunner_on_request(static function() use ($boot,$route) {
                 except subprocess.TimeoutExpired:p.kill();p.wait()
                 log.flush()
             assert p.returncode==0,p.returncode
+        if mode=='native':
+            assert 'SAKER_NATIVE_OUTPUT_OWNER class=FixtureOutputOwner slot=0' in (OUT/(mode+'.log')).read_text()
 print('SAKER_NATIVE_HTTP_OK superglobals, SAPI, body, response, recycle and fallback',flush=True)

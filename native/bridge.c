@@ -931,6 +931,21 @@ static int pr_object_snapshot(void){
 // bootstrap objects. Their object identity is retained and their properties
 // are separately checked. No new object, resource, PHP reference alias,
 // custom handler, userland comparison, hook, clone or serialization.
+// A new, unbound static user closure without captures or static locals
+// can be destroyed normally while restoring a property or array slot.
+// Do not extend this to fake closures, bound objects or captured values.
+static bool pr_discardable_closure(zend_object *obj){
+    if(obj->ce!=zend_ce_closure||obj->properties||obj->ce->destructor||
+       (GC_FLAGS(obj)&IS_OBJ_WEAKLY_REFERENCED))return false;
+    const zend_function *fn=zend_get_closure_method_def(obj);
+    if(!fn||fn->type!=ZEND_USER_FUNCTION||
+       !(fn->common.fn_flags&ZEND_ACC_STATIC)||
+       !(fn->common.fn_flags&ZEND_ACC_CLOSURE)||
+       (fn->common.fn_flags&ZEND_ACC_FAKE_CLOSURE)||
+       fn->op_array.static_variables)return false;
+    zval holder;ZVAL_OBJ(&holder,obj);
+    return Z_TYPE_P(zend_get_closure_this_ptr(&holder))==IS_UNDEF;
+}
 static int pr_plain_restore_walk(zval *v,unsigned depth,size_t *budget,zend_object **ancestors,unsigned n){
     if(!*budget||depth>16)return 0;
     --*budget;
@@ -940,6 +955,7 @@ static int pr_plain_restore_walk(zval *v,unsigned depth,size_t *budget,zend_obje
         case IS_OBJECT:{
             zend_object *obj=Z_OBJ_P(v);
             if(pr_tracked_object(obj))return 1;
+            if(pr_discardable_closure(obj))return 1;
             // Only ordinary callback-free objects are eligible. A repeated
             // ancestor is a cycle, not permission to manually free it.
             if(!pr_plain_object_layout(obj)||obj->ce->destructor||
@@ -1570,6 +1586,24 @@ static int pr_http_unsupported_state(void) {
 // own input stream, which is released by pr_http_end_sapi below.
 // 0: clean, 1: unsafe retained resource, 2: output-only residue.
 // Output residue requires generation teardown, never warm reuse.
+// Diagnostic only. Read ordinary declared property slots, without calling
+// get_properties, traversing arbitrary graphs or logging request values.
+static void pr_http_log_output_owners(zend_resource *resource){
+    zend_objects_store *store=&EG(objects_store);
+    unsigned budget=65536,found=0;
+    for(uint32_t i=1;i<store->top&&i<=8192&&budget&&found<8;i++){
+        zend_object *obj=store->object_buckets[i];
+        if(!obj||!IS_OBJ_VALID(obj)||!pr_plain_object_layout(obj))continue;
+        for(uint32_t k=0;k<(uint32_t)obj->ce->default_properties_count&&budget&&found<8;k++){
+            --budget;
+            zval *v=OBJ_PROP_NUM(obj,k);
+            if(Z_TYPE_P(v)==IS_RESOURCE&&Z_RES_P(v)==resource){
+                fprintf(stderr,"SAKER_NATIVE_OUTPUT_OWNER class=%s slot=%u\n",ZSTR_VAL(obj->ce->name),k);
+                found++;
+            }
+        }
+    }
+}
 static int pr_http_new_resources_retained(zend_long floor) {
     int output_only=0;
     zend_ulong index;zval *v;
@@ -1587,6 +1621,7 @@ static int pr_http_new_resources_retained(zend_long floor) {
             if(r->type==php_file_le_stream()&&s&&s->ops&&s->ops->label&&
                !strcmp(s->ops->label,"Output")){
                 fprintf(stderr,"SAKER_NATIVE_RETAINED_STREAM kind=Output refs=%u\n",GC_REFCOUNT(r));
+                pr_http_log_output_owners(r);
                 output_only=1;continue;
             }
             if(s&&s->ops&&s->ops->label)
