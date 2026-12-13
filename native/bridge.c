@@ -549,6 +549,7 @@ void pr_free(pr_response *res) {
  * explicit value boundary; no PHP request-allocated zval outlives shutdown.
  * A Zend bailout poisons the process, never continue in an unknown context. */
 static __thread zval persistent_dispatch;
+static __thread zend_fcall_info_cache persistent_dispatch_fcc;
 static __thread int persistent_started;
 static __thread uint64_t persistent_generation;
 static __thread unsigned persistent_count;
@@ -621,6 +622,7 @@ void pr_persistent_shutdown(void) {
     SG(server_context)=NULL;
     zend_first_try {
         pr_http_neutral_sapi();
+        memset(&persistent_dispatch_fcc,0,sizeof(persistent_dispatch_fcc));
         if (!Z_ISUNDEF(persistent_dispatch)) zval_ptr_dtor(&persistent_dispatch);
         ZVAL_UNDEF(&persistent_dispatch);
         if (!Z_ISUNDEF(persistent_handler)) zval_ptr_dtor(&persistent_handler);
@@ -686,6 +688,7 @@ static int persistent_boot(const char *path,uint64_t generation) {
     SG(sapi_headers).http_response_code=200;
     ZVAL_UNDEF(&persistent_handler);
     ZVAL_UNDEF(&persistent_dispatch);
+    memset(&persistent_dispatch_fcc,0,sizeof(persistent_dispatch_fcc));
     persistent_native_http=0;
     persistent_http_idle=0;
     volatile int success=0;
@@ -725,6 +728,14 @@ static int persistent_boot(const char *path,uint64_t generation) {
                 "static function($handler, array $request) { try { return $handler($request); } catch (\\Throwable $error) { return null; } }",
                 &persistent_dispatch,"PHrunner persistent dispatch")==SUCCESS
                 && !EG(exception) && zend_is_callable(&persistent_dispatch,0,NULL);
+            // Resolve only our fixed trusted static closure, never cache
+            // arbitrary userland magic-method or temporary trampolines.
+            if(success&&persistent_native_http){
+                zend_fcall_info fci;
+                success=zend_fcall_info_init(&persistent_dispatch,0,&fci,&persistent_dispatch_fcc,NULL,NULL)==SUCCESS
+                    && persistent_dispatch_fcc.function_handler
+                    && !(persistent_dispatch_fcc.function_handler->common.fn_flags&ZEND_ACC_CALL_VIA_TRAMPOLINE);
+            }
         }
 bootstrap_done:;
     } zend_catch { fprintf(stderr,"PHrunner: persistent bootstrap bailout\n"); abort(); } zend_end_try();
@@ -792,8 +803,10 @@ static int pr_native_http_execute(const pr_request *req,pr_response *res) {
         zend_is_auto_global_str("_ENV",sizeof("_ENV")-1);
         zend_is_auto_global_str("_REQUEST",sizeof("_REQUEST")-1);
         zval arg,result;ZVAL_COPY(&arg,&persistent_handler);ZVAL_UNDEF(&result);
-        good=call_user_function(EG(function_table),NULL,&persistent_dispatch,&result,1,&arg)==SUCCESS&&
-            !EG(exception)&&Z_TYPE(result)==IS_TRUE;
+        // The owning closure remains live for this generation; cache is
+        // cleared before destroying it. No per-request callable resolution.
+        zend_call_known_fcc(&persistent_dispatch_fcc,&result,1,&arg,NULL);
+        good=!EG(exception)&&Z_TYPE(result)==IS_TRUE;
         zval_ptr_dtor(&arg);
         if(!Z_ISUNDEF(result))zval_ptr_dtor(&result);
         if(!good||pr_http_unsupported_state()){good=0;goto finished;}

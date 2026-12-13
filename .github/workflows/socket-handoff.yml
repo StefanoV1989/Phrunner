@@ -396,6 +396,9 @@ jobs:
             sha256sum Cargo.lock
           } > performance-gate-results/provenance.txt
           python3 -u benchmarks/performance_gate.py --baseline "$RUNNER_TEMP/saker-perf/baseline" --candidate "$RUNNER_TEMP/saker-perf/candidate" --output performance-gate-results
+      - name: Compare matched uncached persistent HTTP and actual JIT modes
+        if: ${{ (github.event_name == 'workflow_dispatch' && inputs.benchmark) || (github.event_name == 'push' && contains(github.event.head_commit.message, '[benchmark]')) }}
+        run: python3 -u benchmarks/persistent_native.py --output performance-gate-results/persistent-native
       - name: Archive paired performance screening data
         if: ${{ always() && ((github.event_name == 'workflow_dispatch' && inputs.benchmark) || (github.event_name == 'push' && contains(github.event.head_commit.message, '[benchmark]'))) }}
         uses: actions/upload-artifact@v4
@@ -653,3 +656,51 @@ jobs:
           TEST_BINARY="$(python3 -c 'import json,sys; a=[x["executable"] for l in open(sys.argv[1]) if (x:=json.loads(l)).get("reason")=="compiler-artifact" and x.get("profile",{}).get("test") and x.get("executable")]; assert len(a)==1,a; print(a[0])' "$RUNNER_TEMP/process-test-artifacts.json")"
           sudo "$TEST_BINARY" --ignored --exact process_fleet::integration::live_cli_registry_and_restore --nocapture
 
+
+  persistent-checkpoint:
+    # Single lightweight midpoint, not the full macroarea benchmark.
+    if: ${{ github.event_name == 'push' && contains(github.event.head_commit.message, '[persistent-checkpoint]') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install native dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config autoconf bison re2c curl xz-utils libxml2-dev libssl-dev libcurl4-openssl-dev libonig-dev libicu-dev libpq-dev libzip-dev libjpeg-dev libpng-dev libfreetype6-dev libsodium-dev libsqlite3-dev zlib1g-dev
+      - uses: actions/cache/restore@v4
+        with:
+          path: .build
+          key: php-embed-zts-ubuntu24-noble-pq16-v1-${{ hashFiles('scripts/build-php.sh') }}
+      - run: bash scripts/build-php.sh
+      - uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target/release
+          key: rust-worker-ubuntu24-noble-pq16-v1-${{ hashFiles('Cargo.toml', 'build.rs', 'scripts/build-php.sh') }}
+          restore-keys: |
+            rust-worker-ubuntu24-noble-pq16-v1-
+      - name: Compile and verify grouped persistent changes
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup override set stable
+          export PHP_CONFIG="$PWD/.build/php/bin/php-config"
+          cargo build --release --bin phrunner
+          cargo test --release --lib mysql_wire::
+          cargo test --release --bin phrunner persistent_watch::
+          python3 -u tests/persistent.py
+          python3 -u tests/inline_persistent.py
+          python3 -u tests/native_http.py
+          python3 -u benchmarks/persistent_native.py --smoke
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: persistent-checkpoint-logs
+          path: |
+            benchmark-results/persistent
+            benchmark-results/inline-persistent
+            benchmark-results/native-http
+            persistent-native-results
+          if-no-files-found: warn
