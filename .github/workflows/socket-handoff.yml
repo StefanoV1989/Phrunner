@@ -714,6 +714,11 @@ jobs:
           done
           test "$failures" -eq 0
           python3 -u benchmarks/persistent_native.py --smoke
+      - name: Preliminary matched PHP-only performance matrix
+        if: ${{ contains(github.event.head_commit.message, '[persistent-perf]') }}
+        run: |
+          sudo apt-get install -y wrk
+          python3 -u benchmarks/persistent_native.py --output persistent-native-results/preliminary --repeats 3 --seconds 8
       - name: Verify framework Composer runtime
         run: |
           export PHP_INI_SCAN_DIR=

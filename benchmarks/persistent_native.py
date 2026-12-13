@@ -127,6 +127,18 @@ with tempfile.TemporaryDirectory(prefix='saker-persistent-bench-') as td:
                     assert get(portnum,'/work?k=7')==expected,label
                     print('SAKER_PERSISTENT_JIT_MODE_OK',label,json.dumps(j),flush=True)
                     if not args.smoke:
+                        # Sample the actual bootstrap marker before and after
+                        # each workload. Four PHP threads imply at most four
+                        # retained generations, not necessarily four sampled.
+                        ids={first['id'],secret['id'],clean['id']}
+                        def check_generations():
+                            for _ in range(16):
+                                probe=json.loads(get(portnum,'/probe'))
+                                assert probe['auth']=='' and probe['query']==[],(label,probe)
+                                ids.add(probe['id'])
+                            if mode=='classic':assert len(ids)>1,(label,'classic did not reinitialize')
+                            else:assert len(ids)<=4,(label,'unexpected bootstrap recycle',len(ids))
+                        check_generations()
                         for concurrency in (16,64):
                             wrk(portnum,3,concurrency,label+f'-c{concurrency}-warmup')
                             before=cpu(p.pid);t=time.monotonic()
@@ -135,6 +147,8 @@ with tempfile.TemporaryDirectory(prefix='saker-persistent-bench-') as td:
                             row.update(mode=mode,jit=jit,repeat=repeat,concurrency=concurrency,cold_first_response_ms=cold_ms,
                                 cpu_cores=(cpu(p.pid)-before)/elapsed,rss_kb=rss(p.pid),jit_status=j)
                             assert get(portnum,'/work?k=7')==expected,label
+                            check_generations()
+                            row['sampled_bootstrap_generations']=len(ids)
                             samples.append(row)
                             (args.output/'samples.json').write_text(json.dumps(samples,indent=2))
                             print('SAKER_PERSISTENT_SAMPLE',json.dumps(row),flush=True)
@@ -143,6 +157,8 @@ with tempfile.TemporaryDirectory(prefix='saker-persistent-bench-') as td:
                     try:p.wait(timeout=25)
                     except subprocess.TimeoutExpired:p.kill();p.wait()
                 assert p.returncode==0,(label,p.returncode)
+            if not args.smoke and mode=='native':
+                assert 'SAKER_NATIVE_RECYCLE' not in (args.output/(label+'.server.log')).read_text(errors='replace'),(label,'native recycle during workload')
 if not args.smoke:
     summary=[]
     for mode,jit in MODES:
