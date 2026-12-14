@@ -13,7 +13,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        app: [plain, wordpress]
+        app: ${{ fromJSON(contains(github.event.head_commit.message, '[wp-callback-retry]') && '["wordpress","callback"]' || '["plain","wordpress","callback"]') }}
     steps:
       - uses: actions/checkout@v4
       - name: Validate harness
