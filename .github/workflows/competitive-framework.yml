@@ -65,7 +65,7 @@ jobs:
           fi
           docker run --rm -v "$RUNNER_TEMP/saker-bin:/opt/phrunner:ro" saker-competitive-native /opt/phrunner/phrunner --help > competitive-results/saker-loader.txt
       - name: Prepare disposable MySQL benchmark database
-        if: ${{ contains(github.event.head_commit.message, '[laravel-mysql-screen]') || contains(github.event.head_commit.message, '[symfony-mysql-screen]') || matrix.framework == 'mysql-reset' || matrix.framework == 'db-crosscheck' }}
+        if: ${{ contains(github.event.head_commit.message, '[laravel-mysql-screen]') || contains(github.event.head_commit.message, '[symfony-mysql-screen]') || matrix.framework == 'mysql-reset' || matrix.framework == 'db-crosscheck' || contains(github.event.head_commit.message, '[mysql-handle-prototype]') }}
         run: |
           docker run -d --name saker-fixture-mysql --network host \
             -e MYSQL_ROOT_PASSWORD=phrunner-ci-root-only -e MYSQL_DATABASE=phrunner_ci \
@@ -128,8 +128,17 @@ jobs:
         if: matrix.framework == 'db-crosscheck'
         run: |
           bash benchmarks/db_engine_crosscheck.sh
+      - name: Probe and compare experimental mysqlnd handle pool
+        if: ${{ contains(github.event.head_commit.message, '[mysql-handle-prototype]') }}
+        run: |
+          base="$RUNNER_TEMP/competitive-mysql-handle"
+          mkdir -p "$base" competitive-results/mysql-handle
+          python3 benchmarks/plain_mysql_suite.py "$base/app" "$base/suite.json" --mysql-handle-pool
+          mysql_admin() { docker exec saker-fixture-mysql mysql -N -B -uroot -pphrunner-ci-root-only -e "$1"; }
+          test "$(mysql_admin 'SELECT CONCAT(@@GLOBAL.innodb_flush_log_at_trx_commit,"/",@@GLOBAL.sync_binlog);')" = 1/1
+          python3 -u benchmarks/competitive_framework.py --app "$base/app" --suite "$base/suite.json" --binary-dir "$RUNNER_TEMP/saker-bin" --output competitive-results/mysql-handle --callback-jit-matrix --matrix-fail-fast --matrix-modes saker-callback-warm saker-callback-warm-poll-pool saker-callback-warm-handle-pool --matrix-workers 4 16 --matrix-jits tracing --concurrency 64 --seconds 5 --repeats 2
       - name: Prepare and compare real Laravel and Symfony
-        if: ${{ matrix.framework != 'mysql-reset' && matrix.framework != 'db-crosscheck' && !contains(github.event.head_commit.message, '[plain-mysql-poll]') && !contains(github.event.head_commit.message, '[plain-postgres-pool]') }}
+        if: ${{ matrix.framework != 'mysql-reset' && matrix.framework != 'db-crosscheck' && !contains(github.event.head_commit.message, '[plain-mysql-poll]') && !contains(github.event.head_commit.message, '[plain-postgres-pool]') && !contains(github.event.head_commit.message, '[mysql-handle-prototype]') }}
         run: |
           export PHP_INI_SCAN_DIR=
           PHP_BIN="$PWD/.build/php/bin/php"

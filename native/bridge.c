@@ -334,6 +334,9 @@ static const zend_function_entry pr_inline_functions[] = {
 
 extern void pr_mysqlnd_install(void);
 extern void pr_mysqlnd_uninstall(void);
+extern int pr_mysql_handle_init(void);
+extern void pr_mysql_handle_thread_shutdown(void);
+extern void pr_mysql_handle_summary(void);
 const char *pr_php_version(void) { return PHP_VERSION; }
 int pr_init(const char *ini, const char *binary, int inline_persistent, const char *extra_ini) {
     pr_inline_mode=inline_persistent;
@@ -359,6 +362,7 @@ int pr_init(const char *ini, const char *binary, int inline_persistent, const ch
     if (extra_ini) php_embed_module.ini_entries=(char *)extra_ini;
     if (php_embed_module.startup(&php_embed_module)!=SUCCESS) return -1;
     pr_mysqlnd_install();
+    if(pr_mysql_handle_init()!=0)return -1;
     return 0;
 }
 /* Management-only inventory, after module startup and before request workers.
@@ -444,6 +448,8 @@ int pr_verify_managed_extension(const char *name,const char *version,const char 
     return 0;
 }
 void pr_shutdown(void) {
+    pr_mysql_handle_thread_shutdown();
+    pr_mysql_handle_summary();
     pr_mysqlnd_uninstall();
     php_module_shutdown();
     sapi_shutdown();
@@ -476,7 +482,7 @@ void pr_thread_init(void) {
     (void)ts_resource(0);
     if (pr_apply_ini_locks()!=0) abort();
 }
-void pr_thread_shutdown(void) { ts_free_thread(); }
+void pr_thread_shutdown(void) { pr_mysql_handle_thread_shutdown(); ts_free_thread(); }
 /* CLOCK_MONOTONIC, only on explicitly sampled requests. Never log
    application content, credentials or request identifiers. */
 static uint64_t pr_now_ns(void) {

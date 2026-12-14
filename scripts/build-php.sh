@@ -14,6 +14,7 @@ curl -fL --retry 3 "https://www.php.net/distributions/php-$version.tar.xz" -o "p
 echo "607602acaf0c3061818e9916ec44a058e8b3d43959a83862b9cd3ec7bf5b785f  php-$version.tar.xz" | sha256sum -c -
 tar -xf "php-$version.tar.xz"
 cd "php-$version"
+python3 "$root/scripts/patch-mysqlnd-handle.py" "$PWD"
 ./configure --prefix="$prefix" --enable-zts --enable-embed=static --disable-cgi --without-pear \
   --with-config-file-path="$prefix/etc" --with-config-file-scan-dir="$prefix/etc/conf.d" \
   --with-openssl --with-curl --with-zlib --enable-mbstring --enable-bcmath --enable-intl \

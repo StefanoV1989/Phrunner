@@ -499,7 +499,12 @@ def callback_jit_matrix(config):
                         assert ids and all(int(x)>0 for x in ids) and len(set(ids))<=workers+(row['scheduled_rotations'] or 0),'stock PDO reuse not proven under load'
                         row['stock_pdo_reuse']=dict(observations=len(ids),physical_ids=len(set(ids)),clean_workload_only=True)
                     if mode.endswith('-pool') and case.get('uses_database',True):
-                        if S.get('database_engine')=='postgres':
+                        if S.get('pool_variants',{}).get(mode,{}).get('SAKER_MYSQL_HANDLE_POOL')=='1':
+                            m=re.search(r'MYSQL_HANDLE_POOL_STATS created=(\d+) reused=(\d+) reset=(\d+) discarded=(\d+) denied=(\d+) drained=true',log)
+                            assert m and int(m[2])>0 and int(m[3])>=int(m[2]) and int(m[4])==0 and int(m[5])==0,'mysqlnd handle reuse/reset not proven'
+                            assert 'MYSQL_NATIVE_PHYSICAL leases=' not in log,'unexpected wire bridge active'
+                            row['native_pool']=dict(created=int(m[1]),reused=int(m[2]),reset=int(m[3]),discarded=int(m[4]),denied=int(m[5]),drained=True)
+                        elif S.get('database_engine')=='postgres':
                             m=re.search(r'POSTGRES_LIBPQ_POOL_STATS created=(\d+) reused=(\d+) reset=(\d+) discarded=(\d+) saturated=(\d+) drained=true',log)
                             assert m and int(m[2])>0 and int(m[3])>=int(m[2]) and int(m[4])==0 and int(m[5])==0,'PostgreSQL physical reuse/reset not proven'
                             row['native_pool']=dict(created=int(m[1]),reused=int(m[2]),reset=int(m[3]),discarded=int(m[4]),saturated=int(m[5]),drained=True)

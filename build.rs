@@ -8,11 +8,12 @@ fn main() {
     println!("cargo:rerun-if-changed=native/bridge.c");
     println!("cargo:rerun-if-changed=native/bridge.h");
     println!("cargo:rerun-if-changed=native/mysqlnd_bridge.c");
+    println!("cargo:rerun-if-changed=native/mysqlnd_handle_pool.c");
     println!("cargo:rerun-if-changed=native/libpq_probe.c");
     println!("cargo:rerun-if-env-changed=PHP_CONFIG");
     let cfg = PathBuf::from(env::var("PHP_CONFIG").expect("set PHP_CONFIG to the ZTS embed php-config"));
     let mut builder = cc::Build::new();
-    builder.file("native/bridge.c").file("native/mysqlnd_bridge.c").file("native/libpq_probe.c").define("_GNU_SOURCE",None).debug(true).flag("-std=gnu11").flag("-Werror=implicit-function-declaration");
+    builder.file("native/bridge.c").file("native/mysqlnd_bridge.c").file("native/mysqlnd_handle_pool.c").file("native/libpq_probe.c").define("_GNU_SOURCE",None).debug(true).flag("-std=gnu11").flag("-Werror=implicit-function-declaration");
     for flag in config(&cfg, "--includes").split_whitespace() {
         if let Some(dir) = flag.strip_prefix("-I") { builder.include(dir); }
         else { builder.flag(flag); }

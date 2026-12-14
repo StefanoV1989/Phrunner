@@ -97,6 +97,12 @@ suite=dict(plain_php=True,callback=True,callback_modes=['warm'],probes=probes,
         dict(name='db-user',path='/user',expected=compact(dict(id=42,name='Author 42'))),
         dict(name='db-search',path='/search',expected=compact([dict(id=i,title='Post '+str(i),author='Author '+str((i-1)%100+1)) for i in range(100,125)])),
         dict(name='db-crud',path='/crud',method='POST',expected='{"ok":true}')])
+if '--mysql-handle-pool' in sys.argv[3:]:
+    assert not pg
+    suite['pool_variants']['saker-callback-warm-handle-pool']=dict(
+        PHRUNNER_NATIVE_MYSQL='0',SAKER_MYSQL_HANDLE_POOL='1',SAKER_MYSQL_HANDLE_HOST='127.0.0.1',
+        SAKER_MYSQL_HANDLE_PORT='13306',SAKER_MYSQL_HANDLE_USER='phrunner_ci',SAKER_MYSQL_HANDLE_DB='phrunner_ci',
+        SAKER_MYSQL_HANDLE_PASSWORD=pwd,SAKER_MYSQL_HANDLE_MAX='16')
 if '--mysql-sync-reset' in sys.argv[3:]:
     assert not pg
     suite['pool_variants']['saker-callback-warm-poll-sync-pool']=dict(PHRUNNER_NATIVE_MYSQL_POLL_READ='1',PHRUNNER_NATIVE_MYSQL_SYNC_RESET='1')
