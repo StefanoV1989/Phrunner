@@ -90,4 +90,21 @@ if '--symfony-mysql-db' in sys.argv[3:]:
         dict(name='db-user',path='/db/user',expected=compact(dict(id=42,name='Author 42'))),
         dict(name='db-search',path='/db/search',expected=compact([dict(id=i,title='Post '+str(i),author='Author '+str((i-1)%100+1)) for i in range(100,125)])),
         dict(name='db-crud',path='/db/crud',method='POST',expected='{"ok":true}')]
+if '--postgres-db' in sys.argv[3:]:
+    assert (framework=='laravel' and suite.get('official_octane') and suite.get('sandbox')) or (framework=='symfony' and suite.get('official_symfony'))
+    assert 'pool' not in suite
+    suite['database_engine']='postgres'
+    suite['environment'].update(SAKER_FIXTURE_DB='1',SAKER_FIXTURE_DB_ENGINE='postgres')
+    pwd='phrunner-ci-test-only'
+    suite['pool']=dict(PHRUNNER_PG_POOL_DSN='host=127.0.0.1 port=15432 dbname=phrunner_ci user=phrunner_ci password='+pwd+' sslmode=disable connect_timeout=5',
+        PHRUNNER_PG_POOL_SIZE='16',PHRUNNER_NATIVE_PG_KEEPALIVE_SECONDS='30')
+    suite['pool_probes']=[dict(path='/__db_pool_isolation',method='POST',expected_json=dict(clean=True)) for _ in range(4)]
+    suite['probes'].append(dict(path='/__db_rollback',method='POST',expected_json=dict(rollback=True)))
+    suite['db_check']=dict(command=['docker','exec','-e','PGPASSWORD='+pwd,'saker-fixture-postgres','psql','-w','-h','127.0.0.1','-p','15432','-U','phrunner_ci','-d','phrunner_ci','-Atc','SELECT COUNT(*) FROM phrunner_bench_writes'],expected='0')
+    compact=lambda value:json.dumps(value,separators=(',',':'))
+    suite['workloads']=[
+        dict(name='db-connect',path='/db/connect',expected='{"ok":true}'),
+        dict(name='db-user',path='/db/user',expected=compact(dict(id=42,name='Author 42'))),
+        dict(name='db-search',path='/db/search',expected=compact([dict(id=i,title='Post '+str(i),author='Author '+str((i-1)%100+1)) for i in range(100,125)])),
+        dict(name='db-crud',path='/db/crud',method='POST',expected='{"ok":true}')]
 pathlib.Path(sys.argv[2]).write_text(json.dumps(suite,indent=2))

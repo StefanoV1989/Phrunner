@@ -9,6 +9,12 @@ jobs:
     if: ${{ contains(github.event.head_commit.message, '[competitive-screen]') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        framework: ${{ fromJSON(contains(github.event.head_commit.message, '[framework-postgres-pool]') && '["laravel","symfony"]' || '["all"]') }}
+    env:
+      SAKER_FRAMEWORK_TARGET: ${{ matrix.framework }}
     steps:
       - uses: actions/checkout@v4
       - name: Validate benchmark harness before compilation
@@ -50,7 +56,7 @@ jobs:
           sed 's/^opcache.validate_timestamps=.*/opcache.validate_timestamps=0/' php.ini > "$RUNNER_TEMP/saker-bin/php.ini"
           .build/php/bin/php -v > competitive-results/saker-php-version.txt
           for f in adapters/php/src/*.php tests/fixtures/laravel-database-*.php; do .build/php/bin/php -l "$f"; done
-          if [[ "${{ contains(github.event.head_commit.message, '[callback-jit-matrix]') }}" == "true" && "${{ contains(github.event.head_commit.message, '[callback-sandbox]') }}" != "true" && "${{ contains(github.event.head_commit.message, '[symfony-mysql-screen]') }}" != "true" ]]; then
+          if [[ "${{ contains(github.event.head_commit.message, '[callback-jit-matrix]') }}" == "true" && "${{ contains(github.event.head_commit.message, '[callback-sandbox]') }}" != "true" && "${{ contains(github.event.head_commit.message, '[symfony-mysql-screen]') }}" != "true" && "${{ contains(github.event.head_commit.message, '[framework-postgres-pool]') }}" != "true" ]]; then
             bash scripts/build-competitive-images.sh native
           else
             bash scripts/build-competitive-images.sh
@@ -82,7 +88,7 @@ jobs:
           mysql_admin 'SELECT @@GLOBAL.innodb_flush_log_at_trx_commit,@@GLOBAL.sync_binlog,@@GLOBAL.log_bin;' > competitive-results/plain/durability.tsv
           python3 -u benchmarks/competitive_framework.py --app "$base/app" --suite "$base/suite.json" --binary-dir "$RUNNER_TEMP/saker-bin" --output competitive-results/plain --callback-jit-matrix --matched-reference-matrix --matrix-modes saker-classic saker-classic-pool saker-classic-poll-pool saker-callback-warm saker-callback-warm-pool saker-callback-warm-poll-pool --matrix-workers 4 16 --matrix-jits tracing --concurrency 64 --seconds 5 --repeats 2
       - name: Prepare disposable durable PostgreSQL benchmark
-        if: ${{ contains(github.event.head_commit.message, '[plain-postgres-pool]') }}
+        if: ${{ contains(github.event.head_commit.message, '[plain-postgres-pool]') || contains(github.event.head_commit.message, '[framework-postgres-pool]') }}
         run: |
           docker run -d --name saker-fixture-postgres --network host \
             -e POSTGRES_USER=phrunner_ci -e POSTGRES_PASSWORD=phrunner-ci-test-only \
@@ -116,6 +122,7 @@ jobs:
           frameworks=(laravel symfony)
           if [[ "${{ contains(github.event.head_commit.message, '[official-symfony]') }}" == "true" ]]; then frameworks=(symfony); fi
           if [[ "${{ contains(github.event.head_commit.message, '[official-octane]') }}" == "true" ]]; then frameworks=(laravel); fi
+          if [[ "$SAKER_FRAMEWORK_TARGET" != all ]]; then frameworks=("$SAKER_FRAMEWORK_TARGET"); fi
           for framework in "${frameworks[@]}"; do
             case "$framework" in
               laravel) package=laravel/framework; version=13.46.0 ;;
@@ -125,7 +132,7 @@ jobs:
             mkdir -p "$base/vendor-source" "competitive-results/$framework"
             printf '{"name":"saker/competitive-fixture","require":{"%s":"%s"},"config":{"platform":{"php":"8.5.13"}}}\n' "$package" "$version" > "$base/vendor-source/composer.json"
             suite_extra=()
-            if [[ "$framework" == symfony && "${{ contains(github.event.head_commit.message, '[official-symfony]') }}" == "true" ]]; then
+            if [[ "$framework" == symfony && ( "${{ contains(github.event.head_commit.message, '[official-symfony]') }}" == "true" || "${{ contains(github.event.head_commit.message, '[framework-postgres-pool]') }}" == "true" ) ]]; then
               python3 - "$base/vendor-source/composer.json" <<'PY'
           import json,sys,pathlib
           p=pathlib.Path(sys.argv[1])
@@ -135,7 +142,7 @@ jobs:
           p.write_text(json.dumps(d))
           PY
               suite_extra=(--official-symfony)
-              if [[ "${{ contains(github.event.head_commit.message, '[symfony-mysql-screen]') }}" == "true" ]]; then
+              if [[ "${{ contains(github.event.head_commit.message, '[symfony-mysql-screen]') }}" == "true" || "${{ contains(github.event.head_commit.message, '[framework-postgres-pool]') }}" == "true" ]]; then
                 python3 - "$base/vendor-source/composer.json" <<'PY'
           import json,sys,pathlib
           p=pathlib.Path(sys.argv[1])
@@ -143,11 +150,15 @@ jobs:
           d['require']['doctrine/dbal']='^4.3'
           p.write_text(json.dumps(d))
           PY
-                suite_extra+=(--symfony-mysql-db)
+                if [[ "${{ contains(github.event.head_commit.message, '[framework-postgres-pool]') }}" == "true" ]]; then
+                  suite_extra+=(--postgres-db)
+                else
+                  suite_extra+=(--symfony-mysql-db)
+                fi
               fi
               if [[ "${{ contains(github.event.head_commit.message, '[symfony-sandbox]') }}" == "true" ]]; then suite_extra+=(--symfony-sandbox); fi
             fi
-            if [[ "$framework" == laravel && "${{ contains(github.event.head_commit.message, '[official-octane]') }}" == "true" ]]; then
+            if [[ "$framework" == laravel && ( "${{ contains(github.event.head_commit.message, '[official-octane]') }}" == "true" || "${{ contains(github.event.head_commit.message, '[framework-postgres-pool]') }}" == "true" ) ]]; then
               python3 - "$base/vendor-source/composer.json" <<'PY'
           import json,sys,pathlib
           p=pathlib.Path(sys.argv[1])
@@ -156,7 +167,8 @@ jobs:
           p.write_text(json.dumps(d))
           PY
               suite_extra=(--official-octane)
-              if [[ "${{ contains(github.event.head_commit.message, '[callback-sandbox]') }}" == "true" ]]; then suite_extra+=(--sandbox); fi
+              if [[ "${{ contains(github.event.head_commit.message, '[callback-sandbox]') }}" == "true" || "${{ contains(github.event.head_commit.message, '[framework-postgres-pool]') }}" == "true" ]]; then suite_extra+=(--sandbox); fi
+              if [[ "${{ contains(github.event.head_commit.message, '[framework-postgres-pool]') }}" == "true" ]]; then suite_extra+=(--postgres-db); fi
               if [[ "${{ contains(github.event.head_commit.message, '[laravel-mysql-screen]') }}" == "true" ]]; then suite_extra+=(--mysql-db); fi
               if [[ "${{ contains(github.event.head_commit.message, '[laravel-db-workers]') }}" == "true" ]]; then suite_extra+=(--mysql-worker-sweep); fi
               if [[ "${{ contains(github.event.head_commit.message, '[laravel-db-bottleneck]') }}" == "true" ]]; then suite_extra+=(--mysql-bottleneck); fi
@@ -214,7 +226,15 @@ jobs:
                 extra=(--soak-modes saker-callback-warm franken-worker-warm)
               fi
             fi
-            if [[ "${{ contains(github.event.head_commit.message, '[symfony-mysql-screen]') }}" == "true" ]]; then
+            if [[ "${{ contains(github.event.head_commit.message, '[framework-postgres-pool]') }}" == "true" ]]; then
+              if [[ "$framework" == laravel ]]; then
+                modes=(franken-worker-octane saker-classic saker-callback-warm saker-callback-warm-pool)
+              else
+                modes=(franken-worker-symfony-warm saker-classic saker-callback-warm saker-callback-warm-pool)
+              fi
+              cp competitive-results/plain-postgres/durability.txt "competitive-results/$framework/durability.txt"
+              if ! python3 -u benchmarks/competitive_framework.py --app "$base/app" --suite "$base/suite.json" --binary-dir "$RUNNER_TEMP/saker-bin" --output "competitive-results/$framework" --callback-jit-matrix --matched-reference-matrix --matrix-fail-fast --matrix-modes "${modes[@]}" --matrix-workers 4 16 --matrix-jits tracing --concurrency 64 --seconds 5 --repeats 2; then failures=1; fi
+            elif [[ "${{ contains(github.event.head_commit.message, '[symfony-mysql-screen]') }}" == "true" ]]; then
               test "$framework" = symfony
               mysql_admin() { docker exec saker-fixture-mysql mysql -N -B -uroot -pphrunner-ci-root-only -e "$1"; }
               test "$(mysql_admin 'SELECT CONCAT(@@GLOBAL.innodb_flush_log_at_trx_commit,"/",@@GLOBAL.sync_binlog);')" = 1/1
@@ -279,5 +299,5 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: competitive-framework-results
+          name: ${{ matrix.framework == 'all' && 'competitive-framework-results' || format('competitive-framework-results-{0}', matrix.framework) }}
           path: competitive-results

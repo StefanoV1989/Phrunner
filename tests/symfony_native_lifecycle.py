@@ -50,11 +50,17 @@ final class FixtureUnresetState {
 final class FixtureDatabase {
     private ?\Doctrine\DBAL\Connection $connection=null;
     public function run(callable $fn): mixed {
-        $this->connection ??= \Doctrine\DBAL\DriverManager::getConnection([
-            'driver'=>'pdo_mysql','host'=>'127.0.0.1','port'=>13306,
+        $pg=getenv('SAKER_FIXTURE_DB_ENGINE')==='postgres';
+        $params=[
+            'driver'=>$pg?'pdo_pgsql':'pdo_mysql','host'=>'127.0.0.1','port'=>$pg?15432:13306,
             'dbname'=>'phrunner_ci','user'=>'phrunner_ci','password'=>'phrunner-ci-test-only',
-            'charset'=>'utf8mb4','driverOptions'=>[\PDO::ATTR_PERSISTENT=>false,\PDO::ATTR_EMULATE_PREPARES=>false],
-        ]);
+            'driverOptions'=>[\PDO::ATTR_PERSISTENT=>false,\PDO::ATTR_EMULATE_PREPARES=>false],
+        ];
+        if ($pg) {
+            $params['sslmode']='disable';
+            $params['driverOptions'][\PDO::ATTR_TIMEOUT]=5;
+        } else {$params['charset']='utf8mb4';}
+        $this->connection ??= \Doctrine\DBAL\DriverManager::getConnection($params);
         try {return $fn($this->connection);}
         finally {$this->reset();}
     }
@@ -122,8 +128,13 @@ final class FixtureKernel extends Kernel {
                 case 'crud':
                     $db->beginTransaction();
                     try {
-                        if ($db->insert('phrunner_bench_writes',['value'=>'created'])!==1) throw new \RuntimeException('Insert failed');
-                        $id=$db->lastInsertId();
+                        if (getenv('SAKER_FIXTURE_DB_ENGINE')==='postgres') {
+                            $id=$db->fetchOne('INSERT INTO phrunner_bench_writes (value) VALUES (?) RETURNING id',['created']);
+                            if ($id===false) throw new \RuntimeException('Insert failed');
+                        } else {
+                            if ($db->insert('phrunner_bench_writes',['value'=>'created'])!==1) throw new \RuntimeException('Insert failed');
+                            $id=$db->lastInsertId();
+                        }
                         if ($db->update('phrunner_bench_writes',['value'=>'updated'],['id'=>$id])!==1
                             || $db->fetchOne('SELECT value FROM phrunner_bench_writes WHERE id=?',[$id])!=='updated'
                             || $db->delete('phrunner_bench_writes',['id'=>$id])!==1) throw new \RuntimeException('CRUD mismatch');
@@ -136,12 +147,23 @@ final class FixtureKernel extends Kernel {
                 case 'rollback':
                     $db->beginTransaction();
                     try {
-                        if ($db->insert('phrunner_bench_writes',['value'=>'rollback'])!==1) throw new \RuntimeException('Insert failed');
-                        $id=$db->lastInsertId();
+                        if (getenv('SAKER_FIXTURE_DB_ENGINE')==='postgres') {
+                            $id=$db->fetchOne('INSERT INTO phrunner_bench_writes (value) VALUES (?) RETURNING id',['rollback']);
+                            if ($id===false) throw new \RuntimeException('Insert failed');
+                        } else {
+                            if ($db->insert('phrunner_bench_writes',['value'=>'rollback'])!==1) throw new \RuntimeException('Insert failed');
+                            $id=$db->lastInsertId();
+                        }
                     } finally {$db->rollBack();}
                     if ($db->isTransactionActive() || (int)$db->fetchOne('SELECT COUNT(*) FROM phrunner_bench_writes WHERE id=?',[$id])!==0) throw new \RuntimeException('Rollback failed');
                     return ['rollback'=>true];
                 case 'isolation':
+                    if (getenv('SAKER_FIXTURE_DB_ENGINE')==='postgres') {
+                        $row=$db->fetchAssociative("SELECT current_setting('application_name') AS marker, current_database() AS db, CASE WHEN to_regclass('pg_temp.saker_pool_canary') IS NULL AND NOT EXISTS(SELECT 1 FROM pg_prepared_statements WHERE name='saker_pool_probe') AND NOT EXISTS(SELECT 1 FROM pg_locks WHERE locktype='advisory' AND pid=pg_backend_pid()) AND NOT EXISTS(SELECT 1 FROM pg_listening_channels()) THEN 1 ELSE 0 END AS clean");
+                        if ($row===false || $row['marker']!=='' || $row['db']!=='phrunner_ci' || (int)$row['clean']!==1 || $db->isTransactionActive()) throw new \RuntimeException('Dirty PostgreSQL pooled session');
+                        foreach (["SET application_name='synthetic'","CREATE TEMP TABLE saker_pool_canary(v int)","PREPARE saker_pool_probe AS SELECT 1","SELECT pg_advisory_lock(941338)","LISTEN saker_pool_channel"] as $sql) $db->executeStatement($sql);
+                        return ['clean'=>true];
+                    }
                     $row=$db->fetchAssociative("SELECT @saker_pool_canary AS marker, @@autocommit AS ac, DATABASE() AS db");
                     if ($row===false || !array_key_exists('marker',$row) || $row['marker']!==null || (int)$row['ac']!==1 || $row['db']!=='phrunner_ci') throw new \RuntimeException('Dirty pooled session');
                     $db->executeStatement("SET @saker_pool_canary = 'synthetic'");

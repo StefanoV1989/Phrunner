@@ -55,6 +55,16 @@ Route::post('/__db_pool_isolation', static function () {
     // Use the normal Connection execution path to reconnect, and force the
     // write connection for both statements so the canary tests one lease.
     $db=DB::connection();
+    if ($db->getDriverName()==='pgsql') {
+        $row=$db->selectOne("SELECT current_setting('application_name') AS marker, current_database() AS db, CASE WHEN to_regclass('pg_temp.saker_pool_canary') IS NULL AND NOT EXISTS(SELECT 1 FROM pg_prepared_statements WHERE name='saker_pool_probe') AND NOT EXISTS(SELECT 1 FROM pg_locks WHERE locktype='advisory' AND pid=pg_backend_pid()) AND NOT EXISTS(SELECT 1 FROM pg_listening_channels()) THEN 1 ELSE 0 END AS clean", [], false);
+        if ($row===null || $row->marker!=='' || $row->db!=='phrunner_ci' || (int)$row->clean!==1 || $db->transactionLevel()!==0 || $db->getPdo()->inTransaction()) {
+            throw new RuntimeException('Dirty PostgreSQL pooled session');
+        }
+        foreach (["SET application_name='synthetic'","CREATE TEMP TABLE saker_pool_canary(v int)","PREPARE saker_pool_probe AS SELECT 1","SELECT pg_advisory_lock(941338)","LISTEN saker_pool_channel"] as $sql) {
+            if (!$db->statement($sql)) throw new RuntimeException('PostgreSQL session canary failed');
+        }
+        return response()->json(['clean'=>true,'boot'=>app('fixture.boot'),'autoload'=>app('fixture.autoload')]);
+    }
     $row=$db->selectOne("SELECT @saker_pool_canary AS marker, @@autocommit AS ac, DATABASE() AS db", [], false);
     if ($row===null || $row->marker!==null || (int)$row->ac!==1 || $row->db!=='phrunner_ci') {
         throw new RuntimeException('Dirty pooled session');

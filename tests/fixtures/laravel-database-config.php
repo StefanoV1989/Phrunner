@@ -3,8 +3,21 @@ declare(strict_types=1);
 
 // Disposable benchmark only. The app does not use persistent PDO handles.
 return [
-    'default'=>'mysql',
+    'default'=>getenv('SAKER_FIXTURE_DB_ENGINE')==='postgres'?'pgsql':'mysql',
     'connections'=>[
+        'pgsql'=>[
+            'driver'=>'pgsql',
+            'host'=>'127.0.0.1','port'=>15432,
+            'database'=>'phrunner_ci','username'=>'phrunner_ci',
+            'password'=>'phrunner-ci-test-only',
+            'charset'=>'utf8','prefix'=>'','search_path'=>'public','sslmode'=>'disable',
+            'options'=>[
+                PDO::ATTR_PERSISTENT=>false,
+                PDO::ATTR_EMULATE_PREPARES=>false,
+                PDO::ATTR_STRINGIFY_FETCHES=>false,
+                PDO::ATTR_TIMEOUT=>5,
+            ],
+        ],
         'mysql'=>[
             'driver'=>'mysql',
             'host'=>'127.0.0.1','port'=>13306,
