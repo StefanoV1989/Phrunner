@@ -865,7 +865,7 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
     if args.iter().any(|x|x=="--help"||x=="-h"){
         println!("Usage: phrunner serve --config PATH (virtual hosts)\n       phrunner check-sites --config PATH\n       phrunner --config PATH\n       phrunner [application directory] [port] [PHP threads] [max in-flight PHP requests]\nDefault: applications/demo 8080 available CPU threads, max(128, threads*4) in-flight");return Ok(())
     }
-    let config::Config{listen:local,threads,inflight,root,public,entrypoints,ini,locked_ini,required_extensions,extensions,forward_authorization,persistent_bootstrap,persistent: inline_persistent,persistent_watch_exclude,tls,reject_expired,static_policy,hosts,access,connections,requests,basic_auth,response,hotlink,bandwidth,http2_max_streams,http3,logging,proxy,private_delivery}=config::load_mode(&args[1..],public_tls,public_http,pending_tls)?;
+    let config::Config{listen:local,threads,inflight,root,public,entrypoints,ini,locked_ini,required_extensions,extensions,forward_authorization,persistent_bootstrap,persistent: inline_persistent,persistent_auto,persistent_watch_exclude,tls,reject_expired,static_policy,hosts,access,connections,requests,basic_auth,response,hotlink,bandwidth,http2_max_streams,http3,logging,proxy,private_delivery}=config::load_mode(&args[1..],public_tls,public_http,pending_tls)?;
     if handoff_sock.is_some()&&(http3.is_some()!=quic_relay.is_some()){return Err("HTTP/3 managed configuration and inherited relay must agree".into())}
     if handoff_sock.is_some()&&hosts.is_empty(){return Err("experimental handoff requires explicit site hosts".into())}
     let handoff_hosts=hosts.clone();
@@ -881,6 +881,9 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
         return Err("set either php.persistent_bootstrap or the legacy environment variable, not both".into())
     }
     let legacy_path=persistent_bootstrap.or(legacy_persistent);
+    if persistent_auto&&legacy_path.is_some(){
+        return Err("experimental automatic registration conflicts with legacy bootstrap".into())
+    }
     if inline_persistent && legacy_path.is_some(){
         return Err("php.persistent cannot be combined with a legacy separate bootstrap".into())
     }
@@ -971,7 +974,7 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
     if let Some(ini_c)=ini_c.as_ref(){
         phrunner::mysql_wire::start_native_from_env()?;
         // PHP module startup must precede PHP worker creation.
-        if unsafe{pr_init(ini_c.as_ptr(),binary_c.as_ptr(),i32::from(inline_persistent),if managed.is_empty(){std::ptr::null()}else{extra_ini.as_ptr()})}!=0{return Err("PHP module startup failed".into())}
+        if unsafe{pr_init(ini_c.as_ptr(),binary_c.as_ptr(),if persistent_auto{2}else{i32::from(inline_persistent)},if managed.is_empty(){std::ptr::null()}else{extra_ini.as_ptr()})}!=0{return Err("PHP module startup failed".into())}
         for (name,version,path) in &managed{
             if unsafe{pr_verify_managed_extension(name.as_ptr(),version.as_ptr(),path.as_ptr())}!=0{
                 unsafe{pr_shutdown()};phrunner::mysql_wire::stop_native();libpq_pool::shutdown();
@@ -1022,7 +1025,7 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
     let (logging,log_writer,metrics_endpoint)=match logging{Some(settings)=>{let (log,writer,endpoint)=telemetry::start(settings)?;(Some(log),writer,endpoint)},None=>(None,None,None)};
     if private_delivery.as_ref().is_some_and(|p|p.ghosts_enabled()){if let Some(log)=&logging{ghost_delivery::install_audit(log.clone());}}
     let shutdown_log=logging.clone();
-    let app=Arc::new(App{persistent_php:persistent.is_some(),cache,rules:rules.snapshot.clone(),tx:tx.clone(),admission,public_fd,public,static_policy:Arc::new(static_policy),access,requests,basic_auth,response,hotlink,bandwidth,logging,proxy,private_delivery,scripts,default_script,forward_authorization,local,profile,tls:tls.is_some(),hosts});
+    let app=Arc::new(App{persistent_php:persistent.is_some()||persistent_auto,cache,rules:rules.snapshot.clone(),tx:tx.clone(),admission,public_fd,public,static_policy:Arc::new(static_policy),access,requests,basic_auth,response,hotlink,bandwidth,logging,proxy,private_delivery,scripts,default_script,forward_authorization,local,profile,tls:tls.is_some(),hosts});
     let result=rt.block_on(async move{
         if let Some(proxy)=&app.proxy{proxy.start_reaper();}
         if let (Some(endpoint),Some(log))=(metrics_endpoint,app.logging.as_ref()){

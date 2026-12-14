@@ -139,10 +139,11 @@ static void pr_log(const char *message, int type) {
     }
     fprintf(stderr,"PHP: %s\n",message);
 }
-/* Only installed in explicit inline-persistent mode. Classic mode, FPM
- * and other SAPIs use the portable PHP fallback instead. */
+/* Mode 0: classic/legacy, 1: explicit resident bootstrap,
+ * 2: experimental real-request registration (no retention yet). */
 static int pr_inline_mode;
 static __thread int pr_registration_open;
+static __thread int pr_auto_registered;
 static __thread zval persistent_handler;
 static __thread int persistent_native_http;
 
@@ -175,6 +176,67 @@ PHP_FUNCTION(phrunner_run_once) {
     if (EG(exception)) RETURN_THROWS();
 }
 
+/* First-real-request compatibility boundary. Execute once under the
+ * current full SAPI request, not a synthetic bootstrap. */
+static int pr_auto_dispatch(zval *callback,bool native_http) {
+    pr_context *context=ctx();
+    if(!context||pr_auto_registered)return 0;
+    pr_auto_registered=1;
+    pr_registration_open=0;
+    zval result,input;ZVAL_UNDEF(&result);ZVAL_UNDEF(&input);
+    if(!native_http){
+        const pr_request *req=context->request;
+        zval server;
+        array_init_size(&input,6);
+        add_assoc_string(&input,"method",(char *)req->method);
+        add_assoc_string(&input,"uri",(char *)req->uri);
+        add_assoc_string(&input,"query",(char *)req->query);
+        add_assoc_string(&input,"cookie",(char *)req->cookie);
+        add_assoc_stringl(&input,"body",req->body_len?(char *)req->body:"",req->body_len);
+        array_init_size(&server,req->vars_len);
+        for(size_t i=0;i<req->vars_len;i++)
+            add_assoc_string(&server,req->vars[i].name,(char *)req->vars[i].value);
+        add_assoc_zval(&input,"server",&server);
+    }
+    int ok=call_user_function(EG(function_table),NULL,callback,&result,native_http?0:1,native_http?NULL:&input)==SUCCESS&&!EG(exception);
+    if(!Z_ISUNDEF(input))zval_ptr_dtor(&input);
+    if(ok&&!native_http){
+        zval *status=NULL,*headers=NULL,*body=NULL;
+        if(Z_TYPE(result)==IS_ARRAY){
+            status=zend_hash_str_find(Z_ARRVAL(result),"status",6);
+            headers=zend_hash_str_find(Z_ARRVAL(result),"headers",7);
+            body=zend_hash_str_find(Z_ARRVAL(result),"body",4);
+        }
+        ok=status&&Z_TYPE_P(status)==IS_LONG&&Z_LVAL_P(status)>=200&&Z_LVAL_P(status)<=599&&
+           headers&&Z_TYPE_P(headers)==IS_ARRAY&&body&&Z_TYPE_P(body)==IS_STRING&&
+           Z_STRLEN_P(body)<=MAX_BODY&&!SG(headers_sent);
+        size_t total=0;
+        if(ok){
+            zval *line;
+            ZEND_HASH_FOREACH_VAL(Z_ARRVAL_P(headers),line){
+                if(Z_TYPE_P(line)!=IS_STRING||!Z_STRLEN_P(line)||Z_STRLEN_P(line)>=MAX_HEADERS-total||
+                   memchr(Z_STRVAL_P(line),'\r',Z_STRLEN_P(line))||memchr(Z_STRVAL_P(line),'\n',Z_STRLEN_P(line))||
+                   memchr(Z_STRVAL_P(line),'\0',Z_STRLEN_P(line))||!memchr(Z_STRVAL_P(line),':',Z_STRLEN_P(line))){
+                    ok=0;break;
+                }
+                total+=Z_STRLEN_P(line)+1;
+            }ZEND_HASH_FOREACH_END();
+        }
+        if(ok){
+            zval *line;
+            ZEND_HASH_FOREACH_VAL(Z_ARRVAL_P(headers),line){
+                sapi_header_line h={.line=Z_STRVAL_P(line),.line_len=Z_STRLEN_P(line),.response_code=0};
+                if(sapi_header_op(SAPI_HEADER_ADD,&h)==FAILURE){ok=0;break;}
+            }ZEND_HASH_FOREACH_END();
+            if(ok){
+                SG(sapi_headers).http_response_code=(int)Z_LVAL_P(status);
+                if(Z_STRLEN_P(body))PHPWRITE(Z_STRVAL_P(body),Z_STRLEN_P(body));
+            }
+        }
+    }
+    if(!Z_ISUNDEF(result))zval_ptr_dtor(&result);
+    return ok&&!EG(exception);
+}
 PHP_FUNCTION(phrunner_on_request) {
     zval *callback;
     bool native_http=false;
@@ -183,13 +245,20 @@ PHP_FUNCTION(phrunner_on_request) {
         Z_PARAM_OPTIONAL
         Z_PARAM_BOOL(native_http)
     ZEND_PARSE_PARAMETERS_END();
-    if (!pr_registration_open || !Z_ISUNDEF(persistent_handler)) {
+    if (!pr_registration_open || (pr_inline_mode==2 ? pr_auto_registered : !Z_ISUNDEF(persistent_handler))) {
         zend_throw_error(NULL,"phrunner_on_request requires exactly one registration during index.php bootstrap");
         RETURN_THROWS();
     }
     if (!zend_is_callable(callback,0,NULL)) {
         zend_argument_type_error(1,"must be a valid callable");
         RETURN_THROWS();
+    }
+    if(pr_inline_mode==2){
+        if(!pr_auto_dispatch(callback,native_http)){
+            if(!EG(exception))zend_throw_error(NULL,"Invalid automatic callback response");
+            RETURN_THROWS();
+        }
+        RETURN_NULL();
     }
     ZVAL_COPY(&persistent_handler,callback);
     persistent_native_http=native_http;
@@ -522,11 +591,16 @@ int pr_execute(const pr_request *req, pr_response *res) {
             zend_file_handle file;
             zend_stream_init_filename(&file,req->script);
             context.allow_stream=1;
+            pr_auto_registered=0;
+            pr_registration_open=pr_inline_mode==2;
             if (!php_execute_script(&file) && EG(exit_status)!=0) failed=1;
+            pr_registration_open=0;
             context.allow_stream=0;
             zend_destroy_file_handle(&file);
         } else { failed=1; }
     } zend_catch { if (!started || EG(exit_status)!=0) failed=1; } zend_end_try();
+    pr_registration_open=0;
+    pr_auto_registered=0;
     context.allow_stream=0;
     if (!started) {
         /* A failed startup may leave a partially initialized Zend context.

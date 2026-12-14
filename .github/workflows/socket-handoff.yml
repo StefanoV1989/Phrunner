@@ -700,6 +700,7 @@ jobs:
           cargo test --release --bin phrunner persistent_watch::
           python3 -u tests/persistent.py
           python3 -u tests/inline_persistent.py
+          python3 -u tests/auto_registration.py
           # Run independent native fixtures even when one fails, retaining
           # a failing checkpoint and avoiding repeated compile-only cycles.
           failures=0
@@ -766,6 +767,7 @@ jobs:
             benchmark-results/native-termination
             benchmark-results/native-runtime
             benchmark-results/native-legacy-compat
+            benchmark-results/auto-registration
             benchmark-results/laravel-native
             benchmark-results/symfony-native
             persistent-native-results
