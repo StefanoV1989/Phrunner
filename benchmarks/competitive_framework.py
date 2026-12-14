@@ -603,10 +603,16 @@ try:
         (OUT/'cpu-set.txt').write_text(CPUS)
         (OUT/'native-image.txt').write_text(out(['docker','image','inspect','saker-competitive-native','--format','{{.Id}} {{json .RepoDigests}}']))
         if args.matched_reference_matrix:
-            for image in ('fpm','franken'):
+            # Matched classic Saker arms do not require external reference images.
+            # Keep strict provenance checks for every external runtime actually selected.
+            selected=args.matrix_modes or []
+            references=[image for image in ('fpm','franken')
+                        if any(mode==image or mode.startswith(image+'-') for mode in selected)]
+            for image in references:
                 (OUT/(image+'-image.txt')).write_text(out(['docker','image','inspect','saker-competitive-'+image,'--format','{{.Id}} {{json .RepoDigests}}']))
                 (OUT/(image+'-php.txt')).write_text(out(['docker','run','--rm','--entrypoint','php','saker-competitive-'+image,'-v'])+out(['docker','run','--rm','--entrypoint','php','saker-competitive-'+image,'-m']))
-            (OUT/'franken-version.txt').write_text(out(['docker','run','--rm','--entrypoint','frankenphp','saker-competitive-franken','version']))
+            if 'franken' in references:
+                (OUT/'franken-version.txt').write_text(out(['docker','run','--rm','--entrypoint','frankenphp','saker-competitive-franken','version']))
         with tempfile.TemporaryDirectory() as td:
             callback_jit_matrix(pathlib.Path(td))
         raise SystemExit(0)
