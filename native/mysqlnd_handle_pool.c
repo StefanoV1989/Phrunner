@@ -14,12 +14,15 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
+#include <main/php_streams.h>
+#include <main/php_network.h>
+#include <poll.h>
 
 #define LOCAL_CAP 2
 typedef struct { MYSQLND *handle; int active; unsigned int flags; } slot_t;
 static _Thread_local slot_t slots[LOCAL_CAP];
 static atomic_uint total,created,reused,resets,discarded,denied,active;
-static int enabled;
+static int enabled,reset_command,local_health;
 static unsigned int limit,port;
 static char *host,*user,*db,*password;
 static int eq(const char *a,const char *b){return a&&b&&!strcmp(a,b);}
@@ -40,6 +43,10 @@ int pr_mysql_handle_init(void){
        !number(getenv("SAKER_MYSQL_HANDLE_PORT"),1,65535,&port)||
        !number(getenv("SAKER_MYSQL_HANDLE_MAX"),1,64,&limit))return -1;
     /* PHP putenv() may change or free environment storage during requests. */
+    const char *reset=getenv("SAKER_MYSQL_HANDLE_RESET"),*health=getenv("SAKER_MYSQL_HANDLE_HEALTH");
+    if(reset&&!eq(reset,"change-user")&&!eq(reset,"command"))return -1;
+    if(health&&!eq(health,"ping")&&!eq(health,"local"))return -1;
+    reset_command=eq(reset,"command");local_health=eq(health,"local");
     host=strdup(h);user=strdup(u);db=strdup(d);password=strdup(p);
     if(!host||!user||!db||!password){free(host);free(user);free(db);if(password){OPENSSL_cleanse(password,strlen(password));free(password);}return -1;}
     enabled=1;return 0;
@@ -60,6 +67,34 @@ static void drop_slot(slot_t *s,int bad){
 static int ready(MYSQLND *h){
     return h&&h->persistent&&h->data->persistent&&h->data->refcount==1&&
         GET_CONNECTION_STATE(&h->data->state)==CONN_READY&&!h->data->current_result;
+}
+/* A locally readable idle TCP socket (including EOF) is not reusable.
+ * No attempt to consume an unexpected packet. Fall back to stock ping
+ * for SSL/unsupported transports; the acknowledged reset remains mandatory.
+ * An idle TCP socket may fail immediately after checkout: surface that error,
+ * never retry or replay a user query. */
+static int healthy(MYSQLND *h){
+    if(!local_health||h->data->vio->data->ssl)return mysqlnd_ping(h)==PASS;
+    php_stream *stream=h->data->vio->data->m.get_stream(h->data->vio);
+    php_socket_t fd=-1;
+    if(!stream||stream->eof||stream->readpos!=stream->writepos)return 0;
+    if(php_stream_cast(stream,PHP_STREAM_AS_FD_FOR_SELECT|PHP_STREAM_CAST_INTERNAL,(void **)&fd,0)!=SUCCESS||fd<0)
+        return mysqlnd_ping(h)==PASS;
+    struct pollfd p={.fd=fd,.events=POLLIN|POLLERR|POLLHUP};
+    return poll(&p,1,0)==0;
+}
+static int reset_handle(MYSQLND *h){
+    if(!reset_command)return mysqlnd_change_user_ex(h,user,password,db,true,strlen(password))==PASS;
+    MYSQLND_CONN_DATA *c=h->data;
+    MYSQLND_PROTOCOL_PAYLOAD_DECODER_FACTORY *f=c->payload_decoder_factory;
+    SET_EMPTY_ERROR(c->error_info);
+    if(f->m.send_command(f,COM_RESET_CONNECTION,NULL,0,true,&c->state,c->error_info,c->upsert_status,c->stats,c->m->send_close,c)!=PASS||
+       f->m.send_command_handle_response(f,PROT_OK_PACKET,true,COM_RESET_CONNECTION,false,c->error_info,c->upsert_status,&c->last_message)!=PASS||
+       c->error_info->error_no||!ready(h)||
+       (mysqlnd_get_server_status(h)&(SERVER_STATUS_IN_TRANS|SERVER_STATUS_AUTOCOMMIT))!=SERVER_STATUS_AUTOCOMMIT)return 0;
+    /* RESET does not promise the configured default schema. Restore it
+     * explicitly, then restore charset in the caller. Every reply is checked. */
+    return mysqlnd_select_db(h,db,strlen(db))==PASS&&!c->error_info->error_no;
 }
 static int reject(MYSQLND *h,unsigned int code,const char *message){
     SET_CLIENT_ERROR(h->data->error_info,code,UNKNOWN_SQLSTATE,message);
@@ -97,7 +132,7 @@ int pr_mysql_handle_checkout(MYSQLND **server,pdo_dbh_t *dbh,zval *options,
     for(unsigned int i=0;i<LOCAL_CAP;i++){
         slot_t *s=&slots[i];
         if(s->handle&&!s->active&&s->flags==flags){
-            if(!ready(s->handle)||mysqlnd_ping(s->handle)!=PASS||
+            if(!ready(s->handle)||!healthy(s->handle)||
                mysqlnd_options(s->handle,MYSQLND_OPT_INT_AND_FLOAT_NATIVE,(const char *)&native_numbers)!=PASS){
                 drop_slot(s,1);
             }else{
@@ -135,7 +170,7 @@ int pr_mysql_handle_release(MYSQLND *h){
         if(!s->active)abort();
         /* A statement/result still holding a reference is never eligible.
          * A dirty or uncertain client state is destroyed, never repaired by replay. */
-        if(!ready(h)||mysqlnd_change_user_ex(h,user,password,db,true,strlen(password))!=PASS||
+        if(!ready(h)||!reset_handle(h)||
            mysqlnd_set_character_set(h,"utf8mb4")!=PASS||!ready(h)||
            (mysqlnd_get_server_status(h)&(SERVER_STATUS_IN_TRANS|SERVER_STATUS_AUTOCOMMIT))!=SERVER_STATUS_AUTOCOMMIT){
             drop_slot(s,1);return 1;
@@ -158,6 +193,7 @@ void pr_mysql_handle_thread_shutdown(void){
 }
 void pr_mysql_handle_summary(void){
     if(!enabled)return;
+    fprintf(stderr,"MYSQL_HANDLE_POLICY reset=%s health=%s\n",reset_command?"command":"change-user",local_health?"local":"ping");
     fprintf(stderr,"MYSQL_HANDLE_POOL_STATS created=%u reused=%u reset=%u discarded=%u denied=%u drained=%s\n",
         atomic_load(&created),atomic_load(&reused),atomic_load(&resets),atomic_load(&discarded),atomic_load(&denied),
         atomic_load(&total)==0&&atomic_load(&active)==0?"true":"false");

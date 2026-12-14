@@ -103,6 +103,10 @@ if '--mysql-handle-pool' in sys.argv[3:]:
         PHRUNNER_NATIVE_MYSQL='0',SAKER_MYSQL_HANDLE_POOL='1',SAKER_MYSQL_HANDLE_HOST='127.0.0.1',
         SAKER_MYSQL_HANDLE_PORT='13306',SAKER_MYSQL_HANDLE_USER='phrunner_ci',SAKER_MYSQL_HANDLE_DB='phrunner_ci',
         SAKER_MYSQL_HANDLE_PASSWORD=pwd,SAKER_MYSQL_HANDLE_MAX='16')
+    if '--mysql-handle-final' in sys.argv[3:]:
+        base=suite['pool_variants']['saker-callback-warm-handle-pool']
+        suite['pool_variants']['saker-callback-warm-handle-reset-pool']=dict(base,SAKER_MYSQL_HANDLE_RESET='command')
+        suite['pool_variants']['saker-callback-warm-handle-local-pool']=dict(base,SAKER_MYSQL_HANDLE_RESET='command',SAKER_MYSQL_HANDLE_HEALTH='local')
 if '--mysql-sync-reset' in sys.argv[3:]:
     assert not pg
     suite['pool_variants']['saker-callback-warm-poll-sync-pool']=dict(PHRUNNER_NATIVE_MYSQL_POLL_READ='1',PHRUNNER_NATIVE_MYSQL_SYNC_RESET='1')

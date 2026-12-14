@@ -503,6 +503,10 @@ def callback_jit_matrix(config):
                             m=re.search(r'MYSQL_HANDLE_POOL_STATS created=(\d+) reused=(\d+) reset=(\d+) discarded=(\d+) denied=(\d+) drained=true',log)
                             assert m and int(m[2])>0 and int(m[3])>=int(m[2]) and int(m[4])==0 and int(m[5])==0,'mysqlnd handle reuse/reset not proven'
                             assert 'MYSQL_NATIVE_PHYSICAL leases=' not in log,'unexpected wire bridge active'
+                            v=S['pool_variants'][mode]
+                            policy='MYSQL_HANDLE_POLICY reset='+v.get('SAKER_MYSQL_HANDLE_RESET','change-user')+' health='+v.get('SAKER_MYSQL_HANDLE_HEALTH','ping')
+                            assert policy in log,'incorrect handle policy'
+                            row['handle_policy']=policy
                             row['native_pool']=dict(created=int(m[1]),reused=int(m[2]),reset=int(m[3]),discarded=int(m[4]),denied=int(m[5]),drained=True)
                         elif S.get('database_engine')=='postgres':
                             m=re.search(r'POSTGRES_LIBPQ_POOL_STATS created=(\d+) reused=(\d+) reset=(\d+) discarded=(\d+) saturated=(\d+) drained=true',log)

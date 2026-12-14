@@ -71,6 +71,13 @@ if '--mysql-db' in sys.argv[3:]:
         dict(name='db-crud',path='/db/crud',method='POST',expected='{"ok":true}',uses_database=True)]
     if '--mysql-bottleneck' in sys.argv[3:]:
         suite['workloads'].insert(0,dict(name='db-connect',path='/db/connect',expected='{"ok":true}',uses_database=True))
+    if '--laravel-connector-diagnostic' in sys.argv[3:]:
+        assert '--mysql-poll-read' in sys.argv[3:]
+        suite['probes'].append(dict(path='/__db_connector_baseline',expected_json=dict(clean=True)))
+        suite['pool_variants']['saker-callback-warm-poll-no-use-pool']=dict(PHRUNNER_NATIVE_MYSQL_POLL_READ='1',SAKER_FIXTURE_SKIP_REDUNDANT_USE='1')
+        for name in ('user','search'):
+            original=next(c for c in suite['workloads'] if c['name']=='db-'+name)
+            suite['workloads'].append(dict(original,name='db-'+name+'-raw',path='/db/'+name+'-raw'))
 if '--symfony-mysql-db' in sys.argv[3:]:
     assert framework=='symfony' and suite.get('official_symfony')
     suite['environment']['SAKER_FIXTURE_DB']='1'

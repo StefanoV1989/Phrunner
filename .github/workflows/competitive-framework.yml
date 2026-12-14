@@ -12,7 +12,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        framework: ${{ fromJSON(contains(github.event.head_commit.message, '[db-engine-crosscheck]') && '["db-crosscheck"]' || (contains(github.event.head_commit.message, '[pg-mysql-diagnostic]') && '["laravel","mysql-reset"]' || (contains(github.event.head_commit.message, '[framework-postgres-pool]') && '["laravel","symfony"]' || '["all"]'))) }}
+        framework: ${{ fromJSON(contains(github.event.head_commit.message, '[db-final-diagnostic]') && '["mysql-handle","laravel"]' || (contains(github.event.head_commit.message, '[db-engine-crosscheck]') && '["db-crosscheck"]' || (contains(github.event.head_commit.message, '[pg-mysql-diagnostic]') && '["laravel","mysql-reset"]' || (contains(github.event.head_commit.message, '[framework-postgres-pool]') && '["laravel","symfony"]' || '["all"]')))) }}
     env:
       SAKER_FRAMEWORK_TARGET: ${{ matrix.framework }}
     steps:
@@ -56,7 +56,7 @@ jobs:
           sed 's/^opcache.validate_timestamps=.*/opcache.validate_timestamps=0/' php.ini > "$RUNNER_TEMP/saker-bin/php.ini"
           .build/php/bin/php -v > competitive-results/saker-php-version.txt
           for f in adapters/php/src/*.php tests/fixtures/laravel-database-*.php; do .build/php/bin/php -l "$f"; done
-          if [[ "$SAKER_FRAMEWORK_TARGET" == mysql-reset || "$SAKER_FRAMEWORK_TARGET" == db-crosscheck ]]; then
+          if [[ "$SAKER_FRAMEWORK_TARGET" == mysql-reset || "$SAKER_FRAMEWORK_TARGET" == db-crosscheck || "$SAKER_FRAMEWORK_TARGET" == mysql-handle ]]; then
             bash scripts/build-competitive-images.sh native
           elif [[ "${{ contains(github.event.head_commit.message, '[callback-jit-matrix]') }}" == "true" && "${{ contains(github.event.head_commit.message, '[callback-sandbox]') }}" != "true" && "${{ contains(github.event.head_commit.message, '[symfony-mysql-screen]') }}" != "true" && "${{ contains(github.event.head_commit.message, '[framework-postgres-pool]') }}" != "true" ]]; then
             bash scripts/build-competitive-images.sh native
@@ -129,18 +129,28 @@ jobs:
         run: |
           bash benchmarks/db_engine_crosscheck.sh
       - name: Probe and compare experimental mysqlnd handle pool
-        if: ${{ contains(github.event.head_commit.message, '[mysql-handle-prototype]') }}
+        if: ${{ matrix.framework == 'mysql-handle' || contains(github.event.head_commit.message, '[mysql-handle-prototype]') }}
         run: |
           python3 -m py_compile tests/mysql_handle_pool.py scripts/patch-mysqlnd-handle.py
           python3 -u tests/mysql_handle_pool.py
+          if [[ "$SAKER_FRAMEWORK_TARGET" == mysql-handle ]]; then
+            SAKER_MYSQL_HANDLE_RESET=command SAKER_MYSQL_HANDLE_HEALTH=ping python3 -u tests/mysql_handle_pool.py
+            SAKER_MYSQL_HANDLE_RESET=command SAKER_MYSQL_HANDLE_HEALTH=local python3 -u tests/mysql_handle_pool.py
+          fi
           base="$RUNNER_TEMP/competitive-mysql-handle"
           mkdir -p "$base" competitive-results/mysql-handle
-          python3 benchmarks/plain_mysql_suite.py "$base/app" "$base/suite.json" --mysql-handle-pool
+          variants=(saker-callback-warm-handle-pool)
+          flags=(--mysql-handle-pool)
+          if [[ "$SAKER_FRAMEWORK_TARGET" == mysql-handle ]]; then
+            flags+=(--mysql-handle-final)
+            variants+=(saker-callback-warm-handle-reset-pool saker-callback-warm-handle-local-pool)
+          fi
+          python3 benchmarks/plain_mysql_suite.py "$base/app" "$base/suite.json" "${flags[@]}"
           mysql_admin() { docker exec saker-fixture-mysql mysql -N -B -uroot -pphrunner-ci-root-only -e "$1"; }
           test "$(mysql_admin 'SELECT CONCAT(@@GLOBAL.innodb_flush_log_at_trx_commit,"/",@@GLOBAL.sync_binlog);')" = 1/1
-          python3 -u benchmarks/competitive_framework.py --app "$base/app" --suite "$base/suite.json" --binary-dir "$RUNNER_TEMP/saker-bin" --output competitive-results/mysql-handle --callback-jit-matrix --matrix-fail-fast --matrix-modes saker-callback-warm saker-callback-warm-poll-pool saker-callback-warm-handle-pool --matrix-workers 4 16 --matrix-jits tracing --concurrency 64 --seconds 5 --repeats 2
+          python3 -u benchmarks/competitive_framework.py --app "$base/app" --suite "$base/suite.json" --binary-dir "$RUNNER_TEMP/saker-bin" --output competitive-results/mysql-handle --callback-jit-matrix --matrix-fail-fast --matrix-modes saker-callback-warm saker-callback-warm-poll-pool "${variants[@]}" --matrix-workers 4 16 --matrix-jits tracing --concurrency 64 --seconds 5 --repeats 2
       - name: Prepare and compare real Laravel and Symfony
-        if: ${{ matrix.framework != 'mysql-reset' && matrix.framework != 'db-crosscheck' && !contains(github.event.head_commit.message, '[plain-mysql-poll]') && !contains(github.event.head_commit.message, '[plain-postgres-pool]') && !contains(github.event.head_commit.message, '[mysql-handle-prototype]') }}
+        if: ${{ matrix.framework != 'mysql-reset' && matrix.framework != 'db-crosscheck' && matrix.framework != 'mysql-handle' && !contains(github.event.head_commit.message, '[plain-mysql-poll]') && !contains(github.event.head_commit.message, '[plain-postgres-pool]') && !contains(github.event.head_commit.message, '[mysql-handle-prototype]') }}
         run: |
           export PHP_INI_SCAN_DIR=
           PHP_BIN="$PWD/.build/php/bin/php"
@@ -199,7 +209,8 @@ jobs:
               if [[ "${{ contains(github.event.head_commit.message, '[laravel-mysql-screen]') }}" == "true" ]]; then suite_extra+=(--mysql-db); fi
               if [[ "${{ contains(github.event.head_commit.message, '[laravel-db-workers]') }}" == "true" ]]; then suite_extra+=(--mysql-worker-sweep); fi
               if [[ "${{ contains(github.event.head_commit.message, '[laravel-db-bottleneck]') }}" == "true" ]]; then suite_extra+=(--mysql-bottleneck); fi
-              if [[ "${{ contains(github.event.head_commit.message, '[laravel-poll-read]') }}" == "true" || "${{ contains(github.event.head_commit.message, '[laravel-poll-final]') }}" == "true" ]]; then suite_extra+=(--mysql-poll-read); fi
+              if [[ "${{ contains(github.event.head_commit.message, '[laravel-poll-read]') }}" == "true" || "${{ contains(github.event.head_commit.message, '[laravel-poll-final]') }}" == "true" || "${{ contains(github.event.head_commit.message, '[db-final-diagnostic]') }}" == "true" ]]; then suite_extra+=(--mysql-poll-read); fi
+              if [[ "${{ contains(github.event.head_commit.message, '[db-final-diagnostic]') }}" == "true" ]]; then suite_extra+=(--laravel-connector-diagnostic); fi
             fi
             "$PHP_BIN" -c "$PWD/php.ini" "$COMPOSER_BIN" --working-dir="$base/vendor-source" install --no-dev --no-interaction --no-scripts --prefer-dist
             if [[ "${suite_extra[0]:-}" == --official-symfony ]]; then test -f "$base/vendor-source/vendor/autoload_runtime.php"; fi
@@ -253,7 +264,12 @@ jobs:
                 extra=(--soak-modes saker-callback-warm franken-worker-warm)
               fi
             fi
-            if [[ "${{ contains(github.event.head_commit.message, '[framework-postgres-pool]') }}" == "true" ]]; then
+            if [[ "${{ contains(github.event.head_commit.message, '[db-final-diagnostic]') }}" == "true" ]]; then
+              test "$framework" = laravel
+              mysql_admin() { docker exec saker-fixture-mysql mysql -N -B -uroot -pphrunner-ci-root-only -e "$1"; }
+              test "$(mysql_admin 'SELECT CONCAT(@@GLOBAL.innodb_flush_log_at_trx_commit,"/",@@GLOBAL.sync_binlog);')" = 1/1
+              if ! python3 -u benchmarks/competitive_framework.py --app "$base/app" --suite "$base/suite.json" --binary-dir "$RUNNER_TEMP/saker-bin" --output "competitive-results/$framework/connector" --callback-jit-matrix --matched-reference-matrix --matrix-fail-fast --matrix-modes franken-worker-octane saker-callback-warm saker-callback-warm-poll-pool saker-callback-warm-poll-no-use-pool --matrix-workers 16 --matrix-jits tracing --concurrency 64 --seconds 5 --repeats 2; then failures=1; fi
+            elif [[ "${{ contains(github.event.head_commit.message, '[framework-postgres-pool]') }}" == "true" ]]; then
               if [[ "$framework" == laravel ]]; then
                 modes=(franken-worker-octane saker-classic saker-callback-warm saker-callback-warm-pool)
               else

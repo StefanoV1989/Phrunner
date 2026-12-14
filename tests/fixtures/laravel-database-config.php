@@ -25,6 +25,7 @@ return [
             'password'=>'phrunner-ci-test-only',
             'unix_socket'=>'','charset'=>'utf8mb4','collation'=>'utf8mb4_unicode_ci',
             'prefix'=>'','strict'=>true,
+            'use_db_after_connecting'=>getenv('SAKER_FIXTURE_SKIP_REDUNDANT_USE')!=='1',
             'options'=>[
                 PDO::ATTR_PERSISTENT=>false,
                 PDO::ATTR_EMULATE_PREPARES=>false,
