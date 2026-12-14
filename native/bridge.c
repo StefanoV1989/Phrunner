@@ -16,6 +16,7 @@
 #include <Zend/zend_lazy_objects.h>
 #include <Zend/zend_gc.h>
 #include <Zend/zend_closures.h>
+#include <Zend/zend_fibers.h>
 #include <strings.h>
 #include <sapi/embed/php_embed.h>
 #include <Zend/zend_signal.h>
@@ -1514,6 +1515,17 @@ static void pr_opaque_bootstrap_check(void){
         }
     }
 }
+// Experimental persistent Fiber boundary: never reuse a Zend generation
+// with a Fiber object still reachable at the end of a logical request.
+// This is not an independent Zend context or a cross-request scheduler.
+static int pr_has_retained_fiber(void){
+    zend_objects_store *store=&EG(objects_store);
+    for(uint32_t i=1;i<store->top;i++){
+        zend_object *obj=store->object_buckets[i];
+        if(obj&&IS_OBJ_VALID(obj)&&obj->ce==zend_ce_fiber)return 1;
+    }
+    return 0;
+}
 // After restoration, new objects must actually have died, not merely
 // disappeared from one tracked slot. Cycles are collected by Zend only
 // in a deliberately narrow environment with no possible user destructors,
@@ -2120,6 +2132,7 @@ static int pr_native_http_execute(const pr_request *req,pr_response *res) {
         if(!good)goto finished;
         stage="shutdown-callbacks";
         if(!pr_http_run_shutdown()){good=0;goto finished;}
+        if(pr_has_retained_fiber()){stage="fiber-boundary";good=0;goto finished;}
         stage="session-finish";
         if(pr_http_unsupported_state()||!pr_session_files_only()||!pr_session_finish()){good=0;goto finished;}
         stage="output-finish";
@@ -2248,6 +2261,7 @@ int pr_persistent_execute(const pr_request *req,pr_response *res,const char *boo
         zval_ptr_dtor(&args[0]);
         if (!Z_ISUNDEF(result)) zval_ptr_dtor(&result);
         if (EG(exception)) {zend_clear_exception();good=0;}
+        if(pr_has_retained_fiber()){fprintf(stderr,"SAKER_CALLBACK_RETAINED_FIBER\n");good=0;}
         zend_unset_timeout();
         // A callback that changed its deadline must not alter subsequent jobs.
         if (INI_INT("max_execution_time")!=persistent_timeout) good=0;
