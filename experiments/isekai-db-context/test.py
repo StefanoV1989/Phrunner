@@ -17,7 +17,7 @@ with tempfile.TemporaryDirectory() as d:
                 try:
                     conn.request('POST',f'/?id={token}&engine={engine}&mode={mode}',body=body,headers={'Authorization':auth})
                     r=conn.getresponse();raw=r.read();assert r.status==200,(r.status,raw[:300])
-                    v=json.loads(raw);assert v['id']==token and v['auth']==auth and v['body']==hashlib.sha256(body).hexdigest() and v['results']==[k*11 for k in range(1,9)],v
+                    v=json.loads(raw);assert v['id']==token and v['auth']==auth and v['body']==hashlib.sha256(body).hexdigest() and v['sum']==(11 if mode in ('canary','abandon') else 396),v
                     return (time.monotonic()-start,v['boot'])
                 finally:conn.close()
             try:
@@ -26,8 +26,12 @@ with tempfile.TemporaryDirectory() as d:
                     try:req('ready',1,'async');break
                     except OSError:time.sleep(.1)
                 else:raise RuntimeError('startup')
+                for engine in (1,2):
+                    for i in range(16):
+                        req(f'canary-{i}',engine,'canary');req(f'abandon-{i}',engine,'abandon');req(f'clean-{i}',engine,'batch')
+                    print(f'SAKER_ISEKAI_TRANSACTION_RECYCLE_OK engine={engine} threads={threads}',flush=True)
                 for repeat in range(2):
-                    modes=['sync','async'] if repeat==0 else ['async','sync']
+                    modes=['sync','async','batch2','batch'] if repeat==0 else ['batch','batch2','async','sync']
                     for engine in (1,2):
                         for mode in modes:
                             for concurrency in (1,16,64):
@@ -35,7 +39,7 @@ with tempfile.TemporaryDirectory() as d:
                                 with cf.ThreadPoolExecutor(max_workers=concurrency) as pool:
                                     values=list(pool.map(lambda i:req(f'{repeat}-{engine}-{mode}-{concurrency}-{i}',engine,mode),range(count)))
                                 wall=time.monotonic()-start;lat=sorted(v[0]*1000 for v in values)
-                                print(json.dumps(dict(threads=threads,engine=engine,mode=mode,concurrency=concurrency,repeat=repeat,requests=count,queries=count*8,rps=count/wall,p99_ms=lat[-1],boots=len(set(v[1] for v in values)))),flush=True)
+                                print(json.dumps(dict(threads=threads,engine=engine,mode=mode,concurrency=concurrency,repeat=repeat,requests=count,queries=count*8,rps=count/wall,p99_ms=lat[-1],leases_per_request={'sync':1,'async':8,'batch2':2,'batch':1}[mode],boots=len(set(v[1] for v in values)))),flush=True)
             finally:
                 if proc.poll() is None:proc.send_signal(signal.SIGINT)
                 try:proc.wait(timeout=20)

@@ -3,6 +3,7 @@
 use std::{cell::RefCell, collections::HashMap, io, os::fd::{AsRawFd, FromRawFd, OwnedFd}, sync::{atomic::{AtomicU64,Ordering},mpsc}, time::{Duration,Instant}};
 use tokio::{io::{unix::AsyncFd,Interest},runtime::Handle,task::JoinHandle};
 const MAX_WATCHES:usize=64;
+const MAX_DB_OPERATIONS:usize=32;
 const MAX_MS:u64=10_000;
 static NEXT:AtomicU64=AtomicU64::new(1);
 fn ticket()->Option<u64>{NEXT.fetch_update(Ordering::Relaxed,Ordering::Relaxed,|n|if n<i64::MAX as u64{Some(n+1)}else{None}).ok()}
@@ -108,7 +109,7 @@ pub extern "C" fn pr_isekai_io_next(ms:u64,status:*mut i32,has_value:*mut i32,va
 #[no_mangle]
 pub extern "C" fn pr_isekai_scope_active()->i32{ACTIVE.with(|s|i32::from(s.borrow().is_some()))}
 #[no_mangle]
-pub extern "C" fn pr_isekai_db_submit(engine:i32,key:i64)->i64{db_submit(engine,key).map_or(-1,|v|v as i64)}
+pub extern "C" fn pr_isekai_db_submit(engine:i32,key:i64,count:i32,canary:i32)->i64{db_submit(engine,key,count,canary==1).map_or(-1,|v|v as i64)}
 #[no_mangle]
 pub extern "C" fn pr_isekai_io_cancel(id:u64)->i32{i32::from(cancel(id))}
 
@@ -131,25 +132,64 @@ impl DbPools {
         };
         if mysql.is_none()&&pg.is_none(){Ok(None)}else{Ok(Some(Self{mysql,pg}))}
     }
-    async fn lookup(&self,engine:i32,key:i64)->Option<i64>{
+    // One exclusive physical lease for the complete ordered batch. These
+    // are fixed diagnostic operations, not an arbitrary SQL or PDO API.
+    // Canary writes are always rolled back; no user write is retried.
+    async fn lookup(&self,engine:i32,key:i64,count:i32,canary:bool)->Option<i64>{
+        let end=key.checked_add(i64::from(count))?;
         match engine{
             1=>{
                 use mysql_async::prelude::Queryable;
                 let mut lease=self.mysql.as_ref()?.acquire().await.ok()?;
-                let result=tokio::time::timeout(Duration::from_secs(2),lease.connection().exec_first::<i64,_,_>("SELECT val FROM isekai_probe WHERE id = ?",(key,))).await;
+                let result=tokio::time::timeout(Duration::from_secs(2),async{
+                    let conn=lease.connection();
+                    if canary{
+                        conn.query_drop("START TRANSACTION").await.ok()?;
+                        let v=conn.exec_first::<i64,_,_>("SELECT val FROM isekai_probe WHERE id = ? FOR UPDATE",(key,)).await.ok()??;
+                        if v!=key*11{return None}
+                        conn.exec_drop("UPDATE isekai_probe SET val = val + 1 WHERE id = ?",(key,)).await.ok()?;
+                        let changed=conn.exec_first::<i64,_,_>("SELECT val FROM isekai_probe WHERE id = ?",(key,)).await.ok()??;
+                        if changed!=v+1{return None}
+                        conn.query_drop("ROLLBACK").await.ok()?;
+                    }
+                    let stmt=conn.prep("SELECT val FROM isekai_probe WHERE id = ?").await.ok()?;
+                    let mut sum=0i64;
+                    for k in key..end{
+                        let v=conn.exec_first::<i64,_,_>(&stmt,(k,)).await.ok()??;
+                        if v!=k*11{return None}
+                        sum=sum.checked_add(v)?;
+                    }
+                    conn.close(stmt).await.ok()?;Some(sum)
+                }).await;
                 match result{
-                    Ok(Ok(Some(v)))=>Some(v),
+                    Ok(Some(v))=>Some(v),
                     _=>{let _=tokio::time::timeout(Duration::from_secs(2),lease.discard()).await;None}
                 }
             },
             2=>{
                 let lease=self.pg.as_ref()?.acquire().await.ok()?;
-                let result=tokio::time::timeout(Duration::from_secs(2),lease.client().query_opt("SELECT val FROM isekai_probe WHERE id = $1",&[&key])).await;
+                let result=tokio::time::timeout(Duration::from_secs(2),async{
+                    let client=lease.client();
+                    if canary{
+                        client.batch_execute("BEGIN").await.ok()?;
+                        let v=client.query_one("SELECT val FROM isekai_probe WHERE id = $1 FOR UPDATE",&[&key]).await.ok()?.try_get::<_,i64>(0).ok()?;
+                        if v!=key*11{return None}
+                        if client.execute("UPDATE isekai_probe SET val = val + 1 WHERE id = $1",&[&key]).await.ok()?!=1{return None}
+                        let changed=client.query_one("SELECT val FROM isekai_probe WHERE id = $1",&[&key]).await.ok()?.try_get::<_,i64>(0).ok()?;
+                        if changed!=v+1{return None}
+                        client.batch_execute("ROLLBACK").await.ok()?;
+                    }
+                    let stmt=client.prepare("SELECT val FROM isekai_probe WHERE id = $1").await.ok()?;
+                    let mut sum=0i64;
+                    for k in key..end{
+                        let v=client.query_one(&stmt,&[&k]).await.ok()?.try_get::<_,i64>(0).ok()?;
+                        if v!=k*11{return None}
+                        sum=sum.checked_add(v)?;
+                    }
+                    Some(sum)
+                }).await;
                 match result{
-                    Ok(Ok(Some(row)))=>{
-                        let value=row.try_get::<_,i64>(0).ok()?;
-                        lease.release().await.ok()?;Some(value)
-                    },
+                    Ok(Some(v))=>{lease.release().await.ok()?;Some(v)},
                     _=>{lease.discard();None}
                 }
             },
@@ -157,16 +197,18 @@ impl DbPools {
         }
     }
 }
-fn db_submit(engine:i32,key:i64)->Option<u64>{
-    if !(1..=2).contains(&engine)||key<1{return None}
+
+fn db_submit(engine:i32,key:i64,count:i32,canary:bool)->Option<u64>{
+    if !(1..=2).contains(&engine)||!(1..=8).contains(&key)||!(1..=8).contains(&count)||key+i64::from(count)>9||(canary&&count!=1){return None}
     ACTIVE.with(|cell|{
         let mut cell=cell.borrow_mut();let s=cell.as_mut()?;
         if s.watches.len()>=MAX_WATCHES{return None}
+        if s.watches.values().filter(|p|p.database).count()>=MAX_DB_OPERATIONS{return None}
         let pools=s.db.clone()?;
         if (engine==1&&pools.mysql.is_none())||(engine==2&&pools.pg.is_none()){return None}
         let id=ticket()?;let scope=s.id;let tx=s.tx.clone();
         let task=s.rt.spawn(async move{
-            let value=pools.lookup(engine,key).await;
+            let value=pools.lookup(engine,key,count,canary).await;
             let _=tx.send(Completion{scope,id,status:if value.is_some(){1}else{-1},value});
         });
         s.watches.insert(id,Pending{task,database:true});Some(id)

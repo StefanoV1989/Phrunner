@@ -76,10 +76,12 @@ jobs:
           sql='CREATE TABLE isekai_probe (id BIGINT PRIMARY KEY, val BIGINT NOT NULL); INSERT INTO isekai_probe VALUES (1,11),(2,22),(3,33),(4,44),(5,55),(6,66),(7,77),(8,88);'
           MYSQL_PWD=isekai-ci-password mysql -h 127.0.0.1 -u isekai isekai -e "$sql"
           PGPASSWORD=isekai-ci-password psql -h 127.0.0.1 -U isekai -d isekai -v ON_ERROR_STOP=1 -c "$sql"
-      - name: Real embedded HTTP native contexts and DB lookup
+      - name: Real embedded HTTP native contexts and DB lease batches
         run: |
           .build/php/bin/php -l experiments/isekai-db-context/index.php
           python3 -u experiments/isekai-db-context/test.py
+          test "$(MYSQL_PWD=isekai-ci-password mysql -N -B -h 127.0.0.1 -u isekai isekai -e 'SELECT SUM(val) FROM isekai_probe')" = 396
+          test "$(PGPASSWORD=isekai-ci-password psql -h 127.0.0.1 -U isekai -d isekai -Atc 'SELECT SUM(val) FROM isekai_probe')" = 396
       - uses: actions/upload-artifact@v4
         if: always()
         with:
