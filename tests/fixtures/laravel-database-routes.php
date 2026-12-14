@@ -166,9 +166,16 @@ Route::post('/__db_cleanup_dirty', static function () {
 });
 Route::get('/__db_cleanup_clean', static function () {
     $db=DB::connection();
-    if ($db->transactionLevel()!==0 || $db->getRawPdo()!==null || $db->getRawReadPdo()!==null ||
-        $db->getRawDirectPdo()!==null || $db->getQueryLog()!==[]) throw new RuntimeException('Logical DB state retained');
+    $state=[
+        'transaction'=>$db->transactionLevel()===0,
+        'write'=>$db->getRawPdo()===null,
+        'read'=>$db->getRawReadPdo()===null,
+        'direct'=>$db->getRawDirectPdo()===null,
+        'log'=>$db->getQueryLog()===[],
+    ];
+    // Fixture-only boolean diagnostic, no SQL, credentials or record values.
+    if (in_array(false,$state,true)) return response()->json(['clean'=>false,'checks'=>$state],500);
     $db->disableQueryLog();
-    if ($db->table('phrunner_bench_writes')->count()!==0) throw new RuntimeException('Unfinished transaction leaked');
+    if ($db->table('phrunner_bench_writes')->count()!==0) return response()->json(['clean'=>false,'checks'=>['rollback'=>false]],500);
     return response()->json(['clean'=>true,'boot'=>app('fixture.boot'),'autoload'=>app('fixture.autoload')]);
 });

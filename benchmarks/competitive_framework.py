@@ -192,11 +192,15 @@ def stop(label):
     (OUT/(label+'.log')).write_text(log)
     remove()
     return log
-def mode_probes(mode):
+def mode_probes(mode, *, sequential=False):
     # Untagged mutable service is deliberately tested only on fresh-container arms.
     if S.get('symfony_sandbox') and mode in ('saker-callback-sandbox','fpm-sandbox','franken-worker-symfony-local'):
         return S['probes']+S['sandbox_probes']
-    extra=S.get('mode_extra_probes',{}).get(mode,[])
+    # Paired, worker-local lifecycle probes run only during the one-worker
+    # sequential acceptance phase. Broadcasting these to a multi-worker
+    # executor cannot prove that the dirty/clean pair sees the same context
+    # and nested leases may exhaust the shared connection capacity.
+    extra=S.get('mode_extra_probes',{}).get(mode,[]) if sequential else []
     if mode.endswith('-pool') and S.get('pool_probes'):
         return S['probes']+S['pool_probes']+extra
     if mode in S.get('stock_pdo_modes',[]):
@@ -205,7 +209,7 @@ def mode_probes(mode):
 
 def probe(mode):
     seen=[]
-    for case in mode_probes(mode):
+    for case in mode_probes(mode,sequential=True):
         seen.append(verify(case))
     check_db()
     a={x.get('autoload') for x in seen}; b={x.get('boot') for x in seen}

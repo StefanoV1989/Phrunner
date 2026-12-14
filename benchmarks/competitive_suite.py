@@ -74,9 +74,12 @@ if '--mysql-db' in sys.argv[3:]:
     if '--laravel-cleanup-screen' in sys.argv[3:]:
         assert '--mysql-poll-read' in sys.argv[3:]
         suite['pool_variants']['saker-callback-warm-poll-baseline-pool']=dict(PHRUNNER_NATIVE_MYSQL_POLL_READ='1',SAKER_FIXTURE_LEGACY_CLEANUP='1')
+        # Four ordered dirty/clean pairs on one worker, with the ordinary
+        # per-generation markers proving reuse. Concurrent timed samples
+        # retain the normal rollback, dirty-session and identity probes.
         suite['mode_extra_probes']={'saker-callback-warm-poll-pool':[
             dict(path='/__db_cleanup_dirty',method='POST',expected_json=dict(dirty=True)),
-            dict(path='/__db_cleanup_clean',expected_json=dict(clean=True))]}
+            dict(path='/__db_cleanup_clean',expected_json=dict(clean=True))]*4}
     if '--laravel-connector-diagnostic' in sys.argv[3:]:
         assert '--mysql-poll-read' in sys.argv[3:]
         suite['probes'].append(dict(path='/__db_connector_baseline',expected_json=dict(clean=True)))
