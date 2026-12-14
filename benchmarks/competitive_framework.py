@@ -11,6 +11,8 @@ P.add_argument('--seconds',type=int,default=3)
 P.add_argument('--concurrency',type=int,nargs='+',default=[25,64])
 P.add_argument('--soak-modes',nargs='+',default=None,help='focused order and sustained-load diagnostic instead of the full matrix')
 P.add_argument('--callback-jit-matrix',action='store_true')
+P.add_argument('--matrix-fail-fast',action='store_true',help='abort required matrix on a rejected probe or failed sample')
+P.add_argument('--matrix-probes-only',action='store_true',help='validate all selected modes/JIT/workload probes without timing')
 P.add_argument('--matrix-workers',type=int,nargs='+',default=[4,32])
 P.add_argument('--matrix-jits',nargs='+',choices=['disable','tracing','function'],default=['disable','tracing','function'])
 P.add_argument('--matrix-modes',nargs='+',default=None)
@@ -416,6 +418,12 @@ def callback_jit_matrix(config):
             print('SAKER_CALLBACK_JIT_PROBE_REJECTED',mode,jit,repr(e),flush=True)
         finally:
             stop(label);persist()
+    if args.matrix_fail_fast or args.matrix_probes_only:
+        rejected=[key for key,state in probes.items() if not state['accepted']]
+        assert not rejected,('required callback probes rejected',rejected)
+    if args.matrix_probes_only:
+        print('SAKER_CALLBACK_JIT_PROBES_OK',len(probes),flush=True)
+        return
     # Interleave configuration order across rounds, never compare a later
     # concurrency window on an older application with a fresh earlier window.
     for rnd in range(args.repeats):
@@ -477,6 +485,8 @@ def callback_jit_matrix(config):
                 except AssertionError as e:
                     failures.append(dict(label=label,reason=str(e)))
             persist()
+            if args.matrix_fail_fast and failures:
+                raise AssertionError(('required callback sample failed',failures[-1]))
     report=['# Matched framework JIT and worker-count screening' if args.matched_reference_matrix else '# Callback JIT and worker-count screening','',
         'Same host, fresh server per sample, 3s warmup; verified HTTP JIT status, exact body parity, concurrent isolation before/after. Cgroup memory includes cache. Incomplete configurations excluded.','',
         '| Runtime | Workers | JIT | Endpoint | C | RPS median | p95 ms | p99 ms | CPU % | RAM MiB |',
