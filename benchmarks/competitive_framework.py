@@ -78,6 +78,45 @@ def check_db():
         assert out(S['db_check']['command']).strip()==S['db_check']['expected'],'DB fixture residue'
 def remove():
     sp.run(['docker','rm','-f',N],stdout=sp.DEVNULL,stderr=sp.DEVNULL)
+def laravel_manifest_preflight(mode,env,config):
+    """Prepare the exact provider manifests before any generation watcher starts.
+    The fixture toggles Octane providers across arms; a shared services.php
+    compiled inside a watched app can trigger a deployment fence on cold boot.
+    Keep the prebuilt generated metadata immutable and separate per server run.
+    """
+    cache=pathlib.Path(tempfile.mkdtemp(prefix='laravel-manifest-',dir=config))
+    cache.chmod(0o777)
+    mount='/run/saker-fixture-manifest'
+    env.update(APP_RUNNING_IN_CONSOLE='false',
+        APP_PACKAGES_CACHE=mount+'/packages.php',APP_SERVICES_CACHE=mount+'/services.php')
+    php=r'''
+        require '/app/vendor/autoload.php';
+        define('SAKER_FIXTURE_OCTANE_AUTOLOAD','manifest-preflight');
+        $app=require '/app/bootstrap/app.php';
+        if (getenv('SAKER_COMPARE_OCTANE')==='1' || getenv('SAKER_COMPARE_SANDBOX')==='1') {
+            (new \Laravel\Octane\ApplicationFactory($app->basePath()))->bootstrap($app);
+        } else {
+            $app->instance('request',\Illuminate\Http\Request::create('/'));
+            $app->make(\Illuminate\Contracts\Http\Kernel::class)->bootstrap();
+        }
+    '''
+    cmd=['docker','run','--rm','--network','host','--cpuset-cpus='+CPUS,
+        '-v',str(APP)+':/app','-v',str(cache)+':'+mount,'--entrypoint','php']
+    for k,v in env.items():cmd+=['-e',k+'='+str(v)]
+    cmd+=['saker-competitive-fpm','-r',php]
+    result=sp.run(cmd,text=True,capture_output=True)
+    if result.returncode:
+        print('LARAVEL_MANIFEST_PREFLIGHT_FAILED',mode,result.stdout,result.stderr,flush=True)
+        result.check_returncode()
+    import hashlib
+    hashes={}
+    for name in ('packages.php','services.php'):
+        p=cache/name
+        assert p.is_file() and p.stat().st_size>0,(mode,'missing prebuilt manifest',name)
+        hashes[name]=hashlib.sha256(p.read_bytes()).hexdigest()
+    print('LARAVEL_MANIFEST_PREFLIGHT',mode,json.dumps(hashes),flush=True)
+    return ['-v',str(cache)+':'+mount+':ro']
+
 def start(mode,workers,config,jit=None):
     remove()
     env=dict(S.get('environment',{}))
@@ -95,8 +134,10 @@ def start(mode,workers,config,jit=None):
         if mode=='franken-worker-octane':
             env.update(APP_BASE_PATH='/app',MAX_REQUESTS='10000',OCTANE_SERVER='frankenphp')
     if mode.endswith('-pool'):env.update(S['pool'])
+    manifest_mount=laravel_manifest_preflight(mode,env,config) if S.get('sandbox') else []
     base=['docker','run','-d','--name',N,'--network','host','--cpuset-cpus='+CPUS,'--memory=2g','--pids-limit=512',
           '-v',str(APP)+':/app']
+    base+=manifest_mount
     for k,v in env.items():base+=['-e',k+'='+str(v)]
     if mode.startswith('saker'):
         p=config/'saker.toml'
