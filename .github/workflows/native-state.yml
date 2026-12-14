@@ -1,0 +1,14 @@
+name: Saker Native module state prototype
+on:
+  push:
+    branches: [feat/native-module-state]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  state:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo test --manifest-path native-modules/state/Cargo.toml
