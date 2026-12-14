@@ -10,18 +10,31 @@ use Symfony\Component\HttpFoundation\BinaryFileResponse;
 /** Bounded stateless HTTP subset. No implicit worker activation or replay. */
 final class Http
 {
+    /** Prefer the public engine API; old native releases remain supported. */
+    private static function nativeFunctions(): ?array
+    {
+        foreach ([['saker_run_once', 'saker_on_request'], ['phrunner_run_once', 'phrunner_on_request']] as [$once, $onRequest]) {
+            if (function_exists($once) && function_exists($onRequest)
+                && (new \ReflectionFunction($once))->isInternal()
+                && (new \ReflectionFunction($onRequest))->isInternal()) {
+                return [$once, $onRequest];
+            }
+        }
+        return null;
+    }
+
     public static function available(): bool
     {
-        return function_exists('phrunner_run_once') && function_exists('phrunner_on_request')
-            && (new \ReflectionFunction('phrunner_run_once'))->isInternal()
-            && (new \ReflectionFunction('phrunner_on_request'))->isInternal();
+        return self::nativeFunctions() !== null;
     }
 
     public static function register(callable $factory, callable $handle, bool $warm): bool
     {
-        if (!self::available()) return false;
-        $resident = \phrunner_run_once(static fn() => $warm ? $factory() : null);
-        \phrunner_on_request(static function (array $input) use ($factory, $handle, $resident, $warm): array {
+        $api = self::nativeFunctions();
+        if ($api === null) return false;
+        [$once, $onRequest] = $api;
+        $resident = $once(static fn() => $warm ? $factory() : null);
+        $onRequest(static function (array $input) use ($factory, $handle, $resident, $warm): array {
             return self::dispatch($input, static fn(Request $request) => $handle($warm ? $resident : $factory(), $request));
         });
         return true;

@@ -107,6 +107,10 @@ jobs:
             if [[ "${{ contains(github.event.head_commit.message, '[callback-jit-matrix]') }}" == "true" ]]; then
               extra=(--callback-jit-matrix --concurrency 1 25 64 100 --seconds 5 --repeats 3)
             fi
+            if [[ "${{ contains(github.event.head_commit.message, '[sandbox-worker-sweep]') }}" == "true" ]]; then
+              test "$framework" = laravel
+              extra=(--callback-jit-matrix --matrix-modes saker-callback-sandbox --matrix-workers 4 8 16 32 --matrix-jits disable tracing --concurrency 1 25 64 100 --seconds 5 --repeats 3)
+            fi
             if [[ "${{ contains(github.event.head_commit.message, '[callback-soak]') }}" == "true" ]]; then
               if [[ "$framework" == laravel ]]; then
                 extra=(--soak-modes saker-callback-local saker-callback-warm)

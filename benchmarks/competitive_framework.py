@@ -11,6 +11,9 @@ P.add_argument('--seconds',type=int,default=3)
 P.add_argument('--concurrency',type=int,nargs='+',default=[25,64])
 P.add_argument('--soak-modes',nargs='+',default=None,help='focused order and sustained-load diagnostic instead of the full matrix')
 P.add_argument('--callback-jit-matrix',action='store_true')
+P.add_argument('--matrix-workers',type=int,nargs='+',default=[4,32])
+P.add_argument('--matrix-jits',nargs='+',choices=['disable','tracing','function'],default=['disable','tracing','function'])
+P.add_argument('--matrix-modes',nargs='+',default=None)
 P.add_argument('--sandbox-gate',action='store_true',help='focused sandbox isolation and sustained diagnostics')
 P.add_argument('--matrix-endpoints',nargs='+',default=None,help='subset of suite workload names for focused JIT matrix')
 args=P.parse_args()
@@ -274,11 +277,16 @@ def soak(config):
 def callback_jit_matrix(config):
     """Same host, fresh process per sample; no canaries during timed C1 or load."""
     modes=CALLBACK_MODES + ([m+'-pool' for m in CALLBACK_MODES] if S.get('pool') else [])
+    if args.matrix_modes is not None:
+        assert len(set(args.matrix_modes))==len(args.matrix_modes) and set(args.matrix_modes)<=set(modes),args.matrix_modes
+        modes=args.matrix_modes
     assert modes,'no callback modes'
+    assert len(set(args.matrix_workers))==len(args.matrix_workers) and all(1<=w<=64 for w in args.matrix_workers),args.matrix_workers
+    assert len(set(args.matrix_jits))==len(args.matrix_jits),args.matrix_jits
     workloads=[c for c in S['workloads'] if args.matrix_endpoints is None or c['name'] in args.matrix_endpoints]
     assert workloads and (args.matrix_endpoints is None or set(args.matrix_endpoints)=={c['name'] for c in workloads})
-    jits=('disable','tracing','function')
-    combos=list(itertools.product(modes,(4,32),jits,workloads,args.concurrency))
+    jits=args.matrix_jits
+    combos=list(itertools.product(modes,args.matrix_workers,jits,workloads,args.concurrency))
     probes={}
     failures=[]
     def jit_status(jit):
