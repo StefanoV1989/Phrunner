@@ -4,6 +4,7 @@ on:
     branches: [feat/sandbox-snapshot-probe]
     paths:
       - '.github/workflows/openswoole-io-retry.yml'
+      - 'experiments/openswoole-io-retry/**'
   workflow_dispatch:
 permissions:
   contents: read

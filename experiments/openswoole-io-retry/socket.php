@@ -98,9 +98,9 @@ if($engine==='serial'){
             // which may only be provided by the optional userland library.
             $scheduler=new \OpenSwoole\Coroutine\Scheduler();
             foreach($ids as $i){
-                if(!$scheduler->add(static fn()=>$task($i,$coroutineExchange)))throw new RuntimeException('scheduler add failed');
+                if($scheduler->add(static fn()=>$task($i,$coroutineExchange))===false)throw new RuntimeException('scheduler add failed');
             }
-            if(!$scheduler->start())throw new RuntimeException('scheduler start failed');
+            if($scheduler->start()===false)throw new RuntimeException('scheduler start failed');
         }else throw new RuntimeException('unknown engine');
     }
 }
