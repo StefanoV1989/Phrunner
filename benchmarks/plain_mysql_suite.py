@@ -3,6 +3,7 @@
 import json,pathlib,shutil,sys
 ROOT=pathlib.Path(__file__).resolve().parents[1]
 app=pathlib.Path(sys.argv[1])
+pg='--postgres' in sys.argv[3:]
 shutil.copytree(ROOT/'applications/mysql-benchmark',app)
 shutil.copyfile(ROOT/'compat/phrunner.php',app/'compat.php')
 # Move dispatch outside the public root; load its declarations once via bootstrap.
@@ -34,17 +35,30 @@ phrunner_on_request(static function () use ($stable):void {
     }
     if ($path==='/__db_pool_isolation') {
         $db=bench_db();
-        $row=$db->query("SELECT @saker_pool_canary AS marker, @@autocommit AS ac, DATABASE() AS db")->fetch(PDO::FETCH_ASSOC);
-        if ($row['marker']!==null || (int)$row['ac']!==1 || $row['db']!=='phrunner_ci') throw new RuntimeException('Dirty pooled session');
-        $db->exec("SET @saker_pool_canary = 'synthetic'");
+        if ($db->getAttribute(PDO::ATTR_DRIVER_NAME)==='pgsql') {
+            $row=$db->query("SELECT current_setting('application_name') AS marker, current_database() AS db, to_regclass('pg_temp.saker_pool_canary') IS NULL AS temp_clean, NOT EXISTS(SELECT 1 FROM pg_prepared_statements WHERE name='saker_pool_probe') AS prepared_clean, NOT EXISTS(SELECT 1 FROM pg_locks WHERE locktype='advisory' AND pid=pg_backend_pid()) AS locks_clean, NOT EXISTS(SELECT 1 FROM pg_listening_channels()) AS listen_clean")->fetch(PDO::FETCH_ASSOC);
+            if ($row['marker']!=='' || $row['db']!=='phrunner_ci' || $db->inTransaction()
+                || $row['temp_clean']!==true || $row['prepared_clean']!==true || $row['locks_clean']!==true || $row['listen_clean']!==true) throw new RuntimeException('Dirty PostgreSQL pooled session');
+            $db->exec("SET application_name='synthetic'; CREATE TEMP TABLE saker_pool_canary(v int); PREPARE saker_pool_probe AS SELECT 1; SELECT pg_advisory_lock(941338); LISTEN saker_pool_channel");
+        } else {
+            $row=$db->query("SELECT @saker_pool_canary AS marker, @@autocommit AS ac, DATABASE() AS db")->fetch(PDO::FETCH_ASSOC);
+            if ($row['marker']!==null || (int)$row['ac']!==1 || $row['db']!=='phrunner_ci') throw new RuntimeException('Dirty pooled session');
+            $db->exec("SET @saker_pool_canary = 'synthetic'");
+        }
         echo '{"clean":true}';
         return;
     }
     if ($path==='/__db_rollback') {
         $db=bench_db();
         $db->beginTransaction();
-        $db->exec("INSERT INTO phrunner_bench_writes (value) VALUES ('rollback')");
-        $id=$db->lastInsertId();
+        if ($db->getAttribute(PDO::ATTR_DRIVER_NAME)==='pgsql') {
+            $insert=$db->query("INSERT INTO phrunner_bench_writes (value) VALUES ('rollback') RETURNING id");
+            $id=$insert->fetchColumn();
+            $insert->closeCursor();
+        } else {
+            $db->exec("INSERT INTO phrunner_bench_writes (value) VALUES ('rollback')");
+            $id=$db->lastInsertId();
+        }
         $db->rollBack();
         $q=$db->prepare('SELECT COUNT(*) FROM phrunner_bench_writes WHERE id=?');
         $q->execute([$id]);
@@ -74,4 +88,12 @@ suite=dict(plain_php=True,callback=True,callback_modes=['warm'],probes=probes,
         dict(name='db-user',path='/user',expected=compact(dict(id=42,name='Author 42'))),
         dict(name='db-search',path='/search',expected=compact([dict(id=i,title='Post '+str(i),author='Author '+str((i-1)%100+1)) for i in range(100,125)])),
         dict(name='db-crud',path='/crud',method='POST',expected='{"ok":true}')])
+if pg:
+    suite['database_engine']='postgres'
+    suite['environment']['PHRUNNER_BENCH_DSN']='pgsql:host=127.0.0.1;port=15432;dbname=phrunner_ci;sslmode=disable'
+    suite['pool']=dict(PHRUNNER_PG_POOL_DSN='host=127.0.0.1 port=15432 dbname=phrunner_ci user=phrunner_ci password='+pwd+' sslmode=disable connect_timeout=5',
+        PHRUNNER_PG_POOL_SIZE='16',PHRUNNER_NATIVE_PG_KEEPALIVE_SECONDS='30')
+    suite.pop('pool_variants')
+    suite.pop('db_diagnostics')
+    suite['db_check']=dict(command=['docker','exec','-e','PGPASSWORD='+pwd,'saker-fixture-postgres','psql','-w','-h','127.0.0.1','-p','15432','-U','phrunner_ci','-d','phrunner_ci','-Atc','SELECT COUNT(*) FROM phrunner_bench_writes'],expected='0')
 pathlib.Path(sys.argv[2]).write_text(json.dumps(suite,indent=2))

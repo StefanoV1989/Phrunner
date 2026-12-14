@@ -469,17 +469,22 @@ def callback_jit_matrix(config):
                 try:
                     row['sampled_generations'],row['scheduled_rotations']=lifecycle(mode,workers,markers,log)
                     if mode.endswith('-pool') and case.get('uses_database',True):
-                        a=re.search(r'MYSQL_NATIVE_STATS created=(\d+) reused=(\d+) reset=(\d+) discarded=(\d+) drained=true',log)
-                        b=re.search(r'MYSQL_NATIVE_PHYSICAL leases=(\d+)',log)
-                        assert a and b and int(a[2])>0 and int(a[4])==0 and int(b[1])>0,'physical pool reuse not proven'
-                        row['native_pool']=dict(created=int(a[1]),reused=int(a[2]),reset=int(a[3]),discarded=int(a[4]),leases=int(b[1]),drained=True)
-                        row['native_pool_profile']=[line for line in log.splitlines() if line.startswith(('MYSQL_PROXY_PROFILE ','MYSQL_NATIVE_PROFILE_BYTES ','MYSQL_NATIVE_DIRECT_AUTH ','MYSQL_NATIVE_PHYSICAL ','MYSQL_NATIVE_ACQUISITION '))]
-                        if S.get('db_diagnostics'):
-                            assert int(a[3])>=int(b[1]),'logical lease without acknowledged reset'
-                        if S.get('pool_variants'):
-                            want_poll=S['pool_variants'].get(mode,{}).get('PHRUNNER_NATIVE_MYSQL_POLL_READ')=='1'
-                            assert ('MYSQL_NATIVE_READ_PATH poll='+str(want_poll).lower()) in log,'incorrect read path'
-                            row['native_poll_read']=want_poll
+                        if S.get('database_engine')=='postgres':
+                            m=re.search(r'POSTGRES_LIBPQ_POOL_STATS created=(\d+) reused=(\d+) reset=(\d+) discarded=(\d+) saturated=(\d+) drained=true',log)
+                            assert m and int(m[2])>0 and int(m[3])>=int(m[2]) and int(m[4])==0 and int(m[5])==0,'PostgreSQL physical reuse/reset not proven'
+                            row['native_pool']=dict(created=int(m[1]),reused=int(m[2]),reset=int(m[3]),discarded=int(m[4]),saturated=int(m[5]),drained=True)
+                        else:
+                            a=re.search(r'MYSQL_NATIVE_STATS created=(\d+) reused=(\d+) reset=(\d+) discarded=(\d+) drained=true',log)
+                            b=re.search(r'MYSQL_NATIVE_PHYSICAL leases=(\d+)',log)
+                            assert a and b and int(a[2])>0 and int(a[4])==0 and int(b[1])>0,'physical pool reuse not proven'
+                            row['native_pool']=dict(created=int(a[1]),reused=int(a[2]),reset=int(a[3]),discarded=int(a[4]),leases=int(b[1]),drained=True)
+                            row['native_pool_profile']=[line for line in log.splitlines() if line.startswith(('MYSQL_PROXY_PROFILE ','MYSQL_NATIVE_PROFILE_BYTES ','MYSQL_NATIVE_DIRECT_AUTH ','MYSQL_NATIVE_PHYSICAL ','MYSQL_NATIVE_ACQUISITION '))]
+                            if S.get('db_diagnostics'):
+                                assert int(a[3])>=int(b[1]),'logical lease without acknowledged reset'
+                            if S.get('pool_variants'):
+                                want_poll=S['pool_variants'].get(mode,{}).get('PHRUNNER_NATIVE_MYSQL_POLL_READ')=='1'
+                                assert ('MYSQL_NATIVE_READ_PATH poll='+str(want_poll).lower()) in log,'incorrect read path'
+                                row['native_poll_read']=want_poll
                     rows.append(row)
                     print('SAKER_CALLBACK_JIT_SAMPLE',json.dumps(row),flush=True)
                 except AssertionError as e:

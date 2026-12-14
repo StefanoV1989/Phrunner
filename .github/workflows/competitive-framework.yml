@@ -13,7 +13,7 @@ jobs:
       - uses: actions/checkout@v4
       - name: Validate benchmark harness before compilation
         run: |
-          python3 -m py_compile benchmarks/competitive_framework.py benchmarks/competitive_suite.py tests/laravel_native_lifecycle.py tests/symfony_native_lifecycle.py
+          python3 -m py_compile benchmarks/competitive_framework.py benchmarks/competitive_suite.py benchmarks/plain_mysql_suite.py tests/laravel_native_lifecycle.py tests/symfony_native_lifecycle.py
           bash -n scripts/build-competitive-images.sh
       - name: Install native dependencies
         run: |
@@ -81,8 +81,33 @@ jobs:
           test "$(mysql_admin 'SELECT CONCAT(@@GLOBAL.innodb_flush_log_at_trx_commit,"/",@@GLOBAL.sync_binlog);')" = 1/1
           mysql_admin 'SELECT @@GLOBAL.innodb_flush_log_at_trx_commit,@@GLOBAL.sync_binlog,@@GLOBAL.log_bin;' > competitive-results/plain/durability.tsv
           python3 -u benchmarks/competitive_framework.py --app "$base/app" --suite "$base/suite.json" --binary-dir "$RUNNER_TEMP/saker-bin" --output competitive-results/plain --callback-jit-matrix --matched-reference-matrix --matrix-modes saker-classic saker-classic-pool saker-classic-poll-pool saker-callback-warm saker-callback-warm-pool saker-callback-warm-poll-pool --matrix-workers 4 16 --matrix-jits tracing --concurrency 64 --seconds 5 --repeats 2
+      - name: Prepare disposable durable PostgreSQL benchmark
+        if: ${{ contains(github.event.head_commit.message, '[plain-postgres-pool]') }}
+        run: |
+          docker run -d --name saker-fixture-postgres --network host \
+            -e POSTGRES_USER=phrunner_ci -e POSTGRES_PASSWORD=phrunner-ci-test-only \
+            -e POSTGRES_DB=phrunner_ci -e 'POSTGRES_INITDB_ARGS=--auth-host=scram-sha-256 --auth-local=trust' postgres:17 \
+            -c listen_addresses=127.0.0.1 -c port=15432 -c fsync=on -c synchronous_commit=on -c full_page_writes=on
+          for i in {1..90}; do
+            if docker exec saker-fixture-postgres pg_isready -h 127.0.0.1 -p 15432 -U phrunner_ci -d phrunner_ci; then break; fi
+            sleep 1
+          done
+          pg_query() { docker exec -e PGPASSWORD=phrunner-ci-test-only saker-fixture-postgres psql -w -h 127.0.0.1 -p 15432 -U phrunner_ci -d phrunner_ci -Atc "$1"; }
+          test "$(pg_query "SELECT current_setting('fsync')||'/'||current_setting('synchronous_commit')||'/'||current_setting('full_page_writes')")" = on/on/on
+          mkdir -p competitive-results/plain-postgres
+          pg_query "SELECT current_setting('fsync')||'/'||current_setting('synchronous_commit')||'/'||current_setting('full_page_writes')" > competitive-results/plain-postgres/durability.txt
+          export PHP_INI_SCAN_DIR= PHRUNNER_BENCH_DSN='pgsql:host=127.0.0.1;port=15432;dbname=phrunner_ci;sslmode=disable'
+          export PHRUNNER_BENCH_USER=phrunner_ci PHRUNNER_BENCH_PASSWORD=phrunner-ci-test-only PHRUNNER_BENCH_SEED=disposable-only PHRUNNER_BENCH_PERSISTENT=0
+          .build/php/bin/php -c php.ini applications/mysql-benchmark/seed.php
+      - name: Validate PostgreSQL direct and native pool on plain PHP
+        if: ${{ contains(github.event.head_commit.message, '[plain-postgres-pool]') }}
+        run: |
+          base="$RUNNER_TEMP/competitive-plain-postgres"
+          mkdir -p "$base"
+          python3 benchmarks/plain_mysql_suite.py "$base/app" "$base/suite.json" --postgres
+          python3 -u benchmarks/competitive_framework.py --app "$base/app" --suite "$base/suite.json" --binary-dir "$RUNNER_TEMP/saker-bin" --output competitive-results/plain-postgres --callback-jit-matrix --matched-reference-matrix --matrix-fail-fast --matrix-modes saker-classic saker-classic-pool saker-callback-warm saker-callback-warm-pool --matrix-workers 4 16 --matrix-jits tracing --concurrency 64 --seconds 5 --repeats 2
       - name: Prepare and compare real Laravel and Symfony
-        if: ${{ !contains(github.event.head_commit.message, '[plain-mysql-poll]') }}
+        if: ${{ !contains(github.event.head_commit.message, '[plain-mysql-poll]') && !contains(github.event.head_commit.message, '[plain-postgres-pool]') }}
         run: |
           export PHP_INI_SCAN_DIR=
           PHP_BIN="$PWD/.build/php/bin/php"
