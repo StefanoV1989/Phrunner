@@ -3,7 +3,7 @@
 //! Tokio is used only for socket readiness/timeouts and asynchronous reset.
 //! No raw socket or borrowed PHP data escapes into a task.
 use super::*;
-use tokio::io::AsyncBufReadExt;
+use tokio::io::{AsyncBufRead,AsyncBufReadExt};
 
 use super::framing::{Phase,command_phase,next_phase,frame_len};
 
