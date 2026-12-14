@@ -67,15 +67,19 @@ if($engine==='parallel'){
         }elseif($engine==='swoole'){
             \Swoole\Coroutine\run(static function()use($ids,$task){
                 foreach($ids as $i)\Swoole\Coroutine::create(static fn()=>$task($i,static function(int $us){
-                    if($us)\Swoole\Coroutine::sleep($us/1e6);
-                    else \Swoole\Coroutine::sleep(.000001);
+                    // Use integer milliseconds and a coroutine channel, avoiding sleep() signature differences.
+                    $channel=new \Swoole\Coroutine\Channel(1);
+                    $timer=\Swoole\Timer::after(max(1,(int)ceil($us/1000)),static function()use($channel){$channel->push(true);});
+                    if($timer===false||$channel->pop(2.0)!==true)throw new RuntimeException('timer failed');
                 }));
             });
         }elseif(str_starts_with($engine,'openswoole')){
             \OpenSwoole\Coroutine::run(static function()use($ids,$task){
                 foreach($ids as $i)\OpenSwoole\Coroutine::create(static fn()=>$task($i,static function(int $us){
-                    if($us)\OpenSwoole\Coroutine::sleep($us/1e6);
-                    else \OpenSwoole\Coroutine::sleep(.000001);
+                    // Use integer milliseconds and a coroutine channel, avoiding sleep() signature differences.
+                    $channel=new \OpenSwoole\Coroutine\Channel(1);
+                    $timer=\OpenSwoole\Timer::after(max(1,(int)ceil($us/1000)),static function()use($channel){$channel->push(true);});
+                    if($timer===false||$channel->pop(2.0)!==true)throw new RuntimeException('timer failed');
                 }));
             });
         }else throw new RuntimeException('unknown engine');

@@ -24,7 +24,7 @@ jobs:
         run: |
           base=php:8.5.13-cli-trixie
           if [[ "$ARM" == parallel ]]; then base=php:8.5.13-zts-trixie; fi
-          printf 'FROM %s\nRUN apt-get update && apt-get install -y --no-install-recommends python3 util-linux git unzip libssl-dev && rm -rf /var/lib/apt/lists/*\n' "$base" > /tmp/saker-concurrency.Dockerfile
+          printf 'FROM %s\nRUN apt-get update && apt-get install -y --no-install-recommends python3 util-linux git unzip libssl-dev libbrotli-dev && rm -rf /var/lib/apt/lists/*\n' "$base" > /tmp/saker-concurrency.Dockerfile
           case "$ARM" in
             swoole) printf 'RUN yes "" | pecl install swoole-6.3.0 && docker-php-ext-enable swoole\n' >> /tmp/saker-concurrency.Dockerfile ;;
             openswoole) printf 'RUN yes "" | pecl install openswoole-26.2.0 && docker-php-ext-enable openswoole\n' >> /tmp/saker-concurrency.Dockerfile ;;
