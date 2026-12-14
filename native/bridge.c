@@ -442,6 +442,9 @@ PHP_FUNCTION(server_revoke_download) {
 extern int64_t pr_isekai_io_watch(int fd,uint64_t ms);
 extern int64_t pr_isekai_io_next(uint64_t ms,int *status,int *has_value,int64_t *value);
 extern int pr_isekai_scope_active(void);
+extern uint64_t pr_isekai_scope_id(void);
+extern void pr_isekai_scope_seal(void);
+static int pr_isekai_enabled;
 extern int64_t pr_isekai_db_submit(int engine,int64_t key,int count,int canary);
 extern int pr_isekai_io_cancel(uint64_t id);
 ZEND_BEGIN_ARG_INFO_EX(arginfo_isekai_watch,0,0,2)
@@ -460,7 +463,7 @@ PHP_FUNCTION(saker_experimental_io_watch){
         Z_PARAM_RESOURCE(zstream)
         Z_PARAM_LONG(ms)
     ZEND_PARSE_PARAMETERS_END();
-    if(!ctx()||ms<1||ms>10000)RETURN_FALSE;
+    if(!ctx()||EG(active_fiber)||!pr_isekai_scope_active()||ms<1||ms>10000)RETURN_FALSE;
     php_stream *stream=NULL;php_socket_t fd=-1;
     php_stream_from_zval_no_verify(stream,zstream);
     if(!stream||php_stream_cast(stream,PHP_STREAM_AS_FD_FOR_SELECT|PHP_STREAM_CAST_INTERNAL,(void **)&fd,0)!=SUCCESS||fd<0)RETURN_FALSE;
@@ -492,7 +495,7 @@ PHP_FUNCTION(saker_experimental_io_cancel){
  * The frame is on the Fiber's own C stack. No zval is sent to Rust.
  * All ordinary PHP globals/objects/SAPI are still shared in this request. */
 enum {PR_ISEKAI_FIXED_CAPACITY=32};
-typedef struct {zend_fiber *owner;pr_context *request;zval state;uint64_t pending_db;} pr_isekai_value_frame;
+typedef struct {zend_fiber *owner;pr_context *request;zval state;uint64_t generation,pending_db;} pr_isekai_value_frame;
 static _Thread_local pr_isekai_value_frame *pr_isekai_frames[PR_ISEKAI_FIXED_CAPACITY];
 static int pr_isekai_value_ok(zval *v,unsigned depth,size_t *budget){
     if(depth>24||!*budget)return 0;
@@ -511,16 +514,26 @@ static int pr_isekai_value_ok(zval *v,unsigned depth,size_t *budget){
 }
 static pr_isekai_value_frame *pr_isekai_current(void){
     zend_fiber *owner=EG(active_fiber);
-    if(!owner||!ctx()||!pr_isekai_scope_active())return NULL;
+    uint64_t generation=pr_isekai_scope_id();
+    if(!owner||!ctx()||!generation)return NULL;
     for(size_t i=0;i<PR_ISEKAI_FIXED_CAPACITY;i++){
         pr_isekai_value_frame *f=pr_isekai_frames[i];
-        if(f&&f->owner==owner&&f->request==ctx())return f;
+        if(f&&f->owner==owner&&f->request==ctx()&&f->generation==generation)return f;
     }
     return NULL;
 }
 static int pr_isekai_frames_live(void){
     for(size_t i=0;i<PR_ISEKAI_FIXED_CAPACITY;i++)if(pr_isekai_frames[i])return 1;
     return 0;
+}
+/* Only the owner root may seal. Native work must finish before Zend
+ * destroys its request state; never recycle a suspended native frame. */
+static void pr_isekai_before_teardown(void){
+    if(!pr_isekai_enabled)return;
+    if(pr_isekai_frames_live()||EG(active_fiber)){
+        fprintf(stderr,"SAKER_ISEKAI_UNDRAINED_FRAME\n");fflush(stderr);_Exit(70);
+    }
+    pr_isekai_scope_seal();
 }
 ZEND_BEGIN_ARG_INFO_EX(arginfo_isekai_context_run,0,0,2)
     ZEND_ARG_TYPE_INFO(0,base,IS_ARRAY,0)
@@ -549,7 +562,7 @@ PHP_FUNCTION(saker_experimental_context_run){
     }
     for(size_t i=0;i<PR_ISEKAI_FIXED_CAPACITY;i++)if(!pr_isekai_frames[i]){slot=i;break;}
     if(slot==PR_ISEKAI_FIXED_CAPACITY){zend_throw_error(NULL,"Isekai context capacity");RETURN_THROWS();}
-    pr_isekai_value_frame frame={.owner=EG(active_fiber),.request=ctx()};
+    pr_isekai_value_frame frame={.owner=EG(active_fiber),.request=ctx(),.generation=pr_isekai_scope_id()};
     ZVAL_COPY(&frame.state,base);
     pr_isekai_frames[slot]=&frame;
     int rc=FAILURE;
@@ -643,6 +656,8 @@ extern void pr_mysql_handle_summary(void);
 const char *pr_php_version(void) { return PHP_VERSION; }
 int pr_init(const char *ini, const char *binary, int inline_persistent, const char *extra_ini) {
     pr_inline_mode=inline_persistent;
+    const char *isekai=getenv("SAKER_EXPERIMENTAL_ISEKAI_IO");
+    pr_isekai_enabled=isekai&&!strcmp(isekai,"1");
     signal(SIGPIPE,SIG_IGN);
     php_tsrm_startup();
     zend_signal_startup();
@@ -847,6 +862,7 @@ auto_classic_done:;
         fprintf(stderr,"PHrunner: PHP request startup failed\n");
         abort();
     }
+    pr_isekai_before_teardown();
     uint64_t shutdown_begin=req->profile?pr_now_ns():0;
     if(req->profile)res->execute_ns=pr_elapsed(execute_begin,shutdown_begin);
     zend_first_try {
@@ -2332,6 +2348,7 @@ static int pr_native_http_execute(const pr_request *req,pr_response *res) {
            BG(user_shutdown_function_names)||pr_http_unsupported_state()||pr_session_dirty()||!pr_session_files_only()||INI_INT("max_execution_time")!=persistent_timeout){good=0;goto finished;}
         if(pr_has_retained_fiber())pr_fiber_fail_closed();
         stage="request-cleanup";
+        pr_isekai_before_teardown();
         php_output_deactivate();
         pr_http_clear_globals();
         if(EG(exception)||BG(user_shutdown_function_names)||pr_http_unsupported_state()||pr_session_dirty()||
@@ -2357,6 +2374,7 @@ static int pr_native_http_execute(const pr_request *req,pr_response *res) {
         pr_http_clear_last_error();
 finished:
         if(pr_has_retained_fiber())pr_fiber_fail_closed();
+        pr_isekai_before_teardown();
         zend_unset_timeout();
         if(EG(exception)){zend_clear_exception();good=0;}
         // Do not persist a still-open built-in session on a rejected
@@ -2454,6 +2472,7 @@ int pr_persistent_execute(const pr_request *req,pr_response *res,const char *boo
         if (!Z_ISUNDEF(result)) zval_ptr_dtor(&result);
         if (EG(exception)) {zend_clear_exception();good=0;}
         if(pr_has_retained_fiber())pr_fiber_fail_closed();
+        pr_isekai_before_teardown();
         zend_unset_timeout();
         // A callback that changed its deadline must not alter subsequent jobs.
         if (INI_INT("max_execution_time")!=persistent_timeout) good=0;

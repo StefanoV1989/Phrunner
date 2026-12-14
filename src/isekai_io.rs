@@ -17,6 +17,8 @@ struct Scope {
     rx:mpsc::Receiver<Completion>,
     watches:HashMap<u64,Pending>,
     db:Option<DbPools>,
+    sealed:bool,
+    issued:usize,
 }
 thread_local! {static ACTIVE:RefCell<Option<Scope>>=const {RefCell::new(None)};}
 pub struct RequestGuard { id:u64, _owner:std::marker::PhantomData<std::rc::Rc<()>> }
@@ -27,20 +29,37 @@ impl RequestGuard {
             let mut s=s.borrow_mut();
             if s.is_some(){return None}
             let id=ticket()?;let (tx,rx)=mpsc::channel();
-            *s=Some(Scope{id,rt,tx,rx,watches:HashMap::new(),db});
+            *s=Some(Scope{id,rt,tx,rx,watches:HashMap::new(),db,sealed:false,issued:0});
             Some(Self{id,_owner:std::marker::PhantomData})
         })
+    }
+}
+impl Scope {
+    fn seal(&mut self){
+        if self.sealed{return}
+        self.sealed=true;
+        for pending in self.watches.values(){if !pending.database{pending.task.abort();}}
+        // Complete bounded submitted DB work; abort only readiness tasks.
+        // The scope remains sealed through Zend cleanup.
+        self.rt.block_on(async{for (_,pending) in self.watches.drain(){let _=pending.task.await;}});
+        while self.rx.try_recv().is_ok(){}
+    }
+    fn can_submit(&self)->bool{
+        // Bound total tickets as well as simultaneous watches: repeated
+        // cancel/submit cannot grow the unconsumed completion queue without limit.
+        !self.sealed&&self.watches.len()<MAX_WATCHES&&self.issued<4096
     }
 }
 impl Drop for RequestGuard {
     fn drop(&mut self){
         let mut scope=ACTIVE.with(|s|s.borrow_mut().take()).expect("missing Isekai I/O owner");
         assert_eq!(scope.id,self.id,"Isekai I/O owner mismatch");
-        for pending in scope.watches.values(){if !pending.database{pending.task.abort();}}
-        // Await cancellation, so duplicated descriptors cannot survive into the
-        // next request. No Zend memory is involved in this async work.
-        scope.rt.block_on(async{for (_,pending) in scope.watches.drain(){let _=pending.task.await;}});
+        scope.seal();
     }
+}
+fn scope_id()->u64{ACTIVE.with(|s|s.borrow().as_ref().filter(|s|!s.sealed).map_or(0,|s|s.id))}
+fn seal_current(){
+    ACTIVE.with(|cell|{if let Some(s)=cell.borrow_mut().as_mut(){s.seal();}});
 }
 fn dup_socket(fd:i32)->io::Result<OwnedFd>{
     let flags=unsafe{libc::fcntl(fd,libc::F_GETFL)};
@@ -55,7 +74,7 @@ fn watch(fd:i32,ms:u64)->Option<u64>{
     if ms==0||ms>MAX_MS{return None}
     ACTIVE.with(|cell|{
         let mut cell=cell.borrow_mut();let s=cell.as_mut()?;
-        if s.watches.len()>=MAX_WATCHES{return None}
+        if !s.can_submit(){return None}
         let fd=dup_socket(fd).ok()?;let id=ticket()?;let scope=s.id;let tx=s.tx.clone();
         let handle=s.rt.spawn(async move{
             // SAFETY: fd is an independently duplicated, exclusively owned
@@ -70,7 +89,7 @@ fn watch(fd:i32,ms:u64)->Option<u64>{
             };
             let _=tx.send(Completion{scope,id,status,value:None});
         });
-        s.watches.insert(id,Pending{task:handle,database:false});Some(id)
+        s.watches.insert(id,Pending{task:handle,database:false});s.issued+=1;Some(id)
     })
 }
 fn next(ms:u64)->Option<Completion>{
@@ -107,7 +126,11 @@ pub extern "C" fn pr_isekai_io_next(ms:u64,status:*mut i32,has_value:*mut i32,va
     match next(ms){Some(c)=>{unsafe{*status=c.status;*has_value=i32::from(c.value.is_some());*value=c.value.unwrap_or(0)};c.id as i64},None=>0}
 }
 #[no_mangle]
-pub extern "C" fn pr_isekai_scope_active()->i32{ACTIVE.with(|s|i32::from(s.borrow().is_some()))}
+pub extern "C" fn pr_isekai_scope_active()->i32{i32::from(scope_id()!=0)}
+#[no_mangle]
+pub extern "C" fn pr_isekai_scope_id()->u64{scope_id()}
+#[no_mangle]
+pub extern "C" fn pr_isekai_scope_seal(){seal_current()}
 #[no_mangle]
 pub extern "C" fn pr_isekai_db_submit(engine:i32,key:i64,count:i32,canary:i32)->i64{db_submit(engine,key,count,canary==1).map_or(-1,|v|v as i64)}
 #[no_mangle]
@@ -202,7 +225,7 @@ fn db_submit(engine:i32,key:i64,count:i32,canary:bool)->Option<u64>{
     if !(1..=2).contains(&engine)||!(1..=8).contains(&key)||!(1..=8).contains(&count)||key+i64::from(count)>9||(canary&&count!=1){return None}
     ACTIVE.with(|cell|{
         let mut cell=cell.borrow_mut();let s=cell.as_mut()?;
-        if s.watches.len()>=MAX_WATCHES{return None}
+        if !s.can_submit(){return None}
         if s.watches.values().filter(|p|p.database).count()>=MAX_DB_OPERATIONS{return None}
         let pools=s.db.clone()?;
         if (engine==1&&pools.mysql.is_none())||(engine==2&&pools.pg.is_none()){return None}
@@ -211,7 +234,7 @@ fn db_submit(engine:i32,key:i64,count:i32,canary:bool)->Option<u64>{
             let value=pools.lookup(engine,key,count,canary).await;
             let _=tx.send(Completion{scope,id,status:if value.is_some(){1}else{-1},value});
         });
-        s.watches.insert(id,Pending{task,database:true});Some(id)
+        s.watches.insert(id,Pending{task,database:true});s.issued+=1;Some(id)
     })
 }
 
@@ -237,6 +260,19 @@ mod tests{
         assert!(next(10).is_none());let new=watch(a.as_raw_fd(),1000).unwrap();assert!(new>pending);
         b.write_all(b"y").unwrap();let c=next(1000).unwrap();assert_eq!((c.id,c.status),(new,1));
         a.read_exact(&mut byte).unwrap();assert_eq!(byte,[b'y']);
+    }
+    #[test]
+    fn seal_before_zend_teardown_and_unique_generation(){
+        let rt=tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+        let (a,_b)=UnixStream::pair().unwrap();a.set_nonblocking(true).unwrap();
+        let g=RequestGuard::begin(rt.handle().clone()).unwrap();let old=scope_id();
+        let id=watch(a.as_raw_fd(),1000).unwrap();
+        seal_current();seal_current();
+        assert_eq!(scope_id(),0);assert!(!cancel(id));assert!(next(10).is_none());
+        assert!(watch(a.as_raw_fd(),1000).is_none());
+        assert!(RequestGuard::begin(rt.handle().clone()).is_none());drop(g);
+        let _g=RequestGuard::begin(rt.handle().clone()).unwrap();assert!(scope_id()>old);
+        assert!(watch(a.as_raw_fd(),1000).unwrap()>id);
     }
     #[test]
     fn bounded_and_thread_affine(){
