@@ -342,9 +342,10 @@ def callback_jit_matrix(config):
     """Same host, fresh process per sample; no canaries during timed C1 or load."""
     modes=CALLBACK_MODES + ([m+'-pool' for m in CALLBACK_MODES] if S.get('pool') else []) + list(S.get('pool_variants',{}))
     if args.matched_reference_matrix:
-        assert (S.get('official_octane') or S.get('plain_php')) and S.get('pool') and args.matrix_modes, 'explicit DB comparison required'
+        assert (S.get('official_octane') or S.get('official_symfony') or S.get('plain_php')) and S.get('pool') and args.matrix_modes, 'explicit DB comparison required'
         modes += ['saker-classic','saker-classic-pool']
         if S.get('official_octane'):modes += ['fpm','franken-classic','franken-worker-octane']
+        if S.get('official_symfony'):modes += ['fpm','franken-classic','franken-worker-symfony-warm']
     if args.matrix_modes is not None:
         assert len(set(args.matrix_modes))==len(args.matrix_modes) and set(args.matrix_modes)<=set(modes),args.matrix_modes
         modes=args.matrix_modes
@@ -371,7 +372,7 @@ def callback_jit_matrix(config):
         auto={m.get('autoload') for m in markers}
         assert None not in auto and auto
         if 'callback' not in mode:
-            if mode=='franken-worker-octane':
+            if mode in ('franken-worker-octane','franken-worker-symfony-warm'):
                 boots={}
                 for marker in markers:
                     assert marker.get('boot') is not None

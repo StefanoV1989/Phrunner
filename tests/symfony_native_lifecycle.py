@@ -46,6 +46,25 @@ final class FixtureState {
 final class FixtureUnresetState {
     public ?string $identity=null;
 }
+// Real Doctrine DBAL, shared identically by the reference and Saker arms.
+final class FixtureDatabase {
+    private ?\Doctrine\DBAL\Connection $connection=null;
+    public function run(callable $fn): mixed {
+        $this->connection ??= \Doctrine\DBAL\DriverManager::getConnection([
+            'driver'=>'pdo_mysql','host'=>'127.0.0.1','port'=>13306,
+            'dbname'=>'phrunner_ci','user'=>'phrunner_ci','password'=>'phrunner-ci-test-only',
+            'charset'=>'utf8mb4','driverOptions'=>[\PDO::ATTR_PERSISTENT=>false,\PDO::ATTR_EMULATE_PREPARES=>false],
+        ]);
+        try {return $fn($this->connection);}
+        finally {$this->reset();}
+    }
+    public function reset(): void {
+        if ($this->connection===null) return;
+        try {
+            if ($this->connection->isTransactionActive()) $this->connection->rollBack();
+        } finally {$this->connection->close(); $this->connection=null;}
+    }
+}
 final class FixtureKernel extends Kernel {
     use MicroKernelTrait;
     private string $fixtureBoot;
@@ -66,11 +85,74 @@ final class FixtureKernel extends Kernel {
         $container->services()->set('fixture.state',FixtureState::class)->public()
             ->tag('kernel.reset',['method'=>'reset']);
         $container->services()->set('fixture.unreset',FixtureUnresetState::class)->public();
+        if (getenv('SAKER_FIXTURE_DB')==='1') {
+            $container->services()->set('fixture.database',FixtureDatabase::class)->public()
+                ->tag('kernel.reset',['method'=>'reset']);
+        }
     }
     private function configureRoutes(RoutingConfigurator $routes):void {
         $routes->add('probe','/probe')->controller([$this,'probe'])->methods(['GET','POST']);
         $routes->add('jit','/__jit')->controller([$this,'jit'])->methods(['GET']);
         $routes->add('sandbox_probe','/__sandbox/{value}')->controller([$this,'sandboxProbe'])->methods(['GET']);
+        if (getenv('SAKER_FIXTURE_DB')==='1') {
+            foreach (['connect','user','search','crud'] as $operation) {
+                $routes->add('db_'.$operation,'/db/'.$operation)->controller([$this,'database'])
+                    ->defaults(['operation'=>$operation])->methods([$operation==='crud'?'POST':'GET']);
+            }
+            $routes->add('db_rollback','/__db_rollback')->controller([$this,'database'])
+                ->defaults(['operation'=>'rollback'])->methods(['POST']);
+            $routes->add('db_isolation','/__db_pool_isolation')->controller([$this,'database'])
+                ->defaults(['operation'=>'isolation'])->methods(['POST']);
+        }
+    }
+    public function database(string $operation):JsonResponse {
+        $data=$this->getContainer()->get('fixture.database')->run(static function (\Doctrine\DBAL\Connection $db) use ($operation):array {
+            switch ($operation) {
+                case 'connect':
+                    if ((int)$db->fetchOne('SELECT 1')!==1) throw new \RuntimeException('Connection probe failed');
+                    return ['ok'=>true];
+                case 'user':
+                    $row=$db->fetchAssociative('SELECT id,name FROM phrunner_bench_authors WHERE id=?',[42]);
+                    if ($row===false || (int)$row['id']!==42 || $row['name']!=='Author 42') throw new \RuntimeException('Unexpected author');
+                    return ['id'=>(int)$row['id'],'name'=>$row['name']];
+                case 'search':
+                    $rows=$db->fetchAllAssociative('SELECT p.id,p.title,a.name AS author FROM phrunner_bench_posts p JOIN phrunner_bench_authors a ON a.id=p.author_id WHERE p.id>=? ORDER BY p.id LIMIT 25',[100]);
+                    if (count($rows)!==25) throw new \RuntimeException('Unexpected search');
+                    return array_map(static fn($r)=>['id'=>(int)$r['id'],'title'=>$r['title'],'author'=>$r['author']],$rows);
+                case 'crud':
+                    $db->beginTransaction();
+                    try {
+                        if ($db->insert('phrunner_bench_writes',['value'=>'created'])!==1) throw new \RuntimeException('Insert failed');
+                        $id=$db->lastInsertId();
+                        if ($db->update('phrunner_bench_writes',['value'=>'updated'],['id'=>$id])!==1
+                            || $db->fetchOne('SELECT value FROM phrunner_bench_writes WHERE id=?',[$id])!=='updated'
+                            || $db->delete('phrunner_bench_writes',['id'=>$id])!==1) throw new \RuntimeException('CRUD mismatch');
+                        $db->commit();
+                    } catch (\Throwable $e) {
+                        if ($db->isTransactionActive()) $db->rollBack();
+                        throw $e;
+                    }
+                    return ['ok'=>true];
+                case 'rollback':
+                    $db->beginTransaction();
+                    try {
+                        if ($db->insert('phrunner_bench_writes',['value'=>'rollback'])!==1) throw new \RuntimeException('Insert failed');
+                        $id=$db->lastInsertId();
+                    } finally {$db->rollBack();}
+                    if ($db->isTransactionActive() || (int)$db->fetchOne('SELECT COUNT(*) FROM phrunner_bench_writes WHERE id=?',[$id])!==0) throw new \RuntimeException('Rollback failed');
+                    return ['rollback'=>true];
+                case 'isolation':
+                    $row=$db->fetchAssociative("SELECT @saker_pool_canary AS marker, @@autocommit AS ac, DATABASE() AS db");
+                    if ($row===false || !array_key_exists('marker',$row) || $row['marker']!==null || (int)$row['ac']!==1 || $row['db']!=='phrunner_ci') throw new \RuntimeException('Dirty pooled session');
+                    $db->executeStatement("SET @saker_pool_canary = 'synthetic'");
+                    return ['clean'=>true];
+            }
+            throw new \RuntimeException('Unknown operation');
+        });
+        if ($operation==='rollback' || $operation==='isolation') {
+            $data+=['boot'=>$this->fixtureBoot,'autoload'=>$this->fixtureAutoload];
+        }
+        return new JsonResponse($data);
     }
     public function sandboxProbe(Request $request, string $value):JsonResponse {
         $container=$this->getContainer();

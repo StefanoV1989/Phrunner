@@ -71,4 +71,23 @@ if '--mysql-db' in sys.argv[3:]:
         dict(name='db-crud',path='/db/crud',method='POST',expected='{"ok":true}',uses_database=True)]
     if '--mysql-bottleneck' in sys.argv[3:]:
         suite['workloads'].insert(0,dict(name='db-connect',path='/db/connect',expected='{"ok":true}',uses_database=True))
+if '--symfony-mysql-db' in sys.argv[3:]:
+    assert framework=='symfony' and suite.get('official_symfony')
+    suite['environment']['SAKER_FIXTURE_DB']='1'
+    suite['pool']=dict(PHRUNNER_NATIVE_MYSQL='1',PHRUNNER_NATIVE_BATCH_RESET='1',
+        PHRUNNER_PROXY_UPSTREAM='127.0.0.1:13306',PHRUNNER_PROXY_USER='phrunner_ci',
+        PHRUNNER_PROXY_DB='phrunner_ci',PHRUNNER_PROXY_PASSWORD='phrunner-ci-test-only',
+        PHRUNNER_PROXY_UPSTREAM_PASSWORD='phrunner-ci-test-only',PHRUNNER_PROXY_MAX='16',PHRUNNER_PROXY_PROFILE='1')
+    suite['pool_variants']={'saker-callback-warm-poll-pool':dict(PHRUNNER_NATIVE_MYSQL_POLL_READ='1')}
+    suite['pool_probes']=[dict(path='/__db_pool_isolation',method='POST',expected_json=dict(clean=True)) for _ in range(4)]
+    suite['probes'].append(dict(path='/__db_rollback',method='POST',expected_json=dict(rollback=True)))
+    suite['db_diagnostics']=dict(container='saker-fixture-mysql',command=['docker','exec','saker-fixture-mysql','mysql','-N','-B','-uroot','-pphrunner-ci-root-only'])
+    suite['db_check']=dict(command=['docker','exec','saker-fixture-mysql','mysql','-N','-B',
+        '-uphrunner_ci','-pphrunner-ci-test-only','phrunner_ci','-e','SELECT COUNT(*) FROM phrunner_bench_writes'],expected='0')
+    compact=lambda value:json.dumps(value,separators=(',',':'))
+    suite['workloads']=[
+        dict(name='db-connect',path='/db/connect',expected='{"ok":true}'),
+        dict(name='db-user',path='/db/user',expected=compact(dict(id=42,name='Author 42'))),
+        dict(name='db-search',path='/db/search',expected=compact([dict(id=i,title='Post '+str(i),author='Author '+str((i-1)%100+1)) for i in range(100,125)])),
+        dict(name='db-crud',path='/db/crud',method='POST',expected='{"ok":true}')]
 pathlib.Path(sys.argv[2]).write_text(json.dumps(suite,indent=2))
