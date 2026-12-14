@@ -71,12 +71,18 @@ function spawn($server,array &$children,?array $boot,string $mode,array &$counts
     if (count(glob('/proc/self/task/*'))!==1) throw new RuntimeException('generator is multithreaded');
     $pair=stream_socket_pair(STREAM_PF_UNIX,STREAM_SOCK_STREAM,STREAM_IPPROTO_IP);
     if ($pair===false) throw new RuntimeException('socketpair failed');
+    // A shutdown arriving immediately after fork must not run the inherited
+    // supervisor handler in the new child before it installs default handlers.
+    if (!pcntl_sigprocmask(SIG_BLOCK,[SIGTERM,SIGINT],$oldMask)) throw new RuntimeException('sigmask failed');
     $pid=pcntl_fork();
-    if ($pid<0) throw new RuntimeException('fork failed');
     if ($pid===0) {
+        pcntl_signal(SIGTERM,SIG_DFL); pcntl_signal(SIGINT,SIG_DFL);
+        pcntl_sigprocmask(SIG_SETMASK,$oldMask);
         fclose($pair[0]); foreach($children as $c) fclose($c['control']);
         child($server,$pair[1],$boot,$mode);
     }
+    pcntl_sigprocmask(SIG_SETMASK,$oldMask);
+    if ($pid<0) { fclose($pair[0]); fclose($pair[1]); throw new RuntimeException('fork failed'); }
     fclose($pair[1]); stream_set_blocking($pair[0],false);
     $children[$pid]=['control'=>$pair[0],'state'=>'starting','retiring'=>false,'terminated'=>false];
     $counts['spawned']++; $counts['peak_children']=max($counts['peak_children'],count($children));
@@ -112,7 +118,7 @@ try {
         $retiring=count(array_filter($children,static fn($c)=>$c['retiring']));
         $counts['peak_retiring']=max($counts['peak_retiring'],$retiring);
         if (!$stopping) {
-            while (count($children)-$retiring<$slots && count($children)<$limit) spawn($server,$children,$boot,$mode,$counts);
+            while (!$stopping && count($children)-$retiring<$slots && count($children)<$limit) spawn($server,$children,$boot,$mode,$counts);
             if (!file_exists($dir.'/ready') && count(array_filter($children,static fn($c)=>$c['state']==='ready')) >= $slots) file_put_contents($dir.'/ready','ready');
         }
         if ($counts['failed']>0) throw new RuntimeException('worker failed');
