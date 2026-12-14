@@ -440,7 +440,9 @@ PHP_FUNCTION(server_revoke_download) {
 /* Experimental native readiness only. All Zend and stream I/O remains on
  * the PHP owner thread. Rust sees an owned duplicate fd, IDs and timeout. */
 extern int64_t pr_isekai_io_watch(int fd,uint64_t ms);
-extern int64_t pr_isekai_io_next(uint64_t ms,int *status);
+extern int64_t pr_isekai_io_next(uint64_t ms,int *status,int *has_value,int64_t *value);
+extern int pr_isekai_scope_active(void);
+extern int64_t pr_isekai_db_submit(int engine,int64_t key);
 extern int pr_isekai_io_cancel(uint64_t id);
 ZEND_BEGIN_ARG_INFO_EX(arginfo_isekai_watch,0,0,2)
     ZEND_ARG_INFO(0,stream)
@@ -472,9 +474,10 @@ PHP_FUNCTION(saker_experimental_io_next){
         Z_PARAM_LONG(ms)
     ZEND_PARSE_PARAMETERS_END();
     if(!ctx()||ms<1||ms>10000)RETURN_FALSE;
-    int status=-1;int64_t id=pr_isekai_io_next((uint64_t)ms,&status);
+    int status=-1,has_value=0;int64_t value=0,id=pr_isekai_io_next((uint64_t)ms,&status,&has_value,&value);
     if(id<1)RETURN_FALSE;
     array_init(return_value);add_next_index_long(return_value,(zend_long)id);add_next_index_long(return_value,status);
+    if(has_value)add_next_index_long(return_value,(zend_long)value);
 }
 PHP_FUNCTION(saker_experimental_io_cancel){
     zend_long id;
@@ -485,7 +488,111 @@ PHP_FUNCTION(saker_experimental_io_cancel){
     RETURN_BOOL(pr_isekai_io_cancel((uint64_t)id));
 }
 
+/* Value-only native context, selected by actual Zend Fiber identity.
+ * The frame is on the Fiber's own C stack. No zval is sent to Rust.
+ * All ordinary PHP globals/objects/SAPI are still shared in this request. */
+typedef struct {zend_fiber *owner;pr_context *request;zval state;} pr_isekai_value_frame;
+static _Thread_local pr_isekai_value_frame *pr_isekai_frames[64];
+static int pr_isekai_value_ok(zval *v,unsigned depth,size_t *budget){
+    if(depth>24||!*budget)return 0;
+    --*budget;
+    switch(Z_TYPE_P(v)){
+        case IS_NULL:case IS_FALSE:case IS_TRUE:case IS_LONG:case IS_DOUBLE:case IS_STRING:return 1;
+        case IS_ARRAY:{
+            zval *child;
+            ZEND_HASH_FOREACH_VAL(Z_ARRVAL_P(v),child){
+                if(!pr_isekai_value_ok(child,depth+1,budget))return 0;
+            }ZEND_HASH_FOREACH_END();
+            return 1;
+        }
+        default:return 0; /* references, objects, resources, indirects */
+    }
+}
+static pr_isekai_value_frame *pr_isekai_current(void){
+    zend_fiber *owner=EG(active_fiber);
+    if(!owner||!ctx()||!pr_isekai_scope_active())return NULL;
+    for(size_t i=0;i<64;i++){
+        pr_isekai_value_frame *f=pr_isekai_frames[i];
+        if(f&&f->owner==owner&&f->request==ctx())return f;
+    }
+    return NULL;
+}
+static int pr_isekai_frames_live(void){
+    for(size_t i=0;i<64;i++)if(pr_isekai_frames[i])return 1;
+    return 0;
+}
+ZEND_BEGIN_ARG_INFO_EX(arginfo_isekai_context_run,0,0,2)
+    ZEND_ARG_TYPE_INFO(0,base,IS_ARRAY,0)
+    ZEND_ARG_CALLABLE_INFO(0,callback,0)
+ZEND_END_ARG_INFO()
+ZEND_BEGIN_ARG_INFO_EX(arginfo_isekai_context_read,0,0,0)
+ZEND_END_ARG_INFO()
+ZEND_BEGIN_ARG_INFO_EX(arginfo_isekai_context_write,0,0,1)
+    ZEND_ARG_TYPE_INFO(0,state,IS_ARRAY,0)
+ZEND_END_ARG_INFO()
+ZEND_BEGIN_ARG_INFO_EX(arginfo_isekai_db_submit,0,0,2)
+    ZEND_ARG_TYPE_INFO(0,engine,IS_LONG,0)
+    ZEND_ARG_TYPE_INFO(0,key,IS_LONG,0)
+ZEND_END_ARG_INFO()
+PHP_FUNCTION(saker_experimental_context_run){
+    zval *base,*callback;
+    ZEND_PARSE_PARAMETERS_START(2,2)
+        Z_PARAM_ARRAY(base)
+        Z_PARAM_ZVAL(callback)
+    ZEND_PARSE_PARAMETERS_END();
+    size_t budget=65536,slot=64;
+    if(!ctx()||!pr_isekai_scope_active()||!EG(active_fiber)||pr_isekai_current()||!pr_isekai_value_ok(base,0,&budget)||!zend_is_callable(callback,0,NULL)){
+        zend_throw_error(NULL,"invalid Isekai value context");RETURN_THROWS();
+    }
+    for(size_t i=0;i<64;i++)if(!pr_isekai_frames[i]){slot=i;break;}
+    if(slot==64){zend_throw_error(NULL,"Isekai context capacity");RETURN_THROWS();}
+    pr_isekai_value_frame frame={.owner=EG(active_fiber),.request=ctx()};
+    ZVAL_COPY(&frame.state,base);
+    pr_isekai_frames[slot]=&frame;
+    int rc=FAILURE;
+    zend_try {
+        rc=call_user_function(EG(function_table),NULL,callback,return_value,0,NULL);
+    } zend_catch {
+        /* A bailout could abandon a native Fiber frame; never reuse it. */
+        fprintf(stderr,"SAKER_ISEKAI_CONTEXT_BAILOUT\n");fflush(stderr);_Exit(70);
+    } zend_end_try();
+    pr_isekai_frames[slot]=NULL;zval_ptr_dtor(&frame.state);
+    if(EG(exception))RETURN_THROWS();
+    if(rc!=SUCCESS){zend_throw_error(NULL,"Isekai callback failed");RETURN_THROWS();}
+}
+PHP_FUNCTION(saker_experimental_context_read){
+    ZEND_PARSE_PARAMETERS_NONE();
+    pr_isekai_value_frame *f=pr_isekai_current();
+    if(!f){zend_throw_error(NULL,"no owning Isekai context");RETURN_THROWS();}
+    RETURN_COPY(&f->state);
+}
+PHP_FUNCTION(saker_experimental_context_write){
+    zval *state;
+    ZEND_PARSE_PARAMETERS_START(1,1)
+        Z_PARAM_ARRAY(state)
+    ZEND_PARSE_PARAMETERS_END();
+    size_t budget=65536;pr_isekai_value_frame *f=pr_isekai_current();
+    if(!f||!pr_isekai_value_ok(state,0,&budget)){zend_throw_error(NULL,"invalid Isekai value state");RETURN_THROWS();}
+    zval next;ZVAL_COPY(&next,state);zval_ptr_dtor(&f->state);ZVAL_COPY_VALUE(&f->state,&next);
+    RETURN_TRUE;
+}
+PHP_FUNCTION(saker_experimental_db_submit){
+    zend_long engine,key;
+    ZEND_PARSE_PARAMETERS_START(2,2)
+        Z_PARAM_LONG(engine)
+        Z_PARAM_LONG(key)
+    ZEND_PARSE_PARAMETERS_END();
+    if(!pr_isekai_current()||engine<1||engine>2||key<1)RETURN_FALSE;
+    int64_t id=pr_isekai_db_submit((int)engine,(int64_t)key);
+    if(id<1)RETURN_FALSE;
+    RETURN_LONG((zend_long)id);
+}
+
 static const zend_function_entry pr_classic_functions[] = {
+    PHP_FE(saker_experimental_context_run,arginfo_isekai_context_run)
+    PHP_FE(saker_experimental_context_read,arginfo_isekai_context_read)
+    PHP_FE(saker_experimental_context_write,arginfo_isekai_context_write)
+    PHP_FE(saker_experimental_db_submit,arginfo_isekai_db_submit)
     PHP_FE(saker_experimental_io_watch,arginfo_isekai_watch)
     PHP_FE(saker_experimental_io_next,arginfo_isekai_next)
     PHP_FE(saker_experimental_io_cancel,arginfo_isekai_cancel)
@@ -497,6 +604,10 @@ static const zend_function_entry pr_classic_functions[] = {
     PHP_FE_END
 };
 static const zend_function_entry pr_inline_functions[] = {
+    PHP_FE(saker_experimental_context_run,arginfo_isekai_context_run)
+    PHP_FE(saker_experimental_context_read,arginfo_isekai_context_read)
+    PHP_FE(saker_experimental_context_write,arginfo_isekai_context_write)
+    PHP_FE(saker_experimental_db_submit,arginfo_isekai_db_submit)
     PHP_FE(saker_experimental_io_watch,arginfo_isekai_watch)
     PHP_FE(saker_experimental_io_next,arginfo_isekai_next)
     PHP_FE(saker_experimental_io_cancel,arginfo_isekai_cancel)
@@ -1574,6 +1685,7 @@ static void pr_opaque_bootstrap_check(void){
 // with a Fiber object still reachable at the end of a logical request.
 // This is not an independent Zend context or a cross-request scheduler.
 static int pr_has_retained_fiber(void){
+    if(pr_isekai_frames_live())return 1;
     zend_objects_store *store=&EG(objects_store);
     for(uint32_t i=1;i<store->top;i++){
         zend_object *obj=store->object_buckets[i];

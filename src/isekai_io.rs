@@ -7,23 +7,26 @@ const MAX_MS:u64=10_000;
 static NEXT:AtomicU64=AtomicU64::new(1);
 fn ticket()->Option<u64>{NEXT.fetch_update(Ordering::Relaxed,Ordering::Relaxed,|n|if n<i64::MAX as u64{Some(n+1)}else{None}).ok()}
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-struct Completion { scope:u64, id:u64, status:i32 }
+struct Completion { scope:u64, id:u64, status:i32, value:Option<i64> }
+struct Pending { task:JoinHandle<()>, database:bool }
 struct Scope {
     id:u64,
     rt:Handle,
     tx:mpsc::Sender<Completion>,
     rx:mpsc::Receiver<Completion>,
-    watches:HashMap<u64,JoinHandle<()>>,
+    watches:HashMap<u64,Pending>,
+    db:Option<DbPools>,
 }
 thread_local! {static ACTIVE:RefCell<Option<Scope>>=const {RefCell::new(None)};}
 pub struct RequestGuard { id:u64, _owner:std::marker::PhantomData<std::rc::Rc<()>> }
 impl RequestGuard {
-    pub fn begin(rt:Handle)->Option<Self>{
+    pub fn begin(rt:Handle)->Option<Self>{Self::begin_with_db(rt,None)}
+    pub fn begin_with_db(rt:Handle,db:Option<DbPools>)->Option<Self>{
         ACTIVE.with(|s|{
             let mut s=s.borrow_mut();
             if s.is_some(){return None}
             let id=ticket()?;let (tx,rx)=mpsc::channel();
-            *s=Some(Scope{id,rt,tx,rx,watches:HashMap::new()});
+            *s=Some(Scope{id,rt,tx,rx,watches:HashMap::new(),db});
             Some(Self{id,_owner:std::marker::PhantomData})
         })
     }
@@ -32,10 +35,10 @@ impl Drop for RequestGuard {
     fn drop(&mut self){
         let mut scope=ACTIVE.with(|s|s.borrow_mut().take()).expect("missing Isekai I/O owner");
         assert_eq!(scope.id,self.id,"Isekai I/O owner mismatch");
-        for (_,task) in &scope.watches{task.abort();}
+        for pending in scope.watches.values(){if !pending.database{pending.task.abort();}}
         // Await cancellation, so duplicated descriptors cannot survive into the
         // next request. No Zend memory is involved in this async work.
-        scope.rt.block_on(async{for (_,task) in scope.watches.drain(){let _=task.await;}});
+        scope.rt.block_on(async{for (_,pending) in scope.watches.drain(){let _=pending.task.await;}});
     }
 }
 fn dup_socket(fd:i32)->io::Result<OwnedFd>{
@@ -54,15 +57,15 @@ fn watch(fd:i32,ms:u64)->Option<u64>{
         if s.watches.len()>=MAX_WATCHES{return None}
         let fd=dup_socket(fd).ok()?;let id=ticket()?;let scope=s.id;let tx=s.tx.clone();
         let handle=s.rt.spawn(async move{
-            let status=match AsyncFd::with_interest(fd,Interest::READABLE){
+            let status=match AsyncFd::register_with_interest(fd,Interest::READABLE){
                 Ok(sock)=>match tokio::time::timeout(Duration::from_millis(ms),sock.readable()).await{
                     Ok(Ok(_))=>1,Ok(Err(_))=>-1,Err(_)=>0
                 },
                 Err(_)=>-1
             };
-            let _=tx.send(Completion{scope,id,status});
+            let _=tx.send(Completion{scope,id,status,value:None});
         });
-        s.watches.insert(id,handle);Some(id)
+        s.watches.insert(id,Pending{task:handle,database:false});Some(id)
     })
 }
 fn next(ms:u64)->Option<Completion>{
@@ -73,9 +76,9 @@ fn next(ms:u64)->Option<Completion>{
         while !s.watches.is_empty(){
             let c=s.rx.recv_timeout(deadline.saturating_duration_since(Instant::now())).ok()?;
             if c.scope!=s.id{continue}
-            if let Some(task)=s.watches.remove(&c.id){
+            if let Some(pending)=s.watches.remove(&c.id){
                 // Completion contains only IDs/status. Join before releasing the slot.
-                if s.rt.block_on(task).is_err(){return Some(Completion{status:-1,..c})}
+                if s.rt.block_on(pending.task).is_err(){return Some(Completion{status:-1,..c})}
                 return Some(c)
             }
         }
@@ -85,19 +88,87 @@ fn next(ms:u64)->Option<Completion>{
 fn cancel(id:u64)->bool{
     ACTIVE.with(|cell|{
         let mut cell=cell.borrow_mut();let Some(s)=cell.as_mut() else{return false};
-        let Some(task)=s.watches.remove(&id) else{return false};
-        task.abort();let _=s.rt.block_on(task);true
+        let Some(pending)=s.watches.remove(&id) else{return false};
+        if !pending.database{pending.task.abort();}
+        // A submitted SQL command is never replayed or abandoned mid-reset.
+        let _=s.rt.block_on(pending.task);true
     })
 }
 #[no_mangle]
 pub extern "C" fn pr_isekai_io_watch(fd:i32,ms:u64)->i64{watch(fd,ms).map_or(-1,|n|n as i64)}
 #[no_mangle]
-pub extern "C" fn pr_isekai_io_next(ms:u64,status:*mut i32)->i64{
-    if status.is_null(){return -1}
-    match next(ms){Some(c)=>{unsafe{*status=c.status};c.id as i64},None=>0}
+pub extern "C" fn pr_isekai_io_next(ms:u64,status:*mut i32,has_value:*mut i32,value:*mut i64)->i64{
+    if status.is_null()||has_value.is_null()||value.is_null(){return -1}
+    match next(ms){Some(c)=>{unsafe{*status=c.status;*has_value=i32::from(c.value.is_some());*value=c.value.unwrap_or(0)};c.id as i64},None=>0}
 }
 #[no_mangle]
+pub extern "C" fn pr_isekai_scope_active()->i32{ACTIVE.with(|s|i32::from(s.borrow().is_some()))}
+#[no_mangle]
+pub extern "C" fn pr_isekai_db_submit(engine:i32,key:i64)->i64{db_submit(engine,key).map_or(-1,|v|v as i64)}
+#[no_mangle]
 pub extern "C" fn pr_isekai_io_cancel(id:u64)->i32{i32::from(cancel(id))}
+
+// Explicit, bounded diagnostic lookup, not a transparent PDO hook.
+// Both existing connection managers retain their own reset/discard policy.
+#[derive(Clone)]
+pub struct DbPools {
+    mysql:Option<phrunner::mysql::ConnectionManager>,
+    pg:Option<phrunner::postgres::Pool>,
+}
+impl DbPools {
+    pub fn from_env()->Result<Option<Self>,Box<dyn std::error::Error>>{
+        let mysql=match std::env::var("SAKER_EXPERIMENTAL_ISEKAI_MYSQL_URL"){
+            Ok(url)=>Some(phrunner::mysql::ConnectionManager::new(&url,phrunner::mysql::PoolConfig{min:0,max:4,acquire_timeout:Duration::from_secs(2),idle_ttl:Duration::from_secs(30)})?),
+            Err(std::env::VarError::NotPresent)=>None,Err(e)=>return Err(e.into())
+        };
+        let pg=match std::env::var("SAKER_EXPERIMENTAL_ISEKAI_PG_ADDR"){
+            Ok(addr)=>Some(phrunner::postgres::Pool::new(addr.parse()?,&std::env::var("SAKER_EXPERIMENTAL_ISEKAI_PG_USER")?,&std::env::var("SAKER_EXPERIMENTAL_ISEKAI_PG_PASSWORD")?,&std::env::var("SAKER_EXPERIMENTAL_ISEKAI_PG_DATABASE")?,4,Duration::from_secs(2))?),
+            Err(std::env::VarError::NotPresent)=>None,Err(e)=>return Err(e.into())
+        };
+        if mysql.is_none()&&pg.is_none(){Ok(None)}else{Ok(Some(Self{mysql,pg}))}
+    }
+    async fn lookup(&self,engine:i32,key:i64)->Option<i64>{
+        match engine{
+            1=>{
+                use mysql_async::prelude::Queryable;
+                let mut lease=self.mysql.as_ref()?.acquire().await.ok()?;
+                let result=tokio::time::timeout(Duration::from_secs(2),lease.connection().exec_first::<i64,_,_>("SELECT val FROM isekai_probe WHERE id = ?",(key,))).await;
+                match result{
+                    Ok(Ok(Some(v)))=>Some(v),
+                    _=>{let _=tokio::time::timeout(Duration::from_secs(2),lease.discard()).await;None}
+                }
+            },
+            2=>{
+                let lease=self.pg.as_ref()?.acquire().await.ok()?;
+                let result=tokio::time::timeout(Duration::from_secs(2),lease.client().query_opt("SELECT val FROM isekai_probe WHERE id = $1",&[&key])).await;
+                match result{
+                    Ok(Ok(Some(row)))=>{
+                        let value=row.try_get::<_,i64>(0).ok()?;
+                        lease.release().await.ok()?;Some(value)
+                    },
+                    _=>{lease.discard();None}
+                }
+            },
+            _=>None
+        }
+    }
+}
+fn db_submit(engine:i32,key:i64)->Option<u64>{
+    if !(1..=2).contains(&engine)||key<1{return None}
+    ACTIVE.with(|cell|{
+        let mut cell=cell.borrow_mut();let s=cell.as_mut()?;
+        if s.watches.len()>=MAX_WATCHES{return None}
+        let pools=s.db.clone()?;
+        if (engine==1&&pools.mysql.is_none())||(engine==2&&pools.pg.is_none()){return None}
+        let id=ticket()?;let scope=s.id;let tx=s.tx.clone();
+        let task=s.rt.spawn(async move{
+            let value=pools.lookup(engine,key).await;
+            let _=tx.send(Completion{scope,id,status:if value.is_some(){1}else{-1},value});
+        });
+        s.watches.insert(id,Pending{task,database:true});Some(id)
+    })
+}
+
 #[cfg(test)]
 mod tests{
     use super::*;

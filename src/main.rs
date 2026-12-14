@@ -1010,8 +1010,9 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
     let mut workers=Vec::new();
     // Immutable startup opt-in; disabled by default, no scheduler change for normal requests.
     let experimental_io=std::env::var("SAKER_EXPERIMENTAL_ISEKAI_IO").as_deref()==Ok("1");
+    let experimental_db=if experimental_io{let _entered=rt.enter();isekai_io::DbPools::from_env()?}else{None};
     for i in 0..threads{
-        let rx=rx.clone();let runtime=rt.handle().clone();let persistent=persistent.clone();
+        let rx=rx.clone();let runtime=rt.handle().clone();let persistent=persistent.clone();let experimental_db=experimental_db.clone();
         workers.push(std::thread::Builder::new().name(format!("php-{i}")).spawn(move||{
             unsafe{pr_thread_init()};
             let mut stats=sapi_profile::Profile::default();
@@ -1023,7 +1024,7 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
                     let sampled=profile&&requests%256==0;
                     requests=requests.wrapping_add(1);
                     let mut stream=streaming::State::new(reply,job._admission.clone(),runtime.clone());
-                    let io_owner=if experimental_io{Some(isekai_io::RequestGuard::begin(runtime.clone()).expect("Isekai I/O scope"))}else{None};
+                    let io_owner=if experimental_io{Some(isekai_io::RequestGuard::begin_with_db(runtime.clone(),experimental_db.clone()).expect("Isekai I/O scope"))}else{None};
                     let r=execute(&job,&mut stream,if sampled{Some(&mut stats)}else{None},persistent.as_deref(),&mut scratch);
                     drop(io_owner);
                     if let Some(reply)=stream.reply.take(){let _=reply.send(r);}
