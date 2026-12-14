@@ -5,10 +5,12 @@ root="$PWD"
 version=8.5.13
 prefix="$root/.build/php"
 mkdir -p .build
-if [[ -f "$prefix/lib/libphp.a" && -x "$prefix/bin/php-config" ]]; then
+patch_id="$(sha256sum "$root/scripts/patch-mysqlnd-handle.py" | cut -d' ' -f1)"
+if [[ -f "$prefix/lib/libphp.a" && -x "$prefix/bin/php-config" && -f "$prefix/.saker-mysqlnd-patch" && "$(cat "$prefix/.saker-mysqlnd-patch")" == "$patch_id" ]]; then
   echo "PHP already built: $prefix"
   exit 0
 fi
+rm -rf "$prefix" "$root/.build/php-$version"
 cd .build
 curl -fL --retry 3 "https://www.php.net/distributions/php-$version.tar.xz" -o "php-$version.tar.xz"
 echo "607602acaf0c3061818e9916ec44a058e8b3d43959a83862b9cd3ec7bf5b785f  php-$version.tar.xz" | sha256sum -c -
@@ -24,3 +26,4 @@ make -j"$(nproc)"
 make install
 test -f "$prefix/lib/libphp.a"
 "$prefix/bin/php" -n -r 'echo PHP_VERSION, " ZTS=", PHP_ZTS, PHP_EOL; if (!PHP_ZTS) exit(1);'
+printf '%s\n' "$patch_id" > "$prefix/.saker-mysqlnd-patch"

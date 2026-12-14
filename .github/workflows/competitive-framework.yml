@@ -131,6 +131,8 @@ jobs:
       - name: Probe and compare experimental mysqlnd handle pool
         if: ${{ contains(github.event.head_commit.message, '[mysql-handle-prototype]') }}
         run: |
+          python3 -m py_compile tests/mysql_handle_pool.py scripts/patch-mysqlnd-handle.py
+          python3 -u tests/mysql_handle_pool.py
           base="$RUNNER_TEMP/competitive-mysql-handle"
           mkdir -p "$base" competitive-results/mysql-handle
           python3 benchmarks/plain_mysql_suite.py "$base/app" "$base/suite.json" --mysql-handle-pool

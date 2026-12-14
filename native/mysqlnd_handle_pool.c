@@ -21,7 +21,7 @@ static _Thread_local slot_t slots[LOCAL_CAP];
 static atomic_uint total,created,reused,resets,discarded,denied,active;
 static int enabled;
 static unsigned int limit,port;
-static const char *host,*user,*db,*password;
+static char *host,*user,*db,*password;
 static int eq(const char *a,const char *b){return a&&b&&!strcmp(a,b);}
 static int number(const char *s,unsigned int min,unsigned int max,unsigned int *out){
     if(!s||!*s)return 0;
@@ -33,12 +33,15 @@ int pr_mysql_handle_init(void){
     const char *flag=getenv("SAKER_MYSQL_HANDLE_POOL");
     if(!flag||eq(flag,"0"))return 0;
     if(!eq(flag,"1")||eq(getenv("PHRUNNER_NATIVE_MYSQL"),"1")||getenv("PHRUNNER_MYSQL_POOL_COUNT")||getenv("PHRUNNER_DB_POOL_MAX_TOTAL"))return -1;
-    host=getenv("SAKER_MYSQL_HANDLE_HOST");user=getenv("SAKER_MYSQL_HANDLE_USER");
-    db=getenv("SAKER_MYSQL_HANDLE_DB");password=getenv("SAKER_MYSQL_HANDLE_PASSWORD");
-    if(!eq(host,"127.0.0.1")||!user||!*user||strlen(user)>64||!db||!*db||strlen(db)>64||
-       !password||!*password||strlen(password)>1024||
+    const char *h=getenv("SAKER_MYSQL_HANDLE_HOST"),*u=getenv("SAKER_MYSQL_HANDLE_USER");
+    const char *d=getenv("SAKER_MYSQL_HANDLE_DB"),*p=getenv("SAKER_MYSQL_HANDLE_PASSWORD");
+    if(!eq(h,"127.0.0.1")||!u||!*u||strlen(u)>64||!d||!*d||strlen(d)>64||
+       !p||!*p||strlen(p)>1024||
        !number(getenv("SAKER_MYSQL_HANDLE_PORT"),1,65535,&port)||
        !number(getenv("SAKER_MYSQL_HANDLE_MAX"),1,64,&limit))return -1;
+    /* PHP putenv() may change or free environment storage during requests. */
+    host=strdup(h);user=strdup(u);db=strdup(d);password=strdup(p);
+    if(!host||!user||!db||!password){free(host);free(user);free(db);if(password){OPENSSL_cleanse(password,strlen(password));free(password);}return -1;}
     enabled=1;return 0;
 }
 static int reserve(void){
@@ -98,6 +101,7 @@ int pr_mysql_handle_checkout(MYSQLND **server,pdo_dbh_t *dbh,zval *options,
                mysqlnd_options(s->handle,MYSQLND_OPT_INT_AND_FLOAT_NATIVE,(const char *)&native_numbers)!=PASS){
                 drop_slot(s,1);
             }else{
+                mysqlnd_end_psession(s->handle);
                 mysqlnd_restart_psession(s->handle);
                 mysqlnd_close(*server,MYSQLND_CLOSE_IMPLICIT);
                 *server=s->handle;s->active=1;
@@ -157,4 +161,9 @@ void pr_mysql_handle_summary(void){
     fprintf(stderr,"MYSQL_HANDLE_POOL_STATS created=%u reused=%u reset=%u discarded=%u denied=%u drained=%s\n",
         atomic_load(&created),atomic_load(&reused),atomic_load(&resets),atomic_load(&discarded),atomic_load(&denied),
         atomic_load(&total)==0&&atomic_load(&active)==0?"true":"false");
+    if(atomic_load(&total)||atomic_load(&active))abort();
+    enabled=0;
+    OPENSSL_cleanse(password,strlen(password));
+    free(host);free(user);free(db);free(password);
+    host=user=db=password=NULL;
 }
