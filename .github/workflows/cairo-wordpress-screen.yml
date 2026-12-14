@@ -13,7 +13,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        app: ${{ fromJSON(contains(github.event.head_commit.message, '[wp-callback-retry]') && '["wordpress","callback"]' || '["plain","wordpress","callback"]') }}
+        app: ${{ fromJSON(contains(github.event.head_commit.message, '[wp-pool-screen]') && '["wordpress"]' || contains(github.event.head_commit.message, '[wp-callback-retry]') && '["wordpress","callback"]' || '["plain","wordpress","callback"]') }}
     steps:
       - uses: actions/checkout@v4
       - name: Validate harness
@@ -56,7 +56,9 @@ jobs:
           fi
       - name: Run paired classic benchmark (not final release gate)
         run: |
-          python3 -u benchmarks/cairo_wordpress_screen.py --app "${{ matrix.app }}" --work "$RUNNER_TEMP/cairo-screen" --output screen-results
+          args=()
+          if [[ "${{ contains(github.event.head_commit.message, '[wp-pool-screen]') }}" == true ]]; then args+=(--wordpress-pool); fi
+          python3 -u benchmarks/cairo_wordpress_screen.py --app "${{ matrix.app }}" --work "$RUNNER_TEMP/cairo-screen" --output screen-results "${args[@]}"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
