@@ -71,7 +71,18 @@ jobs:
           export PHP_INI_SCAN_DIR= PHRUNNER_BENCH_DSN='mysql:host=127.0.0.1;port=13306;dbname=phrunner_ci;charset=utf8mb4'
           export PHRUNNER_BENCH_USER=phrunner_ci PHRUNNER_BENCH_PASSWORD=phrunner-ci-test-only PHRUNNER_BENCH_SEED=disposable-only PHRUNNER_BENCH_PERSISTENT=0
           .build/php/bin/php -c php.ini applications/mysql-benchmark/seed.php
+      - name: Validate native poll on plain PHP classic and persistent
+        if: ${{ contains(github.event.head_commit.message, '[plain-mysql-poll]') }}
+        run: |
+          base="$RUNNER_TEMP/competitive-plain"
+          mkdir -p "$base" competitive-results/plain
+          python3 benchmarks/plain_mysql_suite.py "$base/app" "$base/suite.json"
+          mysql_admin() { docker exec saker-fixture-mysql mysql -N -B -uroot -pphrunner-ci-root-only -e "$1"; }
+          test "$(mysql_admin 'SELECT CONCAT(@@GLOBAL.innodb_flush_log_at_trx_commit,"/",@@GLOBAL.sync_binlog);')" = 1/1
+          mysql_admin 'SELECT @@GLOBAL.innodb_flush_log_at_trx_commit,@@GLOBAL.sync_binlog,@@GLOBAL.log_bin;' > competitive-results/plain/durability.tsv
+          python3 -u benchmarks/competitive_framework.py --app "$base/app" --suite "$base/suite.json" --binary-dir "$RUNNER_TEMP/saker-bin" --output competitive-results/plain --callback-jit-matrix --matched-reference-matrix --matrix-modes saker-classic saker-classic-pool saker-classic-poll-pool saker-callback-warm saker-callback-warm-pool saker-callback-warm-poll-pool --matrix-workers 4 16 --matrix-jits tracing --concurrency 64 --seconds 5 --repeats 2
       - name: Prepare and compare real Laravel and Symfony
+        if: ${{ !contains(github.event.head_commit.message, '[plain-mysql-poll]') }}
         run: |
           export PHP_INI_SCAN_DIR=
           PHP_BIN="$PWD/.build/php/bin/php"
