@@ -144,6 +144,7 @@ def start(mode,workers,config,jit=None):
     if mode.endswith('-pool'):
         env.update(S['pool'])
         env.update(S.get('pool_variants',{}).get(mode,{}))
+    env.update(S.get('mode_variants',{}).get(mode,{}))
     manifest_mount=laravel_manifest_preflight(mode,env,config) if S.get('sandbox') else []
     base=['docker','run','-d','--name',N,'--network','host','--cpuset-cpus='+CPUS,'--memory=2g','--pids-limit=512',
           '-v',str(APP)+':/app']
@@ -197,6 +198,8 @@ def mode_probes(mode):
         return S['probes']+S['sandbox_probes']
     if mode.endswith('-pool') and S.get('pool_probes'):
         return S['probes']+S['pool_probes']
+    if mode in S.get('stock_pdo_modes',[]):
+        return S['probes']+S['stock_pdo_probes']
     return S['probes']
 
 def probe(mode):
@@ -210,7 +213,12 @@ def probe(mode):
     reused=len(a)==1 and (('warm' not in mode and 'sandbox' not in mode and mode!='franken-worker-octane') or (None not in b and len(b)==1))
     if mode=='franken-worker-symfony-local' or (S.get('symfony_sandbox') and mode=='saker-callback-sandbox'):
         reused=len(a)==1 and None not in b and len(b)==len(seen)
-    return dict(autoload_generations=len(a),boot_generations=len(b),reuse_validated=persistent and reused,classification=('persistent' if reused else 'recycled-fallback') if persistent else 'classic')
+    state=dict(autoload_generations=len(a),boot_generations=len(b),reuse_validated=persistent and reused,classification=('persistent' if reused else 'recycled-fallback') if persistent else 'classic')
+    if mode in S.get('stock_pdo_modes',[]):
+        ids=[m['backend'] for m in seen if 'backend' in m]
+        assert len(ids)==len(S['stock_pdo_probes']) and len(set(ids))==1 and int(ids[0])>0,'stock PDO physical reuse not proven on one worker'
+        state['stock_pdo_reuse_validated']=True
+    return state
 def snapshot(container=N):
     d=json.loads(out(['curl','-fsS','--max-time','10','--unix-socket','/var/run/docker.sock','http://localhost/containers/'+container+'/stats?stream=false&one-shot=true']))
     return int(d['cpu_stats']['cpu_usage']['total_usage']),int(d['memory_stats']['usage']),time.monotonic_ns()
@@ -242,6 +250,16 @@ def mysql_diagnostics():
         else:raise ValueError('unexpected MySQL diagnostic row')
     assert 'connections' in status and statements,'missing MySQL diagnostics'
     return dict(status=status,statements=statements,files=files)
+
+def pg_diagnostics():
+    # Dedicated disposable database only. Statistics may be reported with
+    # a delay; connection and WAL deltas are diagnostic rather than gates.
+    cfg=S['pg_diagnostics']
+    sql="""SELECT sessions,xact_commit,xact_rollback,blks_read,blks_hit,tup_returned,tup_fetched,tup_inserted,tup_updated,tup_deleted,deadlocks FROM pg_stat_database WHERE datname=current_database();"""
+    keys=('sessions','xact_commit','xact_rollback','blks_read','blks_hit','tup_returned','tup_fetched','tup_inserted','tup_updated','tup_deleted','deadlocks')
+    values=out(cfg['command']+[sql]).strip().split('|')
+    assert len(values)==len(keys),values
+    return dict(zip(keys,map(int,values)))
 
 def mysql_delta(before,after,requests):
     def delta(a,b):
@@ -342,7 +360,7 @@ def soak(config):
 
 def callback_jit_matrix(config):
     """Same host, fresh process per sample; no canaries during timed C1 or load."""
-    modes=CALLBACK_MODES + ([m+'-pool' for m in CALLBACK_MODES] if S.get('pool') else []) + list(S.get('pool_variants',{}))
+    modes=CALLBACK_MODES + ([m+'-pool' for m in CALLBACK_MODES] if S.get('pool') else []) + list(S.get('pool_variants',{})) + list(S.get('mode_variants',{}))
     if args.matched_reference_matrix:
         assert (S.get('official_octane') or S.get('official_symfony') or S.get('plain_php')) and S.get('pool') and args.matrix_modes, 'explicit DB comparison required'
         modes += ['saker-classic','saker-classic-pool']
@@ -444,6 +462,9 @@ def callback_jit_matrix(config):
                 if S.get('db_diagnostics'):
                     db_before=mysql_diagnostics()
                     db_cpu0,_,db_t0=snapshot(S['db_diagnostics']['container'])
+                if S.get('pg_diagnostics'):
+                    pg_before=pg_diagnostics()
+                    pg_cpu0,_,pg_t0=snapshot(S['pg_diagnostics']['container'])
                 cpu0,mem0,t0=snapshot()
                 row=load(case,c,args.seconds,label)
                 cpu1,mem1,t1=snapshot()
@@ -452,6 +473,11 @@ def callback_jit_matrix(config):
                     db_after=mysql_diagnostics()
                     row['mysql_diagnostics']=mysql_delta(db_before,db_after,row['requests'])
                     row['mysql_diagnostics'].update(cpu_pct=(db_cpu1-db_cpu0)/(db_t1-db_t0)*100,ram_mib=db_mem/1048576)
+                if S.get('pg_diagnostics'):
+                    pg_cpu1,pg_mem,pg_t1=snapshot(S['pg_diagnostics']['container'])
+                    pg_after=pg_diagnostics()
+                    row['pg_diagnostics']=dict(status={k:v-pg_before[k] for k,v in pg_after.items()},
+                        cpu_pct=(pg_cpu1-pg_cpu0)/(pg_t1-pg_t0)*100,ram_mib=pg_mem/1048576)
                 after_jit=jit_status(jit)
                 verify(case);check_db()
                 with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
@@ -468,6 +494,10 @@ def callback_jit_matrix(config):
             if row is not None:
                 try:
                     row['sampled_generations'],row['scheduled_rotations']=lifecycle(mode,workers,markers,log)
+                    if mode in S.get('stock_pdo_modes',[]):
+                        ids=[m['backend'] for m in markers if 'backend' in m]
+                        assert ids and all(int(x)>0 for x in ids) and len(set(ids))<=workers+(row['scheduled_rotations'] or 0),'stock PDO reuse not proven under load'
+                        row['stock_pdo_reuse']=dict(observations=len(ids),physical_ids=len(set(ids)),clean_workload_only=True)
                     if mode.endswith('-pool') and case.get('uses_database',True):
                         if S.get('database_engine')=='postgres':
                             m=re.search(r'POSTGRES_LIBPQ_POOL_STATS created=(\d+) reused=(\d+) reset=(\d+) discarded=(\d+) saturated=(\d+) drained=true',log)

@@ -12,7 +12,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        framework: ${{ fromJSON(contains(github.event.head_commit.message, '[pg-mysql-diagnostic]') && '["laravel","mysql-reset"]' || (contains(github.event.head_commit.message, '[framework-postgres-pool]') && '["laravel","symfony"]' || '["all"]')) }}
+        framework: ${{ fromJSON(contains(github.event.head_commit.message, '[db-engine-crosscheck]') && '["db-crosscheck"]' || (contains(github.event.head_commit.message, '[pg-mysql-diagnostic]') && '["laravel","mysql-reset"]' || (contains(github.event.head_commit.message, '[framework-postgres-pool]') && '["laravel","symfony"]' || '["all"]'))) }}
     env:
       SAKER_FRAMEWORK_TARGET: ${{ matrix.framework }}
     steps:
@@ -56,7 +56,7 @@ jobs:
           sed 's/^opcache.validate_timestamps=.*/opcache.validate_timestamps=0/' php.ini > "$RUNNER_TEMP/saker-bin/php.ini"
           .build/php/bin/php -v > competitive-results/saker-php-version.txt
           for f in adapters/php/src/*.php tests/fixtures/laravel-database-*.php; do .build/php/bin/php -l "$f"; done
-          if [[ "$SAKER_FRAMEWORK_TARGET" == mysql-reset ]]; then
+          if [[ "$SAKER_FRAMEWORK_TARGET" == mysql-reset || "$SAKER_FRAMEWORK_TARGET" == db-crosscheck ]]; then
             bash scripts/build-competitive-images.sh native
           elif [[ "${{ contains(github.event.head_commit.message, '[callback-jit-matrix]') }}" == "true" && "${{ contains(github.event.head_commit.message, '[callback-sandbox]') }}" != "true" && "${{ contains(github.event.head_commit.message, '[symfony-mysql-screen]') }}" != "true" && "${{ contains(github.event.head_commit.message, '[framework-postgres-pool]') }}" != "true" ]]; then
             bash scripts/build-competitive-images.sh native
@@ -65,7 +65,7 @@ jobs:
           fi
           docker run --rm -v "$RUNNER_TEMP/saker-bin:/opt/phrunner:ro" saker-competitive-native /opt/phrunner/phrunner --help > competitive-results/saker-loader.txt
       - name: Prepare disposable MySQL benchmark database
-        if: ${{ contains(github.event.head_commit.message, '[laravel-mysql-screen]') || contains(github.event.head_commit.message, '[symfony-mysql-screen]') || matrix.framework == 'mysql-reset' }}
+        if: ${{ contains(github.event.head_commit.message, '[laravel-mysql-screen]') || contains(github.event.head_commit.message, '[symfony-mysql-screen]') || matrix.framework == 'mysql-reset' || matrix.framework == 'db-crosscheck' }}
         run: |
           docker run -d --name saker-fixture-mysql --network host \
             -e MYSQL_ROOT_PASSWORD=phrunner-ci-root-only -e MYSQL_DATABASE=phrunner_ci \
@@ -90,7 +90,7 @@ jobs:
           mysql_admin 'SELECT @@GLOBAL.innodb_flush_log_at_trx_commit,@@GLOBAL.sync_binlog,@@GLOBAL.log_bin;' > competitive-results/plain/durability.tsv
           python3 -u benchmarks/competitive_framework.py --app "$base/app" --suite "$base/suite.json" --binary-dir "$RUNNER_TEMP/saker-bin" --output competitive-results/plain --callback-jit-matrix --matched-reference-matrix --matrix-modes saker-classic saker-classic-pool saker-classic-poll-pool saker-callback-warm saker-callback-warm-pool saker-callback-warm-poll-pool --matrix-workers 4 16 --matrix-jits tracing --concurrency 64 --seconds 5 --repeats 2
       - name: Prepare disposable durable PostgreSQL benchmark
-        if: ${{ matrix.framework != 'mysql-reset' && (contains(github.event.head_commit.message, '[plain-postgres-pool]') || contains(github.event.head_commit.message, '[framework-postgres-pool]')) }}
+        if: ${{ matrix.framework != 'mysql-reset' && (contains(github.event.head_commit.message, '[plain-postgres-pool]') || contains(github.event.head_commit.message, '[framework-postgres-pool]') || matrix.framework == 'db-crosscheck') }}
         run: |
           docker run -d --name saker-fixture-postgres --network host \
             -e POSTGRES_USER=phrunner_ci -e POSTGRES_PASSWORD=phrunner-ci-test-only \
@@ -124,8 +124,12 @@ jobs:
           test "$(mysql_admin 'SELECT CONCAT(@@GLOBAL.innodb_flush_log_at_trx_commit,"/",@@GLOBAL.sync_binlog);')" = 1/1
           mysql_admin 'SELECT @@GLOBAL.innodb_flush_log_at_trx_commit,@@GLOBAL.sync_binlog,@@GLOBAL.log_bin;' > competitive-results/mysql-reset/durability.tsv
           python3 -u benchmarks/competitive_framework.py --app "$base/app" --suite "$base/suite.json" --binary-dir "$RUNNER_TEMP/saker-bin" --output competitive-results/mysql-reset --callback-jit-matrix --matrix-fail-fast --matrix-modes saker-callback-warm saker-callback-warm-poll-pool saker-callback-warm-poll-sync-pool --matrix-workers 4 16 --matrix-jits tracing --concurrency 64 --seconds 5 --repeats 2
+      - name: Same-host MySQL versus PostgreSQL native and stock PDO cross-check
+        if: matrix.framework == 'db-crosscheck'
+        run: |
+          bash benchmarks/db_engine_crosscheck.sh
       - name: Prepare and compare real Laravel and Symfony
-        if: ${{ matrix.framework != 'mysql-reset' && !contains(github.event.head_commit.message, '[plain-mysql-poll]') && !contains(github.event.head_commit.message, '[plain-postgres-pool]') }}
+        if: ${{ matrix.framework != 'mysql-reset' && matrix.framework != 'db-crosscheck' && !contains(github.event.head_commit.message, '[plain-mysql-poll]') && !contains(github.event.head_commit.message, '[plain-postgres-pool]') }}
         run: |
           export PHP_INI_SCAN_DIR=
           PHP_BIN="$PWD/.build/php/bin/php"

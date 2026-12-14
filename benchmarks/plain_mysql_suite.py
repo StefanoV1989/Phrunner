@@ -33,6 +33,15 @@ phrunner_on_request(static function () use ($stable):void {
         echo json_encode(['opcache'=>is_array($s)&&($s['opcache_enabled']??false),'jit'=>is_array($s)?($s['jit']??null):null],JSON_THROW_ON_ERROR);
         return;
     }
+    if ($path==='/__db_physical') {
+        $db=bench_db();
+        $sql=$db->getAttribute(PDO::ATTR_DRIVER_NAME)==='pgsql'?'SELECT pg_backend_pid()':'SELECT CONNECTION_ID()';
+        $id=(int)$db->query($sql)->fetchColumn();
+        if ($id<=0 || $db->inTransaction()) throw new RuntimeException('Invalid physical connection probe');
+        header('X-Saker-Fixture-Backend: '.(string)$id);
+        echo '{"ok":true}';
+        return;
+    }
     if ($path==='/__db_pool_isolation') {
         $db=bench_db();
         if ($db->getAttribute(PDO::ATTR_DRIVER_NAME)==='pgsql') {
@@ -99,4 +108,13 @@ if pg:
     suite.pop('pool_variants')
     suite.pop('db_diagnostics')
     suite['db_check']=dict(command=['docker','exec','-e','PGPASSWORD='+pwd,'saker-fixture-postgres','psql','-w','-h','127.0.0.1','-p','15432','-U','phrunner_ci','-d','phrunner_ci','-Atc','SELECT COUNT(*) FROM phrunner_bench_writes'],expected='0')
+if '--compare-engines' in sys.argv[3:]:
+    # Stock PDO persistence is a clean-workload diagnostic, not proof of
+    # arbitrary SQL session isolation. Native pool keeps all dirty canaries.
+    suite['mode_variants']={'saker-callback-warm-pdo-persistent':dict(PHRUNNER_BENCH_PERSISTENT='1')}
+    suite['stock_pdo_modes']=['saker-callback-warm-pdo-persistent']
+    suite['stock_pdo_probes']=[dict(path='/__db_physical',expected='{"ok":true}') for _ in range(4)]
+    suite['header_markers']['backend']='X-Saker-Fixture-Backend'
+    if pg:
+        suite['pg_diagnostics']=dict(container='saker-fixture-postgres',command=['docker','exec','-e','PGPASSWORD='+pwd,'saker-fixture-postgres','psql','-w','-h','127.0.0.1','-p','15432','-U','phrunner_ci','-d','phrunner_ci','-Atc'])
 pathlib.Path(sys.argv[2]).write_text(json.dumps(suite,indent=2))
