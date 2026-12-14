@@ -140,6 +140,10 @@ jobs:
               test "$framework" = laravel
               extra=(--callback-jit-matrix --matched-reference-matrix --matrix-modes fpm franken-classic franken-worker-octane saker-classic saker-callback-sandbox saker-callback-sandbox-pool --matrix-workers 4 --matrix-jits disable tracing --concurrency 1 25 64 100 --seconds 5 --repeats 2)
             fi
+            if [[ "${{ contains(github.event.head_commit.message, '[laravel-db-lifecycle]') }}" == "true" ]]; then
+              test "$framework" = laravel
+              extra=(--callback-jit-matrix --matched-reference-matrix --matrix-modes franken-worker-octane saker-callback-warm saker-callback-warm-pool saker-callback-sandbox saker-callback-sandbox-pool --matrix-workers 4 --matrix-jits tracing --concurrency 25 64 --seconds 5 --repeats 2)
+            fi
             if [[ "${{ contains(github.event.head_commit.message, '[callback-soak]') }}" == "true" ]]; then
               if [[ "$framework" == laravel ]]; then
                 extra=(--soak-modes saker-callback-local saker-callback-warm)
