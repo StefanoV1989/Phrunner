@@ -44,7 +44,7 @@ jobs:
           sed 's/^opcache.validate_timestamps=.*/opcache.validate_timestamps=0/' php.ini > "$RUNNER_TEMP/saker-bin/php.ini"
           .build/php/bin/php -v > competitive-results/saker-php-version.txt
           for f in adapters/php/src/*.php; do .build/php/bin/php -l "$f"; done
-          if [[ "${{ contains(github.event.head_commit.message, '[callback-jit-matrix]') }}" == "true" ]]; then
+          if [[ "${{ contains(github.event.head_commit.message, '[callback-jit-matrix]') }}" == "true" && "${{ contains(github.event.head_commit.message, '[callback-sandbox]') }}" != "true" ]]; then
             bash scripts/build-competitive-images.sh native
           else
             bash scripts/build-competitive-images.sh
