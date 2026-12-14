@@ -312,7 +312,10 @@ def callback_jit_matrix(config):
         assert all(l=='SAKER_PERSISTENT_ROTATE reason=request-limit requests=10000' for l in rotations),rotations
         assert len(auto)<=workers+len(rotations),(mode,workers,len(auto),len(rotations))
         assert 'SAKER_NATIVE_RECYCLE' not in log and 'SAKER_NATIVE_REQUEST_REJECTED' not in log
-        if 'warm' in mode:
+        if S.get('symfony_sandbox') and mode=='saker-callback-sandbox':
+            boots=[m.get('boot') for m in markers]
+            assert None not in boots and len(set(boots))==len(boots),'sandbox reused a request kernel'
+        if 'warm' in mode or (S.get('sandbox') and 'sandbox' in mode):
             boots={}
             for m in markers:
                 assert m.get('boot') is not None
@@ -348,7 +351,7 @@ def callback_jit_matrix(config):
             try:
                 start(mode,workers,config,jit)
                 with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
-                    markers.extend(ex.map(verify,S['probes']*max(8,workers)))
+                    markers.extend(ex.map(verify,mode_probes(mode)*max(8,workers)))
                 verify(case)
                 load(case,c,3,label+'-warm')
                 before_jit=jit_status(jit)
@@ -358,7 +361,7 @@ def callback_jit_matrix(config):
                 after_jit=jit_status(jit)
                 verify(case);check_db()
                 with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
-                    markers.extend(ex.map(verify,S['probes']*max(8,workers)))
+                    markers.extend(ex.map(verify,mode_probes(mode)*max(8,workers)))
                 check_db()
                 assert cpu1>=cpu0 and t1>t0
                 row.update(runtime=mode,workers=workers,jit=jit,round=rnd,endpoint=case['name'],concurrency=c,
