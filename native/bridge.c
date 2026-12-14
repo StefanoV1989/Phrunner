@@ -5,6 +5,7 @@
 #include <php_variables.h>
 #include <php_output.h>
 #include <php_streams.h>
+#include <main/php_network.h>
 #include <ext/standard/basic_functions.h>
 #include <ext/standard/php_filestat.h>
 #include <ext/session/php_session.h>
@@ -436,7 +437,58 @@ PHP_FUNCTION(server_revoke_download) {
     RETURN_BOOL(pr_download_revoke((const uint8_t *)url+prefix,43));
 }
 
+/* Experimental native readiness only. All Zend and stream I/O remains on
+ * the PHP owner thread. Rust sees an owned duplicate fd, IDs and timeout. */
+extern int64_t pr_isekai_io_watch(int fd,uint64_t ms);
+extern int64_t pr_isekai_io_next(uint64_t ms,int *status);
+extern int pr_isekai_io_cancel(uint64_t id);
+ZEND_BEGIN_ARG_INFO_EX(arginfo_isekai_watch,0,0,2)
+    ZEND_ARG_INFO(0,stream)
+    ZEND_ARG_TYPE_INFO(0,timeout_ms,IS_LONG,0)
+ZEND_END_ARG_INFO()
+ZEND_BEGIN_ARG_INFO_EX(arginfo_isekai_next,0,0,1)
+    ZEND_ARG_TYPE_INFO(0,timeout_ms,IS_LONG,0)
+ZEND_END_ARG_INFO()
+ZEND_BEGIN_ARG_INFO_EX(arginfo_isekai_cancel,0,0,1)
+    ZEND_ARG_TYPE_INFO(0,ticket,IS_LONG,0)
+ZEND_END_ARG_INFO()
+PHP_FUNCTION(saker_experimental_io_watch){
+    zval *zstream;zend_long ms;
+    ZEND_PARSE_PARAMETERS_START(2,2)
+        Z_PARAM_RESOURCE(zstream)
+        Z_PARAM_LONG(ms)
+    ZEND_PARSE_PARAMETERS_END();
+    if(!ctx()||ms<1||ms>10000)RETURN_FALSE;
+    php_stream *stream=NULL;php_socket_t fd=-1;
+    php_stream_from_zval_no_verify(stream,zstream);
+    if(!stream||php_stream_cast(stream,PHP_STREAM_AS_FD_FOR_SELECT|PHP_STREAM_CAST_INTERNAL,(void **)&fd,0)!=SUCCESS||fd<0)RETURN_FALSE;
+    int64_t id=pr_isekai_io_watch(fd,(uint64_t)ms);
+    if(id<1)RETURN_FALSE;
+    RETURN_LONG((zend_long)id);
+}
+PHP_FUNCTION(saker_experimental_io_next){
+    zend_long ms;
+    ZEND_PARSE_PARAMETERS_START(1,1)
+        Z_PARAM_LONG(ms)
+    ZEND_PARSE_PARAMETERS_END();
+    if(!ctx()||ms<1||ms>10000)RETURN_FALSE;
+    int status=-1;int64_t id=pr_isekai_io_next((uint64_t)ms,&status);
+    if(id<1)RETURN_FALSE;
+    array_init(return_value);add_next_index_long(return_value,(zend_long)id);add_next_index_long(return_value,status);
+}
+PHP_FUNCTION(saker_experimental_io_cancel){
+    zend_long id;
+    ZEND_PARSE_PARAMETERS_START(1,1)
+        Z_PARAM_LONG(id)
+    ZEND_PARSE_PARAMETERS_END();
+    if(!ctx()||id<1)RETURN_FALSE;
+    RETURN_BOOL(pr_isekai_io_cancel((uint64_t)id));
+}
+
 static const zend_function_entry pr_classic_functions[] = {
+    PHP_FE(saker_experimental_io_watch,arginfo_isekai_watch)
+    PHP_FE(saker_experimental_io_next,arginfo_isekai_next)
+    PHP_FE(saker_experimental_io_cancel,arginfo_isekai_cancel)
     PHP_FE(saker_cache_clear,arginfo_saker_cache_clear)
     PHP_FE(saker_cache_purge,arginfo_saker_cache_purge)
     PHP_FE(server_create_download,arginfo_server_create_download)
@@ -445,6 +497,9 @@ static const zend_function_entry pr_classic_functions[] = {
     PHP_FE_END
 };
 static const zend_function_entry pr_inline_functions[] = {
+    PHP_FE(saker_experimental_io_watch,arginfo_isekai_watch)
+    PHP_FE(saker_experimental_io_next,arginfo_isekai_next)
+    PHP_FE(saker_experimental_io_cancel,arginfo_isekai_cancel)
     PHP_FE(saker_cache_clear,arginfo_saker_cache_clear)
     PHP_FE(saker_cache_purge,arginfo_saker_cache_purge)
     PHP_FE(server_create_download,arginfo_server_create_download)

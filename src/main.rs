@@ -40,6 +40,7 @@ mod http_cache;
 mod sakerfile_live;
 mod streaming;
 mod ini_portable;
+mod isekai_io;
 use axum::{body::{Body, Bytes, to_bytes}, extract::{Request, State, ConnectInfo}, http::{header, HeaderName, HeaderValue, Method, Response, StatusCode}, Router};
 use std::{collections::HashMap, ffi::{CString, c_char, c_int}, net::SocketAddr, path::{Path, PathBuf}, sync::{Arc,atomic::{AtomicU64,Ordering}}, time::{Duration,Instant}};
 use tokio::sync::{oneshot, Semaphore, OwnedSemaphorePermit};
@@ -1007,6 +1008,8 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
     let admission=Arc::new(Semaphore::new(inflight));
     let profile=std::env::var("PHRUNNER_SAPI_PROFILE").as_deref()==Ok("1");
     let mut workers=Vec::new();
+    // Immutable startup opt-in; disabled by default, no scheduler change for normal requests.
+    let experimental_io=std::env::var("SAKER_EXPERIMENTAL_ISEKAI_IO").as_deref()==Ok("1");
     for i in 0..threads{
         let rx=rx.clone();let runtime=rt.handle().clone();let persistent=persistent.clone();
         workers.push(std::thread::Builder::new().name(format!("php-{i}")).spawn(move||{
@@ -1020,7 +1023,9 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
                     let sampled=profile&&requests%256==0;
                     requests=requests.wrapping_add(1);
                     let mut stream=streaming::State::new(reply,job._admission.clone(),runtime.clone());
+                    let io_owner=if experimental_io{Some(isekai_io::RequestGuard::begin(runtime.clone()).expect("Isekai I/O scope"))}else{None};
                     let r=execute(&job,&mut stream,if sampled{Some(&mut stats)}else{None},persistent.as_deref(),&mut scratch);
+                    drop(io_owner);
                     if let Some(reply)=stream.reply.take(){let _=reply.send(r);}
                 }
             }
