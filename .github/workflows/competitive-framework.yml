@@ -12,7 +12,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        framework: ${{ fromJSON(contains(github.event.head_commit.message, '[db-final-diagnostic]') && '["mysql-handle","laravel"]' || (contains(github.event.head_commit.message, '[db-engine-crosscheck]') && '["db-crosscheck"]' || (contains(github.event.head_commit.message, '[pg-mysql-diagnostic]') && '["laravel","mysql-reset"]' || (contains(github.event.head_commit.message, '[framework-postgres-pool]') && '["laravel","symfony"]' || '["all"]')))) }}
+        framework: ${{ fromJSON(contains(github.event.head_commit.message, '[laravel-connector-retry]') && '["laravel"]' || contains(github.event.head_commit.message, '[db-final-diagnostic]') && '["mysql-handle","laravel"]' || (contains(github.event.head_commit.message, '[db-engine-crosscheck]') && '["db-crosscheck"]' || (contains(github.event.head_commit.message, '[pg-mysql-diagnostic]') && '["laravel","mysql-reset"]' || (contains(github.event.head_commit.message, '[framework-postgres-pool]') && '["laravel","symfony"]' || '["all"]')))) }}
     env:
       SAKER_FRAMEWORK_TARGET: ${{ matrix.framework }}
     steps:

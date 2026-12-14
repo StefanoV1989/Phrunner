@@ -83,22 +83,54 @@ Route::get('/db/connect', static function () {
     return response()->json(['ok'=>true]);
 });
 
-// Diagnostic only: identical response and SQL, same Laravel connection and
-// cleanup. Isolate Eloquent/query-builder overhead from PDO/connector work.
-Route::get('/db/user-raw', static function () {
-    $pdo=DB::connection()->getPdo();
-    $stmt=$pdo->prepare('SELECT id,name FROM phrunner_bench_authors WHERE id=?');
-    $stmt->execute([42]);$row=$stmt->fetch(PDO::FETCH_ASSOC);
-    if ($row!==['id'=>42,'name'=>'Author 42']) throw new RuntimeException('Unexpected raw author');
-    return response()->json($row);
-});
-Route::get('/db/search-raw', static function () {
-    $pdo=DB::connection()->getPdo();
-    $stmt=$pdo->prepare('SELECT p.id,p.title,a.name AS author FROM phrunner_bench_posts p JOIN phrunner_bench_authors a ON a.id=p.author_id WHERE p.id>=? ORDER BY p.id LIMIT 25');
-    $stmt->execute([100]);$rows=$stmt->fetchAll(PDO::FETCH_ASSOC);
-    if (count($rows)!==25 || $rows[0]['id']!==100 || $rows[24]['id']!==124) throw new RuntimeException('Unexpected raw search');
-    return response()->json($rows);
-});
+// Diagnostic only: same Laravel connection, native prepared SQL, exact
+// payload and cleanup. Match the binding types and result normalization of
+// the ordinary Eloquent/query-builder routes, without hydrating models.
+function fixtureRawRead(string $sql,int $key,bool $search): \Illuminate\Http\JsonResponse {
+    $stage='connect';$stmt=null;$pdo=null;
+    try {
+        $pdo=DB::connection()->getPdo();
+        $stage='prepare';$stmt=$pdo->prepare($sql);
+        $stage='bind';$stmt->bindValue(1,$key,\PDO::PARAM_INT);
+        $stage='execute';$stmt->execute();
+        $stage='fetch';
+        if ($search) {
+            $rows=$stmt->fetchAll(\PDO::FETCH_ASSOC);
+            $stage='validate';
+            if (count($rows)!==25) throw new \RuntimeException('Unexpected raw search count');
+            $result=[];
+            foreach ($rows as $i=>$row) {
+                $id=100+$i;$author='Author '.(($id-1)%100+1);
+                if ((int)($row['id']??0)!==$id || ($row['title']??null)!=='Post '.$id || ($row['author']??null)!==$author)
+                    throw new \RuntimeException('Unexpected raw search row');
+                $result[]=['id'=>$id,'title'=>$row['title'],'author'=>$row['author']];
+            }
+        } else {
+            $row=$stmt->fetch(\PDO::FETCH_ASSOC);
+            $stage='validate';
+            if (!is_array($row)||(int)($row['id']??0)!==42||($row['name']??null)!=='Author 42')
+                throw new \RuntimeException('Unexpected raw author');
+            $result=['id'=>(int)$row['id'],'name'=>$row['name']];
+        }
+        $stage='close';$stmt->closeCursor();
+        $stmt=null;$pdo=null;
+        return response()->json($result);
+    } catch (\Throwable $e) {
+        // Disposable fixture only. No SQL, credentials, exception message,
+        // stack trace, or data values in the failure response.
+        $state='unknown';$vendor=0;
+        if ($e instanceof \PDOException) {
+            $raw=(string)($e->errorInfo[0]??$e->getCode());
+            if (preg_match('/^[A-Z0-9]{5}$/D',$raw)) $state=$raw;
+            $code=$e->errorInfo[1]??0;
+            if (is_int($code)&&$code>=0&&$code<=99999) $vendor=$code;
+        }
+        $stmt=null;$pdo=null;
+        return response()->json(['ok'=>false,'stage'=>$stage,'state'=>$state,'vendor'=>$vendor,'kind'=>$e instanceof \PDOException?'pdo':'other'],500);
+    }
+}
+Route::get('/db/user-raw', static fn()=>fixtureRawRead('SELECT id,name FROM phrunner_bench_authors WHERE id=?',42,false));
+Route::get('/db/search-raw', static fn()=>fixtureRawRead('SELECT p.id,p.title,a.name AS author FROM phrunner_bench_posts p JOIN phrunner_bench_authors a ON a.id=p.author_id WHERE p.id>=? ORDER BY p.id LIMIT 25',100,true));
 Route::get('/__db_connector_baseline', static function () {
     $row=DB::connection()->selectOne("SELECT DATABASE() AS db, @@autocommit AS ac, @@character_set_connection AS cs, @@collation_connection AS col, @@sql_mode AS mode",[],false);
     $expected=['ONLY_FULL_GROUP_BY','STRICT_TRANS_TABLES','NO_ZERO_IN_DATE','NO_ZERO_DATE','ERROR_FOR_DIVISION_BY_ZERO','NO_ENGINE_SUBSTITUTION'];
