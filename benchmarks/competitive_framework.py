@@ -137,7 +137,9 @@ def start(mode,workers,config,jit=None):
         env['SAKER_COMPARE_OCTANE']='1' if mode=='franken-worker-octane' else '0'
         if mode=='franken-worker-octane':
             env.update(APP_BASE_PATH='/app',MAX_REQUESTS='10000',OCTANE_SERVER='frankenphp')
-    if mode.endswith('-pool'):env.update(S['pool'])
+    if mode.endswith('-pool'):
+        env.update(S['pool'])
+        env.update(S.get('pool_variants',{}).get(mode,{}))
     manifest_mount=laravel_manifest_preflight(mode,env,config) if S.get('sandbox') else []
     base=['docker','run','-d','--name',N,'--network','host','--cpuset-cpus='+CPUS,'--memory=2g','--pids-limit=512',
           '-v',str(APP)+':/app']
@@ -189,6 +191,8 @@ def mode_probes(mode):
     # Untagged mutable service is deliberately tested only on fresh-container arms.
     if S.get('symfony_sandbox') and mode in ('saker-callback-sandbox','fpm-sandbox','franken-worker-symfony-local'):
         return S['probes']+S['sandbox_probes']
+    if mode.endswith('-pool') and S.get('pool_probes'):
+        return S['probes']+S['pool_probes']
     return S['probes']
 
 def probe(mode):
@@ -288,7 +292,7 @@ def soak(config):
 
 def callback_jit_matrix(config):
     """Same host, fresh process per sample; no canaries during timed C1 or load."""
-    modes=CALLBACK_MODES + ([m+'-pool' for m in CALLBACK_MODES] if S.get('pool') else [])
+    modes=CALLBACK_MODES + ([m+'-pool' for m in CALLBACK_MODES] if S.get('pool') else []) + list(S.get('pool_variants',{}))
     if args.matched_reference_matrix:
         assert S.get('official_octane') and S.get('pool') and args.matrix_modes, 'explicit DB comparison required'
         modes += ['fpm','franken-classic','saker-classic','saker-classic-pool','franken-worker-octane']
@@ -402,7 +406,13 @@ def callback_jit_matrix(config):
                         b=re.search(r'MYSQL_NATIVE_PHYSICAL leases=(\d+)',log)
                         assert a and b and int(a[2])>0 and int(a[4])==0 and int(b[1])>0,'physical pool reuse not proven'
                         row['native_pool']=dict(created=int(a[1]),reused=int(a[2]),reset=int(a[3]),discarded=int(a[4]),leases=int(b[1]),drained=True)
-                        row['native_pool_profile']=[line for line in log.splitlines() if line.startswith(('MYSQL_PROXY_PROFILE ','MYSQL_NATIVE_PROFILE_BYTES ','MYSQL_NATIVE_DIRECT_AUTH ','MYSQL_NATIVE_PHYSICAL '))]
+                        row['native_pool_profile']=[line for line in log.splitlines() if line.startswith(('MYSQL_PROXY_PROFILE ','MYSQL_NATIVE_PROFILE_BYTES ','MYSQL_NATIVE_DIRECT_AUTH ','MYSQL_NATIVE_PHYSICAL ','MYSQL_NATIVE_ACQUISITION ','MYSQL_NATIVE_ADAPTIVE ','MYSQL_NATIVE_AFFINITY '))]
+                        if S.get('pool_variants'):
+                            assert int(a[3])>=int(b[1]),'logical lease without acknowledged reset'
+                            aff=re.search(r'MYSQL_NATIVE_AFFINITY hits=(\d+) misses=(\d+) expired=(\d+)',log)
+                            assert aff,'missing affinity accounting'
+                            enabled=S['pool_variants'].get(mode,{}).get('PHRUNNER_NATIVE_MYSQL_WORKER_AFFINITY')=='1'
+                            assert (int(aff[1])+int(aff[2])==int(b[1])) if enabled else (int(aff[1])+int(aff[2])==0),'affinity accounting mismatch'
                     rows.append(row)
                     print('SAKER_CALLBACK_JIT_SAMPLE',json.dumps(row),flush=True)
                 except AssertionError as e:
