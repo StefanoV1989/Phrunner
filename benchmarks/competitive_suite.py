@@ -30,6 +30,17 @@ if '--sandbox' in sys.argv[3:]:
 if '--official-octane' in sys.argv[3:]:
     assert framework=='laravel'
     suite['official_octane']=True
+if '--symfony-sandbox' in sys.argv[3:]:
+    assert framework=='symfony' and '--official-symfony' in sys.argv[3:]
+    suite['symfony_sandbox']=True
+    suite['callback_modes']=['local','warm','sandbox']
+    extra=[]
+    for i in range(32):
+        token='sandbox-'+str(i) if i%2==0 else None
+        value='route-'+str(i)
+        extra.append(dict(path='/__sandbox/'+value,headers={'X-Fixture-Identity':token} if token else {},
+            expected_json=dict(previous=None,identity=token,route=value,kernel_binding=True)))
+    suite['sandbox_probes']=extra
 if '--official-symfony' in sys.argv[3:]:
     assert framework=='symfony'
     suite['official_symfony']=True

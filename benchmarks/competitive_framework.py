@@ -35,7 +35,7 @@ if S.get('official_symfony'):
     MODES+=['franken-worker-symfony-local','franken-worker-symfony-warm']
 if S.get('official_octane'):
     MODES+=['franken-worker-octane']
-if S.get('sandbox'):
+if S.get('sandbox') or S.get('symfony_sandbox'):
     MODES+=['fpm-sandbox']
 if S.get('pool'):
     MODES+=['saker-classic-pool','saker-native-local-pool','saker-native-warm-pool']
@@ -179,17 +179,23 @@ def stop(label):
     (OUT/(label+'.log')).write_text(log)
     remove()
     return log
+def mode_probes(mode):
+    # Untagged mutable service is deliberately tested only on fresh-container arms.
+    if S.get('symfony_sandbox') and mode in ('saker-callback-sandbox','fpm-sandbox','franken-worker-symfony-local'):
+        return S['probes']+S['sandbox_probes']
+    return S['probes']
+
 def probe(mode):
     seen=[]
-    for case in S['probes']:
+    for case in mode_probes(mode):
         seen.append(verify(case))
     check_db()
     a={x.get('autoload') for x in seen}; b={x.get('boot') for x in seen}
     assert None not in a,'missing autoload marker'
     persistent='native' in mode or 'worker' in mode or 'callback' in mode
     reused=len(a)==1 and (('warm' not in mode and 'sandbox' not in mode and mode!='franken-worker-octane') or (None not in b and len(b)==1))
-    if mode=='franken-worker-symfony-local':
-        reused=reused and None not in b and len(b)==len(seen)
+    if mode=='franken-worker-symfony-local' or (S.get('symfony_sandbox') and mode=='saker-callback-sandbox'):
+        reused=len(a)==1 and None not in b and len(b)==len(seen)
     return dict(autoload_generations=len(a),boot_generations=len(b),reuse_validated=persistent and reused,classification=('persistent' if reused else 'recycled-fallback') if persistent else 'classic')
 def snapshot():
     d=json.loads(out(['curl','-fsS','--max-time','10','--unix-socket','/var/run/docker.sock','http://localhost/containers/'+N+'/stats?stream=false&one-shot=true']))
@@ -536,15 +542,15 @@ try:
                 batch=[]
                 try:
                     start(mode,4,config)
-                    for case in S['probes']:verify(case)
+                    for case in mode_probes(mode):verify(case)
                     check_db()
                     # Exercise alternating per-request canaries concurrently on the actual 4-worker runtime.
                     if S.get('callback'):
                         with concurrent.futures.ThreadPoolExecutor(max_workers=8) as executor:
-                            list(executor.map(verify,S['probes']*8))
+                            list(executor.map(verify,mode_probes(mode)*8))
                     for case in S['workloads']:
                         verify(case)
-                        for c in (list(reversed(args.concurrency)) if S.get('sandbox') and rnd%2 else args.concurrency):
+                        for c in (list(reversed(args.concurrency)) if (S.get('sandbox') or S.get('symfony_sandbox')) and rnd%2 else args.concurrency):
                             name=label+'-'+case['name']+'-c'+str(c)
                             load(case,c,2,name+'-warm')
                             cpu0,_,t0=snapshot()
@@ -553,10 +559,10 @@ try:
                             assert cpu1>=cpu0 and t1>t0
                             verify(case);check_db()
                             batch.append(dict(runtime=mode,classification=states[mode]['classification'],round=rnd,endpoint=case['name'],concurrency=c,cpu_pct=(cpu1-cpu0)/(t1-t0)*100,ram_mib=ram/1048576,**row))
-                    for case in S['probes']:verify(case)
+                    for case in mode_probes(mode):verify(case)
                     if S.get('callback'):
                         with concurrent.futures.ThreadPoolExecutor(max_workers=8) as executor:
-                            list(executor.map(verify,S['probes']*8))
+                            list(executor.map(verify,mode_probes(mode)*8))
                     check_db()
                 except (AssertionError,RuntimeError,OSError,ValueError,KeyError,http.client.HTTPException,sp.CalledProcessError) as e:
                     states[mode]['timing_failed']=str(e)
@@ -591,8 +597,8 @@ try:
         if S.get('official_symfony'):
             assert all(states[m]['accepted'] and not states[m].get('timing_failed') for m in ('franken-worker-symfony-local','franken-worker-symfony-warm')),'official Symfony worker comparison incomplete'
         if S.get('callback'):
-            required=['fpm-adapter']+(['fpm-sandbox'] if S.get('sandbox') else [])
-            if S.get('sandbox'):
+            required=['fpm-adapter']+(['fpm-sandbox'] if S.get('sandbox') or S.get('symfony_sandbox') else [])
+            if S.get('sandbox') or S.get('symfony_sandbox'):
                 m='saker-callback-sandbox'
                 assert states[m]['accepted'] and not states[m].get('timing_failed'),'sandbox failed acceptance'
             assert all(states[m]['accepted'] and not states[m].get('timing_failed') for m in required),'adapter classic fallback failed'

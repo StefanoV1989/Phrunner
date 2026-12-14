@@ -78,6 +78,7 @@ jobs:
           p.write_text(json.dumps(d))
           PY
               suite_extra=(--official-symfony)
+              if [[ "${{ contains(github.event.head_commit.message, '[symfony-sandbox]') }}" == "true" ]]; then suite_extra+=(--symfony-sandbox); fi
             fi
             if [[ "$framework" == laravel && "${{ contains(github.event.head_commit.message, '[official-octane]') }}" == "true" ]]; then
               python3 - "$base/vendor-source/composer.json" <<'PY'
@@ -100,7 +101,7 @@ jobs:
             if [ -d "$base/app/bootstrap/cache" ]; then chmod -R a+rwX "$base/app/bootstrap/cache"; fi
             python3 benchmarks/competitive_suite.py "$framework" "$base/suite.json" "${suite_extra[@]}"
             extra=()
-            if [[ "${suite_extra[0]:-}" == --official-octane ]]; then extra=(--concurrency 1 25 64 100); fi
+            if [[ "${suite_extra[0]:-}" == --official-octane || "${{ contains(github.event.head_commit.message, '[symfony-sandbox]') }}" == "true" ]]; then extra=(--concurrency 1 25 64 100); fi
             if [[ "${{ contains(github.event.head_commit.message, '[sandbox-gate]') }}" == "true" ]]; then
               extra=(--sandbox-gate)
             fi

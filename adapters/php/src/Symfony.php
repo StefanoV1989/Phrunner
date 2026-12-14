@@ -9,8 +9,9 @@ use Symfony\Component\HttpKernel\Kernel;
 final class Symfony
 {
     /** Warm mode requires audited kernel.reset services and application reset hook. */
-    public static function serve(callable $factory, bool $warm = false, ?callable $reset = null): bool
+    public static function serve(callable $factory, bool $warm = false, ?callable $reset = null, bool $sandbox = false): bool
     {
+        if ($sandbox) return SymfonySandbox::serve($factory, $reset);
         return Http::register($factory, static function (Kernel $kernel, Request $request) use ($warm, $reset): Response {
             try {
                 $response = $kernel->handle($request);

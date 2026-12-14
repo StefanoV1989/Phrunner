@@ -43,6 +43,9 @@ final class FixtureState {
     public ?string $identity=null;
     public function reset():void {$this->identity=null;}
 }
+final class FixtureUnresetState {
+    public ?string $identity=null;
+}
 final class FixtureKernel extends Kernel {
     use MicroKernelTrait;
     private string $fixtureBoot;
@@ -62,10 +65,22 @@ final class FixtureKernel extends Kernel {
         $container->extension('framework',['secret'=>'fixture-only','http_method_override'=>false]);
         $container->services()->set('fixture.state',FixtureState::class)->public()
             ->tag('kernel.reset',['method'=>'reset']);
+        $container->services()->set('fixture.unreset',FixtureUnresetState::class)->public();
     }
     private function configureRoutes(RoutingConfigurator $routes):void {
         $routes->add('probe','/probe')->controller([$this,'probe'])->methods(['GET','POST']);
         $routes->add('jit','/__jit')->controller([$this,'jit'])->methods(['GET']);
+        $routes->add('sandbox_probe','/__sandbox/{value}')->controller([$this,'sandboxProbe'])->methods(['GET']);
+    }
+    public function sandboxProbe(Request $request, string $value):JsonResponse {
+        $container=$this->getContainer();
+        $state=$container->get('fixture.unreset');
+        $previous=$state->identity;
+        $identity=$request->headers->get('X-Fixture-Identity');
+        if ($identity!==null) $state->identity=$identity;
+        return new JsonResponse(['previous'=>$previous,'identity'=>$state->identity,'route'=>$value,
+            'kernel_binding'=>$container->get('kernel')===$this,
+            'boot'=>$this->fixtureBoot,'autoload'=>$this->fixtureAutoload]);
     }
     public function jit():JsonResponse {
         $status=opcache_get_status(false);
@@ -108,9 +123,10 @@ if (getenv('SAKER_COMPARE_CALLBACK') === '1') {
     require_once dirname(__DIR__).'/Kernel.php';
     require_once dirname(__DIR__).'/saker-callback/Http.php';
     require_once dirname(__DIR__).'/saker-callback/Symfony.php';
+    require_once dirname(__DIR__).'/saker-callback/SymfonySandbox.php';
     $id=bin2hex(random_bytes(8));
     if (\Saker\Callback\Symfony::serve(static fn()=>new FixtureKernel($id),
-        warm:getenv('SAKER_SYMFONY_LOCAL')!=='1')) return;
+        warm:getenv('SAKER_SYMFONY_LOCAL')!=='1', sandbox:getenv('SAKER_COMPARE_SANDBOX')==='1')) return;
 }
 $warm=phrunner_run_once(static function(){
     require_once dirname(__DIR__).'/vendor/autoload.php';
