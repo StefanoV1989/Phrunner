@@ -39,6 +39,9 @@ jobs:
           rustup toolchain install stable --profile minimal
           rustup override set stable
           cargo build --release --bin phrunner
+          if [[ "${{ contains(github.event.head_commit.message, '[laravel-db-workers]') }}" == "true" ]]; then
+            cargo test --release --lib mysql_wire::direct::tests
+          fi
           mkdir -p "$RUNNER_TEMP/saker-bin" competitive-results
           cp target/release/phrunner "$RUNNER_TEMP/saker-bin/phrunner"
           sed 's/^opcache.validate_timestamps=.*/opcache.validate_timestamps=0/' php.ini > "$RUNNER_TEMP/saker-bin/php.ini"
@@ -106,6 +109,7 @@ jobs:
               suite_extra=(--official-octane)
               if [[ "${{ contains(github.event.head_commit.message, '[callback-sandbox]') }}" == "true" ]]; then suite_extra+=(--sandbox); fi
               if [[ "${{ contains(github.event.head_commit.message, '[laravel-mysql-screen]') }}" == "true" ]]; then suite_extra+=(--mysql-db); fi
+              if [[ "${{ contains(github.event.head_commit.message, '[laravel-db-workers]') }}" == "true" ]]; then suite_extra+=(--mysql-worker-sweep); fi
             fi
             "$PHP_BIN" -c "$PWD/php.ini" "$COMPOSER_BIN" --working-dir="$base/vendor-source" install --no-dev --no-interaction --no-scripts --prefer-dist
             if [[ "${suite_extra[0]:-}" == --official-symfony ]]; then test -f "$base/vendor-source/vendor/autoload_runtime.php"; fi
@@ -143,6 +147,10 @@ jobs:
             if [[ "${{ contains(github.event.head_commit.message, '[laravel-db-lifecycle]') }}" == "true" ]]; then
               test "$framework" = laravel
               extra=(--callback-jit-matrix --matched-reference-matrix --matrix-modes franken-worker-octane saker-callback-warm saker-callback-warm-pool saker-callback-sandbox saker-callback-sandbox-pool --matrix-workers 4 --matrix-jits tracing --concurrency 25 64 --seconds 5 --repeats 2)
+            fi
+            if [[ "${{ contains(github.event.head_commit.message, '[laravel-db-workers]') }}" == "true" ]]; then
+              test "$framework" = laravel
+              extra=(--callback-jit-matrix --matched-reference-matrix --matrix-modes franken-worker-octane saker-callback-warm saker-callback-warm-pool --matrix-workers 4 8 16 --matrix-jits tracing --concurrency 64 --seconds 5 --repeats 2)
             fi
             if [[ "${{ contains(github.event.head_commit.message, '[callback-soak]') }}" == "true" ]]; then
               if [[ "$framework" == laravel ]]; then

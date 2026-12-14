@@ -402,6 +402,7 @@ def callback_jit_matrix(config):
                         b=re.search(r'MYSQL_NATIVE_PHYSICAL leases=(\d+)',log)
                         assert a and b and int(a[2])>0 and int(a[4])==0 and int(b[1])>0,'physical pool reuse not proven'
                         row['native_pool']=dict(created=int(a[1]),reused=int(a[2]),reset=int(a[3]),discarded=int(a[4]),leases=int(b[1]),drained=True)
+                        row['native_pool_profile']=[line for line in log.splitlines() if line.startswith(('MYSQL_PROXY_PROFILE ','MYSQL_NATIVE_PROFILE_BYTES ','MYSQL_NATIVE_DIRECT_AUTH ','MYSQL_NATIVE_PHYSICAL '))]
                     rows.append(row)
                     print('SAKER_CALLBACK_JIT_SAMPLE',json.dumps(row),flush=True)
                 except AssertionError as e:

@@ -51,6 +51,9 @@ if '--mysql-db' in sys.argv[3:]:
         PHRUNNER_PROXY_UPSTREAM='127.0.0.1:13306',PHRUNNER_PROXY_USER='phrunner_ci',
         PHRUNNER_PROXY_DB='phrunner_ci',PHRUNNER_PROXY_PASSWORD='phrunner-ci-test-only',
         PHRUNNER_PROXY_UPSTREAM_PASSWORD='phrunner-ci-test-only',PHRUNNER_PROXY_MAX='4')
+    if '--mysql-worker-sweep' in sys.argv[3:]:
+        # Same cap across worker-count arms, no artificial four-lease ceiling.
+        suite['pool'].update(PHRUNNER_PROXY_MAX='16',PHRUNNER_PROXY_PROFILE='1')
     suite['db_check']=dict(command=['docker','exec','saker-fixture-mysql','mysql','-N','-B',
         '-uphrunner_ci','-pphrunner-ci-test-only','phrunner_ci','-e','SELECT COUNT(*) FROM phrunner_bench_writes'],expected='0')
     suite['probes'].append(dict(path='/__db_rollback',method='POST',expected_json=dict(rollback=True)))

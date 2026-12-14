@@ -96,6 +96,15 @@ impl Lease{
         if self.phase==Phase::Idle||self.phase==Phase::Quit||!self.command.is_empty(){return Err(invalid())}
         let remaining=self.remaining()?;
         let back=self.back.as_mut().ok_or_else(invalid)?;
+        // A ready socket need not enter block_on or allocate a timeout.
+        // poll_fill_buf never consumes data; on Pending the async fallback
+        // immediately re-polls with its real waker, retaining partial bytes.
+        if back.io.buffer().is_empty(){
+            let mut cx=std::task::Context::from_waker(std::task::Waker::noop());
+            if let std::task::Poll::Ready(result)=std::pin::Pin::new(&mut back.io).poll_fill_buf(&mut cx){
+                if result?.is_empty(){return Err(io::Error::from(io::ErrorKind::UnexpectedEof))}
+            }
+        }
         let buffered=back.io.buffer();
         let ready=if buffered.len()>=4{
             let total=frame_len(buffered)?;
@@ -242,6 +251,45 @@ mod tests{
             assert_eq!(pool.slots.available_permits(),1);
             assert_eq!(admission.available_permits(),1);
             rt.block_on(actor).unwrap();
+        }
+    }
+
+    #[test]fn physical_ready_and_fragmented_reply(){
+        let rt=tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
+        let (socket,peer)=rt.block_on(async{
+            let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let socket=TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+            let (peer,_)=listener.accept().await.unwrap();
+            (socket,peer)
+        });
+        let pool=Arc::new(Pool::new(Arc::new(Settings{listen:socket.local_addr().unwrap(),upstream:socket.peer_addr().unwrap(),user:b"test".to_vec(),db:b"test".to_vec(),password:b"test".to_vec(),upstream_password:b"test".to_vec(),max:1,rsa_key:None})));
+        let admission=Arc::new(Semaphore::new(1));
+        let slot=pool.slots.clone().try_acquire_owned().unwrap();
+        let permit=admission.clone().try_acquire_owned().unwrap();
+        let back=Backend{io:BufReader::new(socket),meta:BackendMeta{thread_id:1,status:2,version:[0;128]},last_probe:None};
+        let mut lease=Lease::new(back,pool,slot,permit,false);
+        let packet=[7u8,0,0,1,0,0,0,2,0,0,0];
+        let mut peer=peer;
+        for fragmented in [false,true]{
+            lease.write(rt.handle(),&[2,0,0,0,3,b'x']).unwrap();
+            rt.block_on(async{
+                let mut command=[0;6];peer.read_exact(&mut command).await.unwrap();
+                assert_eq!(command,[2,0,0,0,3,b'x']);
+                peer.write_all(if fragmented{&packet[..2]}else{&packet[..]}).await.unwrap();
+                lease.back.as_ref().unwrap().io.get_ref().readable().await.unwrap();
+            });
+            if fragmented{
+                let task=rt.spawn(async move{tokio::time::sleep(Duration::from_millis(10)).await;peer.write_all(&packet[2..]).await.unwrap();peer});
+                let mut reply=[0;11];
+                let (result,waits)=lease.read(rt.handle(),&mut reply);
+                assert_eq!(result.unwrap(),packet.len());assert_eq!(reply,packet);assert_eq!(waits,1);
+                peer=rt.block_on(task).unwrap();
+            }else{
+                let mut reply=[0;11];
+                let (result,_)=lease.read(rt.handle(),&mut reply);
+                assert_eq!(result.unwrap(),packet.len());assert_eq!(reply,packet);
+            }
+            assert_eq!(lease.phase,Phase::Idle);
         }
     }
 
