@@ -48,7 +48,7 @@ fn watch(fd:&File,path:&Path)->io::Result<()>{
 // Build a fresh watch set while scanning: changes to already visited
 // directories are queued in the new FD. Every scan is bounded. The root
 // belongs to this unprivileged satellite, not to the privileged master.
-fn scan(root:&Path,excludes:&[PathBuf])->io::Result<(Snapshot,Option<File>)>{
+fn scan(root:&Path,excludes:&[PathBuf],require_marker:bool)->io::Result<(Snapshot,Option<File>)>{
     let mut fd=inotify().ok();
     let mut snapshot=Snapshot::new();
     let mut pending=vec![(PathBuf::new(),0usize)];
@@ -74,7 +74,11 @@ fn scan(root:&Path,excludes:&[PathBuf])->io::Result<(Snapshot,Option<File>)>{
     }
     // An explicit deployment marker remains mandatory, and must not be
     // a symlink or special file. Its metadata is in the snapshot too.
-    if !fs::symlink_metadata(root.join(MARKER))?.is_file(){return Err(error("invalid persistent generation marker"))}
+    match fs::symlink_metadata(root.join(MARKER)){
+        Ok(m) if m.is_file()=>{},
+        Err(e) if !require_marker&&e.kind()==io::ErrorKind::NotFound=>{},
+        _=>return Err(error("invalid persistent generation marker")),
+    }
     Ok((snapshot,fd))
 }
 fn drain(fd:&mut File)->bool{
@@ -93,9 +97,9 @@ fn drain(fd:&mut File)->bool{
 }
 pub struct Watcher{stop:Arc<AtomicBool>,thread:Option<JoinHandle<()>>}
 impl Watcher{
-    pub fn start(root:PathBuf,excludes:Vec<PathBuf>,generation:Arc<AtomicU64>,cache:Arc<crate::http_cache::Cache>)->io::Result<Self>{
+    pub fn start(root:PathBuf,excludes:Vec<PathBuf>,generation:Arc<AtomicU64>,cache:Arc<crate::http_cache::Cache>,require_marker:bool)->io::Result<Self>{
         validate_excludes(&excludes)?;
-        let (mut current,mut fd)=scan(&root,&excludes)?;
+        let (mut current,mut fd)=scan(&root,&excludes,require_marker)?;
         if fd.is_none(){eprintln!("SAKER_PERSISTENT_WATCH_POLL_FALLBACK");}
         generation.store(1,Ordering::Release);
         let stop=Arc::new(AtomicBool::new(false));let signal=stop.clone();
@@ -108,7 +112,7 @@ impl Watcher{
                 let interval=if fd.is_some()&&valid{RECONCILE}else{Duration::from_secs(1)};
                 if !dirty&&last.elapsed()<interval{continue}
                 last=Instant::now();
-                match scan(&root,&excludes){
+                match scan(&root,&excludes,require_marker){
                     Ok((next,newfd))=>{
                         fd=newfd;
                         if !valid||next!=current{

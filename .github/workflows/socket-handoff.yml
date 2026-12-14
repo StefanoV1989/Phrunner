@@ -701,6 +701,7 @@ jobs:
           python3 -u tests/persistent.py
           python3 -u tests/inline_persistent.py
           python3 -u tests/auto_registration.py
+          python3 -u tests/auto_promotion.py
           # Run independent native fixtures even when one fails, retaining
           # a failing checkpoint and avoiding repeated compile-only cycles.
           failures=0

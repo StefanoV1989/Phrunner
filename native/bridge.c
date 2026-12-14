@@ -144,6 +144,56 @@ static void pr_log(const char *message, int type) {
 static int pr_inline_mode;
 static __thread int pr_registration_open;
 static __thread int pr_auto_registered;
+static __thread int pr_auto_candidate,pr_auto_bootstrap,pr_auto_bootstrap_rejected;
+static __thread char *pr_auto_path;
+static __thread uint64_t pr_auto_generation,pr_auto_eligible_generation,pr_auto_seen_generation;
+static int pr_invalidate_cached_code(void);
+/* Only a declaration-only main op_array can use the initial automatic
+ * resident path. No guessing from file text, route, framework, or headers.
+ * Top-level branches, includes, captures, assignments and calls other
+ * than the single registration are deliberately not admitted. */
+static int pr_auto_shape(const zend_op_array *a,const char *path) {
+    if(!a||a->type!=ZEND_USER_FUNCTION||a->function_name||a->scope||
+       !a->filename||strcmp(ZSTR_VAL(a->filename),path)||a->last_var||
+       a->num_dynamic_func_defs!=1||a->last>16||
+       (PG(auto_prepend_file)&&*PG(auto_prepend_file))||
+       (PG(auto_append_file)&&*PG(auto_append_file)))return 0;
+    const zend_op *ops[6];unsigned n=0;
+    for(uint32_t i=0;i<a->last;i++){
+        const zend_op *op=&a->opcodes[i];
+        if(op->opcode==ZEND_NOP||op->opcode==ZEND_EXT_STMT)continue;
+        if(n==6)return 0;
+        ops[n++]=op;
+    }
+    if(n!=6)return 0;
+    const zend_op *init=ops[0],*decl=ops[1],*send=ops[2],*flag=ops[3],*call=ops[4],*ret=ops[5];
+    if((init->opcode!=ZEND_INIT_FCALL&&init->opcode!=ZEND_INIT_FCALL_BY_NAME)||
+       init->op2_type!=IS_CONST||init->extended_value!=2)return 0;
+    zval *name=RT_CONSTANT(init,init->op2);
+    if(Z_TYPE_P(name)!=IS_STRING||
+       (!zend_string_equals_literal_ci(Z_STR_P(name),"saker_on_request")&&
+        !zend_string_equals_literal_ci(Z_STR_P(name),"phrunner_on_request")))return 0;
+    if(decl->opcode!=ZEND_DECLARE_LAMBDA_FUNCTION||decl->op2.num!=0||
+       (decl->result_type!=IS_TMP_VAR&&decl->result_type!=IS_VAR))return 0;
+    const zend_op_array *fn=a->dynamic_func_defs[0];
+    if(!fn||!(fn->fn_flags&ZEND_ACC_STATIC)||!(fn->fn_flags&ZEND_ACC_CLOSURE)||
+       fn->scope||fn->num_args||fn->static_variables||
+       !fn->filename||strcmp(ZSTR_VAL(fn->filename),path))return 0;
+    if((send->opcode!=ZEND_SEND_VAL&&send->opcode!=ZEND_SEND_VAL_EX&&
+        send->opcode!=ZEND_SEND_VAR&&send->opcode!=ZEND_SEND_VAR_EX)||
+       send->op1_type!=decl->result_type||send->op1.var!=decl->result.var||
+       send->op2_type==IS_CONST||send->op2.num!=1)return 0;
+    if((flag->opcode!=ZEND_SEND_VAL&&flag->opcode!=ZEND_SEND_VAL_EX)||
+       flag->op1_type!=IS_CONST||flag->op2_type==IS_CONST||flag->op2.num!=2||
+       Z_TYPE_P(RT_CONSTANT(flag,flag->op1))!=IS_TRUE)return 0;
+    if(call->opcode!=ZEND_DO_ICALL&&call->opcode!=ZEND_DO_FCALL&&
+       call->opcode!=ZEND_DO_FCALL_BY_NAME)return 0;
+    return ret->opcode==ZEND_RETURN&&ret->op1_type==IS_CONST&&
+        Z_TYPE_P(RT_CONSTANT(ret,ret->op1))==IS_LONG&&Z_LVAL_P(RT_CONSTANT(ret,ret->op1))==1;
+}
+static void pr_auto_forget(void){
+    free(pr_auto_path);pr_auto_path=NULL;pr_auto_eligible_generation=0;
+}
 static __thread zval persistent_handler;
 static __thread int persistent_native_http;
 
@@ -245,7 +295,7 @@ PHP_FUNCTION(phrunner_on_request) {
         Z_PARAM_OPTIONAL
         Z_PARAM_BOOL(native_http)
     ZEND_PARSE_PARAMETERS_END();
-    if (!pr_registration_open || (pr_inline_mode==2 ? pr_auto_registered : !Z_ISUNDEF(persistent_handler))) {
+    if (!pr_registration_open || (pr_inline_mode==2&&!pr_auto_bootstrap ? pr_auto_registered : !Z_ISUNDEF(persistent_handler))) {
         zend_throw_error(NULL,"phrunner_on_request requires exactly one registration during index.php bootstrap");
         RETURN_THROWS();
     }
@@ -253,11 +303,16 @@ PHP_FUNCTION(phrunner_on_request) {
         zend_argument_type_error(1,"must be a valid callable");
         RETURN_THROWS();
     }
-    if(pr_inline_mode==2){
+    if(pr_inline_mode==2&&!pr_auto_bootstrap){
+        const zend_execute_data *parent=execute_data->prev_execute_data;
+        int eligible=native_http&&ctx()&&parent&&!parent->prev_execute_data&&
+            parent->func&&parent->func->type==ZEND_USER_FUNCTION&&
+            pr_auto_shape(&parent->func->op_array,ctx()->request->script);
         if(!pr_auto_dispatch(callback,native_http)){
             if(!EG(exception))zend_throw_error(NULL,"Invalid automatic callback response");
             RETURN_THROWS();
         }
+        pr_auto_candidate=eligible;
         RETURN_NULL();
     }
     ZVAL_COPY(&persistent_handler,callback);
@@ -551,7 +606,7 @@ void pr_thread_init(void) {
     (void)ts_resource(0);
     if (pr_apply_ini_locks()!=0) abort();
 }
-void pr_thread_shutdown(void) { pr_mysql_handle_thread_shutdown(); ts_free_thread(); }
+void pr_thread_shutdown(void) { pr_auto_forget();pr_mysql_handle_thread_shutdown(); ts_free_thread(); }
 /* CLOCK_MONOTONIC, only on explicitly sampled requests. Never log
    application content, credentials or request identifiers. */
 static uint64_t pr_now_ns(void) {
@@ -588,17 +643,22 @@ int pr_execute(const pr_request *req, pr_response *res) {
             started=1;
             if (pr_apply_ini_locks()!=0) abort();
             if(req->profile){execute_begin=pr_now_ns();res->startup_ns=pr_elapsed(startup_begin,execute_begin);}
+            if(pr_inline_mode==2&&pr_auto_generation!=pr_auto_seen_generation){
+                if(pr_auto_generation>1&&!pr_invalidate_cached_code()){failed=1;goto auto_classic_done;}
+                pr_auto_seen_generation=pr_auto_generation;
+            }
             zend_file_handle file;
             zend_stream_init_filename(&file,req->script);
             context.allow_stream=1;
-            pr_auto_registered=0;
+            pr_auto_registered=0;pr_auto_candidate=0;
             pr_registration_open=pr_inline_mode==2;
             if (!php_execute_script(&file) && EG(exit_status)!=0) failed=1;
             pr_registration_open=0;
             context.allow_stream=0;
             zend_destroy_file_handle(&file);
+auto_classic_done:;
         } else { failed=1; }
-    } zend_catch { if (!started || EG(exit_status)!=0) failed=1; } zend_end_try();
+    } zend_catch { if (!started || EG(exit_status)!=0) failed=1;pr_auto_candidate=0; } zend_end_try();
     pr_registration_open=0;
     pr_auto_registered=0;
     context.allow_stream=0;
@@ -628,6 +688,12 @@ int pr_execute(const pr_request *req, pr_response *res) {
     res->execution_failed=failed?1:0;
     if (failed && context.streaming) res->failed=1;
     if (failed && res->status<400) res->status=500;
+    if(pr_inline_mode==2&&pr_auto_candidate&&!failed&&!res->failed&&res->status<400){
+        pr_auto_forget();
+        pr_auto_path=strdup(req->script);
+        if(pr_auto_path)pr_auto_eligible_generation=pr_auto_generation;
+    }
+    pr_auto_candidate=0;
     return res->failed ? -1 : 0;
 }
 void pr_free(pr_response *res) {
@@ -1888,7 +1954,8 @@ static int persistent_boot(const char *path,uint64_t generation) {
         if (pr_apply_ini_locks()!=0) abort();
         // Fresh workers and workers that skipped epochs both invalidate
         // process-local cached scripts before loading a changed bootstrap.
-        if(generation>1&&persistent_generation!=generation&&!pr_invalidate_cached_code()){
+        if(generation>1&&persistent_generation!=generation&&
+           !(pr_inline_mode==2&&pr_auto_seen_generation==generation)&&!pr_invalidate_cached_code()){
             fprintf(stderr,"SAKER_PERSISTENT_OPCACHE_INVALIDATION_FAILED\n");
             goto bootstrap_done;
         }
@@ -1899,7 +1966,25 @@ static int persistent_boot(const char *path,uint64_t generation) {
             zval bootstrap_result;
             ZVAL_UNDEF(&bootstrap_result);
             pr_registration_open=1;
-            result=zend_execute_scripts(ZEND_REQUIRE,&bootstrap_result,1,&file);
+            if(pr_inline_mode==2){
+                /* The preceding real request proved actual registration.
+                 * Revalidate the freshly compiled declaration BEFORE
+                 * executing any user code in the neutral resident setup. */
+                result=FAILURE;
+                zend_op_array *a=zend_compile_file(&file,ZEND_REQUIRE);
+                if(a){
+                    if(!EG(exception)&&pr_auto_shape(a,path)){
+                        if(file.opened_path)zend_hash_add_empty_element(&EG(included_files),file.opened_path);
+                        pr_auto_bootstrap=1;
+                        zend_execute(a,&bootstrap_result);
+                        pr_auto_bootstrap=0;
+                        result=EG(exception)?FAILURE:SUCCESS;
+                    }else if(!EG(exception))pr_auto_bootstrap_rejected=1;
+                    zend_destroy_static_vars(a);
+                    destroy_op_array(a);
+                    efree_size(a,sizeof(zend_op_array));
+                }
+            }else result=zend_execute_scripts(ZEND_REQUIRE,&bootstrap_result,1,&file);
             pr_registration_open=0;
             if (!Z_ISUNDEF(bootstrap_result)) zval_ptr_dtor(&bootstrap_result);
         } else {
@@ -2177,4 +2262,49 @@ int pr_persistent_execute(const pr_request *req,pr_response *res,const char *boo
         return -1;
     }
     return 0;
+}
+
+
+/* A thread owns at most one resident entrypoint. Classic and other
+ * entrypoints evict before executing, never share a live Zend context.
+ * The first real request runs fully classic; only a proven declaration
+ * can be initialized in the resident phase of a subsequent real request. */
+int pr_auto_execute(const pr_request *req,pr_response *res,uint64_t generation){
+    pr_auto_generation=generation;
+    pr_auto_candidate=0;
+    int eligible=pr_auto_path&&pr_auto_eligible_generation==generation&&!strcmp(pr_auto_path,req->script);
+    if(persistent_started&&(!eligible||persistent_generation!=generation||persistent_count>=10000)){
+        fprintf(stderr,"SAKER_AUTO_EVICT\n");
+        pr_persistent_shutdown();
+    }
+    if(!eligible){
+        pr_auto_forget();
+        return pr_execute(req,res);
+    }
+    if(!persistent_started){
+        memset(res,0,sizeof(*res));res->status=500;
+        uint64_t begin=req->profile?pr_now_ns():0;
+        pr_auto_bootstrap_rejected=0;
+        if(!persistent_boot(req->script,generation)){
+            int rejected=pr_auto_bootstrap_rejected;
+            pr_auto_bootstrap_rejected=0;
+            pr_auto_forget();
+            // Only pre-execution declaration rejection may fall back.
+            // No PHP handler was executed, so no application replay.
+            if(rejected)return pr_execute(req,res);
+            res->failed=1;res->execution_failed=1;
+            return -1;
+        }
+        if(req->profile)res->startup_ns=pr_elapsed(begin,pr_now_ns());
+        fprintf(stderr,"SAKER_AUTO_PROMOTED\n");
+    }else{
+        memset(res,0,sizeof(*res));res->status=500;
+        if(persistent_count==1)fprintf(stderr,"SAKER_AUTO_REUSED\n");
+    }
+    ++persistent_count;
+    uint64_t begin=req->profile?pr_now_ns():0;
+    int rc=pr_native_http_execute(req,res);
+    if(req->profile)res->execute_ns=pr_elapsed(begin,pr_now_ns());
+    if(!persistent_started)pr_auto_forget();
+    return rc;
 }

@@ -84,6 +84,7 @@ extern "C" {
     fn pr_execute(req: *const NativeRequest, res: *mut NativeResponse) -> c_int;
     fn pr_free(res: *mut NativeResponse);
     fn pr_persistent_execute(req:*const NativeRequest,res:*mut NativeResponse,bootstrap:*const c_char,generation:u64)->c_int;
+    fn pr_auto_execute(req:*const NativeRequest,res:*mut NativeResponse,generation:u64)->c_int;
     fn pr_persistent_shutdown();
 }
 struct Job {
@@ -145,7 +146,7 @@ fn execute(job:&Job, stream:&mut streaming::State, profile:Option<&mut sapi_prof
     let entered=profile.as_ref().map(|_|Instant::now());
     let rc=if let Some(p)=persistent {
         let generation=match p.generation(){Ok(g)=>g,Err(_)=>{scratch.bytes.fill(0);if let Some((log,id))=&job.telemetry{log.runtime("persistent_generation_unavailable",Some(id));}return plain(StatusCode::SERVICE_UNAVAILABLE,"Persistent generation unavailable")}};
-        unsafe {pr_persistent_execute(&req,&mut out,p.bootstrap.as_ptr(),generation)}
+        unsafe {if p.auto{pr_auto_execute(&req,&mut out,generation)}else{pr_persistent_execute(&req,&mut out,p.bootstrap.as_ptr(),generation)}}
     }else{unsafe{pr_execute(&req,&mut out)}};
     let returned=profile.as_ref().map(|_|Instant::now());
     // No request credentials remain in the live reusable arena after FFI.
@@ -684,7 +685,7 @@ async fn handle_routed(app:Arc<App>,peer:SocketAddr,local:SocketAddr,tls:bool,ef
     }
 }
 // Experimental opt-in application callback, confined to the private root.
-struct Persistent{bootstrap:CString,generation:Arc<AtomicU64>}
+struct Persistent{bootstrap:CString,generation:Arc<AtomicU64>,auto:bool}
 impl Persistent{
     #[inline]
     fn generation(&self)->std::io::Result<u64>{
@@ -897,9 +898,15 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
             path
         };
         if !std::fs::symlink_metadata(root.join(".phrunner-generation"))?.is_file(){return Err("invalid persistent generation marker".into())}
-        let p=Persistent{bootstrap:c(path.to_str().ok_or("invalid bootstrap path")?),generation:Arc::new(AtomicU64::new(0))};
+        let p=Persistent{bootstrap:c(path.to_str().ok_or("invalid bootstrap path")?),generation:Arc::new(AtomicU64::new(0)),auto:false};
         println!("PHRUNNER_PERSISTENT_EXPERIMENTAL mode={}, recycle=10000",if inline_persistent{"index"}else{"legacy"});
         Some(Arc::new(p))
+    }else if persistent_auto{
+        for script in scripts.values(){
+            let relative=Path::new(&script.filename).strip_prefix(&root)?;
+            if persistent_watch_exclude.iter().any(|p|relative.starts_with(p)){return Err("automatic registration entrypoint cannot be excluded from observer".into())}
+        }
+        Some(Arc::new(Persistent{bootstrap:c(""),generation:Arc::new(AtomicU64::new(0)),auto:true}))
     }else{None};
     let manifest=std::env::var("PHRUNNER_MANAGED_EXTENSIONS").unwrap_or_default();
     std::env::remove_var("PHRUNNER_MANAGED_EXTENSIONS");
@@ -961,7 +968,7 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
         ghost_delivery::install(policy.clone())?;
     }
     let rules=sakerfile_live::Watcher::start(&root,handoff_sock.is_some(),cache.clone())?;
-    let persistent_watcher=persistent.as_ref().map(|p|persistent_watch::Watcher::start(root.clone(),persistent_watch_exclude,p.generation.clone(),cache.clone())).transpose()?;
+    let persistent_watcher=persistent.as_ref().map(|p|persistent_watch::Watcher::start(root.clone(),persistent_watch_exclude,p.generation.clone(),cache.clone(),!p.auto)).transpose()?;
     let rt=tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
     if let Some(registry)=private_delivery.as_ref().and_then(|p|p.ghosts.clone()){
         rt.spawn(async move{
