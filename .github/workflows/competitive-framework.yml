@@ -167,7 +167,31 @@ jobs:
                 extra=(--soak-modes saker-callback-warm franken-worker-warm)
               fi
             fi
-            if ! python3 -u benchmarks/competitive_framework.py --app "$base/app" --suite "$base/suite.json" --binary-dir "$RUNNER_TEMP/saker-bin" --output "competitive-results/$framework" "${extra[@]}"; then failures=1; fi
+            if [[ "${{ contains(github.event.head_commit.message, '[laravel-commit-diagnostic]') }}" == "true" ]]; then
+              test "$framework" = laravel
+              # This is ONLY the disposable CI MySQL container, never a user
+              # server. Relaxed durability arms are diagnostic, not scorecards.
+              mysql_admin() { docker exec saker-fixture-mysql mysql -N -B -uroot -pphrunner-ci-root-only -e "$1"; }
+              original="$(mysql_admin 'SELECT @@GLOBAL.innodb_flush_log_at_trx_commit,@@GLOBAL.sync_binlog;')"
+              read -r redo binlog <<< "$original"
+              test "$redo" = 1
+              test "$binlog" = 1
+              trap 'mysql_admin "SET GLOBAL innodb_flush_log_at_trx_commit=1; SET GLOBAL sync_binlog=1;"' EXIT
+              for arm in durable redo-relaxed binlog-relaxed; do
+                r=1; b=1
+                if [[ "$arm" == redo-relaxed ]]; then r=2; fi
+                if [[ "$arm" == binlog-relaxed ]]; then b=0; fi
+                mysql_admin "SET GLOBAL innodb_flush_log_at_trx_commit=$r; SET GLOBAL sync_binlog=$b;"
+                dest="competitive-results/$framework/commit-$arm"
+                mkdir -p "$dest"
+                mysql_admin 'SELECT @@GLOBAL.innodb_flush_log_at_trx_commit,@@GLOBAL.sync_binlog,@@GLOBAL.log_bin;' > "$dest/durability.tsv"
+                read -r actual_r actual_b log_bin < "$dest/durability.tsv"
+                test "$actual_r" = "$r"; test "$actual_b" = "$b"; test "$log_bin" = 1
+                if ! python3 -u benchmarks/competitive_framework.py --app "$base/app" --suite "$base/suite.json" --binary-dir "$RUNNER_TEMP/saker-bin" --output "$dest" --callback-jit-matrix --matched-reference-matrix --matrix-modes franken-worker-octane saker-callback-warm saker-callback-warm-pool --matrix-workers 16 --matrix-jits tracing --matrix-endpoints db-crud --concurrency 64 --seconds 5 --repeats 2; then failures=1; fi
+              done
+              mysql_admin 'SET GLOBAL innodb_flush_log_at_trx_commit=1; SET GLOBAL sync_binlog=1;'
+              trap - EXIT
+            elif ! python3 -u benchmarks/competitive_framework.py --app "$base/app" --suite "$base/suite.json" --binary-dir "$RUNNER_TEMP/saker-bin" --output "competitive-results/$framework" "${extra[@]}"; then failures=1; fi
           done
           test "$failures" -eq 0
       - uses: actions/upload-artifact@v4

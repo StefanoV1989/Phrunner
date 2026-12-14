@@ -222,15 +222,20 @@ def mysql_diagnostics():
         'Bytes_received','Bytes_sent');
         SELECT EVENT_NAME,COUNT_STAR,SUM_TIMER_WAIT,SUM_LOCK_TIME
         FROM performance_schema.events_statements_summary_global_by_event_name
-        WHERE COUNT_STAR>0;"""
-    status={}; statements={}
+        WHERE COUNT_STAR>0;
+        SELECT EVENT_NAME,COUNT_WRITE,SUM_TIMER_WRITE,COUNT_MISC,SUM_TIMER_MISC
+        FROM performance_schema.file_summary_by_event_name
+        WHERE (COUNT_WRITE>0 OR COUNT_MISC>0) AND
+          (EVENT_NAME LIKE 'wait/io/file/innodb/%' OR EVENT_NAME LIKE 'wait/io/file/sql/binlog%');"""
+    status={}; statements={}; files={}
     for line in out(cfg['command']+['-e',sql]).splitlines():
         fields=line.split('\t')
         if len(fields)==2:status[fields[0].lower()]=int(fields[1])
         elif len(fields)==4:statements[fields[0]]=[int(v) for v in fields[1:]]
+        elif len(fields)==5:files[fields[0]]=[int(v) for v in fields[1:]]
         else:raise ValueError('unexpected MySQL diagnostic row')
     assert 'connections' in status and statements,'missing MySQL diagnostics'
-    return dict(status=status,statements=statements)
+    return dict(status=status,statements=statements,files=files)
 
 def mysql_delta(before,after,requests):
     def delta(a,b):
@@ -242,7 +247,12 @@ def mysql_delta(before,after,requests):
         if d[0]:
             statements[name]=dict(count=d[0],per_request=d[0]/requests,
                 total_ms=d[1]/1e9,mean_us=d[1]/d[0]/1e6,lock_ms=d[2]/1e9)
-    return dict(status=status,statements=statements)
+    files={}
+    for name,values in after['files'].items():
+        d=[v-x for v,x in zip(values,before['files'].get(name,[0,0,0,0]))]
+        if d[0] or d[2]:
+            files[name]=dict(writes=d[0],write_ms=d[1]/1e9,misc=d[2],misc_ms=d[3]/1e9)
+    return dict(status=status,statements=statements,files=files)
 
 def load(case,c,seconds,label):
     raw=out(['taskset','-c',CPUS,'wrk','-t'+str(min(c,4)),'-c'+str(c),'-d'+str(seconds)+'s','--timeout','10s','--latency','-s',str(ROOT/'benchmark-preflight/scripts/wrk.lua'),'http://127.0.0.1:'+str(PORT)+case['path'],'--',case.get('method','GET'),case['expected']])
