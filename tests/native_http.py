@@ -12,9 +12,13 @@ with tempfile.TemporaryDirectory() as td:
     (app/'public/index.php').write_text(r'''<?php
 require_once dirname(__DIR__).'/compat.php';
 class FixtureOutputOwner { public mixed $stream; }
-$state=phrunner_run_once(static fn()=>[bin2hex(random_bytes(8)),require dirname(__DIR__).'/routes.php']);
+$native=(new ReflectionFunction('phrunner_run_once'))->isInternal();
+foreach (['saker_run_once','saker_on_request'] as $name) {
+    if ((new ReflectionFunction($name))->isInternal() !== $native) throw new RuntimeException('Saker API alias mismatch');
+}
+$state=saker_run_once(static fn()=>[bin2hex(random_bytes(8)),require dirname(__DIR__).'/routes.php']);
 [$boot,$route]=$state;
-phrunner_on_request(static function() use ($boot,$route) {
+saker_on_request(static function() use ($boot,$route) {
     $path=parse_url($_SERVER['REQUEST_URI'],PHP_URL_PATH);
     if ($path==='/failure') throw new RuntimeException('expected');
     if ($path==='/upload' || $path==='/move' || $path==='/retain-upload') {

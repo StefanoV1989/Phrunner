@@ -327,6 +327,8 @@ static const zend_function_entry pr_inline_functions[] = {
     PHP_FE(server_revoke_download,arginfo_server_revoke_download)
     PHP_FE(phrunner_run_once,arginfo_phrunner_callback)
     PHP_FE(phrunner_on_request,arginfo_phrunner_on_request)
+    PHP_FALIAS(saker_run_once,phrunner_run_once,arginfo_phrunner_callback)
+    PHP_FALIAS(saker_on_request,phrunner_on_request,arginfo_phrunner_on_request)
     PHP_FE_END
 };
 

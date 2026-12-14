@@ -45,3 +45,17 @@ if (!function_exists('phrunner_run_once')) {
         echo $result['body'];
     }
 }
+
+// Public Saker names, also usable with older native runtimes via this helper.
+if (!function_exists('saker_run_once')) {
+    function saker_run_once(callable $callback): mixed
+    {
+        return phrunner_run_once($callback);
+    }
+}
+if (!function_exists('saker_on_request')) {
+    function saker_on_request(callable $callback, bool $native_http = false): void
+    {
+        phrunner_on_request($callback, $native_http);
+    }
+}
