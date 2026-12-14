@@ -57,7 +57,7 @@ jobs:
           fi
           docker run --rm -v "$RUNNER_TEMP/saker-bin:/opt/phrunner:ro" saker-competitive-native /opt/phrunner/phrunner --help > competitive-results/saker-loader.txt
       - name: Prepare disposable MySQL benchmark database
-        ${{ contains(github.event.head_commit.message, '[laravel-mysql-screen]') || contains(github.event.head_commit.message, '[symfony-mysql-screen]') }}
+        if: ${{ contains(github.event.head_commit.message, '[laravel-mysql-screen]') || contains(github.event.head_commit.message, '[symfony-mysql-screen]') }}
         run: |
           docker run -d --name saker-fixture-mysql --network host \
             -e MYSQL_ROOT_PASSWORD=phrunner-ci-root-only -e MYSQL_DATABASE=phrunner_ci \
