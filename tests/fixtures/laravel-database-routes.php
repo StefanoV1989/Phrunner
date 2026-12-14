@@ -143,3 +143,32 @@ Route::get('/__db_connector_baseline', static function () {
     if ($row->db!=='phrunner_ci'||(int)$row->ac!==1||$row->cs!=='utf8mb4'||$row->col!=='utf8mb4_unicode_ci'||$actual!==$expected) throw new RuntimeException('Connector baseline mismatch');
     return response()->json(['clean'=>true,'boot'=>app('fixture.boot'),'autoload'=>app('fixture.autoload')]);
 });
+
+// Warm adapter cleanup acceptance only. The ordinary competitor is not
+// asked to execute this deliberately unfinished transaction workload.
+Route::post('/__db_cleanup_dirty', static function () {
+    $db=DB::connection();
+    $db->reconnectIfMissingConnection();
+    $db->enableQueryLog();
+    $db->beginTransaction();
+    $db->beginTransaction();
+    $db->table('phrunner_bench_writes')->insert(['value'=>'cleanup-nested']);
+    $db->setReadPdo($db->getPdo()); // same object in two slots
+    $config=$db->getConfig();
+    $direct=new \PDO('mysql:host='.$config['host'].';port='.$config['port'].';dbname='.$config['database'].';charset=utf8mb4',
+        $config['username'],$config['password'],[\PDO::ATTR_ERRMODE=>\PDO::ERRMODE_EXCEPTION,\PDO::ATTR_PERSISTENT=>false,\PDO::ATTR_EMULATE_PREPARES=>false]);
+    $db->setDirectPdo($direct);
+    $direct->beginTransaction();
+    $stmt=$direct->prepare('INSERT INTO phrunner_bench_writes (value) VALUES (?)');
+    $stmt->execute(['cleanup-direct']);$stmt->closeCursor();$stmt=null;
+    if ($db->transactionLevel()!==2 || !$direct->inTransaction() || !$db->getQueryLog()) throw new RuntimeException('Cleanup canary not established');
+    return response()->json(['dirty'=>true,'boot'=>app('fixture.boot'),'autoload'=>app('fixture.autoload')]);
+});
+Route::get('/__db_cleanup_clean', static function () {
+    $db=DB::connection();
+    if ($db->transactionLevel()!==0 || $db->getRawPdo()!==null || $db->getRawReadPdo()!==null ||
+        $db->getRawDirectPdo()!==null || $db->getQueryLog()!==[]) throw new RuntimeException('Logical DB state retained');
+    $db->disableQueryLog();
+    if ($db->table('phrunner_bench_writes')->count()!==0) throw new RuntimeException('Unfinished transaction leaked');
+    return response()->json(['clean'=>true,'boot'=>app('fixture.boot'),'autoload'=>app('fixture.autoload')]);
+});

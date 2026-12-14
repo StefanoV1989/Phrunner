@@ -71,6 +71,12 @@ if '--mysql-db' in sys.argv[3:]:
         dict(name='db-crud',path='/db/crud',method='POST',expected='{"ok":true}',uses_database=True)]
     if '--mysql-bottleneck' in sys.argv[3:]:
         suite['workloads'].insert(0,dict(name='db-connect',path='/db/connect',expected='{"ok":true}',uses_database=True))
+    if '--laravel-cleanup-screen' in sys.argv[3:]:
+        assert '--mysql-poll-read' in sys.argv[3:]
+        suite['pool_variants']['saker-callback-warm-poll-baseline-pool']=dict(PHRUNNER_NATIVE_MYSQL_POLL_READ='1',SAKER_FIXTURE_LEGACY_CLEANUP='1')
+        suite['mode_extra_probes']={'saker-callback-warm-poll-pool':[
+            dict(path='/__db_cleanup_dirty',method='POST',expected_json=dict(dirty=True)),
+            dict(path='/__db_cleanup_clean',expected_json=dict(clean=True))]}
     if '--laravel-connector-diagnostic' in sys.argv[3:]:
         assert '--mysql-poll-read' in sys.argv[3:]
         suite['probes'].append(dict(path='/__db_connector_baseline',expected_json=dict(clean=True)))

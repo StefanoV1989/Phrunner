@@ -11,21 +11,42 @@ use Symfony\Component\HttpFoundation\Response;
 
 final class Laravel
 {
-    /** Shared safe DB cleanup; release native physical leases, never retain user transaction. */
+    /** Release all materialized PDOs without resolving lazy connections. */
     public static function releaseDatabase(Application $app): void
     {
-    if ($app->resolved('db')) {
+        if (!$app->resolved('db')) return;
+        $failure = null;
         foreach ($app->make('db')->getConnections() as $db) {
+            $write = $read = $direct = null;
             try {
-                while ($db->transactionLevel() > 0) $db->rollBack();
-                foreach ([$db->getRawPdo(), $db->getRawReadPdo()] as $pdo) {
-                    if ($pdo instanceof \PDO && $pdo->inTransaction()) $pdo->rollBack();
+                // Preserve Laravel's nested rollback events and callbacks.
+                while (($level = $db->transactionLevel()) > 0) {
+                    $db->rollBack();
+                    if ($db->transactionLevel() >= $level) {
+                        throw new \RuntimeException('Database rollback made no progress');
+                    }
                 }
+                // Raw getters deliberately do not instantiate lazy PDOs.
+                // Laravel 13 also has a separate direct connection.
+                $write = $db->getRawPdo();
+                $read = $db->getRawReadPdo();
+                $direct = method_exists($db, 'getRawDirectPdo') ? $db->getRawDirectPdo() : null;
+                if ($write instanceof \PDO && $write->inTransaction()) $write->rollBack();
+                if ($read instanceof \PDO && $read !== $write && $read->inTransaction()) $read->rollBack();
+                if ($direct instanceof \PDO && $direct !== $write && $direct !== $read && $direct->inTransaction()) $direct->rollBack();
                 $db->flushQueryLog();
                 $db->forgetRecordModificationState();
-            } finally { $db->disconnect(); }
+            } catch (\Throwable $e) {
+                $failure ??= $e;
+            } finally {
+                // A failed cleanup on one connection must not prevent release
+                // of other connections. The native boundary recycles on error.
+                try { $db->disconnect(); }
+                catch (\Throwable $e) { $failure ??= $e; }
+                unset($write, $read, $direct);
+            }
         }
-    }
+        if ($failure !== null) throw $failure;
     }
 
     /** Stateless routes only. Audit custom singletons; provide reset hook for mutable app state. */

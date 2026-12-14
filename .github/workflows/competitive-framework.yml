@@ -12,7 +12,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        framework: ${{ fromJSON(contains(github.event.head_commit.message, '[laravel-connector-retry]') && '["laravel"]' || contains(github.event.head_commit.message, '[db-final-diagnostic]') && '["mysql-handle","laravel"]' || (contains(github.event.head_commit.message, '[db-engine-crosscheck]') && '["db-crosscheck"]' || (contains(github.event.head_commit.message, '[pg-mysql-diagnostic]') && '["laravel","mysql-reset"]' || (contains(github.event.head_commit.message, '[framework-postgres-pool]') && '["laravel","symfony"]' || '["all"]')))) }}
+        framework: ${{ fromJSON((contains(github.event.head_commit.message, '[laravel-cleanup-screen]') || contains(github.event.head_commit.message, '[laravel-connector-retry]')) && '["laravel"]' || contains(github.event.head_commit.message, '[db-final-diagnostic]') && '["mysql-handle","laravel"]' || (contains(github.event.head_commit.message, '[db-engine-crosscheck]') && '["db-crosscheck"]' || (contains(github.event.head_commit.message, '[pg-mysql-diagnostic]') && '["laravel","mysql-reset"]' || (contains(github.event.head_commit.message, '[framework-postgres-pool]') && '["laravel","symfony"]' || '["all"]')))) }}
     env:
       SAKER_FRAMEWORK_TARGET: ${{ matrix.framework }}
     steps:
@@ -209,7 +209,8 @@ jobs:
               if [[ "${{ contains(github.event.head_commit.message, '[laravel-mysql-screen]') }}" == "true" ]]; then suite_extra+=(--mysql-db); fi
               if [[ "${{ contains(github.event.head_commit.message, '[laravel-db-workers]') }}" == "true" ]]; then suite_extra+=(--mysql-worker-sweep); fi
               if [[ "${{ contains(github.event.head_commit.message, '[laravel-db-bottleneck]') }}" == "true" ]]; then suite_extra+=(--mysql-bottleneck); fi
-              if [[ "${{ contains(github.event.head_commit.message, '[laravel-poll-read]') }}" == "true" || "${{ contains(github.event.head_commit.message, '[laravel-poll-final]') }}" == "true" || "${{ contains(github.event.head_commit.message, '[db-final-diagnostic]') }}" == "true" ]]; then suite_extra+=(--mysql-poll-read); fi
+              if [[ "${{ contains(github.event.head_commit.message, '[laravel-poll-read]') }}" == "true" || "${{ contains(github.event.head_commit.message, '[laravel-poll-final]') }}" == "true" || "${{ contains(github.event.head_commit.message, '[db-final-diagnostic]') }}" == "true" || "${{ contains(github.event.head_commit.message, '[laravel-cleanup-screen]') }}" == "true" ]]; then suite_extra+=(--mysql-poll-read); fi
+              if [[ "${{ contains(github.event.head_commit.message, '[laravel-cleanup-screen]') }}" == "true" ]]; then suite_extra+=(--laravel-cleanup-screen); fi
               if [[ "${{ contains(github.event.head_commit.message, '[db-final-diagnostic]') }}" == "true" ]]; then suite_extra+=(--laravel-connector-diagnostic); fi
             fi
             "$PHP_BIN" -c "$PWD/php.ini" "$COMPOSER_BIN" --working-dir="$base/vendor-source" install --no-dev --no-interaction --no-scripts --prefer-dist
@@ -264,7 +265,12 @@ jobs:
                 extra=(--soak-modes saker-callback-warm franken-worker-warm)
               fi
             fi
-            if [[ "${{ contains(github.event.head_commit.message, '[db-final-diagnostic]') }}" == "true" ]]; then
+            if [[ "${{ contains(github.event.head_commit.message, '[laravel-cleanup-screen]') }}" == "true" ]]; then
+              test "$framework" = laravel
+              mysql_admin() { docker exec saker-fixture-mysql mysql -N -B -uroot -pphrunner-ci-root-only -e "$1"; }
+              test "$(mysql_admin 'SELECT CONCAT(@@GLOBAL.innodb_flush_log_at_trx_commit,"/",@@GLOBAL.sync_binlog);')" = 1/1
+              if ! python3 -u benchmarks/competitive_framework.py --app "$base/app" --suite "$base/suite.json" --binary-dir "$RUNNER_TEMP/saker-bin" --output "competitive-results/$framework/cleanup" --callback-jit-matrix --matched-reference-matrix --matrix-fail-fast --matrix-modes franken-worker-octane saker-callback-warm-poll-baseline-pool saker-callback-warm-poll-pool --matrix-workers 16 --matrix-jits tracing --concurrency 64 --seconds 5 --repeats 3; then failures=1; fi
+            elif [[ "${{ contains(github.event.head_commit.message, '[db-final-diagnostic]') }}" == "true" ]]; then
               test "$framework" = laravel
               mysql_admin() { docker exec saker-fixture-mysql mysql -N -B -uroot -pphrunner-ci-root-only -e "$1"; }
               test "$(mysql_admin 'SELECT CONCAT(@@GLOBAL.innodb_flush_log_at_trx_commit,"/",@@GLOBAL.sync_binlog);')" = 1/1

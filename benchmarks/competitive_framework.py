@@ -196,8 +196,9 @@ def mode_probes(mode):
     # Untagged mutable service is deliberately tested only on fresh-container arms.
     if S.get('symfony_sandbox') and mode in ('saker-callback-sandbox','fpm-sandbox','franken-worker-symfony-local'):
         return S['probes']+S['sandbox_probes']
+    extra=S.get('mode_extra_probes',{}).get(mode,[])
     if mode.endswith('-pool') and S.get('pool_probes'):
-        return S['probes']+S['pool_probes']
+        return S['probes']+S['pool_probes']+extra
     if mode in S.get('stock_pdo_modes',[]):
         return S['probes']+S['stock_pdo_probes']
     return S['probes']

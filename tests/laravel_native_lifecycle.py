@@ -36,6 +36,7 @@ with tempfile.TemporaryDirectory(prefix='saker-laravel-native-') as td:
     (app/'composer.json').write_text(json.dumps(manifest))
     (app/'compat.php').write_bytes((ROOT/'compat/phrunner.php').read_bytes())
     shutil.copytree(ROOT/'adapters/php/src',app/'saker-callback')
+    shutil.copyfile(ROOT/'tests/fixtures/laravel-cleanup-baseline.php',app/'saker-callback/LaravelBaseline.php')
     (app/'.phrunner-generation').write_text('fixture')
     for source,dest in [('laravel-database-config.php','config/database.php'),('laravel-database-routes.php','routes/database.php'),('laravel-database-author.php','routes/database-author.php')]:
         shutil.copyfile(ROOT/'tests/fixtures'/source,app/dest)
@@ -139,7 +140,7 @@ function fixture_application(string $autoload) {
 if (getenv('SAKER_COMPARE_CALLBACK') === '1') {
     require_once dirname(__DIR__).'/vendor/autoload.php';
     require_once dirname(__DIR__).'/saker-callback/Http.php';
-    require_once dirname(__DIR__).'/saker-callback/Laravel.php';
+    require_once dirname(__DIR__).'/saker-callback/'.(getenv('SAKER_FIXTURE_LEGACY_CLEANUP')==='1'?'LaravelBaseline.php':'Laravel.php');
     require_once dirname(__DIR__).'/saker-callback/LaravelSandbox.php';
     $id=bin2hex(random_bytes(8));
     if (\Saker\Callback\Laravel::serve(static fn()=>fixture_application($id),
