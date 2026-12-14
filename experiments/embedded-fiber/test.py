@@ -36,9 +36,7 @@ with tempfile.TemporaryDirectory() as td:
                                 try:
                                     conn.request('POST',f'/?id={token}&work={work}&n={n}&width={width}'+('&retain=1' if retain else ''),body=body,headers={'Authorization':auth,'Cookie':'identity='+token,'Content-Type':'application/octet-stream'})
                                     resp=conn.getresponse();data=resp.read()
-                                    if retain:
-                                        assert resp.status==500,(name,resp.status)
-                                        return None
+                                    if retain:raise AssertionError((name,'retained Fiber returned HTTP response',resp.status,data[:100]))
                                     assert resp.status==200,(name,resp.status,data[:100])
                                     value=json.loads(data)
                                     assert value['id']==token and value['auth']==auth and value['cookie']==token and value['body_hash']==sha,(name,token)
@@ -57,10 +55,8 @@ with tempfile.TemporaryDirectory() as td:
                                 if persistent and threads==1:
                                     before=request('before')[1];after=request('after')[1]
                                     assert before==after,(name,'not genuinely warm')
-                                    request('retained',retain=True)
-                                    clean=request('clean')[1]
-                                    assert clean!=after,(name,'retained Fiber did not recycle')
-                                    assert request('clean2')[1]==clean,(name,'no clean reuse')
+                                    # Ordinary warm requests must reuse the generation.
+                                    # The hostile retained-Fiber probe is isolated below.
                                 for work in ('cpu','io','mixed'):
                                     for width in (1,8,32):
                                         for concurrency in (1,16,64):
@@ -78,6 +74,40 @@ with tempfile.TemporaryDirectory() as td:
                                 try:proc.wait(timeout=20)
                                 except subprocess.TimeoutExpired:proc.kill();proc.wait();raise
                             assert proc.returncode==0,(name,proc.returncode)
+                            if persistent and threads==1:
+                                # Quarantine must happen before unsafe Zend destruction.
+                                # A deliberately hostile request is never replayed.
+                                with (OUT/(name+'-quarantine.log')).open('w') as qlog:
+                                    bad=subprocess.Popen([str(ROOT/'target/release/phrunner'),'--config',str(config)],cwd=ROOT,env=env,stdout=qlog,stderr=subprocess.STDOUT)
+                                    try:
+                                        for _ in range(100):
+                                            assert bad.poll() is None
+                                            try:old=request('quarantine-ready')[1];break
+                                            except OSError:time.sleep(.1)
+                                        else:raise RuntimeError('quarantine server not ready')
+                                        try:request('retained',retain=True)
+                                        except (http.client.RemoteDisconnected,ConnectionResetError,BrokenPipeError):pass
+                                        else:raise AssertionError('retained Fiber was not disconnected')
+                                        assert bad.wait(timeout=10)==70,('unexpected quarantine exit',bad.returncode)
+                                    finally:
+                                        if bad.poll() is None:bad.kill();bad.wait()
+                                qtext=(OUT/(name+'-quarantine.log')).read_text()
+                                assert 'SAKER_FIBER_PROCESS_QUARANTINE' in qtext and 'zend_mm_heap corrupted' not in qtext,qtext
+                                with (OUT/(name+'-restart.log')).open('w') as rlog:
+                                    clean=subprocess.Popen([str(ROOT/'target/release/phrunner'),'--config',str(config)],cwd=ROOT,env=env,stdout=rlog,stderr=subprocess.STDOUT)
+                                    try:
+                                        for _ in range(100):
+                                            assert clean.poll() is None
+                                            try:new=request('fresh-after-quarantine')[1];break
+                                            except OSError:time.sleep(.1)
+                                        else:raise RuntimeError('fresh process not ready')
+                                        assert old!=new and request('fresh-reuse')[1]==new
+                                    finally:
+                                        if clean.poll() is None:clean.send_signal(signal.SIGINT)
+                                        try:clean.wait(timeout=20)
+                                        except subprocess.TimeoutExpired:clean.kill();clean.wait();raise
+                                    assert clean.returncode==0
+                                print('SAKER_FIBER_QUARANTINE_OK',name,flush=True)
         finally:
             upstream.terminate();upstream.wait(timeout=5)
 print('SAKER_EMBEDDED_FIBER_SCOPE_OK',flush=True)

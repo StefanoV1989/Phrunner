@@ -29,7 +29,10 @@ def trial(workload,processes,policy,worlds,repeat):
                 await asyncio.sleep(.005)
                 writer.write(line);await writer.drain();served.append(line)
             except Exception as e:errors.append(str(e))
-            finally:writer.close();await writer.wait_closed()
+            finally:
+                writer.close()
+                try:await writer.wait_closed()
+                except (BrokenPipeError,ConnectionResetError) as e:errors.append(str(e))
         async def upstream():
             server=await asyncio.start_unix_server(handle,path=str(sock),backlog=2048);ready.set()
             async with server:
@@ -49,22 +52,34 @@ def trial(workload,processes,policy,worlds,repeat):
             while not all((root/f'go.{i}.ready').exists() for i in range(processes)):
                 assert all(p.poll() is None for p,_ in procs) and time.monotonic()<deadline,'worker startup'
                 time.sleep(.002)
-            start=time.perf_counter();gate.touch();rss_peak=0;vms_peak=0;fd_peak=0;next_sample=start
+            start=time.perf_counter();gate.touch();rss_peak=0;vms_peak=0;fd_peak=None;fd_complete_samples=0;fd_unavailable_samples=0;next_sample=start
             # Poll all processes; wall time includes every completed worker.
             while any(p.poll() is None for p,_ in procs):
                 if time.perf_counter()-start>a.timeout:raise RuntimeError('trial timeout')
                 now=time.perf_counter()
                 if now>=next_sample:
-                    rss=vms=fds=0
+                    rss=vms=fds=0;fd_complete=True
                     for proc,_ in procs:
+                        if proc.poll() is not None:continue
                         try:
                             status=pathlib.Path(f'/proc/{proc.pid}/status').read_text()
                             for line in status.splitlines():
                                 if line.startswith('VmRSS:'):rss+=int(line.split()[1])
                                 elif line.startswith('VmSize:'):vms+=int(line.split()[1])
+                        except (FileNotFoundError,ProcessLookupError,PermissionError):
+                            fd_complete=False
+                        try:
                             fds+=len(list(pathlib.Path(f'/proc/{proc.pid}/fd').iterdir()))
-                        except (FileNotFoundError,ProcessLookupError):pass
-                    rss_peak=max(rss_peak,rss);vms_peak=max(vms_peak,vms);fd_peak=max(fd_peak,fds);next_sample=now+.025
+                        except (FileNotFoundError,ProcessLookupError,PermissionError):
+                            # /proc may deny fd enumeration as a child exits.
+                            # A partial total is not a valid capacity sample.
+                            fd_complete=False
+                    rss_peak=max(rss_peak,rss);vms_peak=max(vms_peak,vms)
+                    if fd_complete:
+                        fd_peak=fds if fd_peak is None else max(fd_peak,fds)
+                        fd_complete_samples+=1
+                    else:fd_unavailable_samples+=1
+                    next_sample=now+.025
                 time.sleep(.001)
             elapsed=time.perf_counter()-start
             rows=[]; seen=set();lat=[]
@@ -82,7 +97,7 @@ def trial(workload,processes,policy,worlds,repeat):
             want_io=sum(kind_at(workload,n,count)!='cpu' for _,count in procs for n in range(count))
             assert len(seen)==a.count and len(served)==want_io and len(set(served))==want_io and not errors,(len(served),want_io,errors)
             lat.sort()
-            result=dict(workload=workload,processes=processes,policy=policy,max_worlds=worlds,repeat=repeat,requests=a.count,rps=a.count/elapsed,p99_service_us=lat[min(len(lat)-1,int(.99*len(lat)))],cpu_seconds=sum(cpu(r['usage']) for r in rows),worker_peak_php_bytes=sum(r['peak_php_bytes'] for r in rows),io_completed=want_io,worker_rss_peak_kib=rss_peak,worker_vms_peak_kib=vms_peak,worker_fd_peak=fd_peak,p50_service_us=lat[len(lat)//2],workers=rows)
+            result=dict(workload=workload,processes=processes,policy=policy,max_worlds=worlds,repeat=repeat,requests=a.count,rps=a.count/elapsed,p99_service_us=lat[min(len(lat)-1,int(.99*len(lat)))],cpu_seconds=sum(cpu(r['usage']) for r in rows),worker_peak_php_bytes=sum(r['peak_php_bytes'] for r in rows),io_completed=want_io,worker_rss_peak_kib=rss_peak,worker_vms_peak_kib=vms_peak,worker_fd_peak=fd_peak,fd_complete_samples=fd_complete_samples,fd_unavailable_samples=fd_unavailable_samples,p50_service_us=lat[len(lat)//2],workers=rows)
             print(json.dumps(result),flush=True);return result
         finally:
             for proc,_ in procs:

@@ -1526,6 +1526,16 @@ static int pr_has_retained_fiber(void){
     }
     return 0;
 }
+// The embedded persistent teardown of a suspended Fiber produced
+// zend_mm_heap corrupted in CI 49404792697. Never run Zend destructors
+// or reuse this process in that case. This is containment, not recovery
+// of an independently isolated World. Satellite restart is a supervisor
+// responsibility; clients must not be transparently replayed.
+static void pr_fiber_fail_closed(void){
+    fprintf(stderr,"SAKER_FIBER_PROCESS_QUARANTINE reason=retained-fiber\n");
+    fflush(stderr);
+    _Exit(70);
+}
 // After restoration, new objects must actually have died, not merely
 // disappeared from one tracked slot. Cycles are collected by Zend only
 // in a deliberately narrow environment with no possible user destructors,
@@ -2129,10 +2139,11 @@ static int pr_native_http_execute(const pr_request *req,pr_response *res) {
         pr_http_leave_boundary(frame);
         zval_ptr_dtor(&arg);
         if(!Z_ISUNDEF(result))zval_ptr_dtor(&result);
+        if(pr_has_retained_fiber())pr_fiber_fail_closed();
         if(!good)goto finished;
         stage="shutdown-callbacks";
         if(!pr_http_run_shutdown()){good=0;goto finished;}
-        if(pr_has_retained_fiber()){stage="fiber-boundary";good=0;goto finished;}
+        if(pr_has_retained_fiber())pr_fiber_fail_closed();
         stage="session-finish";
         if(pr_http_unsupported_state()||!pr_session_files_only()||!pr_session_finish()){good=0;goto finished;}
         stage="output-finish";
@@ -2140,6 +2151,7 @@ static int pr_native_http_execute(const pr_request *req,pr_response *res) {
         php_output_end_all();
         if(sapi_send_headers()==FAILURE||EG(exception)||res->failed||
            BG(user_shutdown_function_names)||pr_http_unsupported_state()||pr_session_dirty()||!pr_session_files_only()||INI_INT("max_execution_time")!=persistent_timeout){good=0;goto finished;}
+        if(pr_has_retained_fiber())pr_fiber_fail_closed();
         stage="request-cleanup";
         php_output_deactivate();
         pr_http_clear_globals();
@@ -2165,6 +2177,7 @@ static int pr_native_http_execute(const pr_request *req,pr_response *res) {
         EG(exit_status)=0;
         pr_http_clear_last_error();
 finished:
+        if(pr_has_retained_fiber())pr_fiber_fail_closed();
         zend_unset_timeout();
         if(EG(exception)){zend_clear_exception();good=0;}
         // Do not persist a still-open built-in session on a rejected
@@ -2261,7 +2274,7 @@ int pr_persistent_execute(const pr_request *req,pr_response *res,const char *boo
         zval_ptr_dtor(&args[0]);
         if (!Z_ISUNDEF(result)) zval_ptr_dtor(&result);
         if (EG(exception)) {zend_clear_exception();good=0;}
-        if(pr_has_retained_fiber()){fprintf(stderr,"SAKER_CALLBACK_RETAINED_FIBER\n");good=0;}
+        if(pr_has_retained_fiber())pr_fiber_fail_closed();
         zend_unset_timeout();
         // A callback that changed its deadline must not alter subsequent jobs.
         if (INI_INT("max_execution_time")!=persistent_timeout) good=0;
