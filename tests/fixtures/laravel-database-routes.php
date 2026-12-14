@@ -51,11 +51,16 @@ Route::post('/__db_rollback', static function () {
 // Pooled-only gate: intentionally leave SQL session state behind. The next
 // logical PDO lease must have baseline state even when the same worker wins.
 Route::post('/__db_pool_isolation', static function () {
-    $pdo=DB::connection()->getPdo();
-    $row=$pdo->query("SELECT @saker_pool_canary AS marker, @@autocommit AS ac, DATABASE() AS db")->fetch(\PDO::FETCH_ASSOC);
-    if ($row['marker']!==null || (int)$row['ac']!==1 || $row['db']!=='phrunner_ci') {
+    // Warm cleanup disconnects the Laravel Connection's PDO between requests.
+    // Use the normal Connection execution path to reconnect, and force the
+    // write connection for both statements so the canary tests one lease.
+    $db=DB::connection();
+    $row=$db->selectOne("SELECT @saker_pool_canary AS marker, @@autocommit AS ac, DATABASE() AS db", [], false);
+    if ($row===null || $row->marker!==null || (int)$row->ac!==1 || $row->db!=='phrunner_ci') {
         throw new RuntimeException('Dirty pooled session');
     }
-    $pdo->exec("SET @saker_pool_canary = 'synthetic'");
+    if (!$db->statement("SET @saker_pool_canary = 'synthetic'")) {
+        throw new RuntimeException('Failed to seed pooled session canary');
+    }
     return response()->json(['clean'=>true,'boot'=>app('fixture.boot'),'autoload'=>app('fixture.autoload')]);
 });

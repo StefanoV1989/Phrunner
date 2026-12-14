@@ -363,6 +363,7 @@ def callback_jit_matrix(config):
             probes[mode+'-'+jit]=dict(state,accepted=True,jit_status=jit_status(jit))
         except (AssertionError,RuntimeError,OSError,ValueError,KeyError,http.client.HTTPException,sp.CalledProcessError) as e:
             probes[mode+'-'+jit]=dict(accepted=False,reason=str(e))
+            print('SAKER_CALLBACK_JIT_PROBE_REJECTED',mode,jit,repr(e),flush=True)
         finally:
             stop(label);persist()
     # Interleave configuration order across rounds, never compare a later
