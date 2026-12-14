@@ -44,4 +44,19 @@ if '--symfony-sandbox' in sys.argv[3:]:
 if '--official-symfony' in sys.argv[3:]:
     assert framework=='symfony'
     suite['official_symfony']=True
+if '--mysql-db' in sys.argv[3:]:
+    assert framework=='laravel' and suite.get('sandbox')
+    suite['environment']['SAKER_FIXTURE_DB']='1'
+    suite['pool']=dict(PHRUNNER_NATIVE_MYSQL='1',PHRUNNER_NATIVE_BATCH_RESET='1',
+        PHRUNNER_PROXY_UPSTREAM='127.0.0.1:13306',PHRUNNER_PROXY_USER='phrunner_ci',
+        PHRUNNER_PROXY_DB='phrunner_ci',PHRUNNER_PROXY_PASSWORD='phrunner-ci-test-only',
+        PHRUNNER_PROXY_UPSTREAM_PASSWORD='phrunner-ci-test-only',PHRUNNER_PROXY_MAX='4')
+    suite['db_check']=dict(command=['docker','exec','saker-fixture-mysql','mysql','-N','-B',
+        '-uphrunner_ci','-pphrunner-ci-test-only','phrunner_ci','-e','SELECT COUNT(*) FROM phrunner_bench_writes'],expected='0')
+    suite['probes'].append(dict(path='/__db_rollback',method='POST',expected_json=dict(rollback=True)))
+    compact=lambda value:json.dumps(value,separators=(',',':'))
+    suite['workloads']=[
+        dict(name='db-user',path='/db/user',expected=compact(dict(id=42,name='Author 42')),uses_database=True),
+        dict(name='db-search',path='/db/search',expected=compact([dict(id=i,title='Post '+str(i),author='Author '+str((i-1)%100+1)) for i in range(100,125)]),uses_database=True),
+        dict(name='db-crud',path='/db/crud',method='POST',expected='{"ok":true}',uses_database=True)]
 pathlib.Path(sys.argv[2]).write_text(json.dumps(suite,indent=2))

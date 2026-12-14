@@ -37,6 +37,8 @@ with tempfile.TemporaryDirectory(prefix='saker-laravel-native-') as td:
     (app/'compat.php').write_bytes((ROOT/'compat/phrunner.php').read_bytes())
     shutil.copytree(ROOT/'adapters/php/src',app/'saker-callback')
     (app/'.phrunner-generation').write_text('fixture')
+    for source,dest in [('laravel-database-config.php','config/database.php'),('laravel-database-routes.php','routes/database.php'),('laravel-database-author.php','routes/database-author.php')]:
+        shutil.copyfile(ROOT/'tests/fixtures'/source,app/dest)
     (app/'bootstrap/app.php').write_text(r'''<?php
 use Illuminate\Foundation\Application;
 use Illuminate\Support\Facades\Route;
@@ -49,6 +51,7 @@ if (getenv('SAKER_COMPARE_OCTANE')==='1' || getenv('SAKER_COMPARE_SANDBOX')==='1
 }
 $app=$builder
     ->withRouting(using: static function () {
+        if (getenv('SAKER_FIXTURE_DB')==='1') require dirname(__DIR__).'/routes/database.php';
         // Dedicated correctness probes; excluded from timed routing workload.
         Route::get('/__sandbox/{value}', static function (string $value) {
             $identity=request()->header('X-Fixture-Identity');

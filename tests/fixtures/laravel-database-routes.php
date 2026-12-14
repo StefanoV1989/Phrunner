@@ -1,0 +1,49 @@
+<?php
+declare(strict_types=1);
+
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Route;
+require_once __DIR__.'/database-author.php';
+
+Route::get('/db/user', static function () {
+    $author=FixtureDatabaseAuthor::query()->findOrFail(42);
+    $row=['id'=>(int)$author->getKey(),'name'=>$author->name];
+    if ($row!==['id'=>42,'name'=>'Author 42']) throw new RuntimeException('Unexpected author');
+    return response()->json($row);
+});
+Route::get('/db/search', static function () {
+    $rows=DB::table('phrunner_bench_posts as p')
+        ->join('phrunner_bench_authors as a','a.id','=','p.author_id')
+        ->where('p.id','>=',100)->orderBy('p.id')->limit(25)
+        ->get(['p.id','p.title','a.name as author'])
+        ->map(static fn($r)=>['id'=>(int)$r->id,'title'=>$r->title,'author'=>$r->author])->all();
+    if (count($rows)!==25 || $rows[0]['id']!==100 || $rows[24]['id']!==124) throw new RuntimeException('Unexpected search');
+    return response()->json($rows);
+});
+Route::post('/db/crud', static function () {
+    DB::transaction(static function () {
+        $id=DB::table('phrunner_bench_writes')->insertGetId(['value'=>'created']);
+        if (DB::table('phrunner_bench_writes')->where('id',$id)->update(['value'=>'updated'])!==1
+            || DB::table('phrunner_bench_writes')->where('id',$id)->value('value')!=='updated'
+            || DB::table('phrunner_bench_writes')->where('id',$id)->delete()!==1) {
+            throw new RuntimeException('Unexpected CRUD result');
+        }
+    });
+    return response()->json(['ok'=>true]);
+});
+Route::post('/__db_rollback', static function () {
+    $id=null;
+    try {
+        DB::transaction(static function () use (&$id) {
+            $id=DB::table('phrunner_bench_writes')->insertGetId(['value'=>'rollback']);
+            throw new DomainException('fixture rollback');
+        });
+    } catch (DomainException $e) {
+        if ($e->getMessage()!=='fixture rollback') throw $e;
+    }
+    if ($id===null || DB::transactionLevel()!==0
+        || DB::table('phrunner_bench_writes')->where('id',$id)->exists()) {
+        throw new RuntimeException('Rollback failed');
+    }
+    return response()->json(['rollback'=>true,'boot'=>app('fixture.boot'),'autoload'=>app('fixture.autoload')]);
+});
