@@ -4,6 +4,9 @@ on:
     branches: [feat/sandbox-snapshot-probe]
     paths:
       - 'experiments/isekai-db-context/**'
+      - 'src/isekai_io.rs'
+      - 'src/main.rs'
+      - 'native/bridge.c'
       - '.github/workflows/isekai-db-context.yml'
   workflow_dispatch:
 permissions:

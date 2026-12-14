@@ -57,7 +57,11 @@ fn watch(fd:i32,ms:u64)->Option<u64>{
         if s.watches.len()>=MAX_WATCHES{return None}
         let fd=dup_socket(fd).ok()?;let id=ticket()?;let scope=s.id;let tx=s.tx.clone();
         let handle=s.rt.spawn(async move{
-            let status=match AsyncFd::register_with_interest(fd,Interest::READABLE){
+            // SAFETY: fd is an independently duplicated, exclusively owned
+            // OwnedFd (F_DUPFD_CLOEXEC). Its descriptor stays valid and stable
+            // until AsyncFd deregisters it; no raw close or replacement is
+            // allowed. The original PHP socket may close independently.
+            let status=match unsafe{AsyncFd::register_with_interest(fd,Interest::READABLE)}{
                 Ok(sock)=>match tokio::time::timeout(Duration::from_millis(ms),sock.readable()).await{
                     Ok(Ok(_))=>1,Ok(Err(_))=>-1,Err(_)=>0
                 },
