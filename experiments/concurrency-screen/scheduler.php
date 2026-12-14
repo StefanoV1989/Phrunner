@@ -8,11 +8,11 @@ if($count<1||$width<1||$width>64||!in_array($work,['switch','cpu','timer','mixed
 $iterations=match($work){'cpu'=>3500,'mixed'=>500,default=>0};
 $delay=in_array($work,['timer','mixed'],true)?5000:0;
 $results=[];
-$task=static function(int $i,callable $pause)use($iterations,$delay,$worker,&$results):void{
+$task=static function(int $i,callable $pause)use($iterations,$delay,$worker,$work,&$results):void{
     $id=$worker.'-'.$i;$local=(object)['id'=>$id];$v='saker';
     $start=hrtime(true);
     for($n=0;$n<$iterations;$n++)$v=hash('sha256',$v);
-    $pause($delay);
+    if($work!=='cpu')$pause($delay);
     if($local->id!==$id||isset($results[$i]))throw new RuntimeException('incorrect identity');
     $results[$i]=['id'=>$id,'digest'=>$v,'service_us'=>(hrtime(true)-$start)/1000];
 };
@@ -26,21 +26,35 @@ if(str_starts_with($engine,'openswoole')){
 }
 if($engine==='swoole'&&!extension_loaded('swoole'))throw new RuntimeException('missing swoole');
 $t=hrtime(true);
-if($engine==='parallel'){
-    // Each runtime owns an interpreter. Fixed persistent worker, not one thread per task.
+$threadPeakSum=0;
+if($engine==='parallel'||$engine==='parallel-multi'){
+    // One independent interpreter per persistent runtime thread; no per-task startup.
     if(!PHP_ZTS||!extension_loaded('parallel'))throw new RuntimeException('missing ZTS parallel');
-    $rt=new \parallel\Runtime();
-    $future=$rt->run(static function(int $count,int $iterations,int $delay,int $worker):array{
+    $threads=$engine==='parallel-multi'?$width:1;
+    if($threads>$count||$threads>8)throw new RuntimeException('invalid thread count');
+    $runtimes=[];$futures=[];
+    $job=static function(int $first,int $last,int $iterations,int $delay,int $worker):array{
         $rows=[];
-        for($i=0;$i<$count;$i++){
+        for($i=$first;$i<$last;$i++){
             $start=hrtime(true);$v='saker';
             for($n=0;$n<$iterations;$n++)$v=hash('sha256',$v);
             if($delay)usleep($delay);
             $rows[]=['id'=>$worker.'-'.$i,'digest'=>$v,'service_us'=>(hrtime(true)-$start)/1000];
         }
-        return $rows;
-    },[$count,$iterations,$delay,$worker]);
-    $results=$future->value();$rt->close();
+        return ['rows'=>$rows,'peak_php_bytes'=>memory_get_peak_usage(true)];
+    };
+    try {
+        for($j=0;$j<$threads;$j++){
+            $rt=new \parallel\Runtime();$runtimes[]=$rt;
+            $futures[]=$rt->run($job,[intdiv($count*$j,$threads),intdiv($count*($j+1),$threads),$iterations,$delay,$worker]);
+        }
+        foreach($futures as $future){
+            $part=$future->value();$threadPeakSum+=$part['peak_php_bytes'];
+            foreach($part['rows'] as $row)$results[]=$row;
+        }
+    } finally {
+        foreach($runtimes as $rt)$rt->close();
+    }
 }elseif($engine==='serial'){
     for($i=0;$i<$count;$i++)$task($i,static function(int $us){if($us)usleep($us);});
 }else{
@@ -53,7 +67,7 @@ if($engine==='parallel'){
             foreach($ids as $i){
                 $f=new Fiber(static fn()=>$task($i,static fn(int $us)=>Fiber::suspend(hrtime(true)+$us*1000)));
                 $deadline=$f->start();
-                $active[]=[$f,$deadline];
+                if(!$f->isTerminated())$active[]=[$f,$deadline];
             }
             usort($active,static fn($a,$b)=>$a[1]<=>$b[1]);
             foreach($active as [$f,$deadline]){
@@ -88,4 +102,4 @@ if($engine==='parallel'){
 $elapsed=hrtime(true)-$t;
 ksort($results);
 if(count($results)!==$count)throw new RuntimeException('lost tasks');
-echo json_encode(['engine'=>$engine,'php'=>PHP_VERSION,'zts'=>(bool)PHP_ZTS,'swoole'=>phpversion('swoole'),'openswoole'=>phpversion('openswoole'),'parallel'=>phpversion('parallel'),'fiber_context'=>ini_get('openswoole.use_fiber_context'),'elapsed_ns'=>$elapsed,'peak_php_bytes'=>memory_get_peak_usage(true),'results'=>array_values($results)],JSON_THROW_ON_ERROR)."\n";
+echo json_encode(['engine'=>$engine,'php'=>PHP_VERSION,'zts'=>(bool)PHP_ZTS,'swoole'=>phpversion('swoole'),'openswoole'=>phpversion('openswoole'),'parallel'=>phpversion('parallel'),'fiber_context'=>ini_get('openswoole.use_fiber_context'),'elapsed_ns'=>$elapsed,'peak_php_bytes'=>memory_get_peak_usage(true),'thread_php_peak_sum'=>$threadPeakSum,'results'=>array_values($results)],JSON_THROW_ON_ERROR)."\n";
