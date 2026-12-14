@@ -89,7 +89,12 @@ Route::get('/db/connect', static function () {
 function fixtureRawRead(string $sql,int $key,bool $search): \Illuminate\Http\JsonResponse {
     $stage='connect';$stmt=null;$pdo=null;
     try {
-        $pdo=DB::connection()->getPdo();
+        // Connection::run() does this automatically; raw PDO callers
+        // must do it explicitly after the warm adapter disconnects.
+        $connection=DB::connection();
+        $connection->reconnectIfMissingConnection();
+        $pdo=$connection->getPdo();
+        if (!$pdo instanceof \PDO) throw new \RuntimeException('Missing raw PDO after reconnect');
         $stage='prepare';$stmt=$pdo->prepare($sql);
         $stage='bind';$stmt->bindValue(1,$key,\PDO::PARAM_INT);
         $stage='execute';$stmt->execute();
