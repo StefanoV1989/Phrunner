@@ -485,6 +485,10 @@ def callback_jit_matrix(config):
                                 want_poll=S['pool_variants'].get(mode,{}).get('PHRUNNER_NATIVE_MYSQL_POLL_READ')=='1'
                                 assert ('MYSQL_NATIVE_READ_PATH poll='+str(want_poll).lower()) in log,'incorrect read path'
                                 row['native_poll_read']=want_poll
+                            if any('PHRUNNER_NATIVE_MYSQL_SYNC_RESET' in v for v in S.get('pool_variants',{}).values()):
+                                want_sync=S['pool_variants'].get(mode,{}).get('PHRUNNER_NATIVE_MYSQL_SYNC_RESET')=='1'
+                                assert ('MYSQL_NATIVE_RESET_PATH sync='+str(want_sync).lower()) in log,'incorrect reset path'
+                                row['native_sync_reset']=want_sync
                     rows.append(row)
                     print('SAKER_CALLBACK_JIT_SAMPLE',json.dumps(row),flush=True)
                 except AssertionError as e:

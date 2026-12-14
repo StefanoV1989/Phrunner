@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <stdint.h>
 #include <pthread.h>
 #include <poll.h>
@@ -60,6 +61,8 @@ static int decimal(const char *s,long low,long high){
     errno=0;long n=strtol(s,NULL,10);
     return !errno&&n>=low&&n<=high;
 }
+/* Explicit UTF8 only: omitted encoding and other encodings remain distinct. */
+static int utf8_option(const char *s){return s&&!strcasecmp(s,"UTF8");}
 static int same_option(PQconninfoOption *a,PQconninfoOption *b,const char *key){
     const char *x=option(a,key),*y=option(b,key);
     return (!x&&!y)||(x&&y&&!strcmp(x,y));
@@ -80,8 +83,10 @@ static int configure_profile(size_t id,const char *dsn,const char *size,const ch
         *user=option(opts,"user"),*db=option(opts,"dbname"),*pw=option(opts,"password"),*ct=option(opts,"connect_timeout");
     int valid=host&&(!strcmp(host,"127.0.0.1")||!strcmp(host,"::1"))&&decimal(port,1,65535)&&
         ssl&&!strcmp(ssl,"disable")&&user&&*user&&db&&*db&&pw&&*pw&&decimal(ct,2,10);
+    const char *encoding=option(opts,"client_encoding");
+    if(encoding&&!utf8_option(encoding))valid=0;
     for(PQconninfoOption *p=opts;p->keyword;p++)if(p->val &&
-        strcmp(p->keyword,"host")&&strcmp(p->keyword,"port")&&strcmp(p->keyword,"sslmode")&&
+        strcmp(p->keyword,"client_encoding")&&strcmp(p->keyword,"host")&&strcmp(p->keyword,"port")&&strcmp(p->keyword,"sslmode")&&
         strcmp(p->keyword,"user")&&strcmp(p->keyword,"dbname")&&strcmp(p->keyword,"password")&&strcmp(p->keyword,"connect_timeout"))valid=0;
     if(!compatible_environment())valid=0;
     for(size_t i=0;i<pool_count;i++)if(same_identity(opts,pool_options[i]))valid=0;
@@ -122,6 +127,7 @@ static int matches_pool(const char *info){
         for(PQconninfoOption *p=opts;p->keyword&&q->keyword;p++,q++){
             if(strcmp(p->keyword,q->keyword)){equal=0;break;}
             int same=(!p->val&&!q->val)||(p->val&&q->val&&!strcmp(p->val,q->val));
+            if(!strcmp(p->keyword,"client_encoding")&&utf8_option(p->val)&&utf8_option(q->val))same=1;
             if(!strcmp(p->keyword,"password"))password_ok=same;
             else if(!same){equal=0;break;}
         }
@@ -223,9 +229,9 @@ int pr_pg_probe_idle(uintptr_t ptr,uint64_t timeout_ms){
 uintptr_t pr_pg_reconnect_idle(size_t id,uint64_t timeout_ms){
     int64_t now=monotonic_ms();if(!id||id>pool_count||now<0||!timeout_ms||timeout_ms>10000||!compatible_environment())return 0;
     int64_t deadline=now+(int64_t)timeout_ms;
-    const char *keys[8],*values[8];size_t n=0;
+    const char *keys[9],*values[9];size_t n=0;
     for(PQconninfoOption *p=pool_options[id-1];p->keyword;p++)if(p->val){
-        if(n>=7)return 0;keys[n]=p->keyword;values[n++]=p->val;
+        if(n>=8)return 0;keys[n]=p->keyword;values[n++]=p->val;
     }
     keys[n]=NULL;values[n]=NULL;
     PGconn *conn=__real_PQconnectStartParams(keys,values,0);if(!conn)return 0;

@@ -100,6 +100,8 @@ if '--postgres-db' in sys.argv[3:]:
         PHRUNNER_PG_POOL_SIZE='16',PHRUNNER_NATIVE_PG_KEEPALIVE_SECONDS='30')
     suite['pool_probes']=[dict(path='/__db_pool_isolation',method='POST',expected_json=dict(clean=True)) for _ in range(4)]
     suite['probes'].append(dict(path='/__db_rollback',method='POST',expected_json=dict(rollback=True)))
+    if framework=='laravel':
+        suite['pool']['PHRUNNER_PG_POOL_DSN']+=' client_encoding=UTF8'
     suite['db_check']=dict(command=['docker','exec','-e','PGPASSWORD='+pwd,'saker-fixture-postgres','psql','-w','-h','127.0.0.1','-p','15432','-U','phrunner_ci','-d','phrunner_ci','-Atc','SELECT COUNT(*) FROM phrunner_bench_writes'],expected='0')
     compact=lambda value:json.dumps(value,separators=(',',':'))
     suite['workloads']=[

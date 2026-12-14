@@ -236,6 +236,14 @@ impl Lease{
         let Some(slot)=self.slot.take() else{return};
         let Some(admission)=self.admission.take() else{return};
         let pool=self.pool.clone();let sampled=self.sampled;
+        // Compare owner-thread acknowledged reset with detached reset.
+        // Keep the same timeout, commands, exclusive capacity and discard policy.
+        if pool.sync_reset{
+            rt.block_on(pool.recycle(back,if sampled{Some(&pool.profile)}else{None}));
+            drop(slot);
+            drop(admission);
+            return
+        }
         rt.spawn(async move{
             let _admission=admission;
             pool.recycle(back,if sampled{Some(&pool.profile)}else{None}).await;
