@@ -114,6 +114,7 @@ jobs:
               if [[ "${{ contains(github.event.head_commit.message, '[laravel-mysql-screen]') }}" == "true" ]]; then suite_extra+=(--mysql-db); fi
               if [[ "${{ contains(github.event.head_commit.message, '[laravel-db-workers]') }}" == "true" ]]; then suite_extra+=(--mysql-worker-sweep); fi
               if [[ "${{ contains(github.event.head_commit.message, '[laravel-db-bottleneck]') }}" == "true" ]]; then suite_extra+=(--mysql-bottleneck); fi
+              if [[ "${{ contains(github.event.head_commit.message, '[laravel-poll-read]') }}" == "true" ]]; then suite_extra+=(--mysql-poll-read); fi
             fi
             "$PHP_BIN" -c "$PWD/php.ini" "$COMPOSER_BIN" --working-dir="$base/vendor-source" install --no-dev --no-interaction --no-scripts --prefer-dist
             if [[ "${suite_extra[0]:-}" == --official-symfony ]]; then test -f "$base/vendor-source/vendor/autoload_runtime.php"; fi
@@ -167,7 +168,23 @@ jobs:
                 extra=(--soak-modes saker-callback-warm franken-worker-warm)
               fi
             fi
-            if [[ "${{ contains(github.event.head_commit.message, '[laravel-commit-diagnostic]') }}" == "true" ]]; then
+            if [[ "${{ contains(github.event.head_commit.message, '[laravel-poll-read]') }}" == "true" ]]; then
+              test "$framework" = laravel
+              # Equal two-CPU caps, shared versus disjoint physical CPU IDs.
+              read -r app_cpus db_cpus < <(python3 -c 'import os; a=sorted(os.sched_getaffinity(0)); assert len(a)>=4; print(",".join(map(str,a[:2])),",".join(map(str,a[2:4])))')
+              mysql_admin() { docker exec saker-fixture-mysql mysql -N -B -uroot -pphrunner-ci-root-only -e "$1"; }
+              test "$(mysql_admin 'SELECT CONCAT(@@GLOBAL.innodb_flush_log_at_trx_commit,"/",@@GLOBAL.sync_binlog);')" = 1/1
+              for topology in shared disjoint; do
+                target="$app_cpus"
+                if [[ "$topology" == disjoint ]]; then target="$db_cpus"; fi
+                docker update --cpuset-cpus "$target" saker-fixture-mysql
+                dest="competitive-results/$framework/read-$topology"
+                mkdir -p "$dest"
+                printf 'application_and_load=%s\ndatabase=%s\n' "$app_cpus" "$target" > "$dest/topology.txt"
+                mysql_admin 'SELECT @@GLOBAL.innodb_flush_log_at_trx_commit,@@GLOBAL.sync_binlog,@@GLOBAL.log_bin;' > "$dest/durability.tsv"
+                if ! SAKER_BENCH_CPUS="$app_cpus" python3 -u benchmarks/competitive_framework.py --app "$base/app" --suite "$base/suite.json" --binary-dir "$RUNNER_TEMP/saker-bin" --output "$dest" --callback-jit-matrix --matched-reference-matrix --matrix-modes franken-worker-octane saker-callback-warm saker-callback-warm-pool saker-callback-warm-poll-pool --matrix-workers 16 --matrix-jits tracing --matrix-endpoints db-connect db-crud --concurrency 1 64 --seconds 5 --repeats 2; then failures=1; fi
+              done
+            elif [[ "${{ contains(github.event.head_commit.message, '[laravel-commit-diagnostic]') }}" == "true" ]]; then
               test "$framework" = laravel
               # This is ONLY the disposable CI MySQL container, never a user
               # server. Relaxed durability arms are diagnostic, not scorecards.

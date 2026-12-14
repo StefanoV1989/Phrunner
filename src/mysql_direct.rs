@@ -7,6 +7,64 @@ use tokio::io::{AsyncBufRead,AsyncBufReadExt};
 
 use super::framing::{Phase,command_phase,next_phase,frame_len};
 
+// Experimental synchronous read-ahead on the sole PHP owner thread.
+// The socket remains nonblocking and owned by Backend; no fd escapes,
+// no flags are changed, and no read runs concurrently with Tokio reset.
+struct PollReader{
+    bytes:Box<[u8;16*1024]>,
+    pos:usize,
+    end:usize,
+}
+impl PollReader{
+    fn new()->Self{Self{bytes:Box::new([0;16*1024]),pos:0,end:0}}
+    fn empty(&self)->bool{self.pos==self.end}
+    fn fill(&mut self,fd:std::os::fd::RawFd,deadline:Instant)->Result<bool>{
+        if !self.empty(){return Err(invalid())}
+        let mut waited=false;
+        loop{
+            if Instant::now()>=deadline{return Err(timed_out())}
+            // SAFETY: live exclusively leased socket, valid writable buffer,
+            // nonblocking receive; neither fd ownership nor buffer escapes.
+            let n=unsafe{libc::recv(fd,self.bytes.as_mut_ptr().cast(),self.bytes.len(),libc::MSG_DONTWAIT)};
+            if n>0{self.pos=0;self.end=n as usize;return Ok(waited)}
+            if n==0{return Err(io::Error::from(io::ErrorKind::UnexpectedEof))}
+            let error=io::Error::last_os_error();
+            if error.kind()==io::ErrorKind::Interrupted{continue}
+            if error.kind()!=io::ErrorKind::WouldBlock{return Err(error)}
+            let remaining=deadline.checked_duration_since(Instant::now()).filter(|d|!d.is_zero()).ok_or_else(timed_out)?;
+            let ms=remaining.as_millis().saturating_add(1).min(i32::MAX as u128) as i32;
+            let mut p=libc::pollfd{fd,events:libc::POLLIN,revents:0};
+            waited=true;
+            // SAFETY: one initialized pollfd on stack; no descriptor mutation.
+            let result=unsafe{libc::poll(&mut p,1,ms)};
+            if result<0{let e=io::Error::last_os_error();if e.kind()==io::ErrorKind::Interrupted{continue}return Err(e)}
+            if result==0{return Err(timed_out())}
+            // EOF/error/HUP is resolved by recv, with the original deadline.
+        }
+    }
+    fn exact(&mut self,fd:std::os::fd::RawFd,deadline:Instant,mut out:&mut[u8])->Result<bool>{
+        let mut waited=false;
+        while !out.is_empty(){
+            if Instant::now()>=deadline{return Err(timed_out())}
+            if self.empty(){waited|=self.fill(fd,deadline)?;}
+            let n=out.len().min(self.end-self.pos);
+            out[..n].copy_from_slice(&self.bytes[self.pos..self.pos+n]);
+            self.pos+=n;out=&mut out[n..];
+        }
+        Ok(waited)
+    }
+    fn frame(&mut self,fd:std::os::fd::RawFd,deadline:Instant,seq:&mut u8,reply:&mut Packet)->Result<bool>{
+        let mut header=[0;4];
+        let mut waited=self.exact(fd,deadline,&mut header)?;
+        let total=frame_len(&header)?;
+        if header[3]!=*seq{return Err(invalid())}
+        reply.0.resize(total,0);reply.0[..4].copy_from_slice(&header);
+        waited|=self.exact(fd,deadline,&mut reply.0[4..])?;
+        *seq=seq.wrapping_add(1);
+        Ok(waited)
+    }
+}
+
 pub(super) struct Lease{
     back:Option<Backend>,
     pool:Arc<Pool>,
@@ -23,10 +81,12 @@ pub(super) struct Lease{
     session_start:Option<Instant>,
     sampled:bool,
     poisoned:bool,
+    poll_reader:Option<PollReader>,
 }
 impl Lease{
     pub(super) fn new(back:Backend,pool:Arc<Pool>,slot:OwnedSemaphorePermit,admission:OwnedSemaphorePermit,sampled:bool)->Self{
-        Self{back:Some(back),pool,slot:Some(slot),admission:Some(admission),phase:Phase::Idle,command:Vec::with_capacity(512),reply:Packet(Vec::with_capacity(2048)),offset:0,seq:1,deadline:None,started:None,cmd:0,session_start:sampled.then(Instant::now),sampled,poisoned:false}
+        let poll_reader=pool.poll_read.then(PollReader::new);
+        Self{back:Some(back),pool,slot:Some(slot),admission:Some(admission),phase:Phase::Idle,command:Vec::with_capacity(512),reply:Packet(Vec::with_capacity(2048)),offset:0,seq:1,deadline:None,started:None,cmd:0,session_start:sampled.then(Instant::now),sampled,poisoned:false,poll_reader}
     }
     fn remaining(&self)->Result<Duration>{
         self.deadline.and_then(|d|d.checked_duration_since(Instant::now())).filter(|d|!d.is_zero()).ok_or_else(timed_out)
@@ -45,7 +105,7 @@ impl Lease{
         let remaining=self.remaining()?;
         let back=self.back.as_mut().ok_or_else(invalid)?;
         // No write may overtake an unread result. BufReader has no pending writes.
-        if !back.io.buffer().is_empty(){return Err(invalid())}
+        if !back.io.buffer().is_empty()||self.poll_reader.as_ref().is_some_and(|r|!r.empty()){return Err(invalid())}
         let n=match back.io.get_ref().try_write(frame){
             Ok(n)=>n,Err(e) if e.kind()==io::ErrorKind::WouldBlock=>0,Err(e)=>return Err(e)
         };
@@ -96,6 +156,18 @@ impl Lease{
         if self.phase==Phase::Idle||self.phase==Phase::Quit||!self.command.is_empty(){return Err(invalid())}
         let remaining=self.remaining()?;
         let back=self.back.as_mut().ok_or_else(invalid)?;
+        if let Some(reader)=self.poll_reader.as_mut(){
+            // Never discard or overtake bytes buffered by the async path.
+            if !back.io.buffer().is_empty(){return Err(invalid())}
+            let waited=reader.frame(back.io.get_ref().as_raw_fd(),self.deadline.ok_or_else(timed_out)?,&mut self.seq,&mut self.reply)?;
+            self.phase=next_phase(self.phase,self.reply.body())?;
+            self.offset=0;
+            if self.phase==Phase::Idle{
+                if !reader.empty(){return Err(invalid())}
+                self.finish_command();
+            }
+            return Ok(waited);
+        }
         // A ready socket need not enter block_on or allocate a timeout.
         // poll_fill_buf never consumes data; on Pending the async fallback
         // immediately re-polls with its real waker, retaining partial bytes.
@@ -143,7 +215,7 @@ impl Lease{
         // Only a fully consumed, explicitly closed logical session can be reset
         // and reused. Do not attempt to recover an uncertain protocol stream.
         if failed||self.poisoned||self.phase!=Phase::Quit||!self.command.is_empty()||self.offset!=self.reply.0.len(){return}
-        if self.back.as_ref().is_some_and(|b|!b.io.buffer().is_empty()){return}
+        if self.back.as_ref().is_some_and(|b|!b.io.buffer().is_empty())||self.poll_reader.as_ref().is_some_and(|r|!r.empty()){return}
         let Some(back)=self.back.take() else{return};
         let Some(slot)=self.slot.take() else{return};
         let Some(admission)=self.admission.take() else{return};
@@ -195,7 +267,7 @@ mod tests{
     }
     // Use a real loopback socket and a scripted peer, not a real MySQL server.
     // The PHP-facing synchronous API runs outside the Tokio executor.
-    fn fault_lease(rt:&tokio::runtime::Runtime, payload:Vec<u8>, stall:bool, expect_write:bool)->(Lease,Arc<Pool>,Arc<Semaphore>,tokio::task::JoinHandle<()>){
+    fn fault_lease(rt:&tokio::runtime::Runtime, payload:Vec<u8>, stall:bool, expect_write:bool, poll_read:bool)->(Lease,Arc<Pool>,Arc<Semaphore>,tokio::task::JoinHandle<()>){
         let (socket,peer,addr)=rt.block_on(async{
             let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr=listener.local_addr().unwrap();
@@ -203,8 +275,9 @@ mod tests{
             let (peer,_)=listener.accept().await.unwrap();
             (socket,peer,addr)
         });
-        let pool=Arc::new(Pool::new(Arc::new(Settings{listen:addr,upstream:addr,user:b"test".to_vec(),db:b"test".to_vec(),
-            password:b"test".to_vec(),upstream_password:b"test".to_vec(),max:1,rsa_key:None})));
+        let mut pool=Pool::new(Arc::new(Settings{listen:addr,upstream:addr,user:b"test".to_vec(),db:b"test".to_vec(),
+            password:b"test".to_vec(),upstream_password:b"test".to_vec(),max:1,rsa_key:None}));
+        pool.poll_read=poll_read;let pool=Arc::new(pool);
         let admission=Arc::new(Semaphore::new(1));
         let slot=pool.slots.clone().try_acquire_owned().unwrap();
         let permit=admission.clone().try_acquire_owned().unwrap();
@@ -224,6 +297,7 @@ mod tests{
 
     #[test]fn physical_faults_discard_and_release_capacity(){
         let rt=tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
+        for poll_read in [false,true]{
         for (payload,stall) in [
             (vec![],false), // EOF before header
             (vec![7,0],false), // truncated header
@@ -232,7 +306,7 @@ mod tests{
             (vec![1,0,0,1,0xfb],false), // forbidden LOCAL INFILE
             (vec![],true), // actual timed read of a stalled peer
         ]{
-            let (mut lease,pool,admission,actor)=fault_lease(&rt,payload,stall,true);
+            let (mut lease,pool,admission,actor)=fault_lease(&rt,payload,stall,true,poll_read);
             // Fragmented command must not be sent until complete.
             lease.write(rt.handle(),&[2,0]).unwrap();
             lease.write(rt.handle(),&[0,0,3,b'x']).unwrap();
@@ -252,9 +326,11 @@ mod tests{
             assert_eq!(admission.available_permits(),1);
             rt.block_on(actor).unwrap();
         }
+        }
     }
 
     #[test]fn physical_ready_and_fragmented_reply(){
+        for poll_read in [false,true]{
         let rt=tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
         let (socket,peer)=rt.block_on(async{
             let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -262,7 +338,8 @@ mod tests{
             let (peer,_)=listener.accept().await.unwrap();
             (socket,peer)
         });
-        let pool=Arc::new(Pool::new(Arc::new(Settings{listen:socket.local_addr().unwrap(),upstream:socket.peer_addr().unwrap(),user:b"test".to_vec(),db:b"test".to_vec(),password:b"test".to_vec(),upstream_password:b"test".to_vec(),max:1,rsa_key:None})));
+        let mut pool=Pool::new(Arc::new(Settings{listen:socket.local_addr().unwrap(),upstream:socket.peer_addr().unwrap(),user:b"test".to_vec(),db:b"test".to_vec(),password:b"test".to_vec(),upstream_password:b"test".to_vec(),max:1,rsa_key:None}));
+        pool.poll_read=poll_read;let pool=Arc::new(pool);
         let admission=Arc::new(Semaphore::new(1));
         let slot=pool.slots.clone().try_acquire_owned().unwrap();
         let permit=admission.clone().try_acquire_owned().unwrap();
@@ -291,11 +368,12 @@ mod tests{
             }
             assert_eq!(lease.phase,Phase::Idle);
         }
+        }
     }
 
     #[test]fn physical_failed_write_discards_socket(){
         let rt=tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
-        let (mut lease,pool,admission,actor)=fault_lease(&rt,vec![],false,false);
+        let (mut lease,pool,admission,actor)=fault_lease(&rt,vec![],false,false,false);
         rt.block_on(lease.back.as_mut().unwrap().io.get_mut().shutdown()).unwrap();
         // Wait until the peer observed EOF. A send on a shut down write half fails.
         rt.block_on(actor).unwrap();

@@ -25,7 +25,9 @@ PUBLIC=S.get('public','public')
 assert PUBLIC in ('public','benchmark-public')
 assert (APP/PUBLIC/'index.php').is_file() and (BIN/'phrunner').is_file()
 assert args.repeats>=2 and args.seconds>=2
-CPUS=','.join(map(str,sorted(os.sched_getaffinity(0))[:4]))
+AVAILABLE_CPUS=sorted(os.sched_getaffinity(0))
+CPUS=os.environ.get('SAKER_BENCH_CPUS',','.join(map(str,AVAILABLE_CPUS[:4])))
+assert CPUS and set(map(int,CPUS.split(',')))<=set(AVAILABLE_CPUS) and len(set(CPUS.split(',')))==len(CPUS.split(',')), 'invalid benchmark CPU set'
 N='saker-competitive-app'
 PORT=18080
 MODES=['fpm','franken-classic','saker-classic','saker-native-local','saker-native-warm','franken-worker-local','franken-worker-warm']
@@ -137,7 +139,9 @@ def start(mode,workers,config,jit=None):
         env['SAKER_COMPARE_OCTANE']='1' if mode=='franken-worker-octane' else '0'
         if mode=='franken-worker-octane':
             env.update(APP_BASE_PATH='/app',MAX_REQUESTS='10000',OCTANE_SERVER='frankenphp')
-    if mode.endswith('-pool'):env.update(S['pool'])
+    if mode.endswith('-pool'):
+        env.update(S['pool'])
+        env.update(S.get('pool_variants',{}).get(mode,{}))
     manifest_mount=laravel_manifest_preflight(mode,env,config) if S.get('sandbox') else []
     base=['docker','run','-d','--name',N,'--network','host','--cpuset-cpus='+CPUS,'--memory=2g','--pids-limit=512',
           '-v',str(APP)+':/app']
@@ -255,7 +259,7 @@ def mysql_delta(before,after,requests):
     return dict(status=status,statements=statements,files=files)
 
 def load(case,c,seconds,label):
-    raw=out(['taskset','-c',CPUS,'wrk','-t'+str(min(c,4)),'-c'+str(c),'-d'+str(seconds)+'s','--timeout','10s','--latency','-s',str(ROOT/'benchmark-preflight/scripts/wrk.lua'),'http://127.0.0.1:'+str(PORT)+case['path'],'--',case.get('method','GET'),case['expected']])
+    raw=out(['taskset','-c',CPUS,'wrk','-t'+str(min(c,4,len(CPUS.split(',')))),'-c'+str(c),'-d'+str(seconds)+'s','--timeout','10s','--latency','-s',str(ROOT/'benchmark-preflight/scripts/wrk.lua'),'http://127.0.0.1:'+str(PORT)+case['path'],'--',case.get('method','GET'),case['expected']])
     (OUT/(label+'.wrk.txt')).write_text(raw)
     m=re.search(r'BENCH_METRIC requests=(\d+) checked=(\d+) bad=(\d+) duration_us=(\d+) p50_us=(\d+) p95_us=(\d+) p99_us=(\d+)',raw)
     assert m and 'Socket errors:' not in raw and 'Non-2xx or 3xx responses:' not in raw,(label,raw)
@@ -336,7 +340,7 @@ def soak(config):
 
 def callback_jit_matrix(config):
     """Same host, fresh process per sample; no canaries during timed C1 or load."""
-    modes=CALLBACK_MODES + ([m+'-pool' for m in CALLBACK_MODES] if S.get('pool') else [])
+    modes=CALLBACK_MODES + ([m+'-pool' for m in CALLBACK_MODES] if S.get('pool') else []) + list(S.get('pool_variants',{}))
     if args.matched_reference_matrix:
         assert S.get('official_octane') and S.get('pool') and args.matrix_modes, 'explicit DB comparison required'
         modes += ['fpm','franken-classic','saker-classic','saker-classic-pool','franken-worker-octane']
@@ -462,6 +466,10 @@ def callback_jit_matrix(config):
                         row['native_pool_profile']=[line for line in log.splitlines() if line.startswith(('MYSQL_PROXY_PROFILE ','MYSQL_NATIVE_PROFILE_BYTES ','MYSQL_NATIVE_DIRECT_AUTH ','MYSQL_NATIVE_PHYSICAL ','MYSQL_NATIVE_ACQUISITION '))]
                         if S.get('db_diagnostics'):
                             assert int(a[3])>=int(b[1]),'logical lease without acknowledged reset'
+                        if S.get('pool_variants'):
+                            want_poll=S['pool_variants'].get(mode,{}).get('PHRUNNER_NATIVE_MYSQL_POLL_READ')=='1'
+                            assert ('MYSQL_NATIVE_READ_PATH poll='+str(want_poll).lower()) in log,'incorrect read path'
+                            row['native_poll_read']=want_poll
                     rows.append(row)
                     print('SAKER_CALLBACK_JIT_SAMPLE',json.dumps(row),flush=True)
                 except AssertionError as e:

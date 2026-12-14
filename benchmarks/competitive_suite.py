@@ -58,6 +58,9 @@ if '--mysql-db' in sys.argv[3:]:
         suite['pool'].update(PHRUNNER_PROXY_MAX='16',PHRUNNER_PROXY_PROFILE='1')
         suite['pool_probes']=[dict(path='/__db_pool_isolation',method='POST',expected_json=dict(clean=True)) for _ in range(4)]
         suite['db_diagnostics']=dict(container='saker-fixture-mysql',command=['docker','exec','saker-fixture-mysql','mysql','-N','-B','-uroot','-pphrunner-ci-root-only'])
+    if '--mysql-poll-read' in sys.argv[3:]:
+        assert '--mysql-bottleneck' in sys.argv[3:]
+        suite['pool_variants']={'saker-callback-warm-poll-pool':dict(PHRUNNER_NATIVE_MYSQL_POLL_READ='1')}
     suite['db_check']=dict(command=['docker','exec','saker-fixture-mysql','mysql','-N','-B',
         '-uphrunner_ci','-pphrunner-ci-test-only','phrunner_ci','-e','SELECT COUNT(*) FROM phrunner_bench_writes'],expected='0')
     suite['probes'].append(dict(path='/__db_rollback',method='POST',expected_json=dict(rollback=True)))
