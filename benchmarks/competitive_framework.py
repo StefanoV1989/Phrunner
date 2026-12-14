@@ -14,6 +14,7 @@ P.add_argument('--callback-jit-matrix',action='store_true')
 P.add_argument('--matrix-workers',type=int,nargs='+',default=[4,32])
 P.add_argument('--matrix-jits',nargs='+',choices=['disable','tracing','function'],default=['disable','tracing','function'])
 P.add_argument('--matrix-modes',nargs='+',default=None)
+P.add_argument('--matched-reference-matrix',action='store_true',help='allow explicit classic/official worker references in the JIT matrix')
 P.add_argument('--sandbox-gate',action='store_true',help='focused sandbox isolation and sustained diagnostics')
 P.add_argument('--matrix-endpoints',nargs='+',default=None,help='subset of suite workload names for focused JIT matrix')
 args=P.parse_args()
@@ -142,6 +143,11 @@ def start(mode,workers,config,jit=None):
           '-v',str(APP)+':/app']
     base+=manifest_mount
     for k,v in env.items():base+=['-e',k+'='+str(v)]
+    if jit is not None and not mode.startswith('saker'):
+        assert jit in ('disable','tracing','function')
+        ini=config/'reference-jit.ini'
+        ini.write_text(f'opcache.jit={jit}\nopcache.jit_buffer_size={0 if jit=="disable" else 128}M\n')
+        base+=['-v',str(ini)+':/usr/local/etc/php/conf.d/zzzz-saker-jit.ini:ro']
     if mode.startswith('saker'):
         p=config/'saker.toml'
         ini_path='/opt/phrunner/php.ini'
@@ -283,6 +289,9 @@ def soak(config):
 def callback_jit_matrix(config):
     """Same host, fresh process per sample; no canaries during timed C1 or load."""
     modes=CALLBACK_MODES + ([m+'-pool' for m in CALLBACK_MODES] if S.get('pool') else [])
+    if args.matched_reference_matrix:
+        assert S.get('official_octane') and S.get('pool') and args.matrix_modes, 'explicit DB comparison required'
+        modes += ['fpm','franken-classic','saker-classic','saker-classic-pool','franken-worker-octane']
     if args.matrix_modes is not None:
         assert len(set(args.matrix_modes))==len(args.matrix_modes) and set(args.matrix_modes)<=set(modes),args.matrix_modes
         modes=args.matrix_modes
@@ -308,6 +317,17 @@ def callback_jit_matrix(config):
     def lifecycle(mode,workers,markers,log):
         auto={m.get('autoload') for m in markers}
         assert None not in auto and auto
+        if 'callback' not in mode:
+            if mode=='franken-worker-octane':
+                boots={}
+                for marker in markers:
+                    assert marker.get('boot') is not None
+                    boots.setdefault(marker['autoload'],set()).add(marker['boot'])
+                assert all(len(b)==1 for b in boots.values()),'Octane boot changed within generation'
+                # Competitor rotation counters have a different format.
+                return len(auto),None
+            assert len(auto)==len(markers),'classic unexpectedly retained autoload generation'
+            return len(auto),None
         rotations=[l for l in log.splitlines() if l.startswith('SAKER_PERSISTENT_ROTATE ')]
         assert all(l=='SAKER_PERSISTENT_ROTATE reason=request-limit requests=10000' for l in rotations),rotations
         assert len(auto)<=workers+len(rotations),(mode,workers,len(auto),len(rotations))
@@ -331,7 +351,10 @@ def callback_jit_matrix(config):
         try:
             start(mode,1,config,jit)
             state=probe(mode)
-            assert state['reuse_validated'],state
+            if 'callback' in mode or mode.startswith('franken-worker'):
+                assert state['reuse_validated'],state
+            else:
+                assert state['classification']=='classic' and state['autoload_generations']==len(mode_probes(mode)),state
             for case in workloads:verify(case)
             probes[mode+'-'+jit]=dict(state,accepted=True,jit_status=jit_status(jit))
         except (AssertionError,RuntimeError,OSError,ValueError,KeyError,http.client.HTTPException,sp.CalledProcessError) as e:
@@ -378,12 +401,13 @@ def callback_jit_matrix(config):
                         a=re.search(r'MYSQL_NATIVE_STATS created=(\d+) reused=(\d+) reset=(\d+) discarded=(\d+) drained=true',log)
                         b=re.search(r'MYSQL_NATIVE_PHYSICAL leases=(\d+)',log)
                         assert a and b and int(a[2])>0 and int(a[4])==0 and int(b[1])>0,'physical pool reuse not proven'
+                        row['native_pool']=dict(created=int(a[1]),reused=int(a[2]),reset=int(a[3]),discarded=int(a[4]),leases=int(b[1]),drained=True)
                     rows.append(row)
                     print('SAKER_CALLBACK_JIT_SAMPLE',json.dumps(row),flush=True)
                 except AssertionError as e:
                     failures.append(dict(label=label,reason=str(e)))
             persist()
-    report=['# Callback JIT and worker-count screening','',
+    report=['# Matched framework JIT and worker-count screening' if args.matched_reference_matrix else '# Callback JIT and worker-count screening','',
         'Same host, fresh server per sample, 3s warmup; verified HTTP JIT status, exact body parity, concurrent isolation before/after. Cgroup memory includes cache. Incomplete configurations excluded.','',
         '| Runtime | Workers | JIT | Endpoint | C | RPS median | p95 ms | p99 ms | CPU % | RAM MiB |',
         '|---|---:|---|---|---:|---:|---:|---:|---:|---:|']
@@ -509,6 +533,11 @@ try:
     if args.callback_jit_matrix:
         (OUT/'cpu-set.txt').write_text(CPUS)
         (OUT/'native-image.txt').write_text(out(['docker','image','inspect','saker-competitive-native','--format','{{.Id}} {{json .RepoDigests}}']))
+        if args.matched_reference_matrix:
+            for image in ('fpm','franken'):
+                (OUT/(image+'-image.txt')).write_text(out(['docker','image','inspect','saker-competitive-'+image,'--format','{{.Id}} {{json .RepoDigests}}']))
+                (OUT/(image+'-php.txt')).write_text(out(['docker','run','--rm','--entrypoint','php','saker-competitive-'+image,'-v'])+out(['docker','run','--rm','--entrypoint','php','saker-competitive-'+image,'-m']))
+            (OUT/'franken-version.txt').write_text(out(['docker','run','--rm','--entrypoint','frankenphp','saker-competitive-franken','version']))
         with tempfile.TemporaryDirectory() as td:
             callback_jit_matrix(pathlib.Path(td))
         raise SystemExit(0)
