@@ -137,9 +137,7 @@ def start(mode,workers,config,jit=None):
         env['SAKER_COMPARE_OCTANE']='1' if mode=='franken-worker-octane' else '0'
         if mode=='franken-worker-octane':
             env.update(APP_BASE_PATH='/app',MAX_REQUESTS='10000',OCTANE_SERVER='frankenphp')
-    if mode.endswith('-pool'):
-        env.update(S['pool'])
-        env.update(S.get('pool_variants',{}).get(mode,{}))
+    if mode.endswith('-pool'):env.update(S['pool'])
     manifest_mount=laravel_manifest_preflight(mode,env,config) if S.get('sandbox') else []
     base=['docker','run','-d','--name',N,'--network','host','--cpuset-cpus='+CPUS,'--memory=2g','--pids-limit=512',
           '-v',str(APP)+':/app']
@@ -207,9 +205,45 @@ def probe(mode):
     if mode=='franken-worker-symfony-local' or (S.get('symfony_sandbox') and mode=='saker-callback-sandbox'):
         reused=len(a)==1 and None not in b and len(b)==len(seen)
     return dict(autoload_generations=len(a),boot_generations=len(b),reuse_validated=persistent and reused,classification=('persistent' if reused else 'recycled-fallback') if persistent else 'classic')
-def snapshot():
-    d=json.loads(out(['curl','-fsS','--max-time','10','--unix-socket','/var/run/docker.sock','http://localhost/containers/'+N+'/stats?stream=false&one-shot=true']))
+def snapshot(container=N):
+    d=json.loads(out(['curl','-fsS','--max-time','10','--unix-socket','/var/run/docker.sock','http://localhost/containers/'+container+'/stats?stream=false&one-shot=true']))
     return int(d['cpu_stats']['cpu_usage']['total_usage']),int(d['memory_stats']['usage']),time.monotonic_ns()
+def mysql_diagnostics():
+    # Disposable benchmark DB only. No production credentials or SQL text.
+    # Collect outside the timed HTTP load. Counter deltas include the tiny
+    # observer overhead and the final drain of asynchronous resets.
+    cfg=S['db_diagnostics']
+    sql="""SELECT VARIABLE_NAME,VARIABLE_VALUE FROM performance_schema.global_status
+        WHERE VARIABLE_NAME IN ('Connections','Threads_created','Com_commit','Com_rollback',
+        'Com_select','Com_insert','Com_update','Com_delete','Com_stmt_prepare','Com_stmt_execute',
+        'Com_stmt_close','Com_reset_connection','Com_set_option','Com_change_db',
+        'Innodb_row_lock_waits','Innodb_row_lock_time','Innodb_log_waits',
+        'Innodb_os_log_fsyncs','Innodb_data_fsyncs','Innodb_buffer_pool_reads',
+        'Bytes_received','Bytes_sent');
+        SELECT EVENT_NAME,COUNT_STAR,SUM_TIMER_WAIT,SUM_LOCK_TIME
+        FROM performance_schema.events_statements_summary_global_by_event_name
+        WHERE COUNT_STAR>0;"""
+    status={}; statements={}
+    for line in out(cfg['command']+['-e',sql]).splitlines():
+        fields=line.split('\t')
+        if len(fields)==2:status[fields[0].lower()]=int(fields[1])
+        elif len(fields)==4:statements[fields[0]]=[int(v) for v in fields[1:]]
+        else:raise ValueError('unexpected MySQL diagnostic row')
+    assert 'connections' in status and statements,'missing MySQL diagnostics'
+    return dict(status=status,statements=statements)
+
+def mysql_delta(before,after,requests):
+    def delta(a,b):
+        return {k:v-a.get(k,0) for k,v in b.items() if v!=a.get(k,0)}
+    status=delta(before['status'],after['status'])
+    statements={}
+    for name,values in after['statements'].items():
+        d=[v-x for v,x in zip(values,before['statements'].get(name,[0,0,0]))]
+        if d[0]:
+            statements[name]=dict(count=d[0],per_request=d[0]/requests,
+                total_ms=d[1]/1e9,mean_us=d[1]/d[0]/1e6,lock_ms=d[2]/1e9)
+    return dict(status=status,statements=statements)
+
 def load(case,c,seconds,label):
     raw=out(['taskset','-c',CPUS,'wrk','-t'+str(min(c,4)),'-c'+str(c),'-d'+str(seconds)+'s','--timeout','10s','--latency','-s',str(ROOT/'benchmark-preflight/scripts/wrk.lua'),'http://127.0.0.1:'+str(PORT)+case['path'],'--',case.get('method','GET'),case['expected']])
     (OUT/(label+'.wrk.txt')).write_text(raw)
@@ -292,7 +326,7 @@ def soak(config):
 
 def callback_jit_matrix(config):
     """Same host, fresh process per sample; no canaries during timed C1 or load."""
-    modes=CALLBACK_MODES + ([m+'-pool' for m in CALLBACK_MODES] if S.get('pool') else []) + list(S.get('pool_variants',{}))
+    modes=CALLBACK_MODES + ([m+'-pool' for m in CALLBACK_MODES] if S.get('pool') else [])
     if args.matched_reference_matrix:
         assert S.get('official_octane') and S.get('pool') and args.matrix_modes, 'explicit DB comparison required'
         modes += ['fpm','franken-classic','saker-classic','saker-classic-pool','franken-worker-octane']
@@ -383,9 +417,17 @@ def callback_jit_matrix(config):
                 verify(case)
                 load(case,c,3,label+'-warm')
                 before_jit=jit_status(jit)
+                if S.get('db_diagnostics'):
+                    db_before=mysql_diagnostics()
+                    db_cpu0,_,db_t0=snapshot(S['db_diagnostics']['container'])
                 cpu0,mem0,t0=snapshot()
                 row=load(case,c,args.seconds,label)
                 cpu1,mem1,t1=snapshot()
+                if S.get('db_diagnostics'):
+                    db_cpu1,db_mem,db_t1=snapshot(S['db_diagnostics']['container'])
+                    db_after=mysql_diagnostics()
+                    row['mysql_diagnostics']=mysql_delta(db_before,db_after,row['requests'])
+                    row['mysql_diagnostics'].update(cpu_pct=(db_cpu1-db_cpu0)/(db_t1-db_t0)*100,ram_mib=db_mem/1048576)
                 after_jit=jit_status(jit)
                 verify(case);check_db()
                 with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
@@ -407,13 +449,9 @@ def callback_jit_matrix(config):
                         b=re.search(r'MYSQL_NATIVE_PHYSICAL leases=(\d+)',log)
                         assert a and b and int(a[2])>0 and int(a[4])==0 and int(b[1])>0,'physical pool reuse not proven'
                         row['native_pool']=dict(created=int(a[1]),reused=int(a[2]),reset=int(a[3]),discarded=int(a[4]),leases=int(b[1]),drained=True)
-                        row['native_pool_profile']=[line for line in log.splitlines() if line.startswith(('MYSQL_PROXY_PROFILE ','MYSQL_NATIVE_PROFILE_BYTES ','MYSQL_NATIVE_DIRECT_AUTH ','MYSQL_NATIVE_PHYSICAL ','MYSQL_NATIVE_ACQUISITION ','MYSQL_NATIVE_ADAPTIVE ','MYSQL_NATIVE_AFFINITY '))]
-                        if S.get('pool_variants'):
+                        row['native_pool_profile']=[line for line in log.splitlines() if line.startswith(('MYSQL_PROXY_PROFILE ','MYSQL_NATIVE_PROFILE_BYTES ','MYSQL_NATIVE_DIRECT_AUTH ','MYSQL_NATIVE_PHYSICAL ','MYSQL_NATIVE_ACQUISITION '))]
+                        if S.get('db_diagnostics'):
                             assert int(a[3])>=int(b[1]),'logical lease without acknowledged reset'
-                            aff=re.search(r'MYSQL_NATIVE_AFFINITY hits=(\d+) misses=(\d+) expired=(\d+)',log)
-                            assert aff,'missing affinity accounting'
-                            enabled=S['pool_variants'].get(mode,{}).get('PHRUNNER_NATIVE_MYSQL_WORKER_AFFINITY')=='1'
-                            assert (int(aff[1])+int(aff[2])==int(b[1])) if enabled else (int(aff[1])+int(aff[2])==0),'affinity accounting mismatch'
                     rows.append(row)
                     print('SAKER_CALLBACK_JIT_SAMPLE',json.dumps(row),flush=True)
                 except AssertionError as e:

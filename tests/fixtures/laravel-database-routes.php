@@ -64,3 +64,11 @@ Route::post('/__db_pool_isolation', static function () {
     }
     return response()->json(['clean'=>true,'boot'=>app('fixture.boot'),'autoload'=>app('fixture.autoload')]);
 });
+
+// A minimal prepared SELECT on a normal Laravel connection. Compared with
+// real CRUD this isolates much of the per-logical-connection fixed cost.
+Route::get('/db/connect', static function () {
+    $row=DB::connection()->selectOne('SELECT 1 AS ok', [], false);
+    if ((int)$row->ok!==1) throw new RuntimeException('Unexpected connection probe');
+    return response()->json(['ok'=>true]);
+});
