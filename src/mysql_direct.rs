@@ -54,8 +54,24 @@ impl PollReader{
         Ok(waited)
     }
     fn frame(&mut self,fd:std::os::fd::RawFd,deadline:Instant,seq:&mut u8,reply:&mut Packet)->Result<bool>{
+        // Common path: an entire frame is already in read-ahead (or one
+        // recv delivers it). Validate before copying; no separate header
+        // copy, zero-fill, or fragmented-body loop in this case.
+        if Instant::now()>=deadline{return Err(timed_out())}
+        let mut waited=false;
+        if self.empty(){waited=self.fill(fd,deadline)?;}
+        let available=&self.bytes[self.pos..self.end];
+        if available.len()>=4{
+            let total=frame_len(available)?;
+            if available[3]!=*seq{return Err(invalid())}
+            if available.len()>=total{
+                reply.0.clear();reply.0.extend_from_slice(&available[..total]);
+                self.pos+=total;*seq=seq.wrapping_add(1);
+                return Ok(waited)
+            }
+        }
         let mut header=[0;4];
-        let mut waited=self.exact(fd,deadline,&mut header)?;
+        waited|=self.exact(fd,deadline,&mut header)?;
         let total=frame_len(&header)?;
         if header[3]!=*seq{return Err(invalid())}
         reply.0.resize(total,0);reply.0[..4].copy_from_slice(&header);
@@ -369,6 +385,28 @@ mod tests{
             assert_eq!(lease.phase,Phase::Idle);
         }
         }
+    }
+
+    #[test]fn poll_reader_buffered_frames_validate_before_consuming(){
+        let mut reader=PollReader::new();
+        let packet=[7u8,0,0,1,0,0,0,2,0,0,0];
+        reader.bytes[..11].copy_from_slice(&packet);
+        let mut second=packet;second[3]=2;
+        reader.bytes[11..22].copy_from_slice(&second);
+        reader.end=22;
+        let mut seq=1;let mut reply=Packet(Vec::new());
+        let deadline=Instant::now()+Duration::from_secs(2);
+        // Fully buffered path must not read from the deliberately invalid fd.
+        assert!(!reader.frame(-1,deadline,&mut seq,&mut reply).unwrap());
+        assert_eq!(reply.0,packet);assert_eq!(seq,2);assert_eq!(reader.pos,11);
+        let mut wrong=3;
+        assert!(reader.frame(-1,deadline,&mut wrong,&mut reply).is_err());
+        assert_eq!(reader.pos,11);assert_eq!(wrong,3);assert_eq!(reply.0,packet);
+        assert!(!reader.frame(-1,deadline,&mut seq,&mut reply).unwrap());
+        assert_eq!(reply.0,second);assert_eq!(seq,3);assert!(reader.empty());
+        reader.pos=0;reader.end=4;reader.bytes[..4].copy_from_slice(&[0,0,0,3]);
+        assert!(reader.frame(-1,deadline,&mut seq,&mut reply).is_err());
+        assert_eq!(reader.pos,0);assert_eq!(seq,3);
     }
 
     #[test]fn physical_failed_write_discards_socket(){

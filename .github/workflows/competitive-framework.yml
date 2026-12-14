@@ -114,7 +114,7 @@ jobs:
               if [[ "${{ contains(github.event.head_commit.message, '[laravel-mysql-screen]') }}" == "true" ]]; then suite_extra+=(--mysql-db); fi
               if [[ "${{ contains(github.event.head_commit.message, '[laravel-db-workers]') }}" == "true" ]]; then suite_extra+=(--mysql-worker-sweep); fi
               if [[ "${{ contains(github.event.head_commit.message, '[laravel-db-bottleneck]') }}" == "true" ]]; then suite_extra+=(--mysql-bottleneck); fi
-              if [[ "${{ contains(github.event.head_commit.message, '[laravel-poll-read]') }}" == "true" ]]; then suite_extra+=(--mysql-poll-read); fi
+              if [[ "${{ contains(github.event.head_commit.message, '[laravel-poll-read]') }}" == "true" || "${{ contains(github.event.head_commit.message, '[laravel-poll-final]') }}" == "true" ]]; then suite_extra+=(--mysql-poll-read); fi
             fi
             "$PHP_BIN" -c "$PWD/php.ini" "$COMPOSER_BIN" --working-dir="$base/vendor-source" install --no-dev --no-interaction --no-scripts --prefer-dist
             if [[ "${suite_extra[0]:-}" == --official-symfony ]]; then test -f "$base/vendor-source/vendor/autoload_runtime.php"; fi
@@ -168,7 +168,20 @@ jobs:
                 extra=(--soak-modes saker-callback-warm franken-worker-warm)
               fi
             fi
-            if [[ "${{ contains(github.event.head_commit.message, '[laravel-poll-read]') }}" == "true" ]]; then
+            if [[ "${{ contains(github.event.head_commit.message, '[laravel-poll-final]') }}" == "true" ]]; then
+              test "$framework" = laravel
+              # Same four logical CPUs as the regular benchmark; no changes
+              # to durable MySQL settings. Both arms use the same 16-slot cap.
+              app_cpus="$(python3 -c 'import os; a=sorted(os.sched_getaffinity(0)); assert len(a)>=4; print(",".join(map(str,a[:4])))')"
+              docker update --cpuset-cpus "$app_cpus" saker-fixture-mysql
+              mysql_admin() { docker exec saker-fixture-mysql mysql -N -B -uroot -pphrunner-ci-root-only -e "$1"; }
+              test "$(mysql_admin 'SELECT CONCAT(@@GLOBAL.innodb_flush_log_at_trx_commit,"/",@@GLOBAL.sync_binlog);')" = 1/1
+              dest="competitive-results/$framework/poll-final"
+              mkdir -p "$dest"
+              printf 'application_and_load=%s\ndatabase=%s\n' "$app_cpus" "$app_cpus" > "$dest/topology.txt"
+              mysql_admin 'SELECT @@GLOBAL.innodb_flush_log_at_trx_commit,@@GLOBAL.sync_binlog,@@GLOBAL.log_bin;' > "$dest/durability.tsv"
+              if ! SAKER_BENCH_CPUS="$app_cpus" python3 -u benchmarks/competitive_framework.py --app "$base/app" --suite "$base/suite.json" --binary-dir "$RUNNER_TEMP/saker-bin" --output "$dest" --callback-jit-matrix --matrix-modes saker-callback-warm-pool saker-callback-warm-poll-pool --matrix-workers 4 8 16 --matrix-jits tracing --matrix-endpoints db-connect db-user db-search db-crud --concurrency 64 --seconds 5 --repeats 3; then failures=1; fi
+            elif [[ "${{ contains(github.event.head_commit.message, '[laravel-poll-read]') }}" == "true" ]]; then
               test "$framework" = laravel
               # Equal two-CPU caps, shared versus disjoint physical CPU IDs.
               read -r app_cpus db_cpus < <(python3 -c 'import os; a=sorted(os.sched_getaffinity(0)); assert len(a)>=4; print(",".join(map(str,a[:2])),",".join(map(str,a[2:4])))')
