@@ -27,7 +27,7 @@ function tensei_http_dispatch(string $method,string $uri,string $body,array $hea
     if($method==='POST'&&str_starts_with($server['CONTENT_TYPE']??'','application/x-www-form-urlencoded'))parse_str($body,$form);
     $request=Request::create($uri,$method,$form,$cookies,[],$server,$body);
     $kernel=$GLOBALS['tensei_kernel'];
-    $detail=getenv('TENSEI_DETAIL')==='1';
+    static $detail=null;$detail??=getenv('TENSEI_DETAIL')==='1';
     if($detail){
         $state=$kernel->getContainer()->get('fixture.state');
         $before=$state->tenseiResetCount;$t=hrtime(true);

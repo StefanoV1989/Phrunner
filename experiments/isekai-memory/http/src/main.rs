@@ -1,6 +1,6 @@
 //! Same-process trusted Symfony fixture; no Zend pointers cross the queue.
 use axum::{body::{Body,to_bytes},extract::{Request,State},http::{HeaderMap,HeaderName,HeaderValue,StatusCode},response::Response,Router};
-use std::{ffi::{CString,c_char},sync::{Arc,mpsc},time::Duration};
+use std::{ffi::{CString,c_char},sync::{Arc,mpsc},time::{Duration,Instant},collections::BTreeMap};
 use tokio::sync::{Semaphore,OwnedSemaphorePermit,oneshot};
 #[path="../../../../src/shutdown.rs"]
 mod shutdown;
@@ -18,21 +18,24 @@ extern "C" {
     fn tensei_global_end();
     fn tensei_owner_init()->i32;
     fn tensei_owner_end();
-    fn tensei_http_request(method:Span,uri:Span,body:Span,headers:*const Header,n:usize,out:*mut Reply)->i32;
+    fn tensei_http_request(method:Span,uri:Span,body:Span,headers:*const Header,n:usize,out:*mut Reply,window:u32)->i32;
 }
-struct Job {method:String,uri:String,headers:HeaderMap,body:Vec<u8>,reply:oneshot::Sender<Response>,_permit:OwnedSemaphorePermit}
+struct Job {method:String,uri:String,headers:HeaderMap,body:Vec<u8>,reply:oneshot::Sender<Response>,_permit:OwnedSemaphorePermit,window:u32,arrived:Instant,enqueued:Instant}
 #[derive(Clone)]
 struct App{tx:crossbeam_channel::Sender<Job>,admission:Arc<Semaphore>}
 fn plain(code:StatusCode,s:&'static str)->Response{Response::builder().status(code).body(Body::from(s)).unwrap()}
 async fn route(State(app):State<App>,req:Request)->Response{
+    let arrived=Instant::now();
     let permit=match app.admission.clone().try_acquire_owned(){Ok(p)=>p,Err(_)=>return plain(StatusCode::SERVICE_UNAVAILABLE,"admission")};
-    let (parts,body)=req.into_parts();
+    let (mut parts,body)=req.into_parts();
+    // CI telemetry only; never pass the marker to PHP.
+    let window=match parts.headers.remove("x-tensei-window") {None=>0,Some(h)=>match h.to_str().ok().and_then(|s|s.parse::<u32>().ok()){Some(x) if x<64=>x,_=>return plain(StatusCode::BAD_REQUEST,"window")}};
     let uri=parts.uri.path_and_query().map(|x|x.as_str()).unwrap_or("/").to_owned();
     if !(uri.starts_with("/probe")||uri.starts_with("/__sandbox/")||uri=="/__jit"){return plain(StatusCode::NOT_FOUND,"CI fixture only")}
     let body=match tokio::time::timeout(Duration::from_secs(5),to_bytes(body,65536)).await{
         Ok(Ok(b))=>b.to_vec(),_=>return plain(StatusCode::BAD_REQUEST,"body")};
     let (reply,rx)=oneshot::channel();
-    let job=Job{method:parts.method.as_str().to_owned(),uri,headers:parts.headers,body,reply,_permit:permit};
+    let job=Job{method:parts.method.as_str().to_owned(),uri,headers:parts.headers,body,reply,_permit:permit,window,arrived,enqueued:Instant::now()};
     if app.tx.try_send(job).is_err(){return plain(StatusCode::SERVICE_UNAVAILABLE,"owner unavailable")}
     // Cancellation does not release the admitted world until restore.
     match tokio::time::timeout(Duration::from_secs(15),rx).await{
@@ -44,10 +47,16 @@ fn owner(rx:crossbeam_channel::Receiver<Job>,ready:mpsc::Sender<()>,id:usize){
     let mut body=vec![0u8;65536];let mut headers=vec![0u8;16384];
     let owner_header=HeaderValue::from_str(&id.to_string()).unwrap();
     ready.send(()).unwrap();drop(ready);
+    let mut windows:BTreeMap<u32,[u64;6]>=BTreeMap::new();
     for job in rx.iter(){
+        let begin=Instant::now();
+        let m=windows.entry(job.window).or_default();m[0]+=1;
+        m[1]+=(job.enqueued-job.arrived).as_nanos() as u64;
+        m[2]+=(begin-job.enqueued).as_nanos() as u64;
         let hs:Vec<_>=job.headers.iter().map(|(k,v)|Header{name:Span::of(k.as_str().as_bytes()),value:Span::of(v.as_bytes())}).collect();
         let mut out=Reply{body:body.as_mut_ptr(),headers:headers.as_mut_ptr(),body_cap:body.len(),header_cap:headers.len(),body_len:0,header_len:0,status:0};
-        assert_eq!(unsafe{tensei_http_request(Span::of(job.method.as_bytes()),Span::of(job.uri.as_bytes()),Span::of(&job.body),hs.as_ptr(),hs.len(),&mut out)},1);
+        assert_eq!(unsafe{tensei_http_request(Span::of(job.method.as_bytes()),Span::of(job.uri.as_bytes()),Span::of(&job.body),hs.as_ptr(),hs.len(),&mut out,job.window)},1);
+        let php_done=Instant::now();m[3]+=(php_done-begin).as_nanos() as u64;
         assert!(out.body_len<=body.len()&&out.header_len<=headers.len());
         let mut res=Response::builder().status(StatusCode::from_u16(out.status.try_into().unwrap()).unwrap()).body(Body::from(body[..out.body_len].to_vec())).unwrap();
         let mut pos=0;
@@ -61,8 +70,10 @@ fn owner(rx:crossbeam_channel::Receiver<Job>,ready:mpsc::Sender<()>,id:usize){
             if !matches!(name.as_str(),"connection"|"content-length"|"transfer-encoding"){res.headers_mut().append(name,value);}
         }
         res.headers_mut().insert("x-tensei-owner",owner_header.clone());
-        let _=job.reply.send(res);
+        m[4]+=php_done.elapsed().as_nanos() as u64;
+        if job.reply.send(res).is_err(){m[5]+=1;}
     }
+    for (window,m) in windows {eprintln!("TENSEI_RUST_WINDOW owner={} window={} requests={} ingress_ns={} queue_ns={} native_call_ns={} response_ns={} canceled={}",id,window,m[0],m[1],m[2],m[3],m[4],m[5]);}
     unsafe{tensei_owner_end()};
 }
 fn main(){

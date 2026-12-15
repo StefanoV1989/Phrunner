@@ -194,25 +194,30 @@ echo json_encode($ids,JSON_THROW_ON_ERROR);$k->shutdown();"""
                         # race the previous response's final permit release.
                         # C1 is the only single-arm timed requirement here.
                         levels=(1,) if single else (1,64) if focused else (1,4,25,64,100)
-                        for repeat,concurrencies in enumerate((levels,tuple(reversed(levels)))):
+                        repeats=int(os.environ.get('TENSEI_REPEATS','2'));seconds=int(os.environ.get('TENSEI_SECONDS','5'));order=int(os.environ.get('TENSEI_ORDER','0'))
+                        assert 1<=repeats<=7 and 5<=seconds<=60
+                        for repeat,concurrencies in enumerate(tuple(levels if (r+order)%2==0 else tuple(reversed(levels)) for r in range(repeats))):
                             for c in concurrencies:
                                 def load(seconds):
-                                    cmd=['taskset','-c',cpus,'wrk','-t'+str(min(c,4)),'-c'+str(c),'-d'+str(seconds)+'s','--timeout','10s','--latency','-s',str(lua),'http://127.0.0.1:'+str(port)+workload['path'],'--',workload.get('method','GET'),workload['expected']]
-                                    raw=subprocess.check_output(cmd,text=True,timeout=40)
+                                    allowed=sorted(os.sched_getaffinity(0))
+                                    driver_cpus=','.join(map(str,allowed[4:8])) if os.environ.get('TENSEI_PAIRED')=='1' and len(allowed)>=8 else cpus
+                                    cmd=['taskset','-c',driver_cpus,'wrk','-t'+str(min(c,4)),'-c'+str(c),'-d'+str(seconds)+'s','--timeout','10s','--latency','-s',str(lua),'http://127.0.0.1:'+str(port)+workload['path'],'--',workload.get('method','GET'),workload['expected']]
+                                    raw=subprocess.check_output(cmd,text=True,timeout=seconds+35)
                                     m=re.search(r'BENCH_METRIC requests=(\d+) checked=(\d+) bad=(\d+) duration_us=(\d+) p50_us=(\d+) p95_us=(\d+) p99_us=(\d+)',raw)
                                     assert m and 'Socket errors:' not in raw and 'Non-2xx or 3xx responses:' not in raw,raw
                                     n,checked,bad,elapsed,p50,p95,p99=map(int,m.groups())
                                     assert n>0 and checked==n and bad==0 and elapsed>0,raw
-                                    return {'rps':n*1e6/elapsed,'p95_ms':p95/1000,'p99_ms':p99/1000}
+                                    (output/f'wrk-{repeat}-{c}-{seconds}.txt').write_text(raw)
+                                    return {'rps':n*1e6/elapsed,'p50_ms':p50/1000,'p95_ms':p95/1000,'p99_ms':p99/1000,'requests':n,'duration_us':elapsed}
                                 load(2)
                                 cpu_before=time.monotonic()
-                                row=load(5)
+                                row=load(seconds)
                                 row.update(concurrency=c,repeat=repeat,variant=output.name,adaptive=adaptive,prewarm=prewarm,cache=cache_enabled,sync=sync_only,legacy=legacy,native_warm=native_warm,single=single,direct=direct,neutral=neutral,dispatcher=dispatcher,restore_plan=restore_plan,deferred_cleanup=deferred,wall_s=time.monotonic()-cpu_before)
                                 samples.append(row)
                                 print('ISEKAI_OPTIMIZED_SAMPLE',framework,json.dumps(row),flush=True)
                                 (output/'samples.json').write_text(json.dumps(samples,indent=2))
                                 assert endpoint(workload['path']).decode()==workload['expected']
-                        assert len(samples)==2*len(levels)
+                        assert len(samples)==repeats*len(levels)
                     if profile:
                         workload=suite['workloads'][0]
                         def sample(_):

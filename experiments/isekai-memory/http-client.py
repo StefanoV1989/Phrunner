@@ -17,7 +17,7 @@ cpus=','.join(map(str,allowed[:4]))
 driver_cpus=','.join(map(str,allowed[4:8] if len(allowed)>=8 else allowed[:4]))
 repeats=int(os.environ.get('TENSEI_REPEATS','2'));duration=int(os.environ.get('TENSEI_SECONDS','5'))
 order=int(os.environ.get('TENSEI_ORDER','0'))
-assert repeats>=1 and 5<=duration<=60
+assert 1<=repeats<=7 and 5<=duration<=60
 def proc_snapshot(pid):
     # Window-level process counters, including all owner and gateway threads.
     s=pathlib.Path(f'/proc/{pid}/stat').read_text().rsplit(')',1)[1].split()
@@ -108,13 +108,15 @@ with tempfile.TemporaryDirectory(prefix='tensei-http-') as td:
                 for c in levels:
                     def load(sec,timed=False):
                         before=proc_snapshot(p.pid) if timed else None
-                        raw=subprocess.check_output(['taskset','-c',driver_cpus,'wrk','-t'+str(min(c,4)),'-c'+str(c),'-d'+str(sec)+'s','--timeout','10s','--latency','-s',str(lua),'http://127.0.0.1:'+str(port)+workload['path'],'--','GET',workload['expected']],text=True,timeout=sec+35)
+                        raw=subprocess.check_output(['taskset','-c',driver_cpus,'wrk','-t'+str(min(c,4)),'-c'+str(c),'-d'+str(sec)+'s','--timeout','10s','--latency','-H',f'X-Tensei-Window: {1+repeat*4+(0 if c==1 else 2)+int(timed)}','-s',str(lua),'http://127.0.0.1:'+str(port)+workload['path'],'--','GET',workload['expected']],text=True,timeout=sec+35)
                         if timed:(out/f'wrk-{repeat}-{c}.txt').write_text(raw)
                         m=re.search(r'BENCH_METRIC requests=(\d+) checked=(\d+) bad=(\d+) duration_us=(\d+) p50_us=(\d+) p95_us=(\d+) p99_us=(\d+)',raw)
                         assert m and 'Socket errors:' not in raw and 'Non-2xx or 3xx responses:' not in raw,raw
                         n,checked,bad,elapsed,p50,p95,p99=map(int,m.groups());assert n>0 and n==checked and bad==0 and elapsed>0,raw
                         row=dict(rps=n*1e6/elapsed,p50_ms=p50/1000,p95_ms=p95/1000,p99_ms=p99/1000,concurrency=c,repeat=repeat,mode=mode,requests=n,duration_us=elapsed,server_cpus=cpus,driver_cpus=driver_cpus)
-                        if timed:row.update(proc_delta(before,proc_snapshot(p.pid),n))
+                        if timed:
+                            row.update(proc_delta(before,proc_snapshot(p.pid),n))
+                            row['window']=2+repeat*4+(0 if c==1 else 2)
                         return row
                     load(3);sample=load(duration,True);samples.append(sample)
                     print('TENSEI_HTTP_SAMPLE',json.dumps(sample),flush=True)
@@ -140,6 +142,17 @@ with tempfile.TemporaryDirectory(prefix='tensei-http-') as td:
         assert text.count('TENSEI_DISPOSABLE_PROFILE')==owners,text[-12000:]
     if mode.startswith('tracked'):
         assert text.count('TENSEI_TRACKED_READY')==owners and text.count('TENSEI_TRACKED_PROFILE')==owners,text[-12000:]
+    native=re.findall(r'^TENSEI_NATIVE_WINDOW (.*)
+        assert text.count('TENSEI_EPOCH_PROFILE')==owners and text.count('TENSEI_EPOCH_SELFTEST_OK')==owners,text[-12000:]
+    print('TENSEI_WARM_DIAGNOSTIC_OK' if warm_diagnostic else 'TENSEI_HTTP_DIAGNOSTIC_OK' if diagnostic else 'TENSEI_HTTP_GATE_ONLY_OK' if gate_only else 'TENSEI_HTTP_BENCH_OK',flush=True)
+,text,re.M)
+    rust=re.findall(r'^TENSEI_RUST_WINDOW (.*)
+        assert text.count('TENSEI_EPOCH_PROFILE')==owners and text.count('TENSEI_EPOCH_SELFTEST_OK')==owners,text[-12000:]
+    print('TENSEI_WARM_DIAGNOSTIC_OK' if warm_diagnostic else 'TENSEI_HTTP_DIAGNOSTIC_OK' if diagnostic else 'TENSEI_HTTP_GATE_ONLY_OK' if gate_only else 'TENSEI_HTTP_BENCH_OK',flush=True)
+,text,re.M)
+    assert native and rust
+    def parse(rows):return [{k:int(v) for k,v in (x.split('=') for x in line.split())} for line in rows]
+    (out/'windows.json').write_text(json.dumps(dict(native=parse(native),rust=parse(rust)),indent=2))
     if os.environ.get('TENSEI_TRACKED_EPOCH'):
         assert text.count('TENSEI_EPOCH_PROFILE')==owners and text.count('TENSEI_EPOCH_SELFTEST_OK')==owners,text[-12000:]
     print('TENSEI_WARM_DIAGNOSTIC_OK' if warm_diagnostic else 'TENSEI_HTTP_DIAGNOSTIC_OK' if diagnostic else 'TENSEI_HTTP_GATE_ONLY_OK' if gate_only else 'TENSEI_HTTP_BENCH_OK',flush=True)

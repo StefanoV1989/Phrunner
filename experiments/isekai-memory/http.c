@@ -16,6 +16,8 @@ static _Thread_local bool warm_diagnostic,disposable;
 static _Thread_local const char *http_mode;
 static _Thread_local uint64_t disposable_boot_ns,disposable_shutdown_ns;
 static _Thread_local uint64_t php_handle_ns,php_terminate_ns,php_resets,php_detail_calls;
+typedef struct {uint64_t requests,dispatch_ns,reset_ns,samples,cpu_ns,minflt,majflt;} window_metrics;
+static _Thread_local window_metrics windows[64];
 static void disposable_start(zval *callable){
     SG(options)|=SAPI_OPTION_NO_CHDIR;
     SG(server_context)=&worlds[0].marker;
@@ -70,7 +72,8 @@ int tensei_owner_init(void){
     return 1;
 }
 static void span_string(zval *z,span s){ZVAL_STRINGL(z,(const char*)s.ptr,s.len);}
-int tensei_http_request(span method,span uri,span body,const http_header *headers,size_t n,http_reply *out){
+int tensei_http_request(span method,span uri,span body,const http_header *headers,size_t n,http_reply *out,uint32_t window){
+    CHECK(window<64,"window bounds");window_metrics *wm=&windows[window];
     arena *a=&worlds[0];
     zval fresh_callable;
     zval *callable=&a->callable;
@@ -139,7 +142,7 @@ int tensei_http_request(span method,span uri,span body,const http_header *header
     for(int i=0;i<4;i++)zval_ptr_dtor(&params[i]);
     uint64_t dispatch_end=ns();
     http_marshal+=dispatch_end-marshal_start;
-    http_dispatch+=dispatch_end-start;
+    http_dispatch+=dispatch_end-start;wm->dispatch_ns+=dispatch_end-start;
     if(sample)thread_usage(&after_dispatch);
     start=ns();
     restore_sample=sample;
@@ -148,9 +151,11 @@ int tensei_http_request(span method,span uri,span body,const http_header *header
         disposable_shutdown_ns+=ns()-start;
     }else if(!warm_diagnostic)restore_world(0);
     restore_sample=false;
-    http_reset+=ns()-start;
+    uint64_t reset_elapsed=ns()-start;http_reset+=reset_elapsed;wm->reset_ns+=reset_elapsed;++wm->requests;
     if(sample){
-        thread_usage(&after_reset);++fault_samples;
+        thread_usage(&after_reset);++fault_samples;++wm->samples;
+        wm->minflt+=after_reset.ru_minflt-before.ru_minflt;wm->majflt+=after_reset.ru_majflt-before.ru_majflt;
+        wm->cpu_ns+=(uint64_t)((after_reset.ru_utime.tv_sec-before.ru_utime.tv_sec+after_reset.ru_stime.tv_sec-before.ru_stime.tv_sec)*1000000LL+after_reset.ru_utime.tv_usec-before.ru_utime.tv_usec+after_reset.ru_stime.tv_usec-before.ru_stime.tv_usec)*1000;
         dispatch_minor+=after_dispatch.ru_minflt-before.ru_minflt;
         dispatch_major+=after_dispatch.ru_majflt-before.ru_majflt;
         reset_minor+=after_reset.ru_minflt-after_dispatch.ru_minflt;
@@ -162,6 +167,7 @@ int tensei_http_request(span method,span uri,span body,const http_header *header
     return 1;
 }
 void tensei_owner_end(void){
+    for(unsigned i=0;i<64;i++)if(windows[i].requests){window_metrics *v=&windows[i];fprintf(stderr,"TENSEI_NATIVE_WINDOW thread=%lu window=%u requests=%llu dispatch_ns=%llu reset_ns=%llu samples=%llu sampled_cpu_ns=%llu sampled_minflt=%llu sampled_majflt=%llu\n",(unsigned long)pthread_self(),i,(unsigned long long)v->requests,(unsigned long long)v->dispatch_ns,(unsigned long long)v->reset_ns,(unsigned long long)v->samples,(unsigned long long)v->cpu_ns,(unsigned long long)v->minflt,(unsigned long long)v->majflt);}
     fprintf(stderr,"TENSEI_HTTP_OWNER_DRAINED requests=%llu dispatch_mean_us=%.3f reset_mean_us=%.3f\n",(unsigned long long)http_requests,http_requests?(double)http_dispatch/http_requests/1000:0,http_requests?(double)http_reset/http_requests/1000:0);
     fprintf(stderr,"TENSEI_HTTP_PROFILE mode=%s requests=%llu prepare_mean_us=%.3f execute_mean_us=%.3f marshal_mean_us=%.3f fault_samples=%llu dispatch_minor_per_sample=%.3f dispatch_major_per_sample=%.3f reset_minor_per_sample=%.3f reset_major_per_sample=%.3f resident_pages_compared=%llu resident_pages_copied=%llu\n",
         http_mode,(unsigned long long)http_requests,
