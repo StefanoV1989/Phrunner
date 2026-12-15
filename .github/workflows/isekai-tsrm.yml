@@ -1,7 +1,7 @@
-name: Isekai isolated Zend TSRM engine experiment
+name: Isekai Snapshot COW engine experiment
 on:
   push:
-    branches: [feat/sandbox-snapshot-probe]
+    branches: [experiment/isekai-cow-snapshot]
     paths:
       - 'experiments/isekai-tsrm/**'
       - 'adapters/php/src/**'
@@ -288,6 +288,23 @@ jobs:
               grep -q "ISEKAI_ACCELERATOR_GATE_OK owners=$owners jit=$jit capacity=$((owners*32))" "$log"
             done
           done
+      - name: Build single-thread snapshot master and Rust IPC gateway
+        if: matrix.sdk == 'full-release'
+        shell: bash
+        run: |
+          set -euo pipefail
+          pc="$PWD/.build-isekai-tsrm/php/bin/php-config"
+          cc -O3 -std=gnu11 $("$pc" --includes) experiments/isekai-snapshot/master.c -L"$PWD/.build-isekai-tsrm/php/lib" $("$pc" --ldflags) -lphp $("$pc" --libs) -pthread -o .build-isekai-tsrm/snapshot-master
+          PHP_CONFIG="$pc" CARGO_TARGET_DIR="$PWD/.build-isekai-tsrm/main-target" cargo build --release --bin isekai-snapshot-gateway --features experimental-fixed32
+      - uses: actions/upload-artifact@v4
+        if: matrix.sdk == 'full-release'
+        with:
+          name: isekai-snapshot
+          path: |
+            .build-isekai-tsrm/snapshot-master
+            .build-isekai-tsrm/main-target/release/isekai-snapshot-gateway
+          if-no-files-found: error
+          retention-days: 3
       - name: Publish the exact tested Fixed32 binary for database gates
         if: matrix.sdk == 'full-release'
         uses: actions/upload-artifact@v4
@@ -619,7 +636,7 @@ jobs:
           esac
           printf '{"name":"saker/competitive-fixture","require":{"%s":"%s"},"config":{"platform":{"php":"8.5.13"}}}\n' "$package" "$version" > "$RUNNER_TEMP/framework-vendor/composer.json"
           suite_extra=()
-          if [[ "${{ contains(github.event.head_commit.message, '[isekai-optimized]') || contains(github.event.head_commit.message, '[isekai-restore-plan]') || contains(github.event.head_commit.message, '[isekai-warm-pair]') || contains(github.event.head_commit.message, '[isekai-deferred-cleanup]') }}" == true ]]; then
+          if [[ "${{ contains(github.event.head_commit.message, '[isekai-optimized]') || contains(github.event.head_commit.message, '[isekai-restore-plan]') || contains(github.event.head_commit.message, '[isekai-warm-pair]') || contains(github.event.head_commit.message, '[isekai-deferred-cleanup]') || contains(github.event.head_commit.message, '[isekai-snapshot-cow]') }}" == true ]]; then
             case "$FRAMEWORK" in
               laravel)
                 printf '%s\n' '{"name":"saker/competitive-fixture","require":{"laravel/framework":"13.46.0","laravel/octane":"2.27.0"},"config":{"platform":{"php":"8.5.13"}}}' > "$RUNNER_TEMP/framework-vendor/composer.json"
@@ -731,25 +748,40 @@ jobs:
           (root/'paired-summary.json').write_text(json.dumps(report,indent=2))
           print('ISEKAI_WARM_PAIRED_SUMMARY',json.dumps(report),flush=True)
           PY
-      - name: Matched Warm, Isekai synchronous and deferred owner cleanup
-        if: contains(github.event.head_commit.message, '[isekai-deferred-cleanup]')
+      - uses: actions/download-artifact@v4
+        if: contains(github.event.head_commit.message, '[isekai-snapshot-cow]')
+        with:
+          name: isekai-snapshot
+          path: snapshot-bin
+      - name: Snapshot COW isolation and same-host Warm/strict/fork comparison
+        if: contains(github.event.head_commit.message, '[isekai-snapshot-cow]')
         shell: bash
         run: |
           set -euo pipefail
           sudo apt-get install -y wrk
+          master=$(find snapshot-bin -type f -name snapshot-master -print -quit)
+          gateway=$(find snapshot-bin -type f -name isekai-snapshot-gateway -print -quit)
+          test -n "$master" && test -n "$gateway"
+          chmod +x "$master" "$gateway"
           client=experiments/isekai-tsrm/framework-client.py
           common=(fixed32-runtime/phrunner fixed32-cli/php "$RUNNER_TEMP/framework-app" "$RUNNER_TEMP/framework-suite.json" '${{ matrix.framework }}')
-          for variant in legacy sync deferred; do
-            args=()
-            if [[ "$variant" == legacy ]]; then
-              args=(--legacy)
-            else
-              args=(--adaptive --cache --sync --prewarm --direct --restore-plan)
-              if [[ '${{ matrix.framework }}' == symfony ]]; then args+=(--neutral --dispatcher); fi
-              if [[ "$variant" == deferred ]]; then args+=(--deferred-cleanup); fi
-            fi
-            timeout 500s python3 -u "$client" "${common[@]}" "framework-results/bench-$variant" --tracing --benchmark --focused "${args[@]}" 2>&1 | tee "framework-results/bench-$variant.log"
-          done
+          strict=(--adaptive --cache --sync --prewarm --direct --restore-plan)
+          if [[ '${{ matrix.framework }}' == symfony ]]; then strict+=(--neutral --dispatcher); fi
+          timeout 500s python3 -u "$client" "${common[@]}" framework-results/bench-warm-a --tracing --benchmark --focused --legacy 2>&1 | tee framework-results/bench-warm-a.log
+          timeout 500s python3 -u "$client" "${common[@]}" framework-results/bench-strict --tracing --benchmark --focused "${strict[@]}" 2>&1 | tee framework-results/bench-strict.log
+          timeout 500s python3 -u experiments/isekai-snapshot/client.py "$master" "$gateway" fixed32-cli/php "$RUNNER_TEMP/framework-app" "$RUNNER_TEMP/framework-suite.json" '${{ matrix.framework }}' framework-results/bench-snapshot 2>&1 | tee framework-results/bench-snapshot.log
+          timeout 500s python3 -u "$client" "${common[@]}" framework-results/bench-warm-b --tracing --benchmark --focused --legacy 2>&1 | tee framework-results/bench-warm-b.log
+          python3 - <<'PY'
+          import json,pathlib,statistics
+          root=pathlib.Path('framework-results')
+          report={}
+          for variant in ('warm-a','strict','snapshot','warm-b'):
+              rows=json.loads((root/('bench-'+variant)/'samples.json').read_text())
+              assert len(rows)==4
+              report[variant]={str(c):statistics.mean(r['rps'] for r in rows if r['concurrency']==c) for c in (1,64)}
+          print('ISEKAI_SNAPSHOT_MATCHED_SUMMARY',json.dumps(report),flush=True)
+          (root/'snapshot-summary.json').write_text(json.dumps(report,indent=2))
+          PY
       - name: Diagnostic native Warm (no Fixed32; must pass identity gate before timing)
         if: contains(github.event.head_commit.message, '[isekai-warm-pair]')
         continue-on-error: true
