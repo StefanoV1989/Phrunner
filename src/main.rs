@@ -937,16 +937,24 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
     let fixed32_pg=match std::env::var_os("SAKER_EXPERIMENTAL_FIXED32_PG_POOL"){
         None=>false,Some(v) if v=="1"=>true,Some(_)=>return Err("invalid Fixed32 PostgreSQL opt-in".into())
     };
-    if fixed32_pg&&(!experimental_fixed32||!inline_persistent
-        ||std::env::var_os("PHRUNNER_PG_POOL_DSN").is_none()
-        ||std::env::var_os("PHRUNNER_PG_POOL_SIZE").is_none()
-        ||std::env::var("PHRUNNER_NATIVE_PG_KEEPALIVE_SECONDS").as_deref()!=Ok("0")){
+    let fixed32_pg_indexed= fixed32_pg && std::env::var_os("PHRUNNER_PG_POOL_COUNT").is_some();
+    if fixed32_pg&&(!experimental_fixed32||!inline_persistent||
+        if fixed32_pg_indexed {
+            std::env::var("PHRUNNER_PG_POOL_COUNT").as_deref()!=Ok("1")
+                ||std::env::var("PHRUNNER_PG_POOL_1_KEEPALIVE_SECONDS").as_deref()!=Ok("0")
+                ||std::env::var_os("PHRUNNER_PG_POOL_DSN").is_some()
+                ||std::env::var_os("PHRUNNER_PG_POOL_SIZE").is_some()
+        } else {
+            std::env::var_os("PHRUNNER_PG_POOL_DSN").is_none()
+                ||std::env::var_os("PHRUNNER_PG_POOL_SIZE").is_none()
+                ||std::env::var("PHRUNNER_NATIVE_PG_KEEPALIVE_SECONDS").as_deref()!=Ok("0")
+        }){
         return Err("Fixed32 PostgreSQL gate requires native Warm, one explicit libpq pool profile and disabled keepalive".into())
     }
     let fixed32_mysql=match std::env::var_os("SAKER_EXPERIMENTAL_FIXED32_MYSQL_POOL"){
         None=>false,Some(v) if v=="1"=>true,Some(_)=>return Err("invalid Fixed32 MySQL opt-in".into())
     };
-    if fixed32_mysql&&(!experimental_fixed32||!inline_persistent||fixed32_pg
+    if fixed32_mysql&&(!experimental_fixed32||!inline_persistent||(fixed32_pg&&!fixed32_pg_indexed)
         ||std::env::var("PHRUNNER_MYSQL_POOL_COUNT").as_deref()!=Ok("1")
         ||std::env::var("PHRUNNER_MYSQL_POOL_1_KEEPALIVE_SECONDS").as_deref()!=Ok("0")
         ||std::env::var_os("PHRUNNER_MYSQL_POOL_1_RSA_PUBLIC_KEY").is_none()
@@ -961,7 +969,7 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
         if !cfg!(feature="experimental-fixed32"){return Err("Fixed32 requires an explicitly patched experimental build".into())}
         if !php_enabled||!(1..=4).contains(&threads)||inflight!=threads*32||!local.ip().is_loopback()||handoff_sock.is_some()||tls.is_some()||(persistent.is_some()&&!inline_persistent)||!managed.is_empty()||proxy.is_some()||private_delivery.is_some()
             ||std::env::var_os("SAKER_EXPERIMENTAL_ISEKAI_IO").is_some()||std::env::var_os("PHRUNNER_SAPI_PROFILE").is_some()
-            ||std::env::vars_os().any(|(k,_)|k.to_str().is_some_and(|k|k.starts_with("SAKER_MYSQL_HANDLE_")||(k.starts_with("PHRUNNER_NATIVE_MYSQL")&&!(fixed32_mysql&&matches!(k,"PHRUNNER_NATIVE_MYSQL_SYNC_RESET"|"PHRUNNER_NATIVE_MYSQL_POLL_READ")))||(k.starts_with("PHRUNNER_PG_POOL")&&!(fixed32_pg&&matches!(k,"PHRUNNER_PG_POOL_DSN"|"PHRUNNER_PG_POOL_SIZE")))||(k.starts_with("PHRUNNER_MYSQL_POOL")&&!fixed32_mysql)||(k.starts_with("PHRUNNER_DB_POOL")&&!(fixed32_mysql&&k=="PHRUNNER_DB_POOL_MAX_TOTAL"))||k=="PHRUNNER_EXPERIMENTAL_MYSQL_PROXY")) {
+            ||std::env::vars_os().any(|(k,_)|k.to_str().is_some_and(|k|k.starts_with("SAKER_MYSQL_HANDLE_")||(k.starts_with("PHRUNNER_NATIVE_MYSQL")&&!(fixed32_mysql&&matches!(k,"PHRUNNER_NATIVE_MYSQL_SYNC_RESET"|"PHRUNNER_NATIVE_MYSQL_POLL_READ")))||(k.starts_with("PHRUNNER_PG_POOL")&&!(fixed32_pg&&(fixed32_pg_indexed||matches!(k,"PHRUNNER_PG_POOL_DSN"|"PHRUNNER_PG_POOL_SIZE"))))||(k.starts_with("PHRUNNER_MYSQL_POOL")&&!fixed32_mysql)||(k.starts_with("PHRUNNER_DB_POOL")&&!((fixed32_mysql||fixed32_pg_indexed)&&k=="PHRUNNER_DB_POOL_MAX_TOTAL"))||k=="PHRUNNER_EXPERIMENTAL_MYSQL_PROXY")) {
             return Err("Fixed32 gate requires trusted loopback PHP, 1..4 owner threads, exactly 32 in-flight per owner, no auto/legacy persistent mode, managed extensions, proxy, private delivery, unapproved native DB or legacy I/O".into())
         }
     }

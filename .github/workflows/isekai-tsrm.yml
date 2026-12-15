@@ -348,3 +348,73 @@ jobs:
           path: |
             isekai-tsrm-results
             runtime-libraries.log
+
+  dual-db-fixed32:
+    name: Fixed32 simultaneous PostgreSQL and MySQL
+    needs: engine-fixed
+    if: github.event_name != 'workflow_dispatch' || inputs.database == 'both'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    services:
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_ROOT_PASSWORD: root-ci-password
+          MYSQL_DATABASE: isekai
+          MYSQL_USER: isekai
+          MYSQL_PASSWORD: isekai-ci-password
+        ports: ['3306:3306']
+        options: --health-cmd="mysqladmin ping -h localhost" --health-interval=10s --health-timeout=5s --health-retries=10
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_DB: isekai
+          POSTGRES_USER: isekai
+          POSTGRES_PASSWORD: isekai-ci-password
+        ports: ['5432:5432']
+        options: --health-cmd="pg_isready -U isekai" --health-interval=10s --health-timeout=5s --health-retries=10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install runtime shared-library dependencies
+        run: |
+          # Microsoft packages are unrelated to this Linux build. Keep
+          # signature validation and disable only Microsoft-only source files.
+          for source in /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; do
+            [ -f "$source" ] || continue
+            if grep -q 'packages\.microsoft\.com/' "$source" && ! grep -Eo 'https?://[^ /]+' "$source" | grep -qv 'packages\.microsoft\.com$'; then
+              sudo mv "$source" "$source.disabled"
+            fi
+          done
+          sudo apt-get -o Acquire::Retries=3 update
+          sudo apt-get install -y build-essential pkg-config autoconf bison re2c curl xz-utils libxml2-dev libssl-dev libcurl4-openssl-dev libonig-dev libicu-dev libpq-dev libzip-dev libjpeg-dev libpng-dev libfreetype6-dev libsodium-dev libsqlite3-dev zlib1g-dev gdb
+      - uses: actions/download-artifact@v4
+        with:
+          name: fixed32-runtime
+          path: fixed32-runtime
+      - name: Verify downloaded binary and runtime dependencies
+        run: |
+          set -euo pipefail
+          chmod +x fixed32-runtime/phrunner
+          ldd fixed32-runtime/phrunner | tee runtime-libraries.log
+          if grep -q 'not found' runtime-libraries.log; then exit 1; fi
+          mkdir -p isekai-tsrm-results
+      - name: Simultaneous synchronous PostgreSQL and MySQL with aggregate budget
+        shell: bash
+        env:
+          ISEKAI_MYSQL_SERVICE: ${{ job.services.mysql.id }}
+        run: |
+          set -euo pipefail
+          for owners in 1 4; do
+            for jit in off tracing; do
+              log="isekai-tsrm-results/sync-dual-$owners-$jit.log"
+              timeout 100s python3 experiments/isekai-tsrm/sync-dual-client.py fixed32-runtime/phrunner "$owners" "$jit" 2>&1 | tee "$log"
+              grep -q "ISEKAI_SYNC_DUAL_GATE_OK owners=$owners jit=$jit" "$log"
+            done
+          done
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: isekai-tsrm-dual-results
+          path: |
+            isekai-tsrm-results
+            runtime-libraries.log
