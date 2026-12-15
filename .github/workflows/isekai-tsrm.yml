@@ -4,6 +4,14 @@ on:
     branches: [feat/sandbox-snapshot-probe]
     paths:
       - 'experiments/isekai-tsrm/**'
+      - 'src/isekai_io.rs'
+      - 'src/fixed32.rs'
+      - 'src/main.rs'
+      - 'src/shutdown.rs'
+      - 'native/**'
+      - 'Cargo.toml'
+      - 'build.rs'
+      - 'scripts/patch-mysqlnd-handle.py'
       - '.github/workflows/isekai-tsrm.yml'
   workflow_dispatch:
 permissions:
