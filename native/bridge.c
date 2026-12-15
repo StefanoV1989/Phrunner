@@ -903,7 +903,7 @@ typedef enum {
 static __thread int pr_phase_enabled;
 #ifdef SAKER_FIXED32
 // Read once per owning OS thread, never from request-mutated PHP state.
-static __thread bool pr_opt_cache,pr_opt_sync,pr_opt_restore_plan;
+static __thread bool pr_opt_cache,pr_opt_sync,pr_opt_restore_plan,pr_opt_deferred_cleanup;
 #endif
 static __thread uint64_t pr_phase_ns[PR_PHASE_COUNT],pr_phase_calls[PR_PHASE_COUNT];
 static inline uint64_t pr_phase_begin(void){
@@ -1032,7 +1032,7 @@ typedef struct {
     int created,live;
     zval warm_fiber;
     zend_long warm_resource_floor;
-    int warm_rc;
+    int warm_rc,dirty;
 } pr_fixed32_slot;
 static __thread pr_fixed32_slot pr_fixed32_slots[PR_FIXED32_CAP];
 static __thread void *pr_fixed32_root_cache,*pr_fixed32_root_heap;
@@ -3187,7 +3187,20 @@ static int pr_native_http_prepare(const pr_request *req,pr_context *context,zend
         zend_is_auto_global_str("_REQUEST",sizeof("_REQUEST")-1);
     return 1;
 }
-static int pr_native_http_cleanup(pr_response *res,zend_long resource_floor,volatile int *recycle,const char *volatile *stage){
+// Reuse checks after the HTTP/SAPI response has been finalized.
+static void pr_native_http_restore_reuse(int good,volatile int *recycle){
+        if(good&&!*recycle&&!pr_phase_call(PR_PHASE_RUNTIME,pr_runtime_restore)){
+            fprintf(stderr,"SAKER_NATIVE_RECYCLE stage=runtime-state\n");*recycle=1;
+        }else if(good&&!*recycle&&!pr_phase_call(PR_PHASE_GLOBALS,pr_global_matches)){
+            fprintf(stderr,"SAKER_NATIVE_RECYCLE stage=bootstrap-globals\n");*recycle=1;
+        }else if(good&&!*recycle&&!pr_phase_call(PR_PHASE_RESTORE,pr_boot_state_restore)){
+            fprintf(stderr,"SAKER_NATIVE_RECYCLE stage=bootstrap-objects\n");*recycle=1;
+        }
+        EG(error_reporting)=persistent_error_reporting;
+        EG(exit_status)=0;
+        pr_http_clear_last_error();
+}
+static int pr_native_http_cleanup(pr_response *res,zend_long resource_floor,volatile int *recycle,const char *volatile *stage,bool defer_restore){
     int good=1;
         *stage="shutdown-callbacks";
         if(!pr_http_run_shutdown()){good=0;return 0;}
@@ -3215,16 +3228,7 @@ static int pr_native_http_cleanup(pr_response *res,zend_long resource_floor,vola
         pr_http_end_sapi();
         *stage="session-ini-restore";
         good=pr_session_restore_ini()&&!EG(exception)&&!res->failed;
-        if(good&&!*recycle&&!pr_phase_call(PR_PHASE_RUNTIME,pr_runtime_restore)){
-            fprintf(stderr,"SAKER_NATIVE_RECYCLE stage=runtime-state\n");*recycle=1;
-        }else if(good&&!*recycle&&!pr_phase_call(PR_PHASE_GLOBALS,pr_global_matches)){
-            fprintf(stderr,"SAKER_NATIVE_RECYCLE stage=bootstrap-globals\n");*recycle=1;
-        }else if(good&&!*recycle&&!pr_phase_call(PR_PHASE_RESTORE,pr_boot_state_restore)){
-            fprintf(stderr,"SAKER_NATIVE_RECYCLE stage=bootstrap-objects\n");*recycle=1;
-        }
-        EG(error_reporting)=persistent_error_reporting;
-        EG(exit_status)=0;
-        pr_http_clear_last_error();
+        if(!defer_restore||!good||*recycle)pr_native_http_restore_reuse(good,recycle);
     return good;
 }
 static void pr_native_http_finalize(volatile int *good){
@@ -3274,7 +3278,7 @@ static int pr_native_http_execute(const pr_request *req,pr_response *res) {
         if(!Z_ISUNDEF(result))zval_ptr_dtor(&result);
         if(pr_has_retained_fiber())pr_fiber_fail_closed();
         if(!good)goto finished;
-        good=pr_native_http_cleanup(res,resource_floor,&recycle,&stage);
+        good=pr_native_http_cleanup(res,resource_floor,&recycle,&stage,false);
 finished:
         pr_native_http_finalize(&good);
     } zend_catch {fprintf(stderr,"PHrunner: native HTTP bailout; refusing reuse\n");abort();} zend_end_try();
@@ -3487,12 +3491,18 @@ static void pr_fixed32_warm_finish_selected(pr_fixed32_slot *s,int success,const
         }
         if(pr_has_retained_fiber())pr_fiber_fail_closed();
         uint64_t phase=pr_phase_begin();
-        if(good)good=pr_native_http_cleanup(res,s->warm_resource_floor,&recycle,&stage);
+        if(good)good=pr_native_http_cleanup(res,s->warm_resource_floor,&recycle,&stage,pr_opt_deferred_cleanup);
         pr_phase_end(PR_PHASE_CLEANUP,phase);
         phase=pr_phase_begin();
         pr_native_http_finalize(&good);
         pr_phase_end(PR_PHASE_FINALIZE,phase);
     } zend_catch { F32_CHECK(0,"warm cleanup bailout"); } zend_end_try();
+    if(pr_opt_deferred_cleanup&&good&&!recycle){
+        // Owner-local dirty slot; Frame and response storage remain live.
+        F32_CHECK(persistent_started&&persistent_http_idle&&!SG(server_context)&&
+                  !EG(current_execute_data)&&!EG(active_fiber)&&!zend_fiber_switch_blocked(),"dirty response boundary");
+        s->dirty=1;s->warm_rc=0;return;
+    }
     s->warm_rc=pr_native_http_result(res,good,recycle,(const char *)stage);
     F32_CHECK(!SG(server_context),"warm logical SAPI detached");
     if(persistent_started){
@@ -3552,6 +3562,8 @@ int pr_fixed32_warm_begin(int id,const pr_request *req,pr_response *res,const ch
         value=getenv("SAKER_ISEKAI_CACHE");pr_opt_cache=value&&strcmp(value,"1")==0;
         value=getenv("SAKER_ISEKAI_SYNC_ONLY");pr_opt_sync=value&&strcmp(value,"1")==0;
         value=getenv("ISEKAI_RESTORE_PLAN");pr_opt_restore_plan=value&&strcmp(value,"1")==0;
+        value=getenv("ISEKAI_DEFERRED_CLEANUP");pr_opt_deferred_cleanup=value&&strcmp(value,"1")==0;
+        F32_CHECK(!pr_opt_deferred_cleanup||pr_opt_sync,"deferred cleanup requires synchronous dispatch");
         if(pr_opt_restore_plan)fprintf(stderr,"ISEKAI_RESTORE_PLAN_ENABLED\n");
         if(pr_opt_cache||pr_opt_sync)fprintf(stderr,"ISEKAI_OPTIMIZATION cache=%d sync_only=%d\n",(int)pr_opt_cache,(int)pr_opt_sync);
         profile_initialized=1;
@@ -3560,7 +3572,7 @@ int pr_fixed32_warm_begin(int id,const pr_request *req,pr_response *res,const ch
     pr_fixed32_warm_select(id);
     pr_phase_end(PR_PHASE_SELECT,phase);
     pr_fixed32_slot *s=&pr_fixed32_slots[id];
-    F32_CHECK(!s->live&&Z_ISUNDEF(s->warm_fiber),"warm free slot");
+    F32_CHECK(!s->live&&!s->dirty&&Z_ISUNDEF(s->warm_fiber),"warm free slot");
     s->context=(pr_context){req,res,0,0,0};s->live=1;s->warm_rc=-1;s->warm_resource_floor=0;
     if(!persistent_started||persistent_generation!=generation||persistent_count>=10000)
         fprintf(stderr,"ISEKAI_WARM_SLOT_BOOT slot=%d generation=%llu\n",id,(unsigned long long)generation);
@@ -3615,11 +3627,38 @@ int pr_fixed32_warm_resume(int id,int cancel){
     pr_fixed32_warm_root();
     pr_phase_end(PR_PHASE_ROOT,phase);return wait;
 }
+int pr_fixed32_warm_dirty(int id){
+    pr_fixed32_root_check();
+    F32_CHECK(id>=0&&id<PR_FIXED32_CAP&&pr_fixed32_slots[id].live,"dirty query slot");
+    return pr_fixed32_slots[id].dirty;
+}
+int pr_fixed32_warm_clean(int id){
+    pr_fixed32_root_check();
+    F32_CHECK(id>=0&&id<PR_FIXED32_CAP,"clean slot");
+    pr_fixed32_slot *s=&pr_fixed32_slots[id];
+    F32_CHECK(s->live&&s->dirty&&Z_ISUNDEF(s->warm_fiber),"clean only dirty slot");
+    pr_fixed32_warm_select(id);
+    F32_CHECK(persistent_started&&persistent_http_idle&&!SG(server_context),"clean detached SAPI");
+    volatile int good=1,recycle=0;
+    zend_first_try {
+        pr_native_http_restore_reuse(1,&recycle);
+        pr_native_http_finalize(&good);
+    } zend_catch { F32_CHECK(0,"deferred cleanup bailout"); } zend_end_try();
+    s->warm_rc=pr_native_http_result(s->context.response,good,recycle,"deferred-cleanup");
+    s->dirty=0;
+    F32_CHECK(!SG(server_context),"clean logical SAPI detached");
+    if(persistent_started){
+        F32_CHECK(persistent_http_idle&&!EG(current_execute_data)&&!EG(active_fiber)&&!zend_fiber_switch_blocked(),"clean resident idle boundary");
+        F32_CHECK(zend_mm_get_heap()!=pr_fixed32_root_heap,"clean distinct heap");
+    }
+    pr_fixed32_warm_root();
+    return s->warm_rc;
+}
 int pr_fixed32_warm_end(int id){
     pr_fixed32_root_check();
     F32_CHECK(id>=0&&id<PR_FIXED32_CAP,"warm end slot");
     pr_fixed32_slot *s=&pr_fixed32_slots[id];
-    F32_CHECK(s->live&&Z_ISUNDEF(s->warm_fiber),"warm completed slot");
+    F32_CHECK(s->live&&!s->dirty&&Z_ISUNDEF(s->warm_fiber),"warm completed slot");
     int rc=s->warm_rc;
     s->live=0;memset(&s->context,0,sizeof(s->context));
     return rc;

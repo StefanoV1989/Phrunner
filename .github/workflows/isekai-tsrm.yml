@@ -619,7 +619,7 @@ jobs:
           esac
           printf '{"name":"saker/competitive-fixture","require":{"%s":"%s"},"config":{"platform":{"php":"8.5.13"}}}\n' "$package" "$version" > "$RUNNER_TEMP/framework-vendor/composer.json"
           suite_extra=()
-          if [[ "${{ contains(github.event.head_commit.message, '[isekai-optimized]') || contains(github.event.head_commit.message, '[isekai-restore-plan]') || contains(github.event.head_commit.message, '[isekai-warm-pair]') }}" == true ]]; then
+          if [[ "${{ contains(github.event.head_commit.message, '[isekai-optimized]') || contains(github.event.head_commit.message, '[isekai-restore-plan]') || contains(github.event.head_commit.message, '[isekai-warm-pair]') || contains(github.event.head_commit.message, '[isekai-deferred-cleanup]') }}" == true ]]; then
             case "$FRAMEWORK" in
               laravel)
                 printf '%s\n' '{"name":"saker/competitive-fixture","require":{"laravel/framework":"13.46.0","laravel/octane":"2.27.0"},"config":{"platform":{"php":"8.5.13"}}}' > "$RUNNER_TEMP/framework-vendor/composer.json"
@@ -731,6 +731,25 @@ jobs:
           (root/'paired-summary.json').write_text(json.dumps(report,indent=2))
           print('ISEKAI_WARM_PAIRED_SUMMARY',json.dumps(report),flush=True)
           PY
+      - name: Matched Warm, Isekai synchronous and deferred owner cleanup
+        if: contains(github.event.head_commit.message, '[isekai-deferred-cleanup]')
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get install -y wrk
+          client=experiments/isekai-tsrm/framework-client.py
+          common=(fixed32-runtime/phrunner fixed32-cli/php "$RUNNER_TEMP/framework-app" "$RUNNER_TEMP/framework-suite.json" '${{ matrix.framework }}')
+          for variant in legacy sync deferred; do
+            args=()
+            if [[ "$variant" == legacy ]]; then
+              args=(--legacy)
+            else
+              args=(--adaptive --cache --sync --prewarm --direct --restore-plan)
+              if [[ '${{ matrix.framework }}' == symfony ]]; then args+=(--neutral --dispatcher); fi
+              if [[ "$variant" == deferred ]]; then args+=(--deferred-cleanup); fi
+            fi
+            timeout 500s python3 -u "$client" "${common[@]}" "framework-results/bench-$variant" --tracing --benchmark --focused "${args[@]}" 2>&1 | tee "framework-results/bench-$variant.log"
+          done
       - name: Diagnostic native Warm (no Fixed32; must pass identity gate before timing)
         if: contains(github.event.head_commit.message, '[isekai-warm-pair]')
         continue-on-error: true

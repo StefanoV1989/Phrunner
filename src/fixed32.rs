@@ -10,6 +10,8 @@ extern "C"{
     fn pr_fixed32_warm_begin(id:i32,req:*const NativeRequest,res:*mut NativeResponse,path:*const c_char,generation:u64)->i32;
     fn pr_fixed32_warm_resume(id:i32,cancel:i32)->i32;
     fn pr_fixed32_warm_end(id:i32)->i32;
+    fn pr_fixed32_warm_dirty(id:i32)->i32;
+    fn pr_fixed32_warm_clean(id:i32)->i32;
     fn pr_fixed32_warm_shutdown();
     fn pr_fixed32_root_init()->i32;
     fn pr_fixed32_begin(id:i32,req:*const NativeRequest,res:*mut NativeResponse)->i32;
@@ -60,12 +62,17 @@ impl Frame{
         self.ticket=broker::isekai_ready_submit(id as u32,self.generation,fd.as_raw_fd(),5000);
         assert_ne!(self.ticket,0);self.timer=Some(fd);
     }
-    fn complete(self:Box<Self>,id:usize,abandoned:bool,warm:bool){
+    fn complete(mut self:Box<Self>,id:usize,abandoned:bool,warm:bool){
         assert!(self.timer.is_none());
         let rc=unsafe{if warm{pr_fixed32_warm_end(id as i32)}else{pr_fixed32_end(id as i32)}};
-        self.respond(rc,abandoned);
+        self.publish(rc,abandoned);
+        self.dispose();
     }
-    fn respond(mut self:Box<Self>,rc:i32,abandoned:bool){
+    fn dispose(&mut self){
+        unsafe{pr_free(&mut self.response)};
+        self.scratch.bytes.fill(0);self.scratch.vars.clear();
+    }
+    fn publish(&mut self,rc:i32,abandoned:bool){
         let out=&mut self.response;
         let status=StatusCode::from_u16(out.status as u16).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
         let body=copy_bytes(out.body,out.body_len);let headers=copy_bytes(out.headers,out.headers_len);
@@ -73,8 +80,6 @@ impl Frame{
             if out.diagnostic_count!=0{log.php_diagnostics(request_id,out.diagnostic_count);}
             if out.execution_failed!=0||rc!=0{log.runtime("php_execution_failed",Some(request_id));}
         }
-        unsafe{pr_free(out)};
-        self.scratch.bytes.fill(0);self.scratch.vars.clear();
         if abandoned{return}
         let body_len=body.len();
         let mut r=if rc!=0{plain(StatusCode::INTERNAL_SERVER_ERROR,"PHP response exceeded limit")}
@@ -84,6 +89,71 @@ impl Frame{
         }
         if let Some(tx)=self.job.reply.take(){let _=tx.send(r);}
     }
+}
+// Owner-local FIFO cleaner. No migration of Zend heap or TSRM.
+fn run_deferred_sync(rx:crossbeam_channel::Receiver<Job>,p:&Persistent,owner:usize,accelerator:bool,capacity:usize){
+    use std::collections::VecDeque;
+    let mut dirty:VecDeque<(usize,Box<Frame>)>=VecDeque::with_capacity(capacity);
+    let mut occupied=[false;CAP];
+    let(mut next,mut peak)=(0usize,0usize);
+    let(mut admitted,mut completed,mut abandoned,mut deferred,mut cleaned,mut pressure)=(0u64,0u64,0u64,0u64,0u64,0u64);
+    let clean=|id:usize,mut f:Box<Frame>|{
+        let rc=unsafe{pr_fixed32_warm_clean(id as i32)};
+        assert_eq!(unsafe{pr_fixed32_warm_end(id as i32)},rc);
+        if rc!=0 {
+            if let Some((log,request_id))=&f.job.telemetry{log.runtime("php_execution_failed",Some(request_id));}
+        }
+        f.dispose();
+    };
+    loop{
+        let job=match rx.try_recv(){
+            Ok(j)=>Some(j),
+            Err(crossbeam_channel::TryRecvError::Empty)=>{
+                if let Some((id,f))=dirty.pop_front(){
+                    clean(id,f);occupied[id]=false;cleaned+=1;continue
+                }
+                rx.recv().ok()
+            },
+            Err(crossbeam_channel::TryRecvError::Disconnected)=>None,
+        };
+        let Some(job)=job else{break};
+        if job.reply.as_ref().is_none_or(|r|r.is_closed()){continue}
+        let generation=match p.generation(){
+            Ok(g) if !accelerator||g==1=>g,
+            Ok(_)=>{
+                if let Some(tx)=job.reply{let _=tx.send(plain(StatusCode::SERVICE_UNAVAILABLE,"Immutable accelerator generation changed; restart required"));}
+                continue
+            },
+            Err(_)=>{
+                if let Some(tx)=job.reply{let _=tx.send(plain(StatusCode::SERVICE_UNAVAILABLE,"Persistent generation unavailable"));}
+                continue
+            }
+        };
+        let id=match (0..capacity).map(|i|(next+i)%capacity).find(|&i|!occupied[i]){
+            Some(id)=>id,
+            None=>{
+                let(id,f)=dirty.pop_front().expect("all slots occupied without dirty owner");
+                clean(id,f);occupied[id]=false;cleaned+=1;pressure+=1;id
+            }
+        };
+        next=(id+1)%capacity;
+        let mut f=Frame::new(job);admitted+=1;
+        let wait=unsafe{pr_fixed32_warm_begin(id as i32,&f.request,&mut f.response,p.bootstrap.as_ptr(),generation)};
+        assert_eq!(wait,0,"deferred cleaner requires synchronous dispatch");
+        let cancelled=f.closed();
+        if unsafe{pr_fixed32_warm_dirty(id as i32)}!=0 {
+            occupied[id]=true;deferred+=1;
+            f.publish(0,cancelled);
+            dirty.push_back((id,f));
+            peak=peak.max(dirty.len());
+        }else{f.complete(id,cancelled,true);}
+        if cancelled{abandoned+=1}else{completed+=1}
+    }
+    while let Some((id,f))=dirty.pop_front(){clean(id,f);occupied[id]=false;cleaned+=1;}
+    assert!(occupied.iter().all(|x|!*x));
+    assert_eq!(admitted,completed+abandoned);assert_eq!(deferred,cleaned);
+    println!("ISEKAI_DEFERRED_CLEANUP_DRAINED owner={owner} deferred={deferred} cleaned={cleaned} pressure={pressure} peak_dirty={peak}");
+    println!("ISEKAI_WARM_FIXED32_DRAINED admitted={admitted} completed={completed} abandoned={abandoned} peak={peak} owner={owner}");
 }
 pub fn run(rx:crossbeam_channel::Receiver<Job>,ready:std::sync::mpsc::SyncSender<()>,persistent:Option<Arc<Persistent>>,owner:usize,accelerator:bool,settings:Option<config::IsekaiConfig>){
     let warm=persistent.is_some();
@@ -111,7 +181,17 @@ pub fn run(rx:crossbeam_channel::Receiver<Job>,ready:std::sync::mpsc::SyncSender
     }
     if warm{println!("ISEKAI_WARM_FIXED32_READY capacity={capacity} dispatch=concurrent owner={owner}");}
     else{println!("SAKER_FIXED32_MAIN_READY capacity=32 owner={owner}");}
+    let deferred=std::env::var("ISEKAI_DEFERRED_CLEANUP").as_deref()==Ok("1");
+    if deferred{
+        assert!(warm&&std::env::var("SAKER_ISEKAI_SYNC_ONLY").as_deref()==Ok("1")&&prewarm==capacity,"deferred cleanup requires fully prewarmed synchronous Warm");
+    }
     ready.send(()).unwrap();
+    if deferred{
+        run_deferred_sync(rx,persistent.as_ref().unwrap(),owner,accelerator,capacity);
+        assert_eq!(broker::isekai_ready_pending(),0);assert_eq!(broker::isekai_ready_shutdown(),1);
+        unsafe{pr_fixed32_warm_shutdown()};
+        return
+    }
     let mut slots:[Option<Box<Frame>>;CAP]=std::array::from_fn(|_|None);
     let mut generations=[0u64;CAP];let mut closed=false;let mut next=0usize;
     if adaptive{println!("ISEKAI_ADAPTIVE_READY owner={owner} max_isekai={capacity}");}
