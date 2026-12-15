@@ -76,3 +76,54 @@ TSRM_API int saker_tsrm_probe_destroy(int slot)
 '''
 p.write_text(s.replace(marker,code+'\n'+marker))
 print('SAKER_TSRM_EXPERIMENT_PATCH_OK')
+
+
+# PHP 8.5.13 URI/WHATWG has three raw OS-thread TLS structs whose
+# RINIT allocates from the active Zend heap. A detached TSRM request
+# must not overwrite another request's parser/arena/IDNA state.
+# Register all three together during MINIT, before detached slots exist.
+p=root/'ext/uri/uri_parser_whatwg.c'
+s=p.read_text()
+old='''ZEND_TLS lexbor_mraw_t lexbor_mraw = {0};
+ZEND_TLS lxb_url_parser_t lexbor_parser = {0};
+ZEND_TLS lxb_unicode_idna_t lexbor_idna = {0};'''
+new=r'''#ifdef ZTS
+typedef struct {
+    lexbor_mraw_t mraw;
+    lxb_url_parser_t parser;
+    lxb_unicode_idna_t idna;
+} saker_whatwg_globals;
+static ts_rsrc_id saker_whatwg_globals_id;
+
+static void saker_whatwg_globals_ctor(void *storage)
+{
+    memset(storage, 0, sizeof(saker_whatwg_globals));
+}
+
+void saker_whatwg_register_globals(void)
+{
+    ts_allocate_id(&saker_whatwg_globals_id, sizeof(saker_whatwg_globals),
+        saker_whatwg_globals_ctor, NULL);
+}
+
+/* Stable storage address for the lifetime of this TSRM slot; parser
+ * internals may reference its arena. No memcpy or raw TLS swapping. */
+#define SAKER_WHATWG_G() TSRMG_BULK_STATIC(saker_whatwg_globals_id, saker_whatwg_globals *)
+#define lexbor_mraw   (SAKER_WHATWG_G()->mraw)
+#define lexbor_parser (SAKER_WHATWG_G()->parser)
+#define lexbor_idna   (SAKER_WHATWG_G()->idna)
+#else
+''' + old + '\n#endif'
+assert s.count(old)==1, 'pinned WHATWG TLS declaration changed'
+p.write_text(s.replace(old,new))
+p=root/'ext/uri/uri_parser_whatwg.h'
+s=p.read_text()
+marker='PHP_RINIT_FUNCTION(uri_parser_whatwg);'
+assert s.count(marker)==1
+p.write_text(s.replace(marker,'#ifdef ZTS\nvoid saker_whatwg_register_globals(void);\n#endif\n\n'+marker))
+p=root/'ext/uri/php_uri.c'
+s=p.read_text()
+marker='static PHP_MINIT_FUNCTION(uri)\n{'
+assert s.count(marker)==1
+p.write_text(s.replace(marker,marker+'\n#ifdef ZTS\n\tsaker_whatwg_register_globals();\n#endif'))
+print('SAKER_TSRM_WHATWG_GLOBALS_PATCH_OK')

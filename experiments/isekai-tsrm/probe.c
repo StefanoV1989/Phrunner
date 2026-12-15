@@ -125,10 +125,12 @@ static void begin_fiber(int id,int generation){
         "$GLOBALS['probe_object']=new IsekaiProbe();"
         "$GLOBALS['probe_object']->value=%d; IsekaiProbe::$n=%d;"
         "ini_set('precision','%d');"
+        "$GLOBALS['probe_url']=new \\Uri\\WhatWg\\Url('https://bücher.example/slot-%d');"
+        "if($GLOBALS['probe_url']->getAsciiHost()!=='xn--bcher-kva.example')throw new Exception('IDNA init');"
         "$GLOBALS['probe_stream']=fopen('php://temp','w+');"
         "if(!is_resource($GLOBALS['probe_stream']))throw new Exception('stream open');"
         "fwrite($GLOBALS['probe_stream'],'token-%d'); rewind($GLOBALS['probe_stream']);",
-        token,token,diagnostic_no_output?"":"ob_start();",token,token,10+id%10,token);
+        token,token,diagnostic_no_output?"":"ob_start();",token,token,10+id%10,token,token);
     phase("private-state",id,generation);
     eval_ok(code,"initialize private state");
     snprintf(code,sizeof(code),
@@ -155,6 +157,9 @@ static void finish_fiber(int id,int generation){
         "||$GLOBALS['probe_object']->value!==%d||ini_get('precision')!=='%d')"
         "throw new Exception('cross-context state');"
         "if(stream_get_contents($GLOBALS['probe_stream'])!=='token-%d')throw new Exception('resource state');"
+        "if($GLOBALS['probe_url']->getUnicodeHost()!=='bücher.example'||"
+        "$GLOBALS['probe_url']->toAsciiString()!=='https://xn--bcher-kva.example/slot-%d')throw new Exception('URI isolation');"
+        "unset($GLOBALS['probe_url']);"
         "if(%d && ob_get_contents()!=='token-%d')throw new Exception('output isolation');"
         "if(%d){"
         "try{$GLOBALS['probe_fiber']->throw(new RuntimeException('cancel-probe'));throw new LogicException('not cancelled');}"
@@ -166,7 +171,7 @@ static void finish_fiber(int id,int generation){
         "throw new Exception('Fiber result');}"
         "if(%d && ob_get_clean()!=='token-%d')throw new Exception('output final');"
         "fclose($GLOBALS['probe_stream']); unset($GLOBALS['probe_fiber'],$GLOBALS['probe_stream']);",
-        token,token,token,token+1,10+id%10,token,!diagnostic_no_output,token,(generation%4==3&&id%4==3),token+1,!diagnostic_no_output,token);
+        token,token,token,token+1,10+id%10,token,token,!diagnostic_no_output,token,(generation%4==3&&id%4==3),token+1,!diagnostic_no_output,token);
     phase("fiber-resume",id,generation);
     eval_ok(code,"resume Fiber");
     phase("fiber-finished",id,generation);
