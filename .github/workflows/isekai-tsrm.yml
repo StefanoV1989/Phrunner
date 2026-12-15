@@ -202,6 +202,18 @@ jobs:
             timeout 120s python3 experiments/isekai-tsrm/router-client.py .build-isekai-tsrm/tokio-target/release/isekai-router-probe "$signal" 2>&1 | tee "$log"
             grep -q "ISEKAI_AXUM_ROUTER_GATE_OK $signal" "$log"
           done
+      - name: Restore Cargo build cache
+        if: matrix.sdk == 'full-release'
+        uses: actions/cache/restore@v4
+        id: cargo-cache
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            .build-isekai-tsrm/main-target
+          key: isekai-cargo-ubuntu24-${{ runner.arch }}-${{ hashFiles('Cargo.lock','Cargo.toml','rust-toolchain*','experiments/isekai-tsrm/build.sh','experiments/isekai-tsrm/patch.py','scripts/patch-mysqlnd-handle.py') }}-${{ github.sha }}
+          restore-keys: |
+            isekai-cargo-ubuntu24-${{ runner.arch }}-${{ hashFiles('Cargo.lock','Cargo.toml','rust-toolchain*','experiments/isekai-tsrm/build.sh','experiments/isekai-tsrm/patch.py','scripts/patch-mysqlnd-handle.py') }}-
       - name: Build actual main runtime against disposable Fixed32 SDK
         if: matrix.sdk == 'full-release'
         shell: bash
@@ -209,7 +221,18 @@ jobs:
           set -euo pipefail
           export PHP_CONFIG="$PWD/.build-isekai-tsrm/php/bin/php-config"
           export CARGO_TARGET_DIR="$PWD/.build-isekai-tsrm/main-target"
+          # A fresh checkout can have timestamps older than cached outputs.
+          # Force the application crate/bridge to rebuild, not dependencies.
+          cargo clean -p phrunner --release
           cargo build --release --bin phrunner --features experimental-fixed32 2>&1 | tee isekai-tsrm-results/main-build.log
+      - uses: actions/cache/save@v4
+        if: matrix.sdk == 'full-release' && steps.cargo-cache.outputs.cache-hit != 'true'
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            .build-isekai-tsrm/main-target
+          key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
       - name: Main runtime Fixed32 HTTP dispatch gate
         if: matrix.sdk == 'full-release'
         shell: bash
@@ -479,7 +502,7 @@ jobs:
         if: needs.engine-fixed.result == 'skipped'
         run: |
           set -euo pipefail
-          baseline=8472ff9c34d3647d9a79d00199cb67b1244a6252
+          baseline=f26c4ba26e1453d384dc34932018686fbc15de46
           git merge-base --is-ancestor "$baseline" HEAD
           while IFS= read -r path; do
             case "$path" in
@@ -487,7 +510,7 @@ jobs:
               *) echo "Runtime artifact invalidated by $path"; exit 1 ;;
             esac
           done < <(git diff --name-only "$baseline" HEAD)
-          echo 'Reuse verified SDK and runtime from #29 (both engine arms green)'
+          echo 'Reuse verified SDK and runtime from #34 (main and Warm engine gates green)'
       - name: Install runtime dependencies
         run: |
           # Microsoft packages are unrelated to this Linux build. Keep
@@ -505,13 +528,13 @@ jobs:
           name: fixed32-runtime
           path: fixed32-runtime
           github-token: ${{ github.token }}
-          run-id: ${{ needs.engine-fixed.result == 'skipped' && '49464720660' || github.run_id }}
+          run-id: ${{ needs.engine-fixed.result == 'skipped' && '49469676335' || github.run_id }}
       - uses: actions/download-artifact@v4
         with:
           name: fixed32-php-cli
           path: fixed32-cli
           github-token: ${{ github.token }}
-          run-id: ${{ needs.engine-fixed.result == 'skipped' && '49464720660' || github.run_id }}
+          run-id: ${{ needs.engine-fixed.result == 'skipped' && '49469676335' || github.run_id }}
       - name: Resolve and export pinned real framework
         shell: bash
         env:

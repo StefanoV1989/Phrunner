@@ -102,12 +102,34 @@ final class Laravel
                 $requestBaseline = (static function (LaravelRequest $request): array {
                     return [$request->userResolver, $request->routeResolver];
                 })->bindTo(null, LaravelRequest::class)($baseline['instances']['request']);
-                return [$app, $baseline, $applicationBaseline, $requestBaseline];
+                // Macro registrations and the HTTP foundation's static
+                // request configuration belong to the neutral bootstrap.
+                $requestStatics = (static function (): array {
+                    return [
+                        'macros'=>LaravelRequest::$macros,
+                        'formats'=>LaravelRequest::$formats,
+                        'trustedProxies'=>LaravelRequest::$trustedProxies,
+                        'trustedHostPatterns'=>LaravelRequest::$trustedHostPatterns,
+                        'trustedHosts'=>LaravelRequest::$trustedHosts,
+                        'httpMethodParameterOverride'=>LaravelRequest::$httpMethodParameterOverride,
+                        'allowedHttpMethodOverride'=>LaravelRequest::$allowedHttpMethodOverride,
+                        'requestFactory'=>LaravelRequest::$requestFactory,
+                    ];
+                })->bindTo(null, LaravelRequest::class)();
+                $baseStatics = (static function (): array {
+                    return [
+                        'trustedHeaderSet'=>Request::$trustedHeaderSet,
+                        'trustedHostsLiterals'=>Request::$trustedHostsLiterals,
+                        'trustedHostsRegexps'=>Request::$trustedHostsRegexps,
+                        'writingBags'=>Request::$writingBags,
+                    ];
+                })->bindTo(null, Request::class)();
+                return [$app, $baseline, $applicationBaseline, $requestBaseline, $requestStatics, $baseStatics];
             }
             return $app;
         };
         return Http::register($boot, static function (Application|array $resident, Request $request) use ($warm, $reset, $nativeWarm): Response {
-            if ($nativeWarm) [$app, $baseline, $applicationBaseline, $requestBaseline] = $resident;
+            if ($nativeWarm) [$app, $baseline, $applicationBaseline, $requestBaseline, $requestStatics, $baseStatics] = $resident;
             else $app = $resident;
             $kernel = $app->make(Kernel::class);
             $request = LaravelRequest::createFromBase($request);
@@ -147,6 +169,12 @@ final class Laravel
                         (static function (LaravelRequest $request, array $baseline): void {
                             [$request->userResolver, $request->routeResolver] = $baseline;
                         })->bindTo(null, LaravelRequest::class)($baseline['instances']['request'], $requestBaseline);
+                        (static function (array $baseline): void {
+                            foreach ($baseline as $name => $value) LaravelRequest::${$name} = $value;
+                        })->bindTo(null, LaravelRequest::class)($requestStatics);
+                        (static function (array $baseline): void {
+                            foreach ($baseline as $name => $value) Request::${$name} = $value;
+                        })->bindTo(null, Request::class)($baseStatics);
                     }
                     if (!$warm) $app->flush();
                 } finally {
