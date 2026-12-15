@@ -157,7 +157,7 @@ static void seal(arena *a,int id){
     CHECK(zend_mm_get_heap()==a->heap,"heap identity after mapping");
     fprintf(stderr,"ISEKAI_MEMORY_BASELINE world=%d heap_bytes=%zu tsrm_bytes=%zu\n",id,a->baseline,isekai_tsrm_image_size(a->tsrm_image));
 }
-static void create(int id){
+static void create_with_boot(int id,const char *bootstrap,const char *function){
     arena *a=&worlds[id];reserve(a);arena *ptr=a;
     isekai_mm_arm(&handlers,&ptr,sizeof(ptr));
     CHECK(saker_tsrm_probe_create(id),"create detached TSRM");
@@ -177,10 +177,27 @@ static void create(int id){
     // enabled as well as in release; the limit must remain functional.
     eval_ok("if(ini_set('memory_limit','32M')===false||ini_get('memory_limit')!=='32M')throw new Exception('memory limit');","custom heap memory limit");
     eval_ok("if(ini_set('precision','14')===false)throw new Exception('precision');","neutral precision");
-    eval_ok(boot,"bootstrap");
-    ZVAL_STRING(&a->callable,"snapshot_request");
+    eval_ok(bootstrap,"bootstrap");
+    ZVAL_STRING(&a->callable,function);
     seal(a,id);
     CHECK(saker_tsrm_probe_select(-1),"root after capture");
+}
+static void create(int id){create_with_boot(id,boot,"snapshot_request");}
+static void restore_world(int id){
+    arena *a=&worlds[id];
+    CHECK(!EG(current_execute_data)&&!EG(exception),"idle discard");
+    // Private dirty pages revert to sealed file bytes (including zero tail).
+    // No per-object traversal, allocator metadata reconstruction, or fork.
+    // Restore the explicitly supported external regions before discarding
+    // pages. A moved GC allocation is rejected, never resurrected.
+    CHECK(isekai_gc_restore(a->gc_image),"GC buffer moved or active");
+    CHECK(zend_hash_str_find_ptr(EG(ini_directives),"precision",sizeof("precision")-1)==a->precision_entry,"precision entry moved");
+    *a->precision_entry=a->precision_image;
+    size_t len=(a->used+4095)&~(size_t)4095;
+    CHECK(madvise(a->base,len,MADV_DONTNEED)==0,"discard private pages");
+    a->used=a->baseline;
+    CHECK(isekai_tsrm_restore(id,a->tsrm_image),"restore TSRM resource bytes");
+    CHECK(zend_mm_get_heap()==a->heap&&!strcmp(SG(request_info).request_uri,"/neutral"),"restored heap/SAPI");
 }
 static void run(int id,int token,bool large,uint64_t *dispatch,uint64_t *reset){
     arena *a=&worlds[id];
@@ -196,21 +213,7 @@ static void run(int id,int token,bool large,uint64_t *dispatch,uint64_t *reset){
     CHECK(ok,"mutate/verify PHP state");
     zval_ptr_dtor(&retval);
     *dispatch+=ns()-start;
-    CHECK(!EG(current_execute_data)&&!EG(exception),"idle discard");
-    start=ns();
-    // Private dirty pages revert to sealed file bytes (including zero tail).
-    // No per-object traversal, allocator metadata reconstruction, or fork.
-    // Restore the explicitly supported external regions before discarding
-    // pages. A moved GC allocation is rejected, never resurrected.
-    CHECK(isekai_gc_restore(a->gc_image),"GC buffer moved or active");
-    CHECK(zend_hash_str_find_ptr(EG(ini_directives),"precision",sizeof("precision")-1)==a->precision_entry,"precision entry moved");
-    *a->precision_entry=a->precision_image;
-    size_t len=(a->used+4095)&~(size_t)4095;
-    CHECK(madvise(a->base,len,MADV_DONTNEED)==0,"discard private pages");
-    a->used=a->baseline;
-    CHECK(isekai_tsrm_restore(id,a->tsrm_image),"restore TSRM resource bytes");
-    *reset+=ns()-start;
-    CHECK(zend_mm_get_heap()==a->heap&&!strcmp(SG(request_info).request_uri,"/neutral"),"restored heap/SAPI");
+    start=ns();restore_world(id);*reset+=ns()-start;
     CHECK(saker_tsrm_probe_select(-1),"root after discard");
 }
 static void destroy_worlds(int width){
