@@ -21,7 +21,12 @@ extern "C"{
 }
 pub fn compatible(warm:bool,accelerator:bool)->bool{unsafe{pr_fixed32_compatible(i32::from(warm),i32::from(accelerator))!=0}}
 struct Frame {
-    job:Job,
+    // HTTP admission belongs to the live request/response, not to a dirty
+    // Zend context. The dirty FIFO is independently bounded by slot count.
+    job:Option<Job>,
+    request_body:Bytes,
+    script:Arc<Script>,
+    telemetry:Option<(Arc<telemetry::Log>,Arc<str>)>,
     // Buffers and all pointed-to fields remain allocated until native end.
     scratch:MarshalScratch,
     request:NativeRequest,
@@ -32,23 +37,24 @@ struct Frame {
 }
 impl Frame{
     fn new(job:Job)->Box<Self>{
-        let mut f=Box::new(Self{job,scratch:MarshalScratch::default(),
+        let mut f=Box::new(Self{request_body:job.body.clone(),script:job.script.clone(),
+            telemetry:job.telemetry.clone(),job:Some(job),scratch:MarshalScratch::default(),
             request:NativeRequest{method:std::ptr::null(),uri:std::ptr::null(),query:std::ptr::null(),script:std::ptr::null(),
             content_type:std::ptr::null(),cookie:std::ptr::null(),authorization:std::ptr::null(),body:std::ptr::null(),body_len:0,
             vars:std::ptr::null(),vars_len:0,profile:0,proto_num:0,stream:std::ptr::null_mut(),diagnostic_mode:0},
             response:NativeResponse::default(),timer:None,ticket:0,generation:0});
-        let j=&f.job;let scratch=&mut f.scratch;
+        let j=f.job.as_ref().unwrap();let scratch=&mut f.scratch;
         let fields=[&j.method,&j.uri,&j.query,&j.content_type,&j.cookie,&j.authorization];
         let size=fields.iter().map(|s|s.len()+1).sum::<usize>()+j.vars.iter().map(|(k,v)|k.len()+v.len()+2).sum::<usize>();
         scratch.bytes.reserve(size);scratch.vars.reserve(j.vars.len());
         let [method,uri,query,content_type,cookie,authorization]=fields.map(|s|push_c(&mut scratch.bytes,s));
         for(k,v) in &j.vars{scratch.vars.push(Var{name:push_c(&mut scratch.bytes,k),value:push_c(&mut scratch.bytes,v)});}
-        f.request=NativeRequest{method,uri,query,script:j.script.native.as_ptr(),content_type,cookie,authorization,
-            body:j.body.as_ptr(),body_len:j.body.len(),vars:scratch.vars.as_ptr(),vars_len:scratch.vars.len(),
+        f.request=NativeRequest{method,uri,query,script:f.script.native.as_ptr(),content_type,cookie,authorization,
+            body:f.request_body.as_ptr(),body_len:f.request_body.len(),vars:scratch.vars.as_ptr(),vars_len:scratch.vars.len(),
             profile:0,proto_num:j.proto_num,stream:std::ptr::null_mut(),diagnostic_mode:j.telemetry.as_ref().map_or(0,|(log,_)|log.diagnostic_mode())};
         f
     }
-    fn closed(&self)->bool{self.job.reply.as_ref().is_none_or(|r|r.is_closed())}
+    fn closed(&self)->bool{self.job.as_ref().and_then(|j|j.reply.as_ref()).is_none_or(|r|r.is_closed())}
     fn arm(&mut self,id:usize,generations:&mut [u64;CAP],wait:i32){
         assert!((1..=2000).contains(&wait)&&self.timer.is_none());
         generations[id]=generations[id].checked_add(1).expect("operation generation exhausted");
@@ -73,21 +79,24 @@ impl Frame{
         self.scratch.bytes.fill(0);self.scratch.vars.clear();
     }
     fn publish(&mut self,rc:i32,abandoned:bool){
+        let mut job=self.job.take().expect("response published twice");
         let out=&mut self.response;
         let status=StatusCode::from_u16(out.status as u16).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
         let body=copy_bytes(out.body,out.body_len);let headers=copy_bytes(out.headers,out.headers_len);
-        if let Some((log,request_id))=&self.job.telemetry{
+        if let Some((log,request_id))=&job.telemetry{
             if out.diagnostic_count!=0{log.php_diagnostics(request_id,out.diagnostic_count);}
             if out.execution_failed!=0||rc!=0{log.runtime("php_execution_failed",Some(request_id));}
         }
         if abandoned{return}
         let body_len=body.len();
         let mut r=if rc!=0{plain(StatusCode::INTERNAL_SERVER_ERROR,"PHP response exceeded limit")}
-            else{response_headers(status,&headers,admitted_body(body,self.job._admission.clone()))};
-        if rc==0&&self.job.method=="HEAD"&&!status.is_informational()&&status!=StatusCode::NO_CONTENT&&status!=StatusCode::NOT_MODIFIED{
+            else{response_headers(status,&headers,admitted_body(body,job._admission.clone()))};
+        if rc==0&&job.method=="HEAD"&&!status.is_informational()&&status!=StatusCode::NO_CONTENT&&status!=StatusCode::NOT_MODIFIED{
             r.headers_mut().insert(header::CONTENT_LENGTH,HeaderValue::from_str(&body_len.to_string()).unwrap());
         }
-        if let Some(tx)=self.job.reply.take(){let _=tx.send(r);}
+        if let Some(tx)=job.reply.take(){let _=tx.send(r);}
+        // Drop Job here. The HTTP body retains the permit until the final
+        // Bytes owner drops; only the native buffers remain in the dirty FIFO.
     }
 }
 // Owner-local FIFO cleaner. No migration of Zend heap or TSRM.
@@ -101,8 +110,9 @@ fn run_deferred_sync(rx:crossbeam_channel::Receiver<Job>,p:&Persistent,owner:usi
         let rc=unsafe{pr_fixed32_warm_clean(id as i32)};
         assert_eq!(unsafe{pr_fixed32_warm_end(id as i32)},rc);
         if rc!=0 {
-            if let Some((log,request_id))=&f.job.telemetry{log.runtime("php_execution_failed",Some(request_id));}
+            if let Some((log,request_id))=&f.telemetry{log.runtime("php_execution_failed",Some(request_id));}
         }
+        assert!(f.job.is_none(),"dirty slot retained HTTP admission");
         f.dispose();
     };
     loop{
