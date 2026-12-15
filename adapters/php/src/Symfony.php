@@ -12,6 +12,61 @@ use Symfony\Component\DependencyInjection\ServicesResetter;
 
 final class Symfony
 {
+    /**
+     * Experimental Symfony 8.2.1 compiled dispatcher metadata prewarm.
+     * Only explicitly approved service IDs, never dispatch an event or
+     * run an HTTP request. Service constructors run in neutral bootstrap.
+     * All retained objects, closures and static state remain audited.
+     * No automatic production adoption or fallback after side effects.
+     */
+    private static function prewarmDispatcher(Container $container): void
+    {
+        $class = \Symfony\Component\EventDispatcher\CompiledEventDispatcher::class;
+        $dispatcher = $container->get('event_dispatcher');
+        if (get_class($dispatcher) !== $class ||
+            !class_exists(\Composer\InstalledVersions::class) ||
+            \Composer\InstalledVersions::getVersion('symfony/event-dispatcher') !== '8.2.1.0') {
+            throw new \RuntimeException('Unsupported compiled dispatcher version');
+        }
+        $allowed = array_fill_keys(explode(',', (string)getenv('ISEKAI_SYMFONY_LISTENER_ALLOWLIST')), true);
+        (static function ($dispatcher, array $allowed): void {
+            if ($dispatcher->dispatcher !== null || $dispatcher->services !== [] || $dispatcher->optimized !== []) {
+                throw new \RuntimeException('Dispatcher is not in neutral initial state');
+            }
+            // Validate every ID before resolving any service. The application
+            // must explicitly authorize bootstrap-safe service construction.
+            foreach ($dispatcher->listeners as $priorities) {
+                foreach ($priorities as $listeners) {
+                    foreach ($listeners as [$id, $method]) {
+                        if ($id === '' || !isset($allowed[$id]) || !is_string($method)) {
+                            throw new \RuntimeException('Listener not approved for Isekai prewarm');
+                        }
+                    }
+                }
+            }
+            $services = $optimized = [];
+            foreach ($dispatcher->listeners as $event => $priorities) {
+                $optimized[$event] = [];
+                // Same ordering and first-class callable as Symfony's own
+                // optimize(), without calling the listener with real data.
+                foreach ($priorities as $listeners) {
+                    foreach ($listeners as [$id, $method]) {
+                        $service = $services[$id] ??= $dispatcher->locator->get($id);
+                        if (!is_object($service) || !method_exists($service, $method) || !is_callable([$service, $method])) {
+                            throw new \RuntimeException('Unsupported compiled listener callable');
+                        }
+                        $optimized[$event][] = $service->$method(...);
+                    }
+                }
+            }
+            $dispatcher->services = $services;
+            $dispatcher->optimized = $optimized;
+        })->bindTo(null, $class)($dispatcher, $allowed);
+        // Kernel's shared HTTP infrastructure can now reference the fully
+        // prepared dispatcher; no controller or event is executed here.
+        if ($container->has('http_kernel')) $container->get('http_kernel');
+    }
+
     /** Warm mode requires audited kernel.reset services and application reset hook. */
     public static function serve(callable $factory, bool $warm = false, ?callable $reset = null, bool $sandbox = false): bool
     {
@@ -55,6 +110,9 @@ final class Symfony
                         throw new \RuntimeException('Unsupported neutral router implementation');
                     }
                     $router->getMatcher();
+                }
+                if (getenv('ISEKAI_SYMFONY_PREWARM_DISPATCHER') === '1') {
+                    self::prewarmDispatcher($container);
                 }
             }
             // Snapshot after resolving the neutral stack. In Symfony 8.2

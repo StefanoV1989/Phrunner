@@ -22,7 +22,9 @@ native_warm='--native-warm' in sys.argv[7:]
 single='--single' in sys.argv[7:]
 direct='--direct' in sys.argv[7:]
 neutral='--neutral' in sys.argv[7:]
-assert not set(sys.argv[7:])-{'--tracing','--profile','--adaptive','--cache','--sync','--benchmark','--prewarm','--legacy','--native-warm','--single','--direct','--neutral','--focused'}
+dispatcher='--dispatcher' in sys.argv[7:]
+assert not dispatcher or (neutral and framework=='symfony')
+assert not set(sys.argv[7:])-{'--tracing','--profile','--adaptive','--cache','--sync','--benchmark','--prewarm','--legacy','--native-warm','--single','--direct','--neutral','--focused','--dispatcher'}
 assert not (legacy and native_warm) and not ((legacy or native_warm) and (adaptive or prewarm or sync_only or cache_enabled or single or profile))
 assert not single or (adaptive and prewarm)
 assert not (profile and benchmark) and (not (profile or adaptive or cache_enabled or sync_only or benchmark) or tracing)
@@ -47,11 +49,25 @@ $app->instance('request',\Illuminate\Http\Request::create('/')); $app->make(\Ill
     else:
         code=r"""require 'vendor/autoload.php';require 'Kernel.php';$kernel=new FixtureKernel('preflight');$kernel->boot();$kernel->getContainer()->get('router')->getMatcher();$kernel->shutdown();"""
         subprocess.run([php,'-c',str(ini),'-r',code],cwd=app,env=env,check=True,timeout=60)
+        if dispatcher:
+            # Controlled CI fixture only: inspect its declared listener IDs
+            # without calling a listener or constructing listener services.
+            # Real apps must explicitly review their own allowlist.
+            inventory=r"""require 'vendor/autoload.php';require 'Kernel.php';$k=new FixtureKernel('preflight');$k->boot();
+$d=$k->getContainer()->get('event_dispatcher');
+if(get_class($d)!==\Symfony\Component\EventDispatcher\CompiledEventDispatcher::class)exit(2);
+$ids=(static function($d){$ids=[];foreach($d->listeners as $priorities)foreach($priorities as $listeners)foreach($listeners as [$id,$method])$ids[$id]=true;return array_keys($ids);})->bindTo(null,get_class($d))($d);
+echo json_encode($ids,JSON_THROW_ON_ERROR);$k->shutdown();"""
+            ids=json.loads(subprocess.check_output([php,'-c',str(ini),'-r',inventory],cwd=app,env=env,text=True,timeout=60))
+            assert ids and all(isinstance(x,str) and x and ',' not in x for x in ids),ids
+            env['ISEKAI_SYMFONY_LISTENER_ALLOWLIST']=','.join(ids)
+            print('ISEKAI_FIXTURE_LISTENER_ALLOWLIST',json.dumps(ids),flush=True)
     for mode in (('warm',) if legacy or native_warm else ('fixed32',) if tracing else ('classic','warm','fixed32')):
         e=dict(env)
         if native_warm:e['ISEKAI_NATIVE_WARM']='1'
         if direct:e['ISEKAI_NATIVE_HTTP_DIRECT']='1'
         if neutral:e['ISEKAI_SYMFONY_NEUTRAL_SERVICES']='1'
+        if dispatcher:e['ISEKAI_SYMFONY_PREWARM_DISPATCHER']='1'
         if mode=='fixed32':
             e['SAKER_EXPERIMENTAL_FIXED32']='1'
             e['SAKER_TRACE_WARM_SHUTDOWN']='1'
@@ -161,7 +177,7 @@ $app->instance('request',\Illuminate\Http\Request::create('/')); $app->make(\Ill
                                 load(2)
                                 cpu_before=time.monotonic()
                                 row=load(5)
-                                row.update(concurrency=c,repeat=repeat,variant=output.name,adaptive=adaptive,prewarm=prewarm,cache=cache_enabled,sync=sync_only,legacy=legacy,native_warm=native_warm,single=single,direct=direct,neutral=neutral,wall_s=time.monotonic()-cpu_before)
+                                row.update(concurrency=c,repeat=repeat,variant=output.name,adaptive=adaptive,prewarm=prewarm,cache=cache_enabled,sync=sync_only,legacy=legacy,native_warm=native_warm,single=single,direct=direct,neutral=neutral,dispatcher=dispatcher,wall_s=time.monotonic()-cpu_before)
                                 samples.append(row)
                                 print('ISEKAI_OPTIMIZED_SAMPLE',framework,json.dumps(row),flush=True)
                                 (output/'samples.json').write_text(json.dumps(samples,indent=2))
