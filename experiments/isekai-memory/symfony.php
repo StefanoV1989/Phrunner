@@ -36,6 +36,7 @@ function tensei_http_dispatch(string $method,string $uri,string $body,array $hea
     return [$response->getStatusCode(),$out,$content];
 }
 
+if (getenv('TENSEI_RESET_MODE') === 'disposable') return;
 /* Bootstrap before any snapshot: exercise both actual controller paths and
  * framework terminate/listener resolution, using ONLY neutral data. */
 for($i=0;$i<64;$i++){

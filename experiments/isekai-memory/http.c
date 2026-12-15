@@ -12,7 +12,25 @@ typedef struct {
 static _Thread_local uint64_t http_requests,http_dispatch,http_reset;
 static _Thread_local uint64_t http_prepare,http_execute,http_marshal;
 static _Thread_local uint64_t fault_samples,dispatch_minor,dispatch_major,reset_minor,reset_major;
-static _Thread_local bool warm_diagnostic;
+static _Thread_local bool warm_diagnostic,disposable;
+static _Thread_local const char *http_mode;
+static _Thread_local uint64_t disposable_boot_ns,disposable_shutdown_ns;
+static void disposable_start(zval *callable){
+    SG(options)|=SAPI_OPTION_NO_CHDIR;
+    SG(server_context)=&worlds[0].marker;
+    SG(request_info).request_method="GET";
+    SG(request_info).request_uri="/neutral";
+    SG(request_info).argc=0;SG(request_info).argv=NULL;
+    CHECK(php_request_startup()==SUCCESS,"disposable startup");
+    SG(headers_sent)=1;SG(request_info).no_headers=1;
+    eval_ok("require getenv('TENSEI_BOOTSTRAP');","disposable bootstrap");
+    ZVAL_STRING(callable,"tensei_http_dispatch");
+}
+static void disposable_end(zval *callable){
+    zval_ptr_dtor(callable);
+    php_request_shutdown(NULL);
+    SG(server_context)=NULL;
+}
 static void thread_usage(struct rusage *u){CHECK(getrusage(RUSAGE_THREAD,u)==0,"thread rusage");}
 static char *embed_argv[]={"tensei-http",NULL};
 int tensei_global_init(const char *ini){
@@ -24,15 +42,27 @@ int tensei_global_init(const char *ini){
 void tensei_global_end(void){php_embed_shutdown();}
 int tensei_owner_init(void){
     (void)ts_resource(0);
-    SG(options)|=SAPI_OPTION_NO_CHDIR;
-    CHECK(php_request_startup()==SUCCESS,"HTTP owner root startup");
     const char *mode=getenv("TENSEI_RESET_MODE");
+    http_mode=mode?mode:"cow";
+    disposable=mode&&!strcmp(mode,"disposable");
+    block_reset=mode&&!strcmp(mode,"resident-block");
+    bulk_reset=mode&&!strcmp(mode,"resident-bulk");
+    light_verify=(block_reset||bulk_reset)&&getenv("TENSEI_GATE_ONLY")&&!strcmp(getenv("TENSEI_GATE_ONLY"),"1");
     tracked_reset=mode&&(!strcmp(mode,"tracked")||!strcmp(mode,"tracked-verified"));
     tracked_verify=mode&&!strcmp(mode,"tracked-verified");
-    resident_reset=tracked_reset||(mode&&!strcmp(mode,"resident"));
+    resident_reset=tracked_reset||block_reset||bulk_reset||(mode&&!strcmp(mode,"resident"));
     warm_diagnostic=mode&&!strcmp(mode,"warm-diagnostic");
-    CHECK(!mode||resident_reset||warm_diagnostic||!strcmp(mode,"cow"),"reset mode");
-    create_with_boot(0,"require getenv('TENSEI_BOOTSTRAP');","tensei_http_dispatch");
+    CHECK(!mode||resident_reset||warm_diagnostic||disposable||!strcmp(mode,"cow"),"reset mode");
+    if(disposable){
+        // Warm compiled code and native engine before opening HTTP. The
+        // application instance is discarded, never handed to a real request.
+        zval callable;disposable_start(&callable);disposable_end(&callable);
+    }else{
+        SG(options)|=SAPI_OPTION_NO_CHDIR;
+        CHECK(php_request_startup()==SUCCESS,"HTTP owner root startup");
+        create_with_boot(0,"require getenv('TENSEI_BOOTSTRAP');","tensei_http_dispatch");
+    }
+    disposable_boot_ns=disposable_shutdown_ns=0;
     http_requests=http_dispatch=http_reset=http_prepare=http_execute=http_marshal=0;
     fault_samples=dispatch_minor=dispatch_major=reset_minor=reset_major=resident_compared=resident_copied=0;
     return 1;
@@ -40,8 +70,16 @@ int tensei_owner_init(void){
 static void span_string(zval *z,span s){ZVAL_STRINGL(z,(const char*)s.ptr,s.len);}
 int tensei_http_request(span method,span uri,span body,const http_header *headers,size_t n,http_reply *out){
     arena *a=&worlds[0];
-    CHECK(saker_tsrm_probe_select(0),"HTTP select");
-    CHECK(zend_mm_get_heap()==a->heap&&SG(server_context)==&a->marker,"HTTP world identity");
+    zval fresh_callable;
+    zval *callable=&a->callable;
+    if(disposable){
+        uint64_t t=ns();
+        disposable_start(&fresh_callable);callable=&fresh_callable;
+        disposable_boot_ns+=ns()-t;
+    }else{
+        CHECK(saker_tsrm_probe_select(0),"HTTP select");
+        CHECK(zend_mm_get_heap()==a->heap&&SG(server_context)==&a->marker,"HTTP world identity");
+    }
     bool trace=http_requests<4||(uri.len>=11&&!memcmp(uri.ptr,"/__sandbox/",11));
     if(trace)fprintf(stderr,"TENSEI_HTTP_DISPATCH_BEGIN thread=%lu seq=%llu uri=%.*s map_last=%zu map_size=%zu\n",(unsigned long)pthread_self(),(unsigned long long)http_requests,(int)uri.len,uri.ptr,CG(map_ptr_last),CG(map_ptr_size));
     bool sample=(http_requests%64)==0;
@@ -61,7 +99,7 @@ int tensei_http_request(span method,span uri,span body,const http_header *header
     http_prepare+=execute_start-start;
     ZVAL_UNDEF(&retval);volatile int ok=0;
     zend_first_try{
-        ok=call_user_function(EG(function_table),NULL,&a->callable,&retval,4,params)==SUCCESS&&!EG(exception)&&Z_TYPE(retval)==IS_ARRAY;
+        ok=call_user_function(EG(function_table),NULL,callable,&retval,4,params)==SUCCESS&&!EG(exception)&&Z_TYPE(retval)==IS_ARRAY;
     }zend_catch{ok=0;}zend_end_try();
     if(!ok&&EG(exception)){
         zend_object *ex=EG(exception);zval rv;
@@ -95,7 +133,12 @@ int tensei_http_request(span method,span uri,span body,const http_header *header
     http_dispatch+=dispatch_end-start;
     if(sample)thread_usage(&after_dispatch);
     start=ns();
-    if(!warm_diagnostic)restore_world(0);
+    restore_sample=sample;
+    if(disposable){
+        disposable_end(&fresh_callable);
+        disposable_shutdown_ns+=ns()-start;
+    }else if(!warm_diagnostic)restore_world(0);
+    restore_sample=false;
     http_reset+=ns()-start;
     if(sample){
         thread_usage(&after_reset);++fault_samples;
@@ -106,13 +149,13 @@ int tensei_http_request(span method,span uri,span body,const http_header *header
     }
     ++http_requests;
     if(trace)fprintf(stderr,"TENSEI_HTTP_RESTORE_OK thread=%lu seq=%llu\n",(unsigned long)pthread_self(),(unsigned long long)http_requests-1);
-    CHECK(saker_tsrm_probe_select(-1),"HTTP root after reincarnation");
+    if(!disposable)CHECK(saker_tsrm_probe_select(-1),"HTTP root after reincarnation");
     return 1;
 }
 void tensei_owner_end(void){
     fprintf(stderr,"TENSEI_HTTP_OWNER_DRAINED requests=%llu dispatch_mean_us=%.3f reset_mean_us=%.3f\n",(unsigned long long)http_requests,http_requests?(double)http_dispatch/http_requests/1000:0,http_requests?(double)http_reset/http_requests/1000:0);
     fprintf(stderr,"TENSEI_HTTP_PROFILE mode=%s requests=%llu prepare_mean_us=%.3f execute_mean_us=%.3f marshal_mean_us=%.3f fault_samples=%llu dispatch_minor_per_sample=%.3f dispatch_major_per_sample=%.3f reset_minor_per_sample=%.3f reset_major_per_sample=%.3f resident_pages_compared=%llu resident_pages_copied=%llu\n",
-        warm_diagnostic?"warm-diagnostic":tracked_reset?(tracked_verify?"tracked-verified":"tracked"):resident_reset?"resident":"cow",(unsigned long long)http_requests,
+        http_mode,(unsigned long long)http_requests,
         http_requests?(double)http_prepare/http_requests/1000:0,http_requests?(double)http_execute/http_requests/1000:0,http_requests?(double)http_marshal/http_requests/1000:0,
         (unsigned long long)fault_samples,fault_samples?(double)dispatch_minor/fault_samples:0,fault_samples?(double)dispatch_major/fault_samples:0,
         fault_samples?(double)reset_minor/fault_samples:0,fault_samples?(double)reset_major/fault_samples:0,(unsigned long long)resident_compared,(unsigned long long)resident_copied);
@@ -124,5 +167,15 @@ void tensei_owner_end(void){
             (double)tracked_pages/tracked_scans,(double)tracked_ranges/tracked_scans,
             (double)tracked_scan_ns/tracked_scans/1000,(double)tracked_copy_ns/tracked_scans/1000,(double)tracked_arm_ns/tracked_scans/1000);
     }
-    destroy_worlds(1);php_request_shutdown(NULL);SG(server_context)=NULL;ts_free_thread();
+    if(restore_samples)fprintf(stderr,"TENSEI_RESTORE_PHASE mode=%s samples=%llu native_us=%.3f memory_us=%.3f context_us=%.3f\n",http_mode,(unsigned long long)restore_samples,(double)restore_native_ns/restore_samples/1000,(double)restore_memory_ns/restore_samples/1000,(double)restore_context_ns/restore_samples/1000);
+    if(light_verify){
+        CHECK(light_checks==http_requests,"light HTTP verified coverage");
+        fprintf(stderr,"TENSEI_LIGHT_HTTP_OK mode=%s checks=%llu\n",http_mode,(unsigned long long)light_checks);
+    }
+    if(disposable){
+        fprintf(stderr,"TENSEI_DISPOSABLE_PROFILE requests=%llu boot_us=%.3f shutdown_us=%.3f\n",(unsigned long long)http_requests,http_requests?(double)disposable_boot_ns/http_requests/1000:0,http_requests?(double)disposable_shutdown_ns/http_requests/1000:0);
+        ts_free_thread();
+    }else{
+        destroy_worlds(1);php_request_shutdown(NULL);SG(server_context)=NULL;ts_free_thread();
+    }
 }

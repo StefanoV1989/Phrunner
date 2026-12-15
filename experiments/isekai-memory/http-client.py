@@ -7,7 +7,8 @@ suite=json.loads(pathlib.Path(suite_path).read_text());out=pathlib.Path(output).
 assert os.environ.get('GITHUB_ACTIONS')=='true'
 diagnostic=os.environ.get('TENSEI_DIAGNOSTIC_NO_ACCEL')=='1'
 gate_only=diagnostic or os.environ.get('TENSEI_GATE_ONLY')=='1'
-mode=os.environ.get('TENSEI_RESET_MODE','cow');assert mode in ('cow','resident','warm-diagnostic','tracked','tracked-verified')
+mode=os.environ.get('TENSEI_RESET_MODE','cow');assert mode in ('cow','resident','warm-diagnostic','tracked','tracked-verified','resident-block','resident-bulk','disposable')
+disposable=mode=='disposable'
 warm_diagnostic=mode=='warm-diagnostic'
 assert not(warm_diagnostic and gate_only)
 cpus=','.join(map(str,sorted(os.sched_getaffinity(0))[:4]));assert len(cpus.split(','))==4
@@ -59,10 +60,14 @@ with tempfile.TemporaryDirectory(prefix='tensei-http-') as td:
                 token='tensei-'+str(i) if i%2==0 and not warm_diagnostic else None
                 rows.append(call(dict(path='/__sandbox/'+str(i),headers={'X-Fixture-Identity':token} if token else {},expected_json=dict(previous=None,identity=token,route=str(i),kernel_binding=True))))
             boots={}
+            fresh=set();fresh_autos=set()
             for row,owner in rows:
                 assert owner in {'0','1','2','3'} and isinstance(row['boot'],str) and isinstance(row['autoload'],str),(row,owner)
                 key=(row['boot'],row['autoload'])
-                assert boots.setdefault(owner,key)==key,(owner,boots,key)
+                if disposable:
+                    assert key[0] not in fresh and key[1] not in fresh_autos,(owner,key)
+                    fresh.add(key[0]);fresh_autos.add(key[1]);boots.setdefault(owner,key)
+                else:assert boots.setdefault(owner,key)==key,(owner,boots,key)
             assert len(boots)==4 and len(set(boots.values()))==4,boots
             with concurrent.futures.ThreadPoolExecutor(max_workers=16) as pool:
                 jit=list(pool.map(call,[dict(path='/__jit')]*64))
@@ -86,7 +91,10 @@ with tempfile.TemporaryDirectory(prefix='tensei-http-') as td:
                     print('TENSEI_HTTP_SAMPLE',json.dumps(sample),flush=True)
             for i in range(32):
                 row,owner=call(dict(path='/__sandbox/post-load',expected_json=dict(previous=None,identity=None,route='post-load',kernel_binding=True)))
-                assert (row['boot'],row['autoload'])==boots[owner]
+                if disposable:
+                    assert row['boot'] not in fresh and row['autoload'] not in fresh_autos
+                    fresh.add(row['boot']);fresh_autos.add(row['autoload'])
+                else:assert (row['boot'],row['autoload'])==boots[owner]
             (out/'samples.json').write_text(json.dumps(samples,indent=2))
         finally:
             try:
@@ -97,6 +105,10 @@ with tempfile.TemporaryDirectory(prefix='tensei-http-') as td:
             assert p.returncode==0,p.returncode
     text=log.read_text()
     assert text.count('TENSEI_HTTP_OWNER_DRAINED')==4 and 'TENSEI_HTTP_DRAINED owners=4' in text,text[-12000:]
+    if gate_only and mode in ('resident-block','resident-bulk'):
+        assert text.count('TENSEI_LIGHT_HTTP_OK')==4,text[-12000:]
+    if disposable:
+        assert text.count('TENSEI_DISPOSABLE_PROFILE')==4,text[-12000:]
     if mode.startswith('tracked'):
         assert text.count('TENSEI_TRACKED_READY')==4 and text.count('TENSEI_TRACKED_PROFILE')==4,text[-12000:]
     print('TENSEI_WARM_DIAGNOSTIC_OK' if warm_diagnostic else 'TENSEI_HTTP_DIAGNOSTIC_OK' if diagnostic else 'TENSEI_HTTP_GATE_ONLY_OK' if gate_only else 'TENSEI_HTTP_BENCH_OK',flush=True)

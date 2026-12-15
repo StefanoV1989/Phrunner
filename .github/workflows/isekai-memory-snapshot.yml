@@ -86,6 +86,19 @@ jobs:
               test "$(grep -c '^TENSEI_TRACKED_SYNTHETIC_OK ' "$log")" -eq "$owners"
             done
           done
+      - name: Exact light restore regression
+        run: |
+          set -euo pipefail
+          for mode in resident-block resident-bulk; do
+            for owners in 1 4; do
+              for worlds in 1 4; do
+                log="isekai-memory-results/$mode-$owners-$worlds.log"
+                TENSEI_RESET_MODE="$mode" USE_ZEND_ALLOC=1 timeout 180s .build-isekai-memory/probe "$worlds" 1024 "$owners" 2>&1 | tee "$log"
+                grep -q "ISEKAI_MEMORY_GATE_OK worlds=$worlds owners=$owners requests=$((owners*worlds*1024)) peak_owners=$owners" "$log"
+                test "$(grep -c '^TENSEI_LIGHT_SYNTHETIC_OK ' "$log")" -eq "$owners"
+              done
+            done
+          done
       - uses: actions/upload-artifact@v4
         if: always()
         with:

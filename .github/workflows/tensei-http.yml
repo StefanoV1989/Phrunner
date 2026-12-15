@@ -111,7 +111,13 @@ jobs:
           timeout 500s python3 -u "$client" "${common[@]}" tensei-results/warm-a --tracing --benchmark --focused --legacy 2>&1 | tee tensei-results/warm-a.log
           timeout 500s python3 -u "$client" "${common[@]}" tensei-results/strict --tracing --benchmark --focused --adaptive --cache --sync --prewarm --direct --restore-plan --neutral --dispatcher 2>&1 | tee tensei-results/strict.log
           timeout 500s python3 -u experiments/isekai-memory/http-client.py .build-tensei-http/target/release/tensei-http-probe .build-tensei-http/php/bin/php "$RUNNER_TEMP/framework-app" "$RUNNER_TEMP/framework-suite.json" tensei-results/tensei 2>&1 | tee tensei-results/tensei.log
-          for mode in resident warm-diagnostic tracked; do
+          for mode in resident warm-diagnostic tracked resident-block resident-bulk disposable; do
+            if [[ "$mode" == resident-block || "$mode" == resident-bulk || "$mode" == disposable ]]; then
+              if ! TENSEI_RESET_MODE="$mode" TENSEI_GATE_ONLY=1 timeout 180s python3 -u experiments/isekai-memory/http-client.py .build-tensei-http/target/release/tensei-http-probe .build-tensei-http/php/bin/php "$RUNNER_TEMP/framework-app" "$RUNNER_TEMP/framework-suite.json" "tensei-results/$mode-verified" 2>&1 | tee "tensei-results/$mode-verified.log"; then
+                echo "TENSEI_VARIANT_FAILED $mode (verified gate failed)"
+                continue
+              fi
+            fi
             if [[ "$mode" == tracked && '${{ steps.tracked-gate.outcome }}' != success ]]; then
               echo "TENSEI_VARIANT_FAILED tracked (verified gate failed)"
               continue
@@ -132,7 +138,7 @@ jobs:
               rows=json.loads((root/v/'samples.json').read_text())
               assert len(rows)==4
               report[v]={str(c):statistics.mean(r['rps'] for r in rows if r['concurrency']==c) for c in (1,64)}
-          for v in ('resident','warm-diagnostic','tracked'):
+          for v in ('resident','warm-diagnostic','tracked','resident-block','resident-bulk','disposable'):
               path=root/v/'samples.json'
               if path.is_file():
                   rows=json.loads(path.read_text())

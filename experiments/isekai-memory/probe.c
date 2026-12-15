@@ -87,6 +87,8 @@ typedef struct {
 } arena;
 static _Thread_local arena worlds[4];
 static _Thread_local bool resident_reset,tracked_reset,tracked_verify;
+static _Thread_local bool block_reset,bulk_reset,light_verify,restore_sample;
+static _Thread_local uint64_t restore_samples,restore_native_ns,restore_memory_ns,restore_context_ns,light_checks;
 static _Thread_local uint64_t resident_compared,resident_copied;
 static _Thread_local uint64_t tracked_scans,tracked_pages,tracked_ranges,tracked_checks,tracked_scan_ns,tracked_copy_ns,tracked_arm_ns;
 typedef struct {
@@ -366,9 +368,41 @@ static void create_with_boot(int id,const char *bootstrap,const char *function){
     CHECK(saker_tsrm_probe_select(-1),"root after capture");
 }
 static void create(int id){create_with_boot(id,boot,"snapshot_request");}
+/* These modes operate only on the same committed anonymous arena.
+ * No protection faults, hashes, approximate dirty detection, or untrusted
+ * guesses. A byte-exact block equality test skips clean blocks. Bulk is
+ * the minimal unconditional copy control. */
+static void light_restore(arena *a,size_t len){
+    size_t baseline_len=(a->baseline+4095)&~(size_t)4095;
+    CHECK(baseline_len<=len,"light resident bounds");
+    if(bulk_reset){
+        memcpy(a->base,a->resident_image,a->baseline);
+        resident_copied+=baseline_len/4096;
+    }else{
+        const size_t block=64*1024;
+        for(size_t off=0;off<a->baseline;off+=block){
+            size_t n=a->baseline-off<block?a->baseline-off:block;
+            if(memcmp(a->base+off,a->resident_image+off,n)){
+                // Coalesce the changed block, no per-page second comparison.
+                memcpy(a->base+off,a->resident_image+off,n);
+                resident_copied+=(n+4095)/4096;
+            }
+            resident_compared+=(n+4095)/4096;
+        }
+    }
+    if(a->baseline<baseline_len)memset(a->base+a->baseline,0,baseline_len-a->baseline);
+    if(len>baseline_len)CHECK(madvise(a->base+baseline_len,len-baseline_len,MADV_DONTNEED)==0,"light discard growth");
+    // Complete independent comparison in correctness-only mode. Do not
+    // run a redundant full comparison on every timed request.
+    if(light_verify){
+        CHECK(memcmp(a->base,a->resident_image,a->baseline)==0,"light full-image mismatch");
+        ++light_checks;
+    }
+}
 static void restore_world(int id){
     arena *a=&worlds[id];
     CHECK(!EG(current_execute_data)&&!EG(exception),"idle discard");
+    uint64_t phase=restore_sample?ns():0;
     HashTable pcre_cache;
     CHECK(tensei_pcre_quiesce(&pcre_cache),"PCRE idle/cache boundary");
     // Private dirty pages revert to sealed file bytes (including zero tail).
@@ -393,8 +427,11 @@ static void restore_world(int id){
         memcpy(map_real,a->map_image,(a->map_static_size+a->map_last)*sizeof(void*));
     if(map_last>a->map_last)
         memset((void**)map_real+a->map_static_size+a->map_last,0,(map_last-a->map_last)*sizeof(void*));
+    if(restore_sample){restore_native_ns+=ns()-phase;phase=ns();}
     size_t len=(a->used+4095)&~(size_t)4095;
-    if(a->uffd>=0){
+    if(block_reset||bulk_reset){
+        light_restore(a,len);
+    }else if(a->uffd>=0){
         tracked_restore(a,len);
     }else if(a->resident_image){
         // Compare only committed bootstrap pages, copy changed pages, discard
@@ -412,12 +449,14 @@ static void restore_world(int id){
         if(a->baseline<baseline_len)memset(a->base+a->baseline,0,baseline_len-a->baseline);
         if(len>baseline_len)CHECK(madvise(a->base+baseline_len,len-baseline_len,MADV_DONTNEED)==0,"discard resident growth");
     }else CHECK(madvise(a->base,len,MADV_DONTNEED)==0,"discard private pages");
+    if(restore_sample){restore_memory_ns+=ns()-phase;phase=ns();}
     a->used=a->baseline;
     CHECK(isekai_tsrm_restore(id,a->tsrm_image),"restore TSRM resource bytes");
     tensei_pcre_restore_cache(&pcre_cache);
     CG(map_ptr_real_base)=map_real;CG(map_ptr_base)=map_base;
     CG(map_ptr_size)=map_size;CG(map_ptr_last)=map_last;
     CHECK(zend_mm_get_heap()==a->heap&&!strcmp(SG(request_info).request_uri,"/neutral"),"restored heap/SAPI");
+    if(restore_sample){restore_context_ns+=ns()-phase;++restore_samples;}
 }
 static void run(int id,int token,bool large,uint64_t *dispatch,uint64_t *reset){
     arena *a=&worlds[id];
@@ -454,7 +493,10 @@ static void *owner_main(void *arg){
     const char *mode=getenv("TENSEI_RESET_MODE");
     tracked_reset=mode&&(!strcmp(mode,"tracked")||!strcmp(mode,"tracked-verified"));
     tracked_verify=tracked_reset;
-    resident_reset=tracked_reset||(mode&&!strcmp(mode,"resident"));
+    block_reset=mode&&!strcmp(mode,"resident-block");
+    bulk_reset=mode&&!strcmp(mode,"resident-bulk");
+    light_verify=block_reset||bulk_reset;
+    resident_reset=tracked_reset||block_reset||bulk_reset||(mode&&!strcmp(mode,"resident"));
     CHECK(!mode||resident_reset||!strcmp(mode,"cow"),"synthetic reset mode");
     (void)ts_resource(0);
     SG(options)|=SAPI_OPTION_NO_CHDIR;
@@ -487,6 +529,10 @@ static void *owner_main(void *arg){
     if(tracked_reset){
         CHECK(tracked_scans==(uint64_t)job->width*job->rounds&&tracked_checks==tracked_scans&&tracked_pages>0,"tracked synthetic coverage");
         fprintf(stderr,"TENSEI_TRACKED_SYNTHETIC_OK scans=%llu checks=%llu pages=%llu ranges=%llu\n",(unsigned long long)tracked_scans,(unsigned long long)tracked_checks,(unsigned long long)tracked_pages,(unsigned long long)tracked_ranges);
+    }
+    if(light_verify){
+        CHECK(light_checks==(uint64_t)job->width*job->rounds,"light synthetic coverage");
+        fprintf(stderr,"TENSEI_LIGHT_SYNTHETIC_OK checks=%llu\n",(unsigned long long)light_checks);
     }
     destroy_worlds(job->width);
     php_request_shutdown(NULL);
