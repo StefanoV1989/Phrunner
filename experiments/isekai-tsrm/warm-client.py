@@ -14,7 +14,7 @@ import time
 binary=str(Path(sys.argv[1]).resolve())
 fixture=Path(__file__).with_name("warm-fixture.php").read_text()
 with tempfile.TemporaryDirectory() as td:
-    root=Path(td);app=root/"app";(app/"public").mkdir(parents=True);(app/"boots").mkdir()
+    root=Path(td);app=root/"app";(app/"public").mkdir(parents=True);(root/"boots").mkdir()
     (app/"public/index.php").write_text(fixture)
     marker=app/".phrunner-generation";marker.write_text("one")
     (root/"php.ini").write_text("max_execution_time=0\nmax_input_time=-1\nopcache.enable=0\nopcache.enable_cli=0\nprecision=14\nvariables_order=GPCS\nsession.use_only_cookies=1\nsession.use_trans_sid=0\nsession.auto_start=0\ndisplay_errors=0\nlog_errors=1\n")
@@ -43,7 +43,7 @@ with tempfile.TemporaryDirectory() as td:
         def wave(start):
             return [call(start+i) for i in range(32)]
         def ids(w):return [v["boot"] for v in w]
-        def files():return {p.name for p in (app/"boots").iterdir()}
+        def files():return {p.name for p in (root/"boots").iterdir()}
         try:
             deadline=time.monotonic()+30
             while "PHrunner listening on" not in log.read_text():
@@ -64,7 +64,7 @@ with tempfile.TemporaryDirectory() as td:
             assert len(files())==33
             # Publish a new generation and verify all 32 independent worlds
             # are lazily rotated, without old/new bootstrap state mixing.
-            new=app/"new-marker";new.write_text("two");new.replace(marker)
+            new=root/"new-marker";new.write_text("two");new.replace(marker)
             # Wait for a real generation observation, not just a sleep.
             for i in range(160):
                 v=call(700+i)
@@ -81,6 +81,10 @@ with tempfile.TemporaryDirectory() as td:
             out=log.read_text();print(out,end="")
             assert "ISEKAI_WARM_FIXED32_DRAINED" in out
             assert "ISEKAI_WARM_FIXED32_READY capacity=32 dispatch=serial" in out
+            assert "SAKER_NATIVE_RECYCLE" not in out,out
+            assert out.count("SAKER_NATIVE_REQUEST_REJECTED")==1,out
+            assert out.count("ISEKAI_WARM_SLOT_BOOT slot=")==65,out
+            assert out.count("SAKER_PERSISTENT_GENERATION epoch=")==1,out
             print("ISEKAI_WARM_FIXED32_GATE_OK worlds=32 retained=32 rotated=32 isolated_failure=1")
         finally:
             if p.poll() is None:p.kill();p.wait()

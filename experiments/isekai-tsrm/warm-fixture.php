@@ -5,9 +5,16 @@ function isekai_warm_check(bool $ok,string $message):void {
 }
 $state=saker_run_once(static function():array {
     $root=dirname(__DIR__);
+    // Match the existing Warm native-runtime-state fixture: initialize
+    // the class's runtime static table before the bootstrap snapshot.
+    // Still mutate the static and object on EVERY logical request below.
+    IsekaiWarmState::$counter=11;
     $id=bin2hex(random_bytes(12));
-    file_put_contents($root.'/boots/'.$id,file_get_contents($root.'/.phrunner-generation'));
-    return ['id'=>$id,'epoch'=>file_get_contents($root.'/.phrunner-generation'),'object'=>new IsekaiWarmState()];
+    $epoch=file_get_contents($root.'/.phrunner-generation');
+    // Test instrumentation is not application code. Keep it outside
+    // the watched app tree so a bootstrap does not trigger a deploy.
+    file_put_contents(dirname($root).'/boots/'.$id,$epoch);
+    return ['id'=>$id,'epoch'=>$epoch,'object'=>new IsekaiWarmState()];
 });
 saker_on_request(static function() use($state):void {
     $token=(int)($_GET['token']??0);
