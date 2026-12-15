@@ -15,19 +15,26 @@ import time
 binary=str(Path(sys.argv[1]).resolve())
 fixture=Path(__file__).with_name("main-fixture.php").read_text()
 with tempfile.TemporaryDirectory() as d:
-    root=Path(d)
+    workspace=Path(d)
+    # The real runtime requires trusted PHP configuration outside app root.
+    root=workspace/"app"
+    root.mkdir()
     (root/"public").mkdir()
     (root/"signals").mkdir()
     (root/"public/index.php").write_text(fixture)
     (root/"public/static.txt").write_text("static-ok")
-    (root/"php.ini").write_text("max_execution_time=0\nmax_input_time=-1\nopcache.enable=0\nopcache.enable_cli=0\nvariables_order=GPCS\ndisplay_errors=0\nlog_errors=1\n")
+    (workspace/"php.ini").write_text("max_execution_time=0\nmax_input_time=-1\nopcache.enable=0\nopcache.enable_cli=0\nvariables_order=GPCS\ndisplay_errors=0\nlog_errors=1\n")
     with socket.socket() as s:
         s.bind(("127.0.0.1",0));port=s.getsockname()[1]
-    (root/"server.toml").write_text(f'[server]\nlisten="127.0.0.1:{port}"\nphp_threads=1\nmax_inflight=32\n[application]\nroot="."\n[php]\nini="php.ini"\n')
+    config=workspace/"server.toml"
+    config.write_text(f'[server]\nlisten="127.0.0.1:{port}"\nphp_threads=1\nmax_inflight=32\n[application]\nroot="app"\n[php]\nini="php.ini"\n')
     env=dict(os.environ,SAKER_EXPERIMENTAL_FIXED32="1",USE_ZEND_ALLOC="1")
-    log=root/"server.log"
+    # Validate the actual production schema and path policy before starting
+    # Zend, so fixture configuration failures are distinct from engine failures.
+    subprocess.run([binary,"--check-config",str(config)],env=env,check=True,timeout=15)
+    log=workspace/"server.log"
     with log.open("w+") as output:
-        p=subprocess.Popen([binary,"--config",str(root/"server.toml")],stdout=output,stderr=subprocess.STDOUT,env=env)
+        p=subprocess.Popen([binary,"--config",str(config)],stdout=output,stderr=subprocess.STDOUT,env=env)
         def wait_for(test,seconds=5):
             deadline=time.monotonic()+seconds
             while time.monotonic()<deadline:
