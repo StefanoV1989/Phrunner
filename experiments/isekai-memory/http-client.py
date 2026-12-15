@@ -11,6 +11,8 @@ gate_only=diagnostic or os.environ.get('TENSEI_GATE_ONLY')=='1'
 mode=os.environ.get('TENSEI_RESET_MODE','cow');assert mode in ('cow','resident','warm-diagnostic','tracked','tracked-verified','resident-block','resident-bulk','disposable')
 disposable=mode=='disposable'
 warm_diagnostic=mode=='warm-diagnostic'
+neutral_only=warm_diagnostic or os.environ.get('TENSEI_NEUTRAL_CORPUS')=='1'
+assert not(neutral_only and gate_only)
 assert not(warm_diagnostic and gate_only)
 allowed=sorted(os.sched_getaffinity(0));assert len(allowed)>=4
 owners=int(os.environ.get('TENSEI_OWNERS','4'));assert owners in (1,2,4)
@@ -69,14 +71,14 @@ with tempfile.TemporaryDirectory(prefix='tensei-http-') as td:
                 time.sleep(.05)
             # The no-reset ceiling receives only neutral input. Never call
             # this an isolation gate; it cannot guarantee request isolation.
-            cases=[x for x in suite['probes'] if x['expected_json']['identity'] is None] if warm_diagnostic else suite['probes']
+            cases=[x for x in suite['probes'] if x['expected_json']['identity'] is None] if neutral_only else suite['probes']
             rows=[call(cases[i%len(cases)]) for i in range(64)]
             with concurrent.futures.ThreadPoolExecutor(max_workers=16) as pool:
                 rows+=list(pool.map(call,[cases[i%len(cases)] for i in range(128)]))
             for i in range(64):
-                token='tensei-'+str(i) if i%2==0 and not warm_diagnostic else None
+                token='tensei-'+str(i) if i%2==0 and not neutral_only else None
                 rows.append(call(dict(path='/__sandbox/'+str(i),headers={'X-Fixture-Identity':token} if token else {},expected_json=dict(previous=None,identity=token,route=str(i),kernel_binding=True))))
-            if not warm_diagnostic:
+            if not neutral_only:
                 # New route is never executed during prewarm. Mutate an
                 # untagged singleton, then revisit neutral on same single owner.
                 for i in range(16):
@@ -102,7 +104,16 @@ with tempfile.TemporaryDirectory(prefix='tensei-http-') as td:
                 assert all(not row['opcache'] for row,_ in jit),jit
             else:
                 assert all(row['opcache'] and row['jit']['on'] and row['jit']['kind']==5 for row,_ in jit),jit
-            print('TENSEI_WARM_DIAGNOSTIC_NEUTRAL_ONLY' if warm_diagnostic else 'TENSEI_HTTP_ISOLATION_OK requests=256 owners='+str(owners),flush=True)
+            print('TENSEI_NEUTRAL_CORPUS_ONLY' if neutral_only else 'TENSEI_HTTP_ISOLATION_OK requests='+str(len(rows))+' owners='+str(owners),flush=True)
+            def drain():
+                t=time.monotonic_ns()
+                conn=http.client.HTTPConnection('127.0.0.1',port,timeout=35)
+                try:
+                    conn.request('GET','/__tensei_drain')
+                    res=conn.getresponse();assert res.status==200 and res.read()==b'drained'
+                finally:conn.close()
+                return time.monotonic_ns()-t
+            drain()
             workload=suite['workloads'][0];lua=pathlib.Path(__file__).resolve().parents[2]/'benchmark-preflight/scripts/wrk.lua'
             samples=[]
             for repeat,levels in enumerate(() if gate_only else tuple((1,64) if (i+order)%2==0 else (64,1) for i in range(repeats))):
@@ -115,8 +126,10 @@ with tempfile.TemporaryDirectory(prefix='tensei-http-') as td:
                         assert m and 'Socket errors:' not in raw and 'Non-2xx or 3xx responses:' not in raw,raw
                         n,checked,bad,elapsed,p50,p95,p99=map(int,m.groups());assert n>0 and n==checked and bad==0 and elapsed>0,raw
                         row=dict(rps=n*1e6/elapsed,p50_ms=p50/1000,p95_ms=p95/1000,p99_ms=p99/1000,concurrency=c,repeat=repeat,mode=mode,requests=n,duration_us=elapsed,server_cpus=cpus,driver_cpus=driver_cpus)
+                        drain_ns=drain()
                         if timed:
                             row.update(proc_delta(before,proc_snapshot(p.pid),n))
+                            row['drain_ns']=drain_ns
                             row['window']=2+repeat*4+(0 if c==1 else 2)
                         return row
                     load(3);sample=load(duration,True);samples.append(sample)
@@ -145,6 +158,12 @@ with tempfile.TemporaryDirectory(prefix='tensei-http-') as td:
         assert text.count('TENSEI_TRACKED_READY')==owners and text.count('TENSEI_TRACKED_PROFILE')==owners,text[-12000:]
     metrics=parse_windows(text,owners)
     if os.environ.get('TENSEI_TRACKED_EPOCH') and os.environ.get('TENSEI_PHASE_TELEMETRY')!='0':assert metrics['phase'],'missing phase telemetry'
+    for row in samples:
+        w=row['window'];q=metrics['ingress'][w]
+        assert q['accepted']>=row['requests'] and q['received']>=row['requests'],(row,q)
+        row['accepted']=q['accepted'];row['channel_received']=q['received'];row['channel_canceled']=q['canceled']
+        row['excess_jobs']=q['accepted']-row['requests']
+    (out/'samples.json').write_text(json.dumps(samples,indent=2))
     (out/'windows.json').write_text(json.dumps(metrics,indent=2))
     if os.environ.get('TENSEI_TRACKED_EPOCH'):
         assert text.count('TENSEI_EPOCH_PROFILE')==owners and text.count('TENSEI_EPOCH_SELFTEST_OK')==owners,text[-12000:]

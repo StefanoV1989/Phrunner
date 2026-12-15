@@ -13,6 +13,11 @@ static _Thread_local uint64_t http_requests,http_dispatch,http_reset;
 static _Thread_local uint64_t http_prepare,http_execute,http_marshal;
 static _Thread_local uint64_t fault_samples,dispatch_minor,dispatch_major,reset_minor,reset_major;
 static _Thread_local bool warm_diagnostic,disposable;
+static _Thread_local int diag_cost=-1;
+static _Thread_local arena diag_shadow;
+static _Thread_local unsigned char *diag_src,*diag_dst;
+static _Thread_local size_t diag_bytes,diag_ranges;
+static _Thread_local uint64_t diag_copy_ns,diag_scan_ns;
 static _Thread_local const char *http_mode;
 static _Thread_local uint64_t disposable_boot_ns,disposable_shutdown_ns;
 static _Thread_local uint64_t php_handle_ns,php_terminate_ns,php_resets,php_detail_calls;
@@ -74,6 +79,12 @@ int tensei_owner_init(uint32_t owner){
     if(phase_enabled&&epoch_k){phases=calloc(64*epoch_k,sizeof(*phases));CHECK(phases,"phase telemetry allocation");}
     resident_reset=tracked_reset||block_reset||bulk_reset||(mode&&!strcmp(mode,"resident"));
     warm_diagnostic=mode&&!strcmp(mode,"warm-diagnostic");
+    const char *diag=getenv("TENSEI_DIAG_COST");
+    if(diag){
+        CHECK(warm_diagnostic&&(!strcmp(diag,"0")||!strcmp(diag,"1")||!strcmp(diag,"2")||!strcmp(diag,"3")),"diagnostic only");
+        CHECK(getenv("TENSEI_NEUTRAL_CORPUS")&&!strcmp(getenv("TENSEI_NEUTRAL_CORPUS"),"1"),"diagnostic neutral only");
+        diag_cost=atoi(diag);resident_reset=true; // same anonymous arena layout as T
+    }
     CHECK(!mode||resident_reset||warm_diagnostic||disposable||!strcmp(mode,"cow"),"reset mode");
     if(disposable){
         // Warm compiled code and native engine before opening HTTP. The
@@ -83,6 +94,27 @@ int tensei_owner_init(uint32_t owner){
         SG(options)|=SAPI_OPTION_NO_CHDIR;
         CHECK(php_request_startup()==SUCCESS,"HTTP owner root startup");
         create_with_boot(0,"require getenv('TENSEI_BOOTSTRAP');","tensei_http_dispatch");
+    }
+    if(diag_cost>=0){
+        arena *a=&worlds[0];
+        size_t pages=a->baseline>ALIGN?70:39;
+        diag_ranges=a->baseline>ALIGN?39:12;
+        diag_bytes=pages*4096+isekai_tsrm_image_size(a->tsrm_image)+(a->map_static_size+a->map_last)*sizeof(void*);
+        for(int i=0;i<3;i++)diag_bytes+=a->native_tables[i].length;
+        if(diag_cost&1){
+            diag_src=malloc(diag_bytes);diag_dst=malloc(diag_bytes);
+            CHECK(diag_src&&diag_dst,"foreign diagnostic buffers");
+            memset(diag_src,0x5b,diag_bytes);memset(diag_dst,0x3c,diag_bytes);
+        }
+        if(diag_cost&2){
+            reserve(&diag_shadow);diag_shadow.baseline=a->baseline;
+            tracked_setup(&diag_shadow);
+            size_t total=diag_shadow.dirty_capacity;
+            for(size_t i=0;i<diag_ranges;i++)for(size_t j=0;j<pages/diag_ranges+(i<pages%diag_ranges);j++){
+                volatile unsigned char *q=diag_shadow.base+(i*total/diag_ranges+j)*4096;*q^=0x5a;
+            }
+            CHECK(tracked_scan(&diag_shadow)==diag_ranges,"diagnostic stable ranges");
+        }
     }
     disposable_boot_ns=disposable_shutdown_ns=0;
     http_requests=http_dispatch=http_reset=http_prepare=http_execute=http_marshal=0;
@@ -177,6 +209,18 @@ int tensei_http_request(span method,span uri,span body,const http_header *header
         disposable_end(&fresh_callable);
         disposable_shutdown_ns+=ns()-start;
     }else if(!warm_diagnostic)restore_world(0);
+    else if(diag_cost>=0){
+        if(diag_cost&1){
+            uint64_t t=ns();memcpy(diag_dst,diag_src,diag_bytes);
+            // External buffer is not part of any Zend arena.
+            __asm__ __volatile__("" : : "r"(diag_dst) : "memory");
+            diag_copy_ns+=ns()-t;
+        }
+        if(diag_cost&2){
+            uint64_t t=ns();CHECK(tracked_scan(&diag_shadow)==diag_ranges,"diagnostic twin scan");
+            diag_scan_ns+=ns()-t;
+        }
+    }
     restore_sample=false;
     uint64_t reset_elapsed=ns()-start;http_reset+=reset_elapsed;wm->reset_ns+=reset_elapsed;++wm->requests;
     if(pm){
@@ -256,6 +300,11 @@ void tensei_owner_end(void){
     if(light_verify){
         CHECK(light_checks==http_requests,"light HTTP verified coverage");
         fprintf(stderr,"TENSEI_LIGHT_HTTP_OK mode=%s checks=%llu\n",http_mode,(unsigned long long)light_checks);
+    }
+    if(diag_cost>=0){
+        fprintf(stderr,"TENSEI_DIAG_COST owner=%u arm=%d requests=%llu bytes=%zu ranges=%zu copy_ns=%llu scan_ns=%llu\n",owner_rank,diag_cost,(unsigned long long)http_requests,diag_bytes,diag_ranges,(unsigned long long)diag_copy_ns,(unsigned long long)diag_scan_ns);
+        free(diag_src);free(diag_dst);
+        if(diag_cost&2){tracked_release(&diag_shadow);CHECK(munmap(diag_shadow.base,CAPACITY)==0,"release diagnostic twin");}
     }
     if(disposable){
         fprintf(stderr,"TENSEI_DISPOSABLE_PROFILE requests=%llu boot_us=%.3f shutdown_us=%.3f\n",(unsigned long long)http_requests,http_requests?(double)disposable_boot_ns/http_requests/1000:0,http_requests?(double)disposable_shutdown_ns/http_requests/1000:0);

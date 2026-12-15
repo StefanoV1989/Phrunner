@@ -62,7 +62,16 @@ def parse_windows(text,owners):
             for k in g:g[k]+=x[k]
         total=sum(g['jobs'] for g in groups.values())
         weighted[w]={k:sum(g['jobs']*g[k]/g['samples'] for g in groups.values())/total if all(g['samples'] for g in groups.values()) else None for k in ('minflt','dispatch_ns','reset_ns','dispatch_cpu_ns','reset_cpu_ns')}
-    return dict(native=native,rust=rust,phase=phase,phase_weighted=weighted)
+    ingress={}
+    for x in _records(text,'TENSEI_INGRESS',('window','accepted','rejected','received','timeout','closed')) if 'TENSEI_INGRESS ' in text else []:
+        w=x['window'];rr=[v for v in rust if v['window']==w]
+        if w in ingress or x['accepted']!=sum(v['requests'] for v in rr) or x['rejected'] or x['timeout'] or x['closed']:
+            raise ValueError('ingress/drain mismatch '+repr(x))
+        x['canceled']=sum(v['canceled'] for v in rr)
+        if x['received']>x['accepted']-x['canceled']:raise ValueError('invalid delivery counts')
+        ingress[w]=x
+    if ingress and set(ingress)!={x['window'] for x in rust}:raise ValueError('missing ingress window')
+    return dict(native=native,rust=rust,phase=phase,phase_weighted=weighted,ingress=ingress)
 if __name__=='__main__':
     def record(tag,keys,values):
         return tag+' '+' '.join(f'{k}={v}' for k,v in zip(keys,values))

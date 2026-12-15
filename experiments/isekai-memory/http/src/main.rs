@@ -1,6 +1,6 @@
 //! Same-process trusted Symfony fixture; no Zend pointers cross the queue.
 use axum::{body::{Body,to_bytes},extract::{Request,State},http::{HeaderMap,HeaderName,HeaderValue,StatusCode},response::Response,Router};
-use std::{ffi::{CString,c_char},sync::{Arc,mpsc},time::{Duration,Instant},collections::BTreeMap};
+use std::{ffi::{CString,c_char},sync::{Arc,mpsc,atomic::{AtomicU64,Ordering}},time::{Duration,Instant},collections::BTreeMap};
 use tokio::sync::{Semaphore,OwnedSemaphorePermit,oneshot};
 #[path="../../../../src/shutdown.rs"]
 mod shutdown;
@@ -22,26 +22,38 @@ extern "C" {
     fn tensei_http_request(method:Span,uri:Span,body:Span,headers:*const Header,n:usize,out:*mut Reply,window:u32)->i32;
 }
 struct Job {method:String,uri:String,headers:HeaderMap,body:Vec<u8>,reply:oneshot::Sender<Response>,_permit:OwnedSemaphorePermit,window:u32,arrived:Instant,enqueued:Instant}
+#[derive(Default)]
+struct WindowIngress{accepted:AtomicU64,rejected:AtomicU64,received:AtomicU64,timeout:AtomicU64,closed:AtomicU64}
 #[derive(Clone)]
-struct App{tx:crossbeam_channel::Sender<Job>,admission:Arc<Semaphore>}
+struct App{tx:crossbeam_channel::Sender<Job>,admission:Arc<Semaphore>,ingress:Arc<[WindowIngress;64]>}
 fn plain(code:StatusCode,s:&'static str)->Response{Response::builder().status(code).body(Body::from(s)).unwrap()}
 async fn route(State(app):State<App>,req:Request)->Response{
     let arrived=Instant::now();
-    let permit=match app.admission.clone().try_acquire_owned(){Ok(p)=>p,Err(_)=>return plain(StatusCode::SERVICE_UNAVAILABLE,"admission")};
+    if req.uri().path()=="/__tensei_drain"&&req.method()==axum::http::Method::GET{
+        // Laboratory control plane only. Driver stops issuing requests first.
+        return match tokio::time::timeout(Duration::from_secs(30),app.admission.clone().acquire_many_owned(CAP as u32)).await{
+            Ok(Ok(_all))=>plain(StatusCode::OK,"drained"),
+            _=>plain(StatusCode::GATEWAY_TIMEOUT,"drain")
+        };
+    }
     let (mut parts,body)=req.into_parts();
     // CI telemetry only; never pass the marker to PHP.
     let window=match parts.headers.remove("x-tensei-window") {None=>0,Some(h)=>match h.to_str().ok().and_then(|s|s.parse::<u32>().ok()){Some(x) if x<64=>x,_=>return plain(StatusCode::BAD_REQUEST,"window")}};
+    let metric=&app.ingress[window as usize];
+    let permit=match app.admission.clone().try_acquire_owned(){Ok(p)=>p,Err(_)=>{metric.rejected.fetch_add(1,Ordering::Relaxed);return plain(StatusCode::SERVICE_UNAVAILABLE,"admission")}};
     let uri=parts.uri.path_and_query().map(|x|x.as_str()).unwrap_or("/").to_owned();
     if !(uri.starts_with("/probe")||uri.starts_with("/__sandbox/")||uri=="/__jit"){return plain(StatusCode::NOT_FOUND,"CI fixture only")}
     let body=match tokio::time::timeout(Duration::from_secs(5),to_bytes(body,65536)).await{
         Ok(Ok(b))=>b.to_vec(),_=>return plain(StatusCode::BAD_REQUEST,"body")};
     let (reply,rx)=oneshot::channel();
     let job=Job{method:parts.method.as_str().to_owned(),uri,headers:parts.headers,body,reply,_permit:permit,window,arrived,enqueued:Instant::now()};
-    if app.tx.try_send(job).is_err(){return plain(StatusCode::SERVICE_UNAVAILABLE,"owner unavailable")}
+    if app.tx.try_send(job).is_err(){metric.rejected.fetch_add(1,Ordering::Relaxed);return plain(StatusCode::SERVICE_UNAVAILABLE,"owner unavailable")}
+    metric.accepted.fetch_add(1,Ordering::Relaxed);
     // Cancellation does not release the admitted world until restore.
     match tokio::time::timeout(Duration::from_secs(15),rx).await{
-        Ok(Ok(r))=>r,Ok(Err(_))=>plain(StatusCode::SERVICE_UNAVAILABLE,"owner stopped"),
-        Err(_)=>plain(StatusCode::GATEWAY_TIMEOUT,"deadline")}
+        Ok(Ok(r))=>{metric.received.fetch_add(1,Ordering::Relaxed);r},
+        Ok(Err(_))=>{metric.closed.fetch_add(1,Ordering::Relaxed);plain(StatusCode::SERVICE_UNAVAILABLE,"owner stopped")},
+        Err(_)=>{metric.timeout.fetch_add(1,Ordering::Relaxed);plain(StatusCode::GATEWAY_TIMEOUT,"deadline")}}
 }
 fn owner(rx:crossbeam_channel::Receiver<Job>,ready:mpsc::Sender<()>,id:usize){
     assert_eq!(unsafe{tensei_owner_init(id as u32)},1);
@@ -96,7 +108,9 @@ fn main(){
         ready.recv_timeout(Duration::from_secs(60)).expect("owner boot");
     }
     drop(started);drop(rx);
-    let admission=Arc::new(Semaphore::new(CAP));let app=App{tx,admission:admission.clone()};
+    let admission=Arc::new(Semaphore::new(CAP));
+    let ingress=Arc::new(std::array::from_fn(|_|WindowIngress::default()));
+    let app=App{tx,admission:admission.clone(),ingress:ingress.clone()};
     let rt=tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
     rt.block_on(async move{
         let fd=tokio::io::unix::AsyncFd::new(signal).unwrap();
@@ -108,5 +122,9 @@ fn main(){
         }).await.unwrap();
     });
     drop(rt);for w in workers{w.join().unwrap()}
+    for (w,m) in ingress.iter().enumerate(){
+        let a=m.accepted.load(Ordering::Relaxed);let r=m.rejected.load(Ordering::Relaxed);
+        if a+r>0{println!("TENSEI_INGRESS window={} accepted={} rejected={} received={} timeout={} closed={}",w,a,r,m.received.load(Ordering::Relaxed),m.timeout.load(Ordering::Relaxed),m.closed.load(Ordering::Relaxed));}
+    }
     unsafe{tensei_global_end()};println!("TENSEI_HTTP_DRAINED owners={owners}");
 }
