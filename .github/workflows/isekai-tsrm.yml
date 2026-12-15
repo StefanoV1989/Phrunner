@@ -100,6 +100,19 @@ jobs:
             done
           done
           echo ISEKAI_COMPILED_EXTENSIONS_GATE_OK
+      - name: Fixed32 actual loopback HTTP SAPI and readiness scheduler
+        shell: bash
+        run: |
+          set -euo pipefail
+          export USE_ZEND_ALLOC=1
+          server=.build-isekai-tsrm/isekai-http-probe
+          test -x "$server"
+          for width in 2 32; do
+            for mode in fresh reuse; do
+              timeout 120s python3 experiments/isekai-tsrm/http-client.py "$server" 16 "$width" "$mode" 2>&1 | tee "isekai-tsrm-results/http-$width-$mode.log"
+              grep -q "ISEKAI_HTTP_CLIENT_OK" "isekai-tsrm-results/http-$width-$mode.log"
+            done
+          done
       - uses: actions/upload-artifact@v4
         if: always()
         with:

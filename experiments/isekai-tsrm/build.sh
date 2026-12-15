@@ -38,4 +38,9 @@ cc -D_GNU_SOURCE -std=gnu11 -g -O1 $("$pc" --includes) "$root/experiments/isekai
     -L"$work/php/lib" $("$pc" --ldflags) -lphp $("$pc" --libs) -pthread \
     -o "$work/isekai-tsrm-legacy"
 test -x "$work/isekai-tsrm-legacy"
+# Separate loopback SAPI server; original probes remain unchanged.
+cc -D_GNU_SOURCE -std=gnu11 -g -O1 $("$pc" --includes) "$root/experiments/isekai-tsrm/http-probe.c" \
+    -L"$work/php/lib" $("$pc" --ldflags) -lphp $("$pc" --libs) -pthread \
+    -o "$work/isekai-http-probe"
+test -x "$work/isekai-http-probe"
 echo "SAKER_TSRM_PROBE_BUILD_OK mode=$mode"
