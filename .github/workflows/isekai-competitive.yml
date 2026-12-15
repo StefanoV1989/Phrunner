@@ -167,6 +167,9 @@ jobs:
           if [[ "${{ contains(github.event.head_commit.message, '[isekai-dispatcher-screen]') }}" == true ]]; then
             variants=(neutral dispatcher)
           fi
+          if [[ "${{ contains(github.event.head_commit.message, '[isekai-dispatcher-retry]') }}" == true ]]; then
+            variants=(legacy neutral dispatcher)
+          fi
           failed=0
           for variant in "${variants[@]}"; do
             if [[ "$variant" == neutral && "$FRAMEWORK" != symfony ]]; then continue; fi
@@ -187,7 +190,12 @@ jobs:
               continue
             fi
             if [[ "${{ contains(github.event.head_commit.message, '[isekai-dispatcher-screen]') }}" == true ]]; then
-              if ! timeout 120s python3 -u "$client" "${common[@]}" "competitive-results/profile-$variant" --tracing --profile "${args[@]}" 2>&1 | tee "competitive-results/$variant-profile.log"; then
+              profile_args=(--profile)
+              if [[ "${{ contains(github.event.head_commit.message, '[isekai-dispatcher-retry]') }}" == true ]]; then
+                profile_args=(--adapter-profile)
+                if [[ "$variant" != legacy ]]; then profile_args+=(--profile); fi
+              fi
+              if ! timeout 120s python3 -u "$client" "${common[@]}" "competitive-results/profile-$variant" --tracing "${profile_args[@]}" "${args[@]}" 2>&1 | tee "competitive-results/$variant-profile.log"; then
                 echo "ISEKAI_PARITY_PROFILE_REJECTED $variant"
                 failed=1
                 continue

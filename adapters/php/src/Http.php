@@ -10,6 +10,21 @@ use Symfony\Component\HttpFoundation\BinaryFileResponse;
 /** Bounded stateless HTTP subset. No implicit worker activation or replay. */
 final class Http
 {
+    // Diagnostic only. Keep the request-local measurements empty at
+    // every native snapshot boundary. No user data enters these metrics.
+    private static bool $phaseProfile = false;
+    private static array $phases = [];
+
+    public static function phaseStart(): int
+    {
+        return self::$phaseProfile ? hrtime(true) : 0;
+    }
+
+    public static function phaseEnd(string $name, int $start): void
+    {
+        if ($start !== 0) self::$phases[$name] = hrtime(true) - $start;
+    }
+
     /** Prefer the public engine API; old native releases remain supported. */
     private static function nativeFunctions(): ?array
     {
@@ -38,6 +53,8 @@ final class Http
         $api = self::nativeFunctions();
         if ($api === null) return false;
         [$once, $onRequest] = $api;
+        self::$phaseProfile = getenv('ISEKAI_ADAPTER_PHASE_PROFILE') === '1';
+        self::$phases = [];
         $resident = $once(static fn() => $warm ? $factory() : null);
         if (self::nativeWarm()) {
             // Fixed32 only admits the native SAPI lifecycle. Retain the same
@@ -84,6 +101,8 @@ final class Http
 
     public static function dispatch(array $input, callable $handle, bool $nativeSapi = false, bool $direct = false): array
     {
+        $phase = self::phaseStart();
+        if (self::$phaseProfile) self::$phases = [];
         // Native SAPI may install its own expose_php header before dispatch.
         // The tuple path must still start empty; never accept arbitrary headers.
         $baseline = $nativeSapi ? headers_list() : [];
@@ -133,8 +152,12 @@ final class Http
         $_FILES = $_SESSION = [];
         $_REQUEST = array_replace($_GET, $_POST);
         ob_start();
+        self::phaseEnd('http_prepare', $phase);
         try {
+            $phase = self::phaseStart();
             $response = $handle($request);
+            self::phaseEnd('http_handle', $phase);
+            $phase = self::phaseStart();
             if (!$response instanceof Response || $response instanceof StreamedResponse || $response instanceof BinaryFileResponse
                 || $request->hasSession() || session_status() === PHP_SESSION_ACTIVE) {
                 throw new \RuntimeException('Unsupported callback response or session; use classic PHP');
@@ -151,8 +174,10 @@ final class Http
             foreach ($response->headers->allPreserveCaseWithoutCookies() as $name => $values)
                 foreach ($values as $value) $headers[] = $name.': '.$value;
             foreach ($response->headers->getCookies() as $cookie) $headers[] = 'Set-Cookie: '.$cookie;
-            return ['status'=>$response->getStatusCode(), 'headers'=>$headers, 'body'=>$body];
+            $result = ['status'=>$response->getStatusCode(), 'headers'=>$headers, 'body'=>$body];
+            self::phaseEnd('http_response', $phase);
         } finally {
+            $phase = self::phaseStart();
             while (ob_get_level() > $level) {
                 if (!ob_end_clean()) throw new \RuntimeException('Non-removable output buffer');
             }
@@ -162,6 +187,12 @@ final class Http
                 header_remove();
                 foreach ($baseline as $line) header($line, false);
             }
+            self::phaseEnd('http_restore', $phase);
+            if (self::$phaseProfile) {
+                if (isset($result)) $result['headers'][] = 'X-Isekai-Phase: '.json_encode(self::$phases, JSON_THROW_ON_ERROR);
+                self::$phases = [];
+            }
         }
+        return $result;
     }
 }

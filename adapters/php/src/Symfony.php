@@ -19,7 +19,7 @@ final class Symfony
      * All retained objects, closures and static state remain audited.
      * No automatic production adoption or fallback after side effects.
      */
-    private static function prewarmDispatcher(Container $container): void
+    private static function prewarmDispatcher(Container $container): array
     {
         $class = \Symfony\Component\EventDispatcher\CompiledEventDispatcher::class;
         $dispatcher = $container->get('event_dispatcher');
@@ -29,42 +29,43 @@ final class Symfony
             throw new \RuntimeException('Unsupported compiled dispatcher version');
         }
         $allowed = array_fill_keys(explode(',', (string)getenv('ISEKAI_SYMFONY_LISTENER_ALLOWLIST')), true);
-        (static function ($dispatcher, array $allowed): void {
+        $baseline = (static function ($dispatcher, array $allowed): array {
             if ($dispatcher->dispatcher !== null || $dispatcher->services !== [] || $dispatcher->optimized !== []) {
                 throw new \RuntimeException('Dispatcher is not in neutral initial state');
             }
-            // Validate every ID before resolving any service. The application
-            // must explicitly authorize bootstrap-safe service construction.
-            foreach ($dispatcher->listeners as $priorities) {
-                foreach ($priorities as $listeners) {
-                    foreach ($listeners as [$id, $method]) {
-                        if ($id === '' || !isset($allowed[$id]) || !is_string($method)) {
-                            throw new \RuntimeException('Listener not approved for Isekai prewarm');
-                        }
-                    }
-                }
-            }
-            $services = $optimized = [];
+            // Keep Symfony's own lazy closures for non-approved IDs. They
+            // must not resolve during startup. Approved listeners are bound
+            // exactly as Symfony would bind them on the first actual event.
             foreach ($dispatcher->listeners as $event => $priorities) {
-                $optimized[$event] = [];
-                // Same ordering and first-class callable as Symfony's own
-                // optimize(), without calling the listener with real data.
+                $dispatcher->optimize($event);
+                $i = 0;
                 foreach ($priorities as $listeners) {
                     foreach ($listeners as [$id, $method]) {
-                        $service = $services[$id] ??= $dispatcher->locator->get($id);
-                        if (!is_object($service) || !method_exists($service, $method) || !is_callable([$service, $method])) {
-                            throw new \RuntimeException('Unsupported compiled listener callable');
+                        if (isset($allowed[$id])) {
+                            $service = $dispatcher->services[$id] ??= $dispatcher->locator->get($id);
+                            if (!is_object($service) || !method_exists($service, $method) || !is_callable([$service, $method])) {
+                                throw new \RuntimeException('Unsupported compiled listener callable');
+                            }
+                            $dispatcher->optimized[$event][$i] = $service->$method(...);
                         }
-                        $optimized[$event][] = $service->$method(...);
+                        ++$i;
                     }
                 }
             }
-            $dispatcher->services = $services;
-            $dispatcher->optimized = $optimized;
+            return [$dispatcher->services, $dispatcher->optimized];
         })->bindTo(null, $class)($dispatcher, $allowed);
         // Kernel's shared HTTP infrastructure can now reference the fully
         // prepared dispatcher; no controller or event is executed here.
         if ($container->has('http_kernel')) $container->get('http_kernel');
+        // Preserve approved neutral cache. Drop any request-resolved lazy
+        // listeners after normal kernel.reset; never retain their instances.
+        $restore = (static function ($dispatcher, array $baseline): void {
+            if ($dispatcher->dispatcher !== null) {
+                throw new \RuntimeException('Compiled dispatcher changed during request');
+            }
+            [$dispatcher->services, $dispatcher->optimized] = $baseline;
+        })->bindTo(null, $class);
+        return [$dispatcher, $baseline, $restore];
     }
 
     /** Warm mode requires audited kernel.reset services and application reset hook. */
@@ -97,6 +98,7 @@ final class Symfony
             if (!$stack instanceof RequestStack || $stack->getCurrentRequest() !== null) {
                 throw new \RuntimeException('Native warm bootstrap requires a neutral request stack');
             }
+            $dispatcherState = null;
             if (getenv('ISEKAI_SYMFONY_NEUTRAL_SERVICES') === '1') {
                 // Symfony 8.2 compiled dispatchers lazily cache service
                 // callables after the first event. Retaining a cold one in
@@ -112,7 +114,7 @@ final class Symfony
                     $router->getMatcher();
                 }
                 if (getenv('ISEKAI_SYMFONY_PREWARM_DISPATCHER') === '1') {
-                    self::prewarmDispatcher($container);
+                    $dispatcherState = self::prewarmDispatcher($container);
                 }
             }
             // Snapshot after resolving the neutral stack. In Symfony 8.2
@@ -123,16 +125,21 @@ final class Symfony
             $reflectors = (static function (): array {
                 return ServicesResetter::$reflectors;
             })->bindTo(null, ServicesResetter::class)();
-            return [$kernel, $container, $baseline, $stack, $reflectors];
+            return [$kernel, $container, $baseline, $stack, $reflectors, $dispatcherState];
         };
         return Http::register($boot, static function (Kernel|array $resident, Request $request) use ($warm, $reset, $nativeWarm): Response {
-            if ($nativeWarm) [$kernel, $container, $baseline, $stack, $reflectors] = $resident;
+            if ($nativeWarm) [$kernel, $container, $baseline, $stack, $reflectors, $dispatcherState] = $resident;
             else $kernel = $resident;
             try {
+                $phase = Http::phaseStart();
                 $response = $kernel->handle($request);
+                Http::phaseEnd('kernel_handle', $phase);
+                $phase = Http::phaseStart();
                 $kernel->terminate($request, $response);
+                Http::phaseEnd('kernel_terminate', $phase);
                 return $response;
             } finally {
+                $resetPhase = Http::phaseStart();
                 try {
                     if ($reset !== null) $reset($kernel);
                 } finally {
@@ -141,6 +148,10 @@ final class Symfony
                     if ($warm) $kernel->boot();
                     else $kernel->shutdown();
                     if ($nativeWarm) {
+                        if ($dispatcherState !== null) {
+                            [$dispatcher, $dispatcherBaseline, $restoreDispatcher] = $dispatcherState;
+                            $restoreDispatcher($dispatcher, $dispatcherBaseline);
+                        }
                         // RequestStack::pop uses array_pop by reference. Do
                         // not mask an unbalanced request stack: only detach
                         // the empty reference cell left by normal dispatch.
@@ -163,6 +174,7 @@ final class Symfony
                             [$container->services, $container->privates] = $baseline;
                         })->bindTo(null, Container::class)($container, $baseline);
                     }
+                    Http::phaseEnd('kernel_reset', $resetPhase);
                 }
             }
         }, $warm);

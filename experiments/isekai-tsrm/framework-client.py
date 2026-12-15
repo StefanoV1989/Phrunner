@@ -23,8 +23,9 @@ single='--single' in sys.argv[7:]
 direct='--direct' in sys.argv[7:]
 neutral='--neutral' in sys.argv[7:]
 dispatcher='--dispatcher' in sys.argv[7:]
+adapter_profile='--adapter-profile' in sys.argv[7:]
 assert not dispatcher or (neutral and framework=='symfony')
-assert not set(sys.argv[7:])-{'--tracing','--profile','--adaptive','--cache','--sync','--benchmark','--prewarm','--legacy','--native-warm','--single','--direct','--neutral','--focused','--dispatcher'}
+assert not set(sys.argv[7:])-{'--tracing','--profile','--adaptive','--cache','--sync','--benchmark','--prewarm','--legacy','--native-warm','--single','--direct','--neutral','--focused','--dispatcher','--adapter-profile'}
 assert not (legacy and native_warm) and not ((legacy or native_warm) and (adaptive or prewarm or sync_only or cache_enabled or single or profile))
 assert not single or (adaptive and prewarm)
 assert not (profile and benchmark) and (not (profile or adaptive or cache_enabled or sync_only or benchmark) or tracing)
@@ -60,6 +61,11 @@ $ids=(static function($d){$ids=[];foreach($d->listeners as $priorities)foreach($
 echo json_encode($ids,JSON_THROW_ON_ERROR);$k->shutdown();"""
             ids=json.loads(subprocess.check_output([php,'-c',str(ini),'-r',inventory],cwd=app,env=env,text=True,timeout=60))
             assert ids and all(isinstance(x,str) and x and ',' not in x for x in ids),ids
+            # Only known neutral fixture services; do not construct signature
+            # or serialization services or arbitrary application listeners.
+            approved={'validate_request_listener','locale_listener','router_listener','response_listener','kernel.controller_attributes_listener'}
+            ids=[i for i in ids if i in approved]
+            assert ids,ids
             env['ISEKAI_SYMFONY_LISTENER_ALLOWLIST']=','.join(ids)
             print('ISEKAI_FIXTURE_LISTENER_ALLOWLIST',json.dumps(ids),flush=True)
     for mode in (('warm',) if legacy or native_warm else ('fixed32',) if tracing else ('classic','warm','fixed32')):
@@ -68,6 +74,7 @@ echo json_encode($ids,JSON_THROW_ON_ERROR);$k->shutdown();"""
         if direct:e['ISEKAI_NATIVE_HTTP_DIRECT']='1'
         if neutral:e['ISEKAI_SYMFONY_NEUTRAL_SERVICES']='1'
         if dispatcher:e['ISEKAI_SYMFONY_PREWARM_DISPATCHER']='1'
+        if adapter_profile:e['ISEKAI_ADAPTER_PHASE_PROFILE']='1'
         if mode=='fixed32':
             e['SAKER_EXPERIMENTAL_FIXED32']='1'
             e['SAKER_TRACE_WARM_SHUTDOWN']='1'
@@ -153,6 +160,24 @@ echo json_encode($ids,JSON_THROW_ON_ERROR);$k->shutdown();"""
                     if benchmark:
                         boots.update(observed);assert len(boots)<=owners*expected
                     else:assert observed<=boots
+                    if adapter_profile:
+                        import statistics
+                        workload=suite['workloads'][0]
+                        metrics=[]
+                        for i in range(544):
+                            c=http.client.HTTPConnection('127.0.0.1',port,timeout=30)
+                            try:
+                                c.request('GET',workload['path'])
+                                r=c.getresponse();body=r.read()
+                                assert r.status==200 and body.decode()==workload['expected']
+                                phase=json.loads(r.getheader('X-Isekai-Phase'))
+                                assert {'http_prepare','http_handle','http_response','http_restore','kernel_handle','kernel_terminate','kernel_reset'}<=set(phase),phase
+                                if i>=32:metrics.append(phase)
+                            finally:c.close()
+                        report={k:{'mean_us':statistics.mean(x[k] for x in metrics)/1000,'median_us':statistics.median(x[k] for x in metrics)/1000} for k in metrics[0]}
+                        (output/'adapter-profile.json').write_text(json.dumps(report,indent=2))
+                        print('ISEKAI_ADAPTER_PHASE_PROFILE',framework,json.dumps(report),flush=True)
+                        assert {call(cases[i%len(cases)])['boot'] for i in range(32)}<=boots
                     if benchmark:
                         # Direct host A/B (same CPU set for server and driver),
                         # exact validated bodies and error-free wrk output.
