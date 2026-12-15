@@ -142,14 +142,8 @@ with tempfile.TemporaryDirectory(prefix='tensei-http-') as td:
         assert text.count('TENSEI_DISPOSABLE_PROFILE')==owners,text[-12000:]
     if mode.startswith('tracked'):
         assert text.count('TENSEI_TRACKED_READY')==owners and text.count('TENSEI_TRACKED_PROFILE')==owners,text[-12000:]
-    native=re.findall(r'^TENSEI_NATIVE_WINDOW (.*)
-        assert text.count('TENSEI_EPOCH_PROFILE')==owners and text.count('TENSEI_EPOCH_SELFTEST_OK')==owners,text[-12000:]
-    print('TENSEI_WARM_DIAGNOSTIC_OK' if warm_diagnostic else 'TENSEI_HTTP_DIAGNOSTIC_OK' if diagnostic else 'TENSEI_HTTP_GATE_ONLY_OK' if gate_only else 'TENSEI_HTTP_BENCH_OK',flush=True)
-,text,re.M)
-    rust=re.findall(r'^TENSEI_RUST_WINDOW (.*)
-        assert text.count('TENSEI_EPOCH_PROFILE')==owners and text.count('TENSEI_EPOCH_SELFTEST_OK')==owners,text[-12000:]
-    print('TENSEI_WARM_DIAGNOSTIC_OK' if warm_diagnostic else 'TENSEI_HTTP_DIAGNOSTIC_OK' if diagnostic else 'TENSEI_HTTP_GATE_ONLY_OK' if gate_only else 'TENSEI_HTTP_BENCH_OK',flush=True)
-,text,re.M)
+    native=re.findall(r'^TENSEI_NATIVE_WINDOW ([^\n]+)',text,re.M)
+    rust=re.findall(r'^TENSEI_RUST_WINDOW ([^\n]+)',text,re.M)
     assert native and rust
     def parse(rows):return [{k:int(v) for k,v in (x.split('=') for x in line.split())} for line in rows]
     (out/'windows.json').write_text(json.dumps(dict(native=parse(native),rust=parse(rust)),indent=2))

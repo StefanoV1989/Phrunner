@@ -18,6 +18,11 @@ jobs:
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
+      - name: Validate benchmark harness syntax
+        run: |
+          set -euo pipefail
+          python3 -m py_compile experiments/isekai-memory/http-client.py experiments/isekai-memory/epoch-suite.py experiments/isekai-tsrm/framework-client.py tests/symfony_native_lifecycle.py benchmarks/competitive_suite.py
+          php -l experiments/isekai-memory/symfony.php
       - name: Install full PHP SDK dependencies
         run: |
           set -euo pipefail
