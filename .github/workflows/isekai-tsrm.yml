@@ -297,7 +297,7 @@ jobs:
   postgres-fixed32:
     name: Fixed32 PostgreSQL isolation
     needs: engine-fixed
-    if: (github.event_name != 'workflow_dispatch' || inputs.database == 'both' || inputs.database == 'postgres') && (github.event_name != 'push' || !contains(github.event.head_commit.message, '[isekai-native-framework-retry]'))
+    if: ${{ always() && !cancelled() && ((needs.engine-fixed.result == 'success' && (github.event_name != 'workflow_dispatch' || inputs.database == 'both' || inputs.database == 'postgres') && (github.event_name != 'push' || !contains(github.event.head_commit.message, '[isekai-native-framework-retry]'))) || (needs.engine-fixed.result == 'skipped' && github.event_name == 'push' && contains(github.event.head_commit.message, '[isekai-db-retry]'))) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     services:
@@ -311,6 +311,21 @@ jobs:
         options: --health-cmd="pg_isready -U isekai" --health-interval=10s --health-timeout=5s --health-retries=10
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Verify test-only retry source and retained runtime
+        if: needs.engine-fixed.result == 'skipped'
+        run: |
+          set -euo pipefail
+          baseline=06d7e5677900611b93051a103538ff3376099eeb
+          git merge-base --is-ancestor "$baseline" HEAD
+          while IFS= read -r path; do
+            case "$path" in
+              experiments/isekai-tsrm/boundary-client.py|experiments/isekai-tsrm/boundary-fixture.php|.github/workflows/isekai-tsrm.yml|ROADMAP.md) ;;
+              *) echo "Runtime artifact invalidated by $path"; exit 1 ;;
+            esac
+          done < <(git diff --name-only "$baseline" HEAD)
+          echo 'Reuse exact tested runtime #39 without a build'
       - name: Install runtime shared-library dependencies
         run: |
           # Microsoft packages are unrelated to this Linux build. Keep
@@ -327,6 +342,8 @@ jobs:
         with:
           name: fixed32-runtime
           path: fixed32-runtime
+          github-token: ${{ github.token }}
+          run-id: ${{ needs.engine-fixed.result == 'skipped' && '49472572988' || github.run_id }}
       - name: Verify downloaded binary and runtime dependencies
         run: |
           set -euo pipefail
@@ -356,7 +373,7 @@ jobs:
   mysql-fixed32:
     name: Fixed32 MySQL isolation
     needs: engine-fixed
-    if: (github.event_name != 'workflow_dispatch' || inputs.database == 'both' || inputs.database == 'mysql') && (github.event_name != 'push' || !contains(github.event.head_commit.message, '[isekai-native-framework-retry]'))
+    if: ${{ always() && !cancelled() && ((needs.engine-fixed.result == 'success' && (github.event_name != 'workflow_dispatch' || inputs.database == 'both' || inputs.database == 'mysql') && (github.event_name != 'push' || !contains(github.event.head_commit.message, '[isekai-native-framework-retry]'))) || (needs.engine-fixed.result == 'skipped' && github.event_name == 'push' && contains(github.event.head_commit.message, '[isekai-db-retry]'))) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     services:
@@ -371,6 +388,21 @@ jobs:
         options: --health-cmd="mysqladmin ping -h localhost" --health-interval=10s --health-timeout=5s --health-retries=10
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Verify test-only retry source and retained runtime
+        if: needs.engine-fixed.result == 'skipped'
+        run: |
+          set -euo pipefail
+          baseline=06d7e5677900611b93051a103538ff3376099eeb
+          git merge-base --is-ancestor "$baseline" HEAD
+          while IFS= read -r path; do
+            case "$path" in
+              experiments/isekai-tsrm/boundary-client.py|experiments/isekai-tsrm/boundary-fixture.php|.github/workflows/isekai-tsrm.yml|ROADMAP.md) ;;
+              *) echo "Runtime artifact invalidated by $path"; exit 1 ;;
+            esac
+          done < <(git diff --name-only "$baseline" HEAD)
+          echo 'Reuse exact tested runtime #39 without a build'
       - name: Install runtime shared-library dependencies
         run: |
           # Microsoft packages are unrelated to this Linux build. Keep
@@ -387,6 +419,8 @@ jobs:
         with:
           name: fixed32-runtime
           path: fixed32-runtime
+          github-token: ${{ github.token }}
+          run-id: ${{ needs.engine-fixed.result == 'skipped' && '49472572988' || github.run_id }}
       - name: Verify downloaded binary and runtime dependencies
         run: |
           set -euo pipefail
@@ -418,7 +452,7 @@ jobs:
   dual-db-fixed32:
     name: Fixed32 simultaneous PostgreSQL and MySQL
     needs: engine-fixed
-    if: (github.event_name != 'workflow_dispatch' || inputs.database == 'both') && (github.event_name != 'push' || !contains(github.event.head_commit.message, '[isekai-native-framework-retry]'))
+    if: ${{ always() && !cancelled() && ((needs.engine-fixed.result == 'success' && (github.event_name != 'workflow_dispatch' || inputs.database == 'both') && (github.event_name != 'push' || !contains(github.event.head_commit.message, '[isekai-native-framework-retry]'))) || (needs.engine-fixed.result == 'skipped' && github.event_name == 'push' && contains(github.event.head_commit.message, '[isekai-db-retry]'))) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     services:
@@ -441,6 +475,21 @@ jobs:
         options: --health-cmd="pg_isready -U isekai" --health-interval=10s --health-timeout=5s --health-retries=10
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Verify test-only retry source and retained runtime
+        if: needs.engine-fixed.result == 'skipped'
+        run: |
+          set -euo pipefail
+          baseline=06d7e5677900611b93051a103538ff3376099eeb
+          git merge-base --is-ancestor "$baseline" HEAD
+          while IFS= read -r path; do
+            case "$path" in
+              experiments/isekai-tsrm/boundary-client.py|experiments/isekai-tsrm/boundary-fixture.php|.github/workflows/isekai-tsrm.yml|ROADMAP.md) ;;
+              *) echo "Runtime artifact invalidated by $path"; exit 1 ;;
+            esac
+          done < <(git diff --name-only "$baseline" HEAD)
+          echo 'Reuse exact tested runtime #39 without a build'
       - name: Install runtime shared-library dependencies
         run: |
           # Microsoft packages are unrelated to this Linux build. Keep
@@ -457,6 +506,8 @@ jobs:
         with:
           name: fixed32-runtime
           path: fixed32-runtime
+          github-token: ${{ github.token }}
+          run-id: ${{ needs.engine-fixed.result == 'skipped' && '49472572988' || github.run_id }}
       - name: Verify downloaded binary and runtime dependencies
         run: |
           set -euo pipefail
@@ -488,7 +539,7 @@ jobs:
   framework-fixed32:
     name: Fixed32 real ${{ matrix.framework }} compatibility
     needs: engine-fixed
-    if: ${{ always() && !cancelled() && !(github.event_name == 'push' && contains(github.event.head_commit.message, '[isekai-boundary-retry]')) && ((needs.engine-fixed.result == 'success' && (github.event_name != 'workflow_dispatch' || inputs.database == 'both')) || (needs.engine-fixed.result == 'skipped' && github.event_name == 'push' && contains(github.event.head_commit.message, '[isekai-framework-retry]'))) }}
+    if: ${{ always() && !cancelled() && !(github.event_name == 'push' && (contains(github.event.head_commit.message, '[isekai-boundary-retry]') || contains(github.event.head_commit.message, '[isekai-db-retry]'))) && ((needs.engine-fixed.result == 'success' && (github.event_name != 'workflow_dispatch' || inputs.database == 'both')) || (needs.engine-fixed.result == 'skipped' && github.event_name == 'push' && contains(github.event.head_commit.message, '[isekai-framework-retry]'))) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     strategy:
