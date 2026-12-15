@@ -59,6 +59,8 @@ extern size_t isekai_gc_image_size(void*);
 extern int isekai_tsrm_verify(int,void*);
 extern int tensei_pcre_quiesce(HashTable*);
 extern void tensei_pcre_restore_cache(const HashTable*);
+extern void *tensei_hash_bind(HashTable*,void*,size_t);
+extern int tensei_hash_unbind(HashTable*,void*,void*,size_t);
 #define CHECK(x,label) do{if(!(x)){fprintf(stderr,"ISEKAI_MEMORY_FAIL %s line=%d errno=%d\n",label,__LINE__,errno);fflush(stderr);_Exit(1);}}while(0)
 #define ALIGN (2ul*1024*1024)
 #define CAPACITY (64ul*1024*1024)
@@ -67,10 +69,12 @@ typedef struct {
     HashTable header;
     unsigned char *data;
     size_t length;
+    void *original;
+    size_t full_length,span;
 } table_image;
 typedef struct {
-    unsigned char *base;
-    size_t used,baseline,peak;
+    unsigned char *base,*track_base;
+    size_t used,baseline,peak,prefix,image_len,reserved_prefix;
     uint64_t alloc_calls,free_calls;
     int fd;
     const unsigned char *resident_image;
@@ -97,6 +101,8 @@ static _Thread_local arena worlds[4];
 static _Thread_local bool resident_reset,tracked_reset,tracked_verify;
 static _Thread_local unsigned epoch_k,owner_rank,scan_vec_limit,native_copy_mode;
 static _Thread_local bool native_census,scan_detail;
+static _Thread_local unsigned prefix_mask;
+static _Thread_local uint64_t prefix_bytes,prefix_copied,prefix_checked;
 static _Thread_local uint64_t scan_ioctls,scan_retries,scan_ioctl_ns,scan_validate_ns,scan_bitmap_ns,scan_wp_ns,scan_clean_ns;
 static _Thread_local uint64_t census_calls[4],census_bytes[4],census_diff[4],census_lines[4],census_pages[4],census_hash[4],census_header[4],census_tail[4],census_high[4],native_written[4];
 static uint64_t mix64(uint64_t x){
@@ -119,6 +125,11 @@ static void epoch_config(void){
     s=getenv("TENSEI_NATIVE_COPY");if(s){CHECK(!strcmp(s,"full")||!strcmp(s,"equal")||!strcmp(s,"block256")||!strcmp(s,"block4096"),"native copy mode");native_copy_mode=!strcmp(s,"equal")?1:!strcmp(s,"block256")?256:!strcmp(s,"block4096")?4096:0;}
     native_census=getenv("TENSEI_NATIVE_CENSUS")&&!strcmp(getenv("TENSEI_NATIVE_CENSUS"),"1");
     scan_detail=getenv("TENSEI_SCAN_DETAIL")&&!strcmp(getenv("TENSEI_SCAN_DETAIL"),"1");
+    s=getenv("TENSEI_NATIVE_PREFIX");
+    if(s){CHECK(!strcmp(s,"constants")||!strcmp(s,"all"),"native prefix selection");
+        prefix_mask=!strcmp(s,"constants")?4:7;
+        CHECK(tracked_reset&&epoch_k&&!native_copy_mode,"prefix requires epoch tracker");
+    }
 }
 static _Thread_local bool block_reset,bulk_reset,light_verify,restore_sample;
 static _Thread_local uint64_t restore_samples,restore_native_ns,restore_memory_ns,restore_context_ns,light_checks;
@@ -160,13 +171,14 @@ static void chunk_free(zend_mm_storage *storage,void *ptr,size_t size){
 }
 static const zend_mm_handlers handlers={chunk_alloc,chunk_free,NULL,NULL};
 static void reserve(arena *a){
-    void *p=mmap(NULL,CAPACITY+ALIGN,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
+    size_t extra=prefix_mask?ALIGN:0;
+    void *p=mmap(NULL,CAPACITY+ALIGN+extra,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
     CHECK(p!=MAP_FAILED,"reserve arena");
-    uintptr_t raw=(uintptr_t)p,aligned=(raw+ALIGN-1)&~(ALIGN-1);
-    size_t lead=aligned-raw,tail=ALIGN-lead;
+    uintptr_t raw=(uintptr_t)p,aligned=(raw+extra+ALIGN-1)&~(ALIGN-1);
+    size_t lead=aligned-extra-raw,tail=ALIGN-lead;
     if(lead)CHECK(munmap(p,lead)==0,"unmap alignment lead");
     if(tail)CHECK(munmap((void*)(aligned+CAPACITY),tail)==0,"unmap alignment tail");
-    a->base=(unsigned char*)aligned;a->fd=a->uffd=a->pagemap=-1;
+    a->base=a->track_base=(unsigned char*)aligned;a->reserved_prefix=extra;a->fd=a->uffd=a->pagemap=-1;
 }
 static void eval_ok(const char *code,const char *label){
     volatile int ok=0;
@@ -248,6 +260,54 @@ static void native_payload(unsigned slot,void *dst,const void *src,size_t bytes,
         if(memcmp(a+off,b+off,n)){memcpy((unsigned char*)dst+off,b+off,n);native_written[slot]+=n;}
     }
 }
+/* Quiescent, fixture-specific relocation of the known owned persistent
+ * symbol tables, before seal. Retain/poison old allocations and restore
+ * ownership before shutdown. Never protect a malloc page. */
+static void prefix_bind(arena *a){
+    if(!prefix_mask)return;
+    for(unsigned i=0;i<3;i++)if(prefix_mask&(1u<<i)){
+        table_image *im=&a->native_tables[i];
+        im->full_length=HT_SIZE(im->address);
+        CHECK(im->full_length>=im->length&&im->full_length<=ALIGN,"prefix full capacity");
+        im->span=(im->full_length+4095)&~(size_t)4095;
+        CHECK(im->span<=a->reserved_prefix-a->prefix,"prefix reserved capacity");
+        a->prefix+=im->span;
+    }
+    a->track_base=a->base-a->prefix;
+    unsigned char *next=a->track_base;
+    for(unsigned i=0;i<3;i++)if(prefix_mask&(1u<<i)){
+        table_image *im=&a->native_tables[i];
+        im->original=tensei_hash_bind(im->address,next,im->full_length);
+        CHECK(im->original&&HT_GET_DATA_ADDR(im->address)==(char*)next,"prefix bind");
+        im->header=*im->address;
+        unsigned char *image=calloc(1,im->span);CHECK(image,"independent prefix reference");
+        memcpy(image,im->data,im->length);free(im->data);im->data=image;
+        CHECK(!memcmp(next,im->data,im->span),"prefix independent capture");
+        next+=im->span;
+    }
+    CHECK(next==a->base,"contiguous native prefix");
+    prefix_bytes+=a->prefix;
+    fprintf(stderr,"TENSEI_PREFIX_READY owner=%u world=%d mask=%u bytes=%zu\n",owner_rank,a->marker,prefix_mask,a->prefix);
+}
+static void prefix_verify(arena *a){
+    for(unsigned i=0;i<3;i++){
+        table_image *im=&a->native_tables[i];if(!im->original)continue;
+        CHECK(im->address->arData==im->header.arData&&im->address->nTableSize==im->header.nTableSize&&
+            im->address->nTableMask==im->header.nTableMask&&
+            !memcmp(HT_GET_DATA_ADDR(im->address),im->data,im->span),"prefix independent full capacity");
+        CHECK(!memcmp(im->address,&im->header,sizeof(im->header)),"prefix header bytes");
+        const unsigned char *old=im->original;
+        for(size_t j=0;j<im->full_length;j++)CHECK(old[j]==0xa5,"stale native backing write");
+    }
+    if(a->prefix)++prefix_checked;
+}
+static void prefix_unbind(arena *a){
+    for(unsigned i=0;i<3;i++){
+        table_image *im=&a->native_tables[i];if(!im->original)continue;
+        CHECK(tensei_hash_unbind(im->address,HT_GET_DATA_ADDR(im->address),im->original,im->full_length),"prefix reattach");
+        im->original=NULL;
+    }
+}
 static void table_restore(unsigned slot,table_image *im,HashTable *ht){
     CHECK(ht==im->address&&ht->arData==im->header.arData&&
           ht->nTableSize==im->header.nTableSize&&ht->nTableMask==im->header.nTableMask&&
@@ -258,14 +318,14 @@ static void table_restore(unsigned slot,table_image *im,HashTable *ht){
         if(ht->nNumUsed>census_high[slot])census_high[slot]=ht->nNumUsed;
         if(ht->nNumUsed>im->header.nNumUsed)census_tail[slot]+=HT_USED_SIZE(ht)-im->length;
     }
-    native_payload(slot,HT_GET_DATA_ADDR(ht),im->data,im->length,(unsigned char*)ht->arData-(unsigned char*)HT_GET_DATA_ADDR(ht));
+    if(!im->original)native_payload(slot,HT_GET_DATA_ADDR(ht),im->data,im->length,(unsigned char*)ht->arData-(unsigned char*)HT_GET_DATA_ADDR(ht));
     *ht=im->header;
 }
 /* Linux 6.7+ async UFFD-WP dirty tracking. Per-world disjoint ranges,
  * no global clear_refs and no userspace fault handler. ABI from Linux v6.11.
  * Unsupported kernels fail explicitly; no silent resident fallback. */
 static void tracked_arm(arena *a){
-    struct uffdio_writeprotect wp={.range={.start=(uintptr_t)a->base,.len=a->tracked_len},.mode=UFFDIO_WRITEPROTECT_MODE_WP};
+    struct uffdio_writeprotect wp={.range={.start=(uintptr_t)a->track_base,.len=a->tracked_len},.mode=UFFDIO_WRITEPROTECT_MODE_WP};
     uint64_t t=scan_detail?ns():0;
     CHECK(ioctl(a->uffd,UFFDIO_WRITEPROTECT,&wp)==0,"tracked writeprotect");
     if(scan_detail)scan_wp_ns+=ns()-t;
@@ -282,7 +342,7 @@ static bool ranges_valid(const struct page_region *v,size_t n,uintptr_t base,uin
 static int scan_once(arena *a,struct pm_scan_arg *scan,size_t limit){
     *scan=(struct pm_scan_arg){
         .size=sizeof(*scan),.flags=PM_SCAN_CHECK_WPASYNC,
-        .start=(uintptr_t)a->base,.end=(uintptr_t)a->base+a->tracked_len,
+        .start=(uintptr_t)a->track_base,.end=(uintptr_t)a->track_base+a->tracked_len,
         .vec=(uintptr_t)a->dirty_regions,.vec_len=limit,
         .category_mask=PAGE_IS_WRITTEN,.return_mask=PAGE_IS_WRITTEN
     };
@@ -315,8 +375,8 @@ static bool epoch_subset(const uint64_t *before,const uint64_t *after,size_t n){
 static void epoch_bitmap(arena *a,size_t n){
     memset(a->epoch_now,0,a->epoch_words*sizeof(uint64_t));
     for(size_t i=0;i<n;i++){
-        size_t first=(a->dirty_regions[i].start-(uintptr_t)a->base)/4096;
-        size_t last=(a->dirty_regions[i].end-(uintptr_t)a->base)/4096;
+        size_t first=(a->dirty_regions[i].start-(uintptr_t)a->track_base)/4096;
+        size_t last=(a->dirty_regions[i].end-(uintptr_t)a->track_base)/4096;
         for(size_t j=first;j<last;j++)a->epoch_now[j/64]|=UINT64_C(1)<<(j%64);
     }
     CHECK(epoch_subset(a->epoch_seen,a->epoch_now,a->epoch_words),"epoch lost previously written page");
@@ -335,21 +395,21 @@ static void epoch_selftest(arena *a){
     for(size_t i=0;i<sizeof(pages)/sizeof(pages[0]);i++){
         if(i==5){epoch_clear(a);continue;}
         if(pages[i]!=SIZE_MAX){
-            volatile unsigned char *b=a->base+pages[i]*4096;unsigned char v=*b;*b=v^0x5a;
+            volatile unsigned char *b=a->track_base+pages[i]*4096;unsigned char v=*b;*b=v^0x5a;
             if(i==7)*b=v;
-            if(i==4){volatile unsigned char *q=a->base+4096;*q^=0x55;}
+            if(i==4){volatile unsigned char *q=a->track_base+4096;*q^=0x55;}
         }
         size_t n=tracked_scan(a);epoch_bitmap(a,n);
         size_t total=0;for(size_t j=0;j<a->epoch_words;j++)total+=__builtin_popcountll(a->epoch_now[j]);
         CHECK(total==expected[i],"epoch directed write sequence");
         memcpy(a->epoch_seen,a->epoch_now,a->epoch_words*sizeof(uint64_t));
         for(size_t j=0;j<n;j++){
-            size_t off=a->dirty_regions[j].start-(uintptr_t)a->base,bytes=a->dirty_regions[j].end-a->dirty_regions[j].start;
-            size_t copy=off<a->baseline?a->baseline-off:0;if(copy>bytes)copy=bytes;
-            if(copy)memcpy(a->base+off,a->resident_image+off,copy);
-            if(copy<bytes)memset(a->base+off+copy,0,bytes-copy);
+            size_t off=a->dirty_regions[j].start-(uintptr_t)a->track_base,bytes=a->dirty_regions[j].end-a->dirty_regions[j].start;
+            size_t copy=off<a->image_len?a->image_len-off:0;if(copy>bytes)copy=bytes;
+            if(copy)memcpy(a->track_base+off,a->resident_image+off,copy);
+            if(copy<bytes)memset(a->track_base+off+copy,0,bytes-copy);
         }
-        CHECK(!memcmp(a->base,a->resident_image,a->baseline),"epoch directed full restore");
+        CHECK(!memcmp(a->track_base,a->resident_image,a->image_len),"epoch directed full restore");
     }
     uint64_t prior=3,missing=1;
     CHECK(!epoch_subset(&prior,&missing,1),"epoch missing-bit negative test");
@@ -358,18 +418,19 @@ static void epoch_selftest(arena *a){
 }
 static void tracked_setup(arena *a){
     CHECK(sysconf(_SC_PAGESIZE)==4096,"tracked 4K pages");
-    a->tracked_len=(a->baseline+4095)&~(size_t)4095;
-    CHECK(a->tracked_len<=CAPACITY,"tracked length");
-    CHECK(madvise(a->base,a->tracked_len,MADV_NOHUGEPAGE)==0,"tracked no hugepage");
+    if(!a->image_len)a->image_len=a->baseline;
+    a->tracked_len=(a->image_len+4095)&~(size_t)4095;
+    CHECK(a->tracked_len<=CAPACITY+a->prefix,"tracked length");
+    CHECK(madvise(a->track_base,a->tracked_len,MADV_NOHUGEPAGE)==0,"tracked no hugepage");
     for(size_t off=0;off<a->tracked_len;off+=4096){
-        volatile unsigned char *p=a->base+off;unsigned char v=*p;*p=v;
+        volatile unsigned char *p=a->track_base+off;unsigned char v=*p;*p=v;
     }
     a->uffd=(int)syscall(SYS_userfaultfd,O_CLOEXEC|O_NONBLOCK|UFFD_USER_MODE_ONLY);
     CHECK(a->uffd>=0,"tracked userfaultfd unavailable");
     struct uffdio_api api={.api=UFFD_API,.features=UFFD_FEATURE_WP_ASYNC|UFFD_FEATURE_WP_UNPOPULATED};
     CHECK(ioctl(a->uffd,UFFDIO_API,&api)==0&&
           (api.features&UFFD_FEATURE_WP_ASYNC)&&(api.features&UFFD_FEATURE_WP_UNPOPULATED),"tracked WP_ASYNC unavailable");
-    struct uffdio_register reg={.range={.start=(uintptr_t)a->base,.len=a->tracked_len},.mode=UFFDIO_REGISTER_MODE_WP};
+    struct uffdio_register reg={.range={.start=(uintptr_t)a->track_base,.len=a->tracked_len},.mode=UFFDIO_REGISTER_MODE_WP};
     CHECK(ioctl(a->uffd,UFFDIO_REGISTER,&reg)==0,"tracked register");
     a->pagemap=open("/proc/self/pagemap",O_RDONLY|O_CLOEXEC);
     CHECK(a->pagemap>=0,"tracked pagemap open");
@@ -378,22 +439,41 @@ static void tracked_setup(arena *a){
     CHECK(a->dirty_regions,"tracked region vector");
     tracked_arm(a);
     CHECK(tracked_scan(a)==0,"tracked initially clean");
-    volatile unsigned char *p=a->base;unsigned char v=*p;*p=v^0x5a;
-    CHECK(tracked_scan(a)==1&&a->dirty_regions[0].start==(uintptr_t)a->base&&
-          a->dirty_regions[0].end==(uintptr_t)a->base+4096,"tracked first write detected");
+    volatile unsigned char *p=a->track_base;unsigned char v=*p;*p=v^0x5a;
+    CHECK(tracked_scan(a)==1&&a->dirty_regions[0].start==(uintptr_t)a->track_base&&
+          a->dirty_regions[0].end==(uintptr_t)a->track_base+4096,"tracked first write detected");
     *p=v;tracked_arm(a);CHECK(tracked_scan(a)==0,"tracked selftest clean");
     // Deliberately saturate a short vector with 129 disjoint writes.
     unsigned saved_limit=scan_vec_limit;
     if(a->dirty_capacity>=258){
-        for(unsigned i=0;i<129;i++){volatile unsigned char *q=a->base+2*i*4096;*q^=0x5a;}
+        for(unsigned i=0;i<129;i++){volatile unsigned char *q=a->track_base+2*i*4096;*q^=0x5a;}
         uint64_t retries=scan_retries;scan_vec_limit=64;
         CHECK(tracked_scan(a)==129&&scan_retries==retries+1,"short-vector full retry");
-        for(unsigned i=0;i<129;i++){volatile unsigned char *q=a->base+2*i*4096;*q^=0x5a;}
+        for(unsigned i=0;i<129;i++){volatile unsigned char *q=a->track_base+2*i*4096;*q^=0x5a;}
         tracked_arm(a);CHECK(tracked_scan(a)==0,"short vector selftest clean");
     }
-    struct page_region bad={.start=(uintptr_t)a->base+1,.end=(uintptr_t)a->base+4096,.categories=PAGE_IS_WRITTEN};
-    CHECK(!ranges_valid(&bad,1,(uintptr_t)a->base,(uintptr_t)a->base+a->tracked_len),"reject malformed range");
+    struct page_region bad={.start=(uintptr_t)a->track_base+1,.end=(uintptr_t)a->track_base+4096,.categories=PAGE_IS_WRITTEN};
+    CHECK(!ranges_valid(&bad,1,(uintptr_t)a->track_base,(uintptr_t)a->track_base+a->tracked_len),"reject malformed range");
     scan_vec_limit=saved_limit;
+    if(a->prefix){
+        for(unsigned i=0;i<3;i++){
+            table_image *im=&a->native_tables[i];if(!im->original)continue;
+            volatile unsigned char *first=(unsigned char*)HT_GET_DATA_ADDR(im->address);
+            volatile unsigned char *last=first+im->span-1;
+            *first^=0x53;*last^=0x42;
+        }
+        a->track_base[a->prefix-1]^=0x17;a->base[0]^=0x28;
+        size_t n=tracked_scan(a);CHECK(n>0,"prefix directed dirty");
+        for(size_t j=0;j<n;j++){
+            size_t off=a->dirty_regions[j].start-(uintptr_t)a->track_base;
+            size_t bytes=a->dirty_regions[j].end-a->dirty_regions[j].start;
+            CHECK(off+bytes<=a->image_len,"prefix directed bounds");
+            memcpy(a->track_base+off,a->resident_image+off,bytes);
+        }
+        CHECK(!memcmp(a->track_base,a->resident_image,a->image_len),"prefix directed full restore");
+        prefix_verify(a);
+        tracked_arm(a);CHECK(tracked_scan(a)==0,"prefix directed clean");
+    }
     if(epoch_k){
         a->epoch_words=(a->dirty_capacity+63)/64;
         a->epoch_seen=calloc(a->epoch_words,sizeof(uint64_t));
@@ -404,28 +484,29 @@ static void tracked_setup(arena *a){
     fprintf(stderr,"TENSEI_TRACKED_READY pages=%zu verify=%d\n",a->dirty_capacity,(int)tracked_verify);
 }
 static void tracked_restore(arena *a,size_t len){
+    len+=a->prefix;
     CHECK(len>=a->tracked_len,"tracked range");
     uint64_t start=ns();
     size_t n=tracked_scan(a);tracked_scan_ns+=ns()-start;++tracked_scans;
     start=ns();
     for(size_t i=0;i<n;i++){
         struct page_region *r=&a->dirty_regions[i];
-        size_t off=r->start-(uintptr_t)a->base,bytes=r->end-r->start;
-        size_t copy=off<a->baseline?a->baseline-off:0;
+        size_t off=r->start-(uintptr_t)a->track_base,bytes=r->end-r->start;
+        size_t copy=off<a->image_len?a->image_len-off:0;
         if(copy>bytes)copy=bytes;
-        if(copy)memcpy(a->base+off,a->resident_image+off,copy);
-        if(copy<bytes)memset(a->base+off+copy,0,bytes-copy);
+        if(copy)memcpy(a->track_base+off,a->resident_image+off,copy);
+        if(copy<bytes)memset(a->track_base+off+copy,0,bytes-copy);
         tracked_pages+=bytes/4096;
     }
     tracked_ranges+=n;
-    if(len>a->tracked_len)CHECK(madvise(a->base+a->tracked_len,len-a->tracked_len,MADV_DONTNEED)==0,"tracked discard growth");
+    if(len>a->tracked_len)CHECK(madvise(a->track_base+a->tracked_len,len-a->tracked_len,MADV_DONTNEED)==0,"tracked discard growth");
     tracked_copy_ns+=ns()-start;
     start=ns();tracked_arm(a);tracked_arm_ns+=ns()-start;
     // Independent full-image verification, every gate request and sampled
     // during timing. Failure terminates the experimental server.
     if(a->verify_this){
-        CHECK(memcmp(a->base,a->resident_image,a->baseline)==0,"tracked full-image mismatch");
-        for(size_t i=a->baseline;i<a->tracked_len;i++)CHECK(a->base[i]==0,"tracked tail mismatch");
+        CHECK(memcmp(a->track_base,a->resident_image,a->image_len)==0,"tracked full-image mismatch");
+        for(size_t i=a->image_len;i<a->tracked_len;i++)CHECK(a->track_base[i]==0,"tracked tail mismatch");
         CHECK(tracked_scan(a)==0,"tracked rearm mismatch");
         ++tracked_checks;
     }
@@ -434,6 +515,7 @@ static void tracked_restore(arena *a,size_t len){
  * current result is the copy plan; the bitmap proves no page disappeared.
  * Never defer the restore itself. */
 static void epoch_restore(arena *a,size_t len){
+    len+=a->prefix;
     CHECK(len>=a->tracked_len,"epoch range");
     uint64_t t=ns();size_t n=tracked_scan(a);
     uint64_t bt=scan_detail?ns():0;
@@ -452,21 +534,22 @@ static void epoch_restore(arena *a,size_t len){
     if(epoch_detail){
         ++epoch_profiled;
         for(size_t i=0;i<n;i++)for(uintptr_t addr=a->dirty_regions[i].start;addr<a->dirty_regions[i].end;addr+=4096){
-            size_t off=addr-(uintptr_t)a->base,bytes=a->baseline-off<4096?a->baseline-off:4096;
-            if(memcmp(a->base+off,a->resident_image+off,bytes))++epoch_final_diff;else ++epoch_final_same;
+            size_t off=addr-(uintptr_t)a->track_base,bytes=a->image_len-off<4096?a->image_len-off:4096;
+            if(memcmp(a->track_base+off,a->resident_image+off,bytes))++epoch_final_diff;else ++epoch_final_same;
         }
     }
     t=ns();
     for(size_t i=0;i<n;i++){
         struct page_region *r=&a->dirty_regions[i];
-        size_t off=r->start-(uintptr_t)a->base,bytes=r->end-r->start;
-        size_t copy=off<a->baseline?a->baseline-off:0;if(copy>bytes)copy=bytes;
-        if(copy)memcpy(a->base+off,a->resident_image+off,copy);
-        if(copy<bytes)memset(a->base+off+copy,0,bytes-copy);
+        size_t off=r->start-(uintptr_t)a->track_base,bytes=r->end-r->start;
+        size_t copy=off<a->image_len?a->image_len-off:0;if(copy>bytes)copy=bytes;
+        if(copy)memcpy(a->track_base+off,a->resident_image+off,copy);
+        if(copy<bytes)memset(a->track_base+off+copy,0,bytes-copy);
+        if(off<a->prefix){size_t n=a->prefix-off;prefix_copied+=n<bytes?n:bytes;}
     }
     tracked_pages+=total;tracked_ranges+=n;
     if(len>a->tracked_len){
-        CHECK(madvise(a->base+a->tracked_len,len-a->tracked_len,MADV_DONTNEED)==0,"epoch discard growth");
+        CHECK(madvise(a->track_base+a->tracked_len,len-a->tracked_len,MADV_DONTNEED)==0,"epoch discard growth");
         epoch_growth_bytes+=len-a->tracked_len;
     }
     tracked_copy_ns+=ns()-t;
@@ -476,7 +559,7 @@ static void epoch_restore(arena *a,size_t len){
 }
 static void tracked_release(arena *a){
     if(a->uffd<0)return;
-    struct uffdio_range range={.start=(uintptr_t)a->base,.len=a->tracked_len};
+    struct uffdio_range range={.start=(uintptr_t)a->track_base,.len=a->tracked_len};
     CHECK(ioctl(a->uffd,UFFDIO_UNREGISTER,&range)==0,"tracked unregister");
     close(a->uffd);close(a->pagemap);free(a->dirty_regions);free(a->epoch_seen);free(a->epoch_now);
     a->uffd=a->pagemap=-1;
@@ -490,10 +573,12 @@ static void seal(arena *a,int id){
     table_capture(&a->native_tables[2],EG(zend_constants));
     a->baseline=a->used;
     CHECK(a->baseline&&a->baseline<=CAPACITY,"baseline range");
+    prefix_bind(a);
+    a->image_len=a->prefix+a->baseline;
     a->fd=memfd_create("isekai-zend-image",MFD_CLOEXEC|MFD_ALLOW_SEALING);
-    CHECK(a->fd>=0&&ftruncate(a->fd,CAPACITY)==0,"memfd");
-    for(size_t off=0;off<a->baseline;){
-        ssize_t n=pwrite(a->fd,a->base+off,a->baseline-off,(off_t)off);
+    CHECK(a->fd>=0&&ftruncate(a->fd,CAPACITY+a->prefix)==0,"memfd");
+    for(size_t off=0;off<a->image_len;){
+        ssize_t n=pwrite(a->fd,a->track_base+off,a->image_len-off,(off_t)off);
         if(n<0&&errno==EINTR)continue;
         CHECK(n>0,"write baseline");off+=(size_t)n;
     }
@@ -523,7 +608,7 @@ static void seal(arena *a,int id){
     if(resident_reset){
         // Same virtual addresses as bootstrap; retain writable anonymous
         // pages. Sealed read-only image is a separate source for comparisons.
-        void *p=mmap(NULL,a->baseline,PROT_READ,MAP_SHARED,a->fd,0);
+        void *p=mmap(NULL,a->image_len,PROT_READ,MAP_SHARED,a->fd,0);
         CHECK(p!=MAP_FAILED,"resident baseline map");
         a->resident_image=p;
     }else{
@@ -558,6 +643,11 @@ static void create_with_boot(int id,const char *bootstrap,const char *function){
     eval_ok(bootstrap,"bootstrap");
     ZVAL_STRING(&a->callable,function);
     seal(a,id);
+    if(prefix_mask&&getenv("TENSEI_PREFIX_NEGATIVE")){
+        HashTable *ht=EG(zend_constants);
+        zend_hash_extend(ht,ht->nTableSize*2,0);
+        CHECK(false,"prefix forbidden resize unexpectedly returned");
+    }
     CHECK(saker_tsrm_probe_select(-1),"root after capture");
 }
 static void create(int id){create_with_boot(id,boot,"snapshot_request");}
@@ -663,8 +753,9 @@ static void restore_world(int id){
     if(restore_sample){restore_context_ns+=ns()-phase;++restore_samples;}
     if(epoch_k&&a->verify_this){
         uint64_t t=ns();
-        CHECK(!memcmp(a->base,a->resident_image,a->baseline),"epoch final full-image mismatch");
-        for(size_t i=a->baseline;i<a->tracked_len;i++)CHECK(a->base[i]==0,"epoch final tail mismatch");
+        CHECK(!memcmp(a->track_base,a->resident_image,a->image_len),"epoch final full-image mismatch");
+        for(size_t i=a->image_len;i<a->tracked_len;i++)CHECK(a->track_base[i]==0,"epoch final tail mismatch");
+        prefix_verify(a);
         size_t n=tracked_scan(a);epoch_bitmap(a,n);
         CHECK(!memcmp(a->epoch_seen,a->epoch_now,a->epoch_words*sizeof(uint64_t)),"epoch unexpected post-restore write");
         for(int i=0;i<3;i++)CHECK(!memcmp(HT_GET_DATA_ADDR(a->native_tables[i].address),a->native_tables[i].data,a->native_tables[i].length),"epoch native table bytes");
@@ -698,12 +789,13 @@ static void destroy_worlds(int width){
         arena *a=&worlds[i];
         CHECK(saker_tsrm_probe_select(i),"select for shutdown");
         tracked_release(a);
+        prefix_unbind(a);
         zval_ptr_dtor(&a->callable);
         php_request_shutdown(NULL);
         SG(server_context)=NULL;
         CHECK(saker_tsrm_probe_select(-1),"root for shutdown");
         CHECK(saker_tsrm_probe_destroy(i),"destroy TSRM");
-        free(a->tsrm_image);free(a->gc_image);free(a->map_image);for(int t=0;t<3;t++)free(a->native_tables[t].data);if(a->resident_image)CHECK(munmap((void*)a->resident_image,a->baseline)==0,"release resident image");CHECK(munmap(a->base,CAPACITY)==0,"release arena");close(a->fd);
+        free(a->tsrm_image);free(a->gc_image);free(a->map_image);for(int t=0;t<3;t++)free(a->native_tables[t].data);if(a->resident_image)CHECK(munmap((void*)a->resident_image,a->image_len)==0,"release resident image");CHECK(munmap(a->base-a->reserved_prefix,CAPACITY+a->reserved_prefix)==0,"release arena");close(a->fd);
     }
 }
 static void *owner_main(void *arg){
@@ -754,6 +846,10 @@ static void *owner_main(void *arg){
     if(light_verify){
         CHECK(light_checks==(uint64_t)job->width*job->rounds,"light synthetic coverage");
         fprintf(stderr,"TENSEI_LIGHT_SYNTHETIC_OK checks=%llu\n",(unsigned long long)light_checks);
+    }
+    if(prefix_mask){
+        CHECK(prefix_checked>=tracked_checks&&prefix_copied>0,"prefix synthetic coverage");
+        fprintf(stderr,"TENSEI_PREFIX_PROFILE owner=%u bytes=%llu copied=%llu checks=%llu\n",owner_rank,(unsigned long long)prefix_bytes,(unsigned long long)prefix_copied,(unsigned long long)prefix_checked);
     }
     destroy_worlds(job->width);
     php_request_shutdown(NULL);

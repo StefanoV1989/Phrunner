@@ -242,3 +242,74 @@ s=s.replace('pce->refcount++;','pce->refcount++; PCRE_G(tensei_refs)++;')
 s=s.replace('pce->refcount--;','pce->refcount--; ZEND_ASSERT(PCRE_G(tensei_refs)>0); PCRE_G(tensei_refs)--;')
 p.write_text(s)
 print('TENSEI_PCRE_TOUCHED_CACHE_PATCH_OK')
+
+# N1 experimental symbol table backing; pinned PHP 8.5.13 only.
+p=root/'Zend/zend_hash.c';s=p.read_text()
+marker='#define HT_ASSERT_RC1(ht)'
+assert s.count(marker)==1
+s=s.replace(marker,r'''
+#ifdef ZTS
+typedef struct { void *base; size_t size; } tensei_hash_region;
+static ZEND_TLS tensei_hash_region tensei_hash_regions[12];
+static ZEND_TLS uintptr_t tensei_hash_low,tensei_hash_high;
+static void tensei_hash_bounds(void)
+{
+    tensei_hash_low=UINTPTR_MAX;tensei_hash_high=0;
+    for(unsigned i=0;i<12;i++)if(tensei_hash_regions[i].base){
+        uintptr_t a=(uintptr_t)tensei_hash_regions[i].base,b=a+tensei_hash_regions[i].size;
+        if(a<tensei_hash_low)tensei_hash_low=a;
+        if(b>tensei_hash_high)tensei_hash_high=b;
+    }
+}
+static zend_always_inline void tensei_hash_guard(const void *p)
+{
+    uintptr_t a=(uintptr_t)p;
+    if(UNEXPECTED(a>=tensei_hash_low&&a<tensei_hash_high)){
+        for(unsigned i=0;i<12;i++)if(tensei_hash_regions[i].base&&
+            a>=(uintptr_t)tensei_hash_regions[i].base&&
+            a-(uintptr_t)tensei_hash_regions[i].base<tensei_hash_regions[i].size){
+            fprintf(stderr,"TENSEI_PREFIX_REFUSE_RESIZE_OR_FREE\n");fflush(stderr);
+            abort();
+        }
+    }
+}
+ZEND_API void *tensei_hash_bind(HashTable *ht,void *dest,size_t size)
+{
+    if(!ht||!dest||!HT_IS_INITIALIZED(ht)||HT_IS_PACKED(ht)||
+       !(GC_FLAGS(ht)&IS_ARRAY_PERSISTENT)||size!=HT_SIZE(ht)||
+       HT_USED_SIZE(ht)>size||((uintptr_t)dest&4095))return NULL;
+    for(unsigned i=0;i<12;i++)if(!tensei_hash_regions[i].base){
+        void *old=HT_GET_DATA_ADDR(ht);
+        if(!old||old==dest)return NULL;
+        memset(dest,0,size);memcpy(dest,old,HT_USED_SIZE(ht));
+        HT_SET_DATA_ADDR(ht,dest);memset(old,0xa5,size);
+        tensei_hash_regions[i]=(tensei_hash_region){dest,size};
+        tensei_hash_bounds();return old;
+    }
+    return NULL;
+}
+ZEND_API int tensei_hash_unbind(HashTable *ht,void *dest,void *old,size_t size)
+{
+    if(!ht||!old||!dest||!HT_IS_INITIALIZED(ht)||HT_IS_PACKED(ht)||
+       !(GC_FLAGS(ht)&IS_ARRAY_PERSISTENT)||size!=HT_SIZE(ht)||HT_GET_DATA_ADDR(ht)!=dest)return 0;
+    for(unsigned i=0;i<12;i++)if(tensei_hash_regions[i].base==dest&&tensei_hash_regions[i].size==size){
+        memcpy(old,dest,size);HT_SET_DATA_ADDR(ht,old);
+        tensei_hash_regions[i]=(tensei_hash_region){0};
+        tensei_hash_bounds();return 1;
+    }
+    return 0;
+}
+#else
+#define tensei_hash_guard(p) ((void)0)
+#endif
+
+'''+marker)
+old='void *new_data, *old_data = HT_GET_DATA_ADDR(ht);'
+assert s.count(old)==5,'mixed resize sites changed'
+s=s.replace(old,old+'\n\ttensei_hash_guard(old_data);')
+import re
+s,n=re.subn(r'(?m)^([ \t]*)(void \*new(?:Data|_data) = fperealloc2\(HT_GET_DATA_ADDR\(ht\),)',r'\1tensei_hash_guard(HT_GET_DATA_ADDR(ht));\n\1\2',s)
+assert n==2,'packed grow sites changed'
+s,n=re.subn(r'(?m)^([ \t]*)((?:pefree|efree)\(HT_GET_DATA_ADDR\(ht\)[^;\n]*;)',r'\1tensei_hash_guard(HT_GET_DATA_ADDR(ht));\n\1\2',s)
+assert n==4,'hash destroy sites changed'
+p.write_text(s)
