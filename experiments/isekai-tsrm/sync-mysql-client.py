@@ -14,6 +14,8 @@ rsa=subprocess.run(['openssl','rsa','-pubin','-inform','DER','-pubout'],input=de
 with tempfile.TemporaryDirectory() as td:
     root=Path(td); app=root/'app'; (app/'public').mkdir(parents=True); (root/'signals').mkdir()
     (app/'public/index.php').write_text(Path(__file__).with_name('sync-mysql-fixture.php').read_text())
+    # Required by the real persistent configuration and generation watcher.
+    (app/'.phrunner-generation').write_text('one')
     (root/'php.ini').write_text('max_execution_time=0\nmax_input_time=-1\nopcache.enable=0\nopcache.enable_cli=0\nvariables_order=GPCS\ndisplay_errors=0\nlog_errors=1\n')
     with socket.socket() as s:
         s.bind(('127.0.0.1',0)); port=s.getsockname()[1]
