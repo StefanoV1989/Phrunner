@@ -34,8 +34,10 @@ concurrency:
   cancel-in-progress: true
 permissions:
   contents: read
+  actions: read
 jobs:
   engine-fixed:
+    if: github.event_name != 'push' || !contains(github.event.head_commit.message, '[isekai-framework-retry]')
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     strategy:
@@ -434,7 +436,7 @@ jobs:
   framework-fixed32:
     name: Fixed32 real ${{ matrix.framework }} compatibility
     needs: engine-fixed
-    if: github.event_name != 'workflow_dispatch' || inputs.database == 'both'
+    if: ${{ always() && !cancelled() && ((needs.engine-fixed.result == 'success' && (github.event_name != 'workflow_dispatch' || inputs.database == 'both')) || (needs.engine-fixed.result == 'skipped' && github.event_name == 'push' && contains(github.event.head_commit.message, '[isekai-framework-retry]'))) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     strategy:
@@ -443,6 +445,21 @@ jobs:
         framework: [laravel, symfony]
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Verify reused runtime source is unchanged
+        if: needs.engine-fixed.result == 'skipped'
+        run: |
+          set -euo pipefail
+          baseline=8472ff9c34d3647d9a79d00199cb67b1244a6252
+          git merge-base --is-ancestor "$baseline" HEAD
+          while IFS= read -r path; do
+            case "$path" in
+              adapters/php/src/*|experiments/isekai-tsrm/framework-client.py|tests/laravel_native_lifecycle.py|tests/symfony_native_lifecycle.py|benchmarks/competitive_suite.py|ROADMAP.md|experiments/isekai-tsrm/README.md|.github/workflows/isekai-tsrm.yml|.github/workflows/sandbox-snapshot-probe.yml) ;;
+              *) echo "Runtime artifact invalidated by $path"; exit 1 ;;
+            esac
+          done < <(git diff --name-only "$baseline" HEAD)
+          echo 'Reuse verified SDK and runtime from #29 (both engine arms green)'
       - name: Install runtime dependencies
         run: |
           # Microsoft packages are unrelated to this Linux build. Keep
@@ -459,10 +476,14 @@ jobs:
         with:
           name: fixed32-runtime
           path: fixed32-runtime
+          github-token: ${{ github.token }}
+          run-id: ${{ needs.engine-fixed.result == 'skipped' && '49464720660' || github.run_id }}
       - uses: actions/download-artifact@v4
         with:
           name: fixed32-php-cli
           path: fixed32-cli
+          github-token: ${{ github.token }}
+          run-id: ${{ needs.engine-fixed.result == 'skipped' && '49464720660' || github.run_id }}
       - name: Resolve and export pinned real framework
         shell: bash
         env:

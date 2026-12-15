@@ -48,7 +48,13 @@ final class Http
                     'body' => (string)file_get_contents('php://input'),
                     'server' => $server,
                 ];
-                $result = self::dispatch($input, static fn(Request $request) => $handle($warm ? $resident : $factory(), $request));
+                try {
+                    $result = self::dispatch($input, static fn(Request $request) => $handle($warm ? $resident : $factory(), $request), true);
+                } catch (\Throwable $error) {
+                    // Do not log messages or request data from application exceptions.
+                    error_log('SAKER_NATIVE_ADAPTER_REJECTED phase=dispatch type='.get_class($error));
+                    throw $error;
+                }
                 if (!is_int($result['status']) || $result['status'] < 200 || $result['status'] > 599 ||
                     !is_string($result['body']) || !is_array($result['headers'])) {
                     throw new \RuntimeException('Invalid native callback response');
@@ -70,8 +76,16 @@ final class Http
         return true;
     }
 
-    public static function dispatch(array $input, callable $handle): array
+    public static function dispatch(array $input, callable $handle, bool $nativeSapi = false): array
     {
+        // Native SAPI may install its own expose_php header before dispatch.
+        // The tuple path must still start empty; never accept arbitrary headers.
+        $baseline = $nativeSapi ? headers_list() : [];
+        if ($nativeSapi && (headers_sent() || ($baseline !== [] &&
+            (!(bool)ini_get('expose_php') || $baseline !== ['X-Powered-By: PHP/'.PHP_VERSION])))) {
+            error_log('SAKER_NATIVE_ADAPTER_REJECTED phase=initial-sapi-headers');
+            throw new \RuntimeException('Unexpected initial SAPI headers');
+        }
         $server = $input['server'];
         $server['REQUEST_METHOD'] = $input['method'];
         $server['REQUEST_URI'] = $input['uri'];
@@ -110,7 +124,9 @@ final class Http
                 || $request->hasSession() || session_status() === PHP_SESSION_ACTIVE) {
                 throw new \RuntimeException('Unsupported callback response or session; use classic PHP');
             }
-            if (ob_get_level() !== $level + 1 || ob_get_length() !== 0 || headers_list() !== []) {
+            if (ob_get_level() !== $level + 1 || ob_get_length() !== 0 ||
+                ($nativeSapi && headers_sent()) || headers_list() !== $baseline) {
+                if ($nativeSapi) error_log('SAKER_NATIVE_ADAPTER_REJECTED phase=unexpected-sapi-output');
                 throw new \RuntimeException('Unexpected SAPI output; callback requires a buffered framework response');
             }
             $response->prepare($request);
@@ -127,7 +143,10 @@ final class Http
             }
             if (session_status() === PHP_SESSION_ACTIVE) session_abort();
             [$_SERVER, $_GET, $_POST, $_COOKIE, $_FILES, $_REQUEST, $_ENV, $_SESSION] = $previous;
-            header_remove();
+            if (!$nativeSapi || !headers_sent()) {
+                header_remove();
+                foreach ($baseline as $line) header($line, false);
+            }
         }
     }
 }
