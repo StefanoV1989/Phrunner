@@ -137,6 +137,9 @@ static void create(int id){
     SG(request_info).argc=0;SG(request_info).argv=NULL;
     CHECK(php_request_startup()==SUCCESS,"request startup");
     SG(headers_sent)=1;SG(request_info).no_headers=1;
+    // Exercise memory-limit updates on the custom heap with assertions
+    // enabled as well as in release; the limit must remain functional.
+    eval_ok("if(ini_set('memory_limit','32M')===false||ini_get('memory_limit')!=='32M')throw new Exception('memory limit');","custom heap memory limit");
     eval_ok(boot,"bootstrap");
     ZVAL_STRING(&a->callable,"snapshot_request");
     seal(a,id);

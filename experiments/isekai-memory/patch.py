@@ -32,6 +32,16 @@ s=s.replace(old,r'''
     } else
 #endif
     alloc_globals->mm_heap = zend_mm_init();''')
+# PHP 8.5.13's custom-storage constructor omits the hard-limit fields
+# initialized by zend_mm_init(). Restore identical defaults before any
+# allocation or INI memory_limit update. Do not bypass debug assertions.
+marker='ZEND_API zend_mm_heap *zend_mm_startup_ex('
+assert s.count(marker)==1
+prefix,tail=s.split(marker,1)
+old='\theap->limit = ZEND_MM_LIMIT_MAX;\n\theap->overflow = 0;'
+new='\theap->limit = ZEND_MM_LIMIT_MAX;\n\theap->hard_limit = ZEND_MM_LIMIT_MAX;\n\theap->hard_limit_percent = -1;\n\theap->overflow = 0;'
+assert tail.count(old)==1,'custom heap memory limit initialization changed'
+s=prefix+marker+tail.replace(old,new,1)
 p.write_text(s)
 
 p=root/'TSRM/TSRM.c';s=p.read_text()
