@@ -901,6 +901,10 @@ typedef enum {
     PR_PHASE_COUNT
 } pr_phase;
 static __thread int pr_phase_enabled;
+#ifdef SAKER_FIXED32
+// Read once per owning OS thread, never from request-mutated PHP state.
+static __thread bool pr_opt_cache,pr_opt_sync;
+#endif
 static __thread uint64_t pr_phase_ns[PR_PHASE_COUNT],pr_phase_calls[PR_PHASE_COUNT];
 static inline uint64_t pr_phase_begin(void){
     return pr_phase_enabled?pr_now_ns():0;
@@ -1607,7 +1611,7 @@ static int pr_global_matches(void){
 // slots are eligible for the bounded, non-callback restore below.
 #define PR_BOOT_OBJECT_MAX 8192
 #define PR_BOOT_PROPERTY_MAX 65536
-typedef struct {zend_object *obj;uint32_t slots;zval *values;bool *direct;bool lazy;bool dynamic_aliased;HashTable *dynamic;const void *reflection_scope,*reflection_property;HashTable *weakmap_entries;} pr_boot_object;
+typedef struct {zend_object *obj;uint32_t slots;zval *values;bool *direct;bool lazy;bool dynamic_aliased;bool dirty;HashTable *dynamic;const void *reflection_scope,*reflection_property;HashTable *weakmap_entries;} pr_boot_object;
 #ifdef SAKER_FIXED32
 extern bool saker_reflection_property_metadata(zend_object *,const void **,const void **);
 #endif
@@ -1868,6 +1872,7 @@ static int pr_object_preflight(size_t *budget){
     int ok=1;unsigned logged=0;
     for(uint32_t i=0;i<persistent_objects_count;i++){
         pr_boot_object *p=&persistent_objects[i];zend_object *obj=p->obj;
+        p->dirty=false;
         if(p->weakmap_entries){
             if(!pr_weakmap_compare(p)){ok=0;}
             continue;
@@ -1895,6 +1900,7 @@ static int pr_object_preflight(size_t *budget){
                 ok=0;continue;
             }
             if(pr_global_value_same(&p->values[k],current))continue;
+            p->dirty=true;
             if(!p->direct[k]||raw!=current||Z_PROP_FLAG_P(raw)!=0||
                !pr_plain_restore_value(&p->values[k],0,budget)||
                !pr_plain_restore_value(raw,0,budget)){
@@ -1938,6 +1944,7 @@ static int pr_object_preflight(size_t *budget){
                 if(!pr_plain_restore_value(before,0,budget))return 0;
             }ZEND_HASH_FOREACH_END();
         }
+        p->dirty|=changed;
         if(changed&&(p->lazy||!obj->properties||GC_REFCOUNT(obj->properties)!=1)){
             fprintf(stderr,"SAKER_NATIVE_OBJECT_DYNAMIC_TABLE class=%s\n",ZSTR_VAL(obj->ce->name));return 0;
         }
@@ -1950,6 +1957,11 @@ static void pr_object_apply(void){
     for(uint32_t i=0;i<persistent_objects_count;i++){
         pr_boot_object *p=&persistent_objects[i];
         if(p->reflection_property||p->weakmap_entries)continue;
+#ifdef SAKER_FIXED32
+        // Preflight still checks every property. Apply may skip a fully
+        // unchanged object; no user callbacks run between the two phases.
+        if(pr_warm_owner&&pr_opt_cache&&!p->dirty)continue;
+#endif
         for(uint32_t k=0;k<p->slots;k++){
             zval *raw=OBJ_PROP_NUM(p->obj,k);
             if(pr_global_value_same(&p->values[k],pr_global_value(raw)))continue;
@@ -2175,7 +2187,23 @@ static void pr_static_ref_dtor(zval *entry){
     pr_static_ref *p=Z_PTR_P(entry);zval_ptr_dtor(&p->owner);efree(p);
 }
 static void pr_closure_dtor(zval *entry){OBJ_RELEASE((zend_object *)Z_PTR_P(entry));}
+#ifdef SAKER_FIXED32
+typedef struct {
+    const void *data;
+    uint32_t used,count,n;
+    zend_function *functions[];
+} pr_immutable_method_plan;
+static __thread HashTable *pr_immutable_method_plans[PR_WARM_WORLD_COUNT];
+#define pr_method_plans (pr_immutable_method_plans[pr_warm_owner])
+static void pr_method_plan_dtor(zval *v){efree(Z_PTR_P(v));}
+#endif
 static void pr_function_static_release(void){
+#ifdef SAKER_FIXED32
+    if(pr_method_plans){
+        zend_hash_destroy(pr_method_plans);FREE_HASHTABLE(pr_method_plans);
+        pr_method_plans=NULL;
+    }
+#endif
     if(persistent_function_statics){
         zend_hash_destroy(persistent_function_statics);FREE_HASHTABLE(persistent_function_statics);
         persistent_function_statics=NULL;
@@ -2310,6 +2338,37 @@ static int pr_function_plan_one(zend_function *fn,HashTable *plan,size_t *budget
     zend_hash_index_add_ptr(plan,id,fn);
     return 1;
 }
+#ifdef SAKER_FIXED32
+// Only immutable, linked OPcache classes are eligible. Cache metadata
+// candidates, never runtime static tables or their values. New/mutable
+// classes still go through the full original scan on every boundary.
+// Per-world lifetime; never retain Zend pointers across generations.
+static pr_immutable_method_plan *pr_method_candidates(zend_class_entry *ce){
+    if(!pr_warm_owner||!pr_opt_cache||
+       !(ce->ce_flags&ZEND_ACC_IMMUTABLE)||!(ce->ce_flags&ZEND_ACC_LINKED))return NULL;
+    HashTable *table=&ce->function_table;
+    if(!pr_method_plans){
+        ALLOC_HASHTABLE(pr_method_plans);
+        zend_hash_init(pr_method_plans,32,NULL,pr_method_plan_dtor,0);
+    }
+    zend_ulong id=(zend_ulong)(uintptr_t)ce;
+    pr_immutable_method_plan *p=zend_hash_index_find_ptr(pr_method_plans,id);
+    if(p&&p->data==table->arData&&p->used==table->nNumUsed&&p->count==table->nNumOfElements)return p;
+    if(p)zend_hash_index_del(pr_method_plans,id);
+    if(table->nNumOfElements>8192||zend_hash_num_elements(pr_method_plans)>=8192)return NULL;
+    uint32_t n=0;zend_function *fn;
+    ZEND_HASH_FOREACH_PTR(table,fn){
+        if(fn->type==ZEND_USER_FUNCTION&&fn->op_array.static_variables)n++;
+    }ZEND_HASH_FOREACH_END();
+    p=safe_emalloc(n,sizeof(zend_function *),sizeof(*p));
+    p->data=table->arData;p->used=table->nNumUsed;p->count=table->nNumOfElements;p->n=0;
+    ZEND_HASH_FOREACH_PTR(table,fn){
+        if(fn->type==ZEND_USER_FUNCTION&&fn->op_array.static_variables)p->functions[p->n++]=fn;
+    }ZEND_HASH_FOREACH_END();
+    zend_hash_index_add_ptr(pr_method_plans,id,p);
+    return p;
+}
+#endif
 static int pr_function_preflight(HashTable *plan,size_t *budget){
     zend_function *fn;zend_class_entry *ce;
     ZEND_HASH_FOREACH_PTR(EG(function_table),fn){
@@ -2319,6 +2378,18 @@ static int pr_function_preflight(HashTable *plan,size_t *budget){
     }ZEND_HASH_FOREACH_END();
     ZEND_HASH_FOREACH_PTR(EG(class_table),ce){
         if(ce->type!=ZEND_USER_CLASS)continue;
+#ifdef SAKER_FIXED32
+        pr_immutable_method_plan *methods=pr_method_candidates(ce);
+        if(methods){
+            for(uint32_t i=0;i<methods->n;i++){
+                fn=methods->functions[i];
+                if(!pr_function_plan_one(fn,plan,budget)){
+                    fprintf(stderr,"SAKER_NATIVE_METHOD_UNRESTORABLE class=%s name=%s\n",ZSTR_VAL(ce->name),fn->common.function_name?ZSTR_VAL(fn->common.function_name):"unknown");return 0;
+                }
+            }
+            continue;
+        }
+#endif
         ZEND_HASH_FOREACH_PTR(&ce->function_table,fn){
             if(!pr_function_plan_one(fn,plan,budget)){
                 fprintf(stderr,"SAKER_NATIVE_METHOD_UNRESTORABLE class=%s name=%s\n",ZSTR_VAL(ce->name),fn->common.function_name?ZSTR_VAL(fn->common.function_name):"unknown");return 0;
@@ -3402,6 +3473,9 @@ int pr_fixed32_warm_begin(int id,const pr_request *req,pr_response *res,const ch
     if(!profile_initialized){
         const char *value=getenv("SAKER_ISEKAI_PHASE_PROFILE");
         pr_phase_enabled=value&&strcmp(value,"1")==0;
+        value=getenv("SAKER_ISEKAI_CACHE");pr_opt_cache=value&&strcmp(value,"1")==0;
+        value=getenv("SAKER_ISEKAI_SYNC_ONLY");pr_opt_sync=value&&strcmp(value,"1")==0;
+        if(pr_opt_cache||pr_opt_sync)fprintf(stderr,"ISEKAI_OPTIMIZATION cache=%d sync_only=%d\n",(int)pr_opt_cache,(int)pr_opt_sync);
         profile_initialized=1;
     }
     uint64_t phase=pr_phase_begin();
@@ -3429,7 +3503,24 @@ int pr_fixed32_warm_begin(int id,const pr_request *req,pr_response *res,const ch
     } zend_catch { F32_CHECK(0,"warm prepare bailout"); } zend_end_try();
     pr_phase_end(PR_PHASE_PREPARE,phase);
     int wait=0;
-    if(prepared)wait=pr_fixed32_warm_step(s,1,0);
+    if(prepared&&pr_opt_sync){
+        // Explicit synchronous-only contract: execute exactly once on
+        // the root stack, never replay a request that attempted to yield.
+        // All logical SAPI teardown and native snapshot guards still run.
+        volatile int good=0;
+        phase=pr_phase_begin();
+        zend_first_try {
+            zval arg,result;ZVAL_COPY(&arg,&persistent_handler);ZVAL_UNDEF(&result);
+            zend_execute_data *frame=pr_http_enter_boundary();
+            zend_call_known_fcc(&persistent_dispatch_fcc,&result,1,&arg,NULL);
+            good=EG(exception)?pr_http_consume_exit():Z_TYPE(result)==IS_TRUE;
+            pr_http_leave_boundary(frame);
+            zval_ptr_dtor(&arg);
+            if(!Z_ISUNDEF(result))zval_ptr_dtor(&result);
+        } zend_catch { F32_CHECK(0,"warm sync dispatch bailout"); } zend_end_try();
+        pr_phase_end(PR_PHASE_DISPATCH,phase);
+        pr_fixed32_warm_finish_selected(s,good,"sync-dispatch");
+    }else if(prepared)wait=pr_fixed32_warm_step(s,1,0);
     else pr_fixed32_warm_finish_selected(s,0,(const char *)stage);
     phase=pr_phase_begin();
     pr_fixed32_warm_root();

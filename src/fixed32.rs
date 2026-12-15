@@ -86,6 +86,7 @@ impl Frame{
 }
 pub fn run(rx:crossbeam_channel::Receiver<Job>,ready:std::sync::mpsc::SyncSender<()>,persistent:Option<Arc<Persistent>>,owner:usize,accelerator:bool){
     let warm=persistent.is_some();
+    let adaptive=warm&&std::env::var("SAKER_ISEKAI_ADAPTIVE").as_deref()==Ok("1");
     assert!(persistent.as_ref().is_none_or(|p|!p.auto));
     // Any unexpected native or Rust failure must not leave live detached
     // request state in a running process. The caller also checks worker join.
@@ -99,6 +100,7 @@ pub fn run(rx:crossbeam_channel::Receiver<Job>,ready:std::sync::mpsc::SyncSender
     ready.send(()).unwrap();
     let mut slots:[Option<Box<Frame>>;CAP]=std::array::from_fn(|_|None);
     let mut generations=[0u64;CAP];let mut closed=false;let mut next=0usize;
+    if adaptive{println!("ISEKAI_ADAPTIVE_READY owner={owner} max_worlds={CAP}");}
     let(mut admitted,mut completed,mut abandoned,mut peak)=(0u64,0u64,0u64,0usize);
     loop{
         for id in 0..CAP{
@@ -110,8 +112,14 @@ pub fn run(rx:crossbeam_channel::Receiver<Job>,ready:std::sync::mpsc::SyncSender
                 f.complete(id,true,warm);abandoned+=1;
             }
         }
+        let mut quantum=0usize;
         while !closed{
-            let Some(id)=(0..CAP).map(|i|(i+next)%CAP).find(|&i|slots[i].is_none()) else{break};
+            // Prefer lowest already-hot world. New worlds are opened only
+            // while previous worlds have suspended; still bound admission
+            // so a continuous stream of synchronous jobs cannot starve I/O.
+            if adaptive&&quantum>=CAP&&slots.iter().any(Option::is_some){break}
+            let start=if adaptive{0}else{next};
+            let Some(id)=(0..CAP).map(|i|(i+start)%CAP).find(|&i|slots[i].is_none()) else{break};
             let active=slots.iter().any(Option::is_some);
             let job=if active{match rx.try_recv(){Ok(j)=>Some(j),Err(crossbeam_channel::TryRecvError::Empty)=>None,Err(crossbeam_channel::TryRecvError::Disconnected)=>{closed=true;None}}}
             else{match rx.recv(){Ok(j)=>Some(j),Err(_)=>{closed=true;None}}};
@@ -130,7 +138,8 @@ pub fn run(rx:crossbeam_channel::Receiver<Job>,ready:std::sync::mpsc::SyncSender
                     }
                 }
             }else{0};
-            if warm{next=(id+1)%CAP;}
+            if warm&&!adaptive{next=(id+1)%CAP;}
+            quantum+=1;
             let mut f=Frame::new(job);admitted+=1;
             let wait=unsafe{if let Some(p)=persistent.as_ref(){
                 pr_fixed32_warm_begin(id as i32,&f.request,&mut f.response,p.bootstrap.as_ptr(),boot_generation)

@@ -10,7 +10,12 @@ output=pathlib.Path(sys.argv[6]).resolve();output.mkdir(parents=True,exist_ok=Tr
 assert framework in ('laravel','symfony')
 tracing='--tracing' in sys.argv[7:]
 profile='--profile' in sys.argv[7:]
-assert not set(sys.argv[7:])-{'--tracing','--profile'} and (not profile or tracing)
+adaptive='--adaptive' in sys.argv[7:]
+cache_enabled='--cache' in sys.argv[7:]
+sync_only='--sync' in sys.argv[7:]
+benchmark='--benchmark' in sys.argv[7:]
+assert not set(sys.argv[7:])-{'--tracing','--profile','--adaptive','--cache','--sync','--benchmark'}
+assert not (profile and benchmark) and (not (profile or adaptive or cache_enabled or sync_only or benchmark) or tracing)
 with tempfile.TemporaryDirectory(prefix='isekai-real-framework-') as td:
     root=pathlib.Path(td)
     ini=root/'php.ini'
@@ -39,14 +44,20 @@ $app->instance('request',\Illuminate\Http\Request::create('/')); $app->make(\Ill
             e['SAKER_TRACE_WARM_SHUTDOWN']='1'
             if tracing:e['SAKER_EXPERIMENTAL_FIXED32_ACCELERATOR']='1'
             if profile:e['SAKER_ISEKAI_PHASE_PROFILE']='1'
+            if adaptive:e['SAKER_ISEKAI_ADAPTIVE']='1'
+            if cache_enabled:e['SAKER_ISEKAI_CACHE']='1'
+            if sync_only:e['SAKER_ISEKAI_SYNC_ONLY']='1'
         else:e.pop('SAKER_EXPERIMENTAL_FIXED32',None)
         with socket.socket() as s:
             s.bind(('127.0.0.1',0));port=s.getsockname()[1]
         cfg=root/(mode+'.toml')
-        cfg.write_text(f'[server]\nlisten="127.0.0.1:{port}"\nphp_threads=1\nmax_inflight=32\n[application]\nroot={json.dumps(str(app))}\n[php]\nini={json.dumps(str(ini))}\npersistent={str(mode!="classic").lower()}\n')
+        owners=4 if benchmark else 1
+        cfg.write_text(f'[server]\nlisten="127.0.0.1:{port}"\nphp_threads={owners}\nmax_inflight={owners*32}\n[application]\nroot={json.dumps(str(app))}\n[php]\nini={json.dumps(str(ini))}\npersistent={str(mode!="classic").lower()}\n')
         log=output/(mode+'.log')
         with log.open('w+') as out:
-            p=subprocess.Popen([binary,'--config',str(cfg)],env=e,stdout=out,stderr=subprocess.STDOUT)
+            cpus=','.join(map(str,sorted(os.sched_getaffinity(0))[:4]))
+            command=(['taskset','-c',cpus] if benchmark else [])+[binary,'--config',str(cfg)]
+            p=subprocess.Popen(command,env=e,stdout=out,stderr=subprocess.STDOUT)
             def call(case):
                 c=http.client.HTTPConnection('127.0.0.1',port,timeout=30)
                 try:
@@ -71,20 +82,25 @@ $app->instance('request',\Illuminate\Http\Request::create('/')); $app->make(\Ill
                 rows=[call(cases[i%len(cases)]) for i in range(96)]
                 boots={r['boot'] for r in rows}
                 autos={r['autoload'] for r in rows}
-                expected=96 if mode=='classic' else 1 if mode=='warm' else 32
-                if len(boots)!=expected or len(autos)!=expected:
+                expected=96 if mode=='classic' else 1 if mode=='warm' or adaptive else 32
+                valid=(1<=len(boots)==len(autos)<=owners*expected) if benchmark else len(boots)==len(autos)==expected
+                if not valid:
                     diagnostics=list(dict.fromkeys(line for line in log.read_text().splitlines() if line.startswith('SAKER_NATIVE_')))
                     print('ISEKAI_FRAMEWORK_DIAGNOSTICS',framework,mode,flush=True)
                     for line in diagnostics:print(line,flush=True)
-                assert len(boots)==len(autos)==expected,(mode,len(boots),len(autos),log.read_text()[-12000:])
-                if mode!='classic':
+                assert valid,(mode,len(boots),len(autos),log.read_text()[-12000:])
+                if mode!='classic' and not benchmark:
                     assert {r['boot'] for r in rows[-32:]}==boots
                 if mode=='fixed32':
                     # Concurrent distinct HTTP identities; normal sync routing.
                     with concurrent.futures.ThreadPoolExecutor(max_workers=16) as pool:
                         more=list(pool.map(call,[cases[i%len(cases)] for i in range(64)]))
-                    assert {r['boot'] for r in more}<=boots
-                    assert {r['autoload'] for r in more}<=autos
+                    if benchmark:
+                        boots.update(r['boot'] for r in more);autos.update(r['autoload'] for r in more)
+                        assert len(boots)==len(autos)<=owners*expected
+                    else:
+                        assert {r['boot'] for r in more}<=boots
+                        assert {r['autoload'] for r in more}<=autos
                 if tracing:
                     def endpoint(path):
                         c=http.client.HTTPConnection('127.0.0.1',port,timeout=30)
@@ -98,7 +114,36 @@ $app->instance('request',\Illuminate\Http\Request::create('/')); $app->make(\Ill
                     assert status['opcache'] and status['jit']['on'] and status['jit']['kind']==5,status
                     for workload in suite['workloads']:
                         assert endpoint(workload['path']).decode()==workload['expected']
-                    assert {call(cases[i%len(cases)])['boot'] for i in range(64)}<=boots
+                    observed={call(cases[i%len(cases)])['boot'] for i in range(64)}
+                    if benchmark:
+                        boots.update(observed);assert len(boots)<=owners*expected
+                    else:assert observed<=boots
+                    if benchmark:
+                        # Direct host A/B (same CPU set for server and driver),
+                        # exact validated bodies and error-free wrk output.
+                        # Keep every candidate on the same fixture and binary.
+                        workload=suite['workloads'][0]
+                        lua=pathlib.Path(__file__).resolve().parents[2]/'benchmark-preflight/scripts/wrk.lua'
+                        samples=[]
+                        for repeat,concurrencies in enumerate(((1,25,64,100),(100,64,25,1))):
+                            for c in concurrencies:
+                                def load(seconds):
+                                    cmd=['taskset','-c',cpus,'wrk','-t'+str(min(c,4)),'-c'+str(c),'-d'+str(seconds)+'s','--timeout','10s','--latency','-s',str(lua),'http://127.0.0.1:'+str(port)+workload['path'],'--',workload.get('method','GET'),workload['expected']]
+                                    raw=subprocess.check_output(cmd,text=True,timeout=40)
+                                    m=re.search(r'BENCH_METRIC requests=(\d+) checked=(\d+) bad=(\d+) duration_us=(\d+) p50_us=(\d+) p95_us=(\d+) p99_us=(\d+)',raw)
+                                    assert m and 'Socket errors:' not in raw and 'Non-2xx or 3xx responses:' not in raw,raw
+                                    n,checked,bad,elapsed,p50,p95,p99=map(int,m.groups())
+                                    assert n>0 and checked==n and bad==0 and elapsed>0,raw
+                                    return {'rps':n*1e6/elapsed,'p95_ms':p95/1000,'p99_ms':p99/1000}
+                                load(2)
+                                cpu_before=time.monotonic()
+                                row=load(5)
+                                row.update(concurrency=c,repeat=repeat,adaptive=adaptive,cache=cache_enabled,sync=sync_only,wall_s=time.monotonic()-cpu_before)
+                                samples.append(row)
+                                print('ISEKAI_OPTIMIZED_SAMPLE',framework,json.dumps(row),flush=True)
+                                (output/'samples.json').write_text(json.dumps(samples,indent=2))
+                                assert endpoint(workload['path']).decode()==workload['expected']
+                        assert len(samples)==8
                     if profile:
                         workload=suite['workloads'][0]
                         def sample(_):
@@ -119,6 +164,13 @@ $app->instance('request',\Illuminate\Http\Request::create('/')); $app->make(\Ill
                 for line in log.read_text().splitlines()[-35:]:print(line,flush=True)
             assert p.returncode==0,(mode,p.returncode,log.read_text()[-12000:])
 
+            if benchmark:
+                # Routine 10k rotation is expected during throughput load.
+                # Unexpected recycle or rejection invalidates all samples.
+                content=log.read_text()
+                assert 'SAKER_NATIVE_REQUEST_REJECTED' not in content and 'SAKER_NATIVE_RECYCLE' not in content
+                assert 'ISEKAI_WARM_FIXED32_DRAINED' in content
+                print('ISEKAI_OPTIMIZED_BENCH_OK',framework,output.name,flush=True)
             if profile:
                 phases={}
                 for name,calls,ns in re.findall(r'ISEKAI_PHASE_PROFILE phase=(\w+) calls=(\d+) ns=(\d+)',log.read_text()):

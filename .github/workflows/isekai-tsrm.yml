@@ -248,6 +248,12 @@ jobs:
           set -euo pipefail
           timeout 120s python3 experiments/isekai-tsrm/warm-client.py .build-isekai-tsrm/main-target/release/phrunner 2>&1 | tee isekai-tsrm-results/warm-http.log
           grep -q ISEKAI_WARM_FIXED32_GATE_OK isekai-tsrm-results/warm-http.log
+      - name: Adaptive hot-world reuse and all 32 concurrent worlds
+        if: matrix.sdk == 'full-release' && contains(github.event.head_commit.message, '[isekai-optimized]')
+        run: |
+          set -euo pipefail
+          timeout 120s python3 experiments/isekai-tsrm/warm-client.py .build-isekai-tsrm/main-target/release/phrunner --adaptive 2>&1 | tee isekai-tsrm-results/adaptive.log
+          grep -q ISEKAI_ADAPTIVE_GATE_OK isekai-tsrm-results/adaptive.log
       - name: Fixed32 multiple owner threads, warm and classic isolation
         if: matrix.sdk == 'full-release' && !(github.event_name == 'push' && contains(github.event.head_commit.message, '[isekai-native-framework-retry]'))
         shell: bash
@@ -601,11 +607,22 @@ jobs:
             symfony) package=symfony/framework-bundle; version=8.2.1 ;;
           esac
           printf '{"name":"saker/competitive-fixture","require":{"%s":"%s"},"config":{"platform":{"php":"8.5.13"}}}\n' "$package" "$version" > "$RUNNER_TEMP/framework-vendor/composer.json"
+          suite_extra=()
+          if [[ "${{ contains(github.event.head_commit.message, '[isekai-optimized]') }}" == true ]]; then
+            case "$FRAMEWORK" in
+              laravel)
+                printf '%s\n' '{"name":"saker/competitive-fixture","require":{"laravel/framework":"13.46.0","laravel/octane":"2.27.0"},"config":{"platform":{"php":"8.5.13"}}}' > "$RUNNER_TEMP/framework-vendor/composer.json"
+                suite_extra=(--official-octane) ;;
+              symfony)
+                printf '%s\n' '{"name":"saker/competitive-fixture","require":{"symfony/framework-bundle":"8.2.1","symfony/runtime":"8.2.1"},"config":{"platform":{"php":"8.5.13"},"allow-plugins":{"symfony/runtime":true}}}' > "$RUNNER_TEMP/framework-vendor/composer.json"
+                suite_extra=(--official-symfony) ;;
+            esac
+          fi
           fixed32-cli/php -n "$(command -v composer)" --working-dir="$RUNNER_TEMP/framework-vendor" install --no-dev --no-interaction --no-scripts --prefer-dist
           fixed32-cli/php -n "$(command -v composer)" --working-dir="$RUNNER_TEMP/framework-vendor" check-platform-reqs --no-dev
           cp "$RUNNER_TEMP/framework-vendor/composer.lock" framework-results/composer.lock
           python3 "tests/${FRAMEWORK}_native_lifecycle.py" --vendor "$RUNNER_TEMP/framework-vendor/vendor" --export-app "$RUNNER_TEMP/framework-app" --output framework-results/fixture
-          python3 benchmarks/competitive_suite.py "$FRAMEWORK" "$RUNNER_TEMP/framework-suite.json"
+          python3 benchmarks/competitive_suite.py "$FRAMEWORK" "$RUNNER_TEMP/framework-suite.json" "${suite_extra[@]}"
       - name: Real framework classic, warm and Fixed32 identity and reuse
         shell: bash
         run: |
@@ -622,6 +639,29 @@ jobs:
           set -euo pipefail
           timeout 500s python3 -u experiments/isekai-tsrm/framework-client.py fixed32-runtime/phrunner fixed32-cli/php "$RUNNER_TEMP/framework-app" "$RUNNER_TEMP/framework-suite.json" '${{ matrix.framework }}' framework-results/profile --tracing --profile 2>&1 | tee framework-results/profile.log
           grep -q 'ISEKAI_FRAMEWORK_PHASE_PROFILE ${{ matrix.framework }}' framework-results/profile.log
+      - name: Optimized adaptive, cache and synchronous path acceptance then A/B
+        if: contains(github.event.head_commit.message, '[isekai-optimized]')
+        run: |
+          set -euo pipefail
+          sudo apt-get install -y wrk
+          for variant in baseline adaptive cached sync; do
+            args=()
+            case "$variant" in
+              adaptive) args=(--adaptive) ;;
+              cached) args=(--adaptive --cache) ;;
+              sync) args=(--adaptive --cache --sync) ;;
+            esac
+            timeout 500s python3 -u experiments/isekai-tsrm/framework-client.py fixed32-runtime/phrunner fixed32-cli/php "$RUNNER_TEMP/framework-app" "$RUNNER_TEMP/framework-suite.json" '${{ matrix.framework }}' "framework-results/profile-$variant" --tracing --profile "${args[@]}" 2>&1 | tee "framework-results/profile-$variant.log"
+          done
+          for variant in baseline adaptive cached sync; do
+            args=()
+            case "$variant" in
+              adaptive) args=(--adaptive) ;;
+              cached) args=(--adaptive --cache) ;;
+              sync) args=(--adaptive --cache --sync) ;;
+            esac
+            timeout 500s python3 -u experiments/isekai-tsrm/framework-client.py fixed32-runtime/phrunner fixed32-cli/php "$RUNNER_TEMP/framework-app" "$RUNNER_TEMP/framework-suite.json" '${{ matrix.framework }}' "framework-results/bench-$variant" --tracing --benchmark "${args[@]}" 2>&1 | tee "framework-results/bench-$variant.log"
+          done
       - name: Native crash backtrace
         if: always()
         run: |
