@@ -5,6 +5,8 @@ on:
     paths:
       - 'experiments/isekai-tsrm/**'
       - 'src/isekai_io.rs'
+      - 'src/libpq_pool.rs'
+      - 'src/db_profiles.rs'
       - 'src/fixed32.rs'
       - 'src/main.rs'
       - 'src/shutdown.rs'
@@ -24,6 +26,15 @@ jobs:
       fail-fast: false
       matrix:
         sdk: [minimal-debug, full-release]
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_DB: isekai
+          POSTGRES_USER: isekai
+          POSTGRES_PASSWORD: isekai-ci-password
+        ports: ['5432:5432']
+        options: --health-cmd="pg_isready -U isekai" --health-interval=10s --health-timeout=5s --health-retries=10
     steps:
       - uses: actions/checkout@v4
       - name: Install SDK dependencies
@@ -199,6 +210,16 @@ jobs:
               timeout 120s python3 experiments/isekai-tsrm/accelerator-client.py .build-isekai-tsrm/main-target/release/phrunner "$owners" "$jit" 2>&1 | tee "$log"
               grep -q "ISEKAI_ACCELERATOR_GATE_OK owners=$owners jit=$jit capacity=$((owners*32))" "$log"
             done
+          done
+      - name: Synchronous PostgreSQL pool across resident Fixed32 worlds
+        if: matrix.sdk == 'full-release'
+        shell: bash
+        run: |
+          set -euo pipefail
+          for owners in 1 4; do
+            log="isekai-tsrm-results/sync-pg-$owners.log"
+            timeout 100s python3 experiments/isekai-tsrm/sync-pg-client.py .build-isekai-tsrm/main-target/release/phrunner "$owners" 2>&1 | tee "$log"
+            grep -q "ISEKAI_SYNC_PG_GATE_OK owners=$owners" "$log"
           done
       - uses: actions/upload-artifact@v4
         if: always()

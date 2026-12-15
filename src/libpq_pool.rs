@@ -10,6 +10,10 @@ struct State {
 struct Pool{max:usize,ttl:Duration,keepalive:Option<phrunner::db_profiles::KeepAlive>,state:Mutex<State>,ready:Condvar}
 static POOLS:OnceLock<Mutex<Vec<Arc<Pool>>>>=OnceLock::new();
 static STOP:AtomicBool=AtomicBool::new(false);
+// Fixed32 can suspend with a live lease on this same OS thread. Never
+// wait for a sibling Fiber to release a session while blocking its owner.
+static FIXED32_FAIL_FAST:AtomicBool=AtomicBool::new(false);
+pub fn enable_fixed32_fail_fast(){FIXED32_FAIL_FAST.store(true,Ordering::Release);}
 static REAPER:Mutex<Vec<JoinHandle<()>>>=Mutex::new(Vec::new());
 fn registry()->&'static Mutex<Vec<Arc<Pool>>>{POOLS.get_or_init(||Mutex::new(Vec::new()))}
 fn pool(id:usize)->Option<Arc<Pool>>{registry().lock().ok()?.get(id.checked_sub(1)?).cloned()}
@@ -123,7 +127,7 @@ pub fn start_reaper()->std::io::Result<()>{
         if let Some((conn,_,_))=s.idle.pop(){s.active.insert(conn,false);*out=conn;return 2}
         if s.total<p.max{s.total+=1;return 1}
         let left=deadline.saturating_duration_since(Instant::now());
-        if left.is_zero(){s.saturated+=1;return 0}
+        if FIXED32_FAIL_FAST.load(Ordering::Acquire)||left.is_zero(){s.saturated+=1;return 0}
         let Ok((next,_))=p.ready.wait_timeout(s,left)else{return 0};s=next;
     }
 }
