@@ -930,10 +930,10 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
     };
     if experimental_fixed32 {
         if !cfg!(feature="experimental-fixed32"){return Err("Fixed32 requires an explicitly patched experimental build".into())}
-        if !php_enabled||threads!=1||inflight!=32||!local.ip().is_loopback()||handoff_sock.is_some()||tls.is_some()||persistent.is_some()||!managed.is_empty()||proxy.is_some()||private_delivery.is_some()
+        if !php_enabled||threads!=1||inflight!=32||!local.ip().is_loopback()||handoff_sock.is_some()||tls.is_some()||(persistent.is_some()&&!inline_persistent)||!managed.is_empty()||proxy.is_some()||private_delivery.is_some()
             ||std::env::var_os("SAKER_EXPERIMENTAL_ISEKAI_IO").is_some()||std::env::var_os("PHRUNNER_SAPI_PROFILE").is_some()
             ||std::env::vars_os().any(|(k,_)|k.to_str().is_some_and(|k|k.starts_with("SAKER_MYSQL_HANDLE_")||k.starts_with("PHRUNNER_NATIVE_MYSQL")||k.starts_with("PHRUNNER_PG_POOL")||k.starts_with("PHRUNNER_MYSQL_POOL")||k.starts_with("PHRUNNER_DB_POOL")||k=="PHRUNNER_EXPERIMENTAL_MYSQL_PROXY")) {
-            return Err("Fixed32 gate requires trusted loopback PHP, one thread, 32 in-flight, no persistent/managed extensions/proxy/private delivery/native DB or legacy I/O".into())
+            return Err("Fixed32 gate requires trusted loopback PHP, one thread, 32 in-flight, no auto/legacy persistent mode, managed extensions, proxy, private delivery, native DB or legacy I/O".into())
         }
     }
     if php_enabled{phrunner::db_profiles::validate()?;}
@@ -1018,7 +1018,7 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
         }
     }
     #[cfg(feature="experimental-fixed32")]
-    if experimental_fixed32 && !fixed32::compatible() {
+    if experimental_fixed32 && !fixed32::compatible(inline_persistent) {
         unsafe{pr_shutdown()};phrunner::mysql_wire::stop_native();libpq_pool::shutdown();
         return Err("Fixed32 requires disabled OPcache and PHP execution/input timers".into())
     }
@@ -1035,7 +1035,11 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
         let (fixed_ready_tx,fixed_ready_rx)=std::sync::mpsc::sync_channel::<()>(1);
         workers.push(std::thread::Builder::new().name(format!("php-{i}")).spawn(move||{
             #[cfg(feature="experimental-fixed32")]
-            if experimental_fixed32 {fixed32::run(rx,fixed_ready_tx);return}
+            if experimental_fixed32 {
+                if let Some(p)=persistent{fixed32::run_warm(rx,fixed_ready_tx,p);}
+                else{fixed32::run(rx,fixed_ready_tx);}
+                return
+            }
             unsafe{pr_thread_init()};
             let mut stats=sapi_profile::Profile::default();
             let mut scratch=MarshalScratch::default();

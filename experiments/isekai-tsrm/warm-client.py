@@ -1,0 +1,87 @@
+#!/usr/bin/env python3
+"""First Warm+Fixed32 main-runtime gate: 32 resident worlds, serial dispatch."""
+import http.client
+import json
+import os
+from pathlib import Path
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+
+binary=str(Path(sys.argv[1]).resolve())
+fixture=Path(__file__).with_name("warm-fixture.php").read_text()
+with tempfile.TemporaryDirectory() as td:
+    root=Path(td);app=root/"app";(app/"public").mkdir(parents=True);(app/"boots").mkdir()
+    (app/"public/index.php").write_text(fixture)
+    marker=app/".phrunner-generation";marker.write_text("one")
+    (root/"php.ini").write_text("max_execution_time=0\nmax_input_time=-1\nopcache.enable=0\nopcache.enable_cli=0\nprecision=14\nvariables_order=GPCS\nsession.use_only_cookies=1\nsession.use_trans_sid=0\nsession.auto_start=0\ndisplay_errors=0\nlog_errors=1\n")
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1",0));port=sock.getsockname()[1]
+    cfg=root/"server.toml"
+    cfg.write_text(f'[server]\nlisten="127.0.0.1:{port}"\nphp_threads=1\nmax_inflight=32\n[application]\nroot="app"\n[php]\nini="php.ini"\npersistent=true\n')
+    env=dict(os.environ,SAKER_EXPERIMENTAL_FIXED32="1",USE_ZEND_ALLOC="1")
+    subprocess.run([binary,"--check-config",str(cfg)],env=env,check=True,timeout=15)
+    log=root/"server.log"
+    with log.open("w+") as output:
+        p=subprocess.Popen([binary,"--config",str(cfg)],env=env,stdout=output,stderr=subprocess.STDOUT)
+        def call(token,fail=False,expected=200):
+            c=http.client.HTTPConnection("127.0.0.1",port,timeout=6)
+            try:
+                c.request("POST",f"/api?token={token}"+("&fail=1" if fail else ""),f"value=b{token}",{
+                    "Content-Type":"application/x-www-form-urlencoded","X-Probe":f"h{token}","Cookie":f"probe=c{token}"})
+                r=c.getresponse();body=r.read()
+                assert r.status==expected,(token,r.status,body,log.read_text())
+                if expected!=200:return
+                assert r.headers.get_all("X-Isekai-Token")==[str(token)]
+                assert r.headers.get_all("Set-Cookie")==[f"probe=r{token}"]
+                value=json.loads(body);assert value["token"]==token
+                return value
+            finally:c.close()
+        def wave(start):
+            return [call(start+i) for i in range(32)]
+        def ids(w):return [v["boot"] for v in w]
+        def files():return {p.name for p in (app/"boots").iterdir()}
+        try:
+            deadline=time.monotonic()+30
+            while "PHrunner listening on" not in log.read_text():
+                assert p.poll() is None and time.monotonic()<deadline,log.read_text()
+                time.sleep(.02)
+            first=wave(100);original=ids(first)
+            assert len(set(original))==32 and files()==set(original),original
+            for start in [200,300,400]:
+                assert ids(wave(start))==original,"unexpected rebootstrap during clean reuse"
+                assert files()==set(original)
+            # Reject one request and rotate only its world. Other 31 boot
+            # identities must survive this request's full Zend shutdown.
+            call(500,True,500)
+            siblings=[call(501+i) for i in range(31)]
+            assert ids(siblings)==original[1:]
+            recovered=wave(600)
+            assert ids(recovered)[1:]==original[1:] and recovered[0]["boot"]!=original[0]
+            assert len(files())==33
+            # Publish a new generation and verify all 32 independent worlds
+            # are lazily rotated, without old/new bootstrap state mixing.
+            new=app/"new-marker";new.write_text("two");new.replace(marker)
+            # Wait for a real generation observation, not just a sleep.
+            for i in range(160):
+                v=call(700+i)
+                if v["epoch"]=="two":break
+                time.sleep(.05)
+            else:raise AssertionError("generation watcher did not publish")
+            rotated=wave(1000)
+            assert all(v["epoch"]=="two" for v in rotated)
+            assert len(set(ids(rotated)))==32 and not set(ids(rotated))&set(ids(recovered))
+            assert len(files())==65,(len(files()),log.read_text())
+            assert ids(wave(1100))==ids(rotated)
+            p.send_signal(signal.SIGTERM)
+            assert p.wait(timeout=15)==0,log.read_text()
+            out=log.read_text();print(out,end="")
+            assert "ISEKAI_WARM_FIXED32_DRAINED" in out
+            assert "ISEKAI_WARM_FIXED32_READY capacity=32 dispatch=serial" in out
+            print("ISEKAI_WARM_FIXED32_GATE_OK worlds=32 retained=32 rotated=32 isolated_failure=1")
+        finally:
+            if p.poll() is None:p.kill();p.wait()
+            if p.returncode!=0:print(log.read_text())

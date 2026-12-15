@@ -161,6 +161,13 @@ jobs:
           set -euo pipefail
           timeout 120s python3 experiments/isekai-tsrm/main-client.py .build-isekai-tsrm/main-target/release/phrunner 2>&1 | tee isekai-tsrm-results/main-http.log
           grep -q SAKER_FIXED32_MAIN_GATE_OK isekai-tsrm-results/main-http.log
+      - name: Warm Fixed32 resident bootstrap ownership and rotation
+        if: matrix.sdk == 'full-release'
+        shell: bash
+        run: |
+          set -euo pipefail
+          timeout 120s python3 experiments/isekai-tsrm/warm-client.py .build-isekai-tsrm/main-target/release/phrunner 2>&1 | tee isekai-tsrm-results/warm-http.log
+          grep -q ISEKAI_WARM_FIXED32_GATE_OK isekai-tsrm-results/warm-http.log
       - uses: actions/upload-artifact@v4
         if: always()
         with:

@@ -196,8 +196,25 @@ static int pr_auto_shape(const zend_op_array *a,const char *path) {
 static void pr_auto_forget(void){
     free(pr_auto_path);pr_auto_path=NULL;pr_auto_eligible_generation=0;
 }
+#ifdef SAKER_FIXED32
+/* Slot zero is the ordinary per-thread Warm path. Slots 1..32 are the
+ * independently allocated TSRM worlds. Only the owner thread selects this
+ * index, together with TSRM; no resident zval is ever copied between slots. */
+static __thread unsigned pr_warm_owner;
+#define PR_WARM_WORLD_COUNT 33
+#endif
+#ifdef SAKER_FIXED32
+static __thread struct { zval persistent_handler; } pr_warm_storage_0[PR_WARM_WORLD_COUNT];
+#define persistent_handler (pr_warm_storage_0[pr_warm_owner].persistent_handler)
+#else
 static __thread zval persistent_handler;
+#endif
+#ifdef SAKER_FIXED32
+static __thread struct { int persistent_native_http; } pr_warm_storage_1[PR_WARM_WORLD_COUNT];
+#define persistent_native_http (pr_warm_storage_1[pr_warm_owner].persistent_native_http)
+#else
 static __thread int persistent_native_http;
+#endif
 
 ZEND_BEGIN_ARG_INFO_EX(arginfo_phrunner_callback, 0, 0, 1)
     ZEND_ARG_CALLABLE_INFO(0, callback, 0)
@@ -971,8 +988,8 @@ typedef struct {
 static __thread pr_fixed32_slot pr_fixed32_slots[PR_FIXED32_CAP];
 static __thread void *pr_fixed32_root_cache,*pr_fixed32_root_heap;
 #define F32_CHECK(c,m) do{if(!(c)){fprintf(stderr,"SAKER_FIXED32_FAIL %s\n",m);fflush(stderr);abort();}}while(0)
-int pr_fixed32_compatible(void){
-    return !pr_inline_mode&&!pr_isekai_enabled&&!INI_BOOL("opcache.enable")&&
+int pr_fixed32_compatible(int warm){
+    return pr_inline_mode==(warm?1:0)&&!pr_isekai_enabled&&!INI_BOOL("opcache.enable")&&
            INI_INT("max_execution_time")==0&&INI_INT("max_input_time")<=0;
 }
 static void pr_fixed32_root_check(void){
@@ -1099,16 +1116,66 @@ void pr_fixed32_root_shutdown(void){
  * Not a general SAPI request. All request data and response bytes cross an
  * explicit value boundary; no PHP request-allocated zval outlives shutdown.
  * A Zend bailout poisons the process, never continue in an unknown context. */
+#ifdef SAKER_FIXED32
+static __thread struct { zval persistent_dispatch; } pr_warm_storage_2[PR_WARM_WORLD_COUNT];
+#define persistent_dispatch (pr_warm_storage_2[pr_warm_owner].persistent_dispatch)
+#else
 static __thread zval persistent_dispatch;
+#endif
+#ifdef SAKER_FIXED32
+static __thread struct { zend_fcall_info_cache persistent_dispatch_fcc; } pr_warm_storage_3[PR_WARM_WORLD_COUNT];
+#define persistent_dispatch_fcc (pr_warm_storage_3[pr_warm_owner].persistent_dispatch_fcc)
+#else
 static __thread zend_fcall_info_cache persistent_dispatch_fcc;
+#endif
+#ifdef SAKER_FIXED32
+static __thread struct { int persistent_started; } pr_warm_storage_4[PR_WARM_WORLD_COUNT];
+#define persistent_started (pr_warm_storage_4[pr_warm_owner].persistent_started)
+#else
 static __thread int persistent_started;
+#endif
+#ifdef SAKER_FIXED32
+static __thread struct { uint64_t persistent_generation; } pr_warm_storage_5[PR_WARM_WORLD_COUNT];
+#define persistent_generation (pr_warm_storage_5[pr_warm_owner].persistent_generation)
+#else
 static __thread uint64_t persistent_generation;
+#endif
+#ifdef SAKER_FIXED32
+static __thread struct { unsigned persistent_count; } pr_warm_storage_6[PR_WARM_WORLD_COUNT];
+#define persistent_count (pr_warm_storage_6[pr_warm_owner].persistent_count)
+#else
 static __thread unsigned persistent_count;
+#endif
+#ifdef SAKER_FIXED32
+static __thread struct { zend_long persistent_timeout; } pr_warm_storage_7[PR_WARM_WORLD_COUNT];
+#define persistent_timeout (pr_warm_storage_7[pr_warm_owner].persistent_timeout)
+#else
 static __thread zend_long persistent_timeout;
+#endif
+#ifdef SAKER_FIXED32
+static __thread struct { int persistent_http_idle; } pr_warm_storage_8[PR_WARM_WORLD_COUNT];
+#define persistent_http_idle (pr_warm_storage_8[pr_warm_owner].persistent_http_idle)
+#else
 static __thread int persistent_http_idle;
+#endif
+#ifdef SAKER_FIXED32
+static __thread struct { HashTable *persistent_boot_shutdown; } pr_warm_storage_9[PR_WARM_WORLD_COUNT];
+#define persistent_boot_shutdown (pr_warm_storage_9[pr_warm_owner].persistent_boot_shutdown)
+#else
 static __thread HashTable *persistent_boot_shutdown;
+#endif
+#ifdef SAKER_FIXED32
+static __thread struct { zend_function *persistent_boundary_function; } pr_warm_storage_10[PR_WARM_WORLD_COUNT];
+#define persistent_boundary_function (pr_warm_storage_10[pr_warm_owner].persistent_boundary_function)
+#else
 static __thread zend_function *persistent_boundary_function;
+#endif
+#ifdef SAKER_FIXED32
+static __thread struct { int persistent_error_reporting; } pr_warm_storage_11[PR_WARM_WORLD_COUNT];
+#define persistent_error_reporting (pr_warm_storage_11[pr_warm_owner].persistent_error_reporting)
+#else
 static __thread int persistent_error_reporting;
+#endif
 
 // Keep a real internal-function frame below the userland call. Otherwise
 // zend_call_function converts the top-level unwind-exit into zend_bailout.
@@ -1187,8 +1254,18 @@ static void pr_http_free_shutdown_templates(void){
 // The baseline is owned by this Zend generation. No global INI mutations.
 #define PR_SESSION_INI_MAX 64
 typedef struct {zend_ini_entry *entry;zend_string *value;} pr_session_ini;
+#ifdef SAKER_FIXED32
+static __thread struct { pr_session_ini persistent_session_ini[PR_SESSION_INI_MAX]; } pr_warm_storage_12[PR_WARM_WORLD_COUNT];
+#define persistent_session_ini (pr_warm_storage_12[pr_warm_owner].persistent_session_ini)
+#else
 static __thread pr_session_ini persistent_session_ini[PR_SESSION_INI_MAX];
+#endif
+#ifdef SAKER_FIXED32
+static __thread struct { size_t persistent_session_ini_count; } pr_warm_storage_13[PR_WARM_WORLD_COUNT];
+#define persistent_session_ini_count (pr_warm_storage_13[pr_warm_owner].persistent_session_ini_count)
+#else
 static __thread size_t persistent_session_ini_count;
+#endif
 static void pr_session_release_ini(void){
     for(size_t i=0;i<persistent_session_ini_count;i++){
         if(persistent_session_ini[i].value)zend_string_release(persistent_session_ini[i].value);
@@ -1256,16 +1333,70 @@ static int pr_session_begin(void){
 // extension setters require a full recycle rather than a guessed reset.
 typedef struct {zend_ini_entry *entry;zend_string *value;} pr_runtime_ini;
 #define PR_RUNTIME_INI_MAX 256
+#ifdef SAKER_FIXED32
+static __thread struct { pr_runtime_ini persistent_runtime_ini[PR_RUNTIME_INI_MAX]; } pr_warm_storage_14[PR_WARM_WORLD_COUNT];
+#define persistent_runtime_ini (pr_warm_storage_14[pr_warm_owner].persistent_runtime_ini)
+#else
 static __thread pr_runtime_ini persistent_runtime_ini[PR_RUNTIME_INI_MAX];
+#endif
+#ifdef SAKER_FIXED32
+static __thread struct { size_t persistent_runtime_ini_count; } pr_warm_storage_15[PR_WARM_WORLD_COUNT];
+#define persistent_runtime_ini_count (pr_warm_storage_15[pr_warm_owner].persistent_runtime_ini_count)
+#else
 static __thread size_t persistent_runtime_ini_count;
+#endif
+#ifdef SAKER_FIXED32
+static __thread struct { zval persistent_error_handler,persistent_exception_handler; } pr_warm_storage_16[PR_WARM_WORLD_COUNT];
+#define persistent_error_handler (pr_warm_storage_16[pr_warm_owner].persistent_error_handler)
+#define persistent_exception_handler (pr_warm_storage_16[pr_warm_owner].persistent_exception_handler)
+#else
 static __thread zval persistent_error_handler,persistent_exception_handler;
+#endif
+#ifdef SAKER_FIXED32
+static __thread struct { int persistent_error_handler_depth,persistent_exception_handler_depth; } pr_warm_storage_17[PR_WARM_WORLD_COUNT];
+#define persistent_error_handler_depth (pr_warm_storage_17[pr_warm_owner].persistent_error_handler_depth)
+#define persistent_exception_handler_depth (pr_warm_storage_17[pr_warm_owner].persistent_exception_handler_depth)
+#else
 static __thread int persistent_error_handler_depth,persistent_exception_handler_depth;
+#endif
+#ifdef SAKER_FIXED32
+static __thread struct { int persistent_error_handler_mask,persistent_error_handler_mask_depth; } pr_warm_storage_18[PR_WARM_WORLD_COUNT];
+#define persistent_error_handler_mask (pr_warm_storage_18[pr_warm_owner].persistent_error_handler_mask)
+#define persistent_error_handler_mask_depth (pr_warm_storage_18[pr_warm_owner].persistent_error_handler_mask_depth)
+#else
 static __thread int persistent_error_handler_mask,persistent_error_handler_mask_depth;
+#endif
+#ifdef SAKER_FIXED32
+static __thread struct { char *persistent_timezone; } pr_warm_storage_19[PR_WARM_WORLD_COUNT];
+#define persistent_timezone (pr_warm_storage_19[pr_warm_owner].persistent_timezone)
+#else
 static __thread char *persistent_timezone;
+#endif
+#ifdef SAKER_FIXED32
+static __thread struct { php_json_error_code persistent_json_error; } pr_warm_storage_20[PR_WARM_WORLD_COUNT];
+#define persistent_json_error (pr_warm_storage_20[pr_warm_owner].persistent_json_error)
+#else
 static __thread php_json_error_code persistent_json_error;
+#endif
+#ifdef SAKER_FIXED32
+static __thread struct { int persistent_json_depth,persistent_json_max_depth; } pr_warm_storage_21[PR_WARM_WORLD_COUNT];
+#define persistent_json_depth (pr_warm_storage_21[pr_warm_owner].persistent_json_depth)
+#define persistent_json_max_depth (pr_warm_storage_21[pr_warm_owner].persistent_json_max_depth)
+#else
 static __thread int persistent_json_depth,persistent_json_max_depth;
+#endif
+#ifdef SAKER_FIXED32
+static __thread struct { php_pcre_error_code persistent_pcre_error; } pr_warm_storage_22[PR_WARM_WORLD_COUNT];
+#define persistent_pcre_error (pr_warm_storage_22[pr_warm_owner].persistent_pcre_error)
+#else
 static __thread php_pcre_error_code persistent_pcre_error;
+#endif
+#ifdef SAKER_FIXED32
+static __thread struct { zend_date_globals *persistent_date_globals; } pr_warm_storage_23[PR_WARM_WORLD_COUNT];
+#define persistent_date_globals (pr_warm_storage_23[pr_warm_owner].persistent_date_globals)
+#else
 static __thread zend_date_globals *persistent_date_globals;
+#endif
 
 // ext/date's private globals ID is not exported through php_date.h.
 // Resolve the registered module's public ZTS globals descriptor once on
@@ -1275,11 +1406,36 @@ static zend_date_globals *pr_date_globals(void){
     if(!m||!m->module_started||!m->globals_id_ptr||m->globals_size!=sizeof(zend_date_globals))return NULL;
     return TSRMG_BULK(*m->globals_id_ptr,zend_date_globals *);
 }
+#ifdef SAKER_FIXED32
+static __thread struct { uint32_t persistent_env_count; } pr_warm_storage_24[PR_WARM_WORLD_COUNT];
+#define persistent_env_count (pr_warm_storage_24[pr_warm_owner].persistent_env_count)
+#else
 static __thread uint32_t persistent_env_count;
+#endif
+#ifdef SAKER_FIXED32
+static __thread struct { zend_llist *persistent_ticks; } pr_warm_storage_25[PR_WARM_WORLD_COUNT];
+#define persistent_ticks (pr_warm_storage_25[pr_warm_owner].persistent_ticks)
+#else
 static __thread zend_llist *persistent_ticks;
+#endif
+#ifdef SAKER_FIXED32
+static __thread struct { php_stream_context *persistent_default_context; } pr_warm_storage_26[PR_WARM_WORLD_COUNT];
+#define persistent_default_context (pr_warm_storage_26[pr_warm_owner].persistent_default_context)
+#else
 static __thread php_stream_context *persistent_default_context;
+#endif
+#ifdef SAKER_FIXED32
+static __thread struct { HashTable *persistent_stream_wrappers; } pr_warm_storage_27[PR_WARM_WORLD_COUNT];
+#define persistent_stream_wrappers (pr_warm_storage_27[pr_warm_owner].persistent_stream_wrappers)
+#else
 static __thread HashTable *persistent_stream_wrappers;
+#endif
+#ifdef SAKER_FIXED32
+static __thread struct { zend_class_entry *persistent_db_classes[10]; } pr_warm_storage_28[PR_WARM_WORLD_COUNT];
+#define persistent_db_classes (pr_warm_storage_28[pr_warm_owner].persistent_db_classes)
+#else
 static __thread zend_class_entry *persistent_db_classes[10];
+#endif
 static int pr_ini_equal(zend_string *a,zend_string *b){
     return a==b||(a&&b&&zend_string_equals(a,b));
 }
@@ -1327,7 +1483,12 @@ static int pr_runtime_snapshot(void){
 // PHP arrays are copy-on-write: retaining their original value detects
 // top-level array writes without deep-copying a large route catalog.
 // Object internals and nested references are NOT frozen by this guard.
+#ifdef SAKER_FIXED32
+static __thread struct { HashTable *persistent_global_baseline; } pr_warm_storage_29[PR_WARM_WORLD_COUNT];
+#define persistent_global_baseline (pr_warm_storage_29[pr_warm_owner].persistent_global_baseline)
+#else
 static __thread HashTable *persistent_global_baseline;
+#endif
 static zval *pr_global_value(zval *value){
     if(Z_TYPE_P(value)==IS_INDIRECT)value=Z_INDIRECT_P(value);
     ZVAL_DEREF(value);
@@ -1385,11 +1546,36 @@ static int pr_global_matches(void){
 #define PR_BOOT_OBJECT_MAX 8192
 #define PR_BOOT_PROPERTY_MAX 65536
 typedef struct {zend_object *obj;uint32_t slots;zval *values;bool *direct;bool lazy;bool dynamic_aliased;HashTable *dynamic;} pr_boot_object;
+#ifdef SAKER_FIXED32
+static __thread struct { pr_boot_object *persistent_objects; } pr_warm_storage_30[PR_WARM_WORLD_COUNT];
+#define persistent_objects (pr_warm_storage_30[pr_warm_owner].persistent_objects)
+#else
 static __thread pr_boot_object *persistent_objects;
+#endif
+#ifdef SAKER_FIXED32
+static __thread struct { uint32_t persistent_objects_count; } pr_warm_storage_31[PR_WARM_WORLD_COUNT];
+#define persistent_objects_count (pr_warm_storage_31[pr_warm_owner].persistent_objects_count)
+#else
 static __thread uint32_t persistent_objects_count;
+#endif
+#ifdef SAKER_FIXED32
+static __thread struct { HashTable *persistent_object_ids; } pr_warm_storage_32[PR_WARM_WORLD_COUNT];
+#define persistent_object_ids (pr_warm_storage_32[pr_warm_owner].persistent_object_ids)
+#else
 static __thread HashTable *persistent_object_ids;
+#endif
+#ifdef SAKER_FIXED32
+static __thread struct { HashTable *persistent_closures; } pr_warm_storage_33[PR_WARM_WORLD_COUNT];
+#define persistent_closures (pr_warm_storage_33[pr_warm_owner].persistent_closures)
+#else
 static __thread HashTable *persistent_closures;
+#endif
+#ifdef SAKER_FIXED32
+static __thread struct { bool persistent_opaque_bootstrap; } pr_warm_storage_34[PR_WARM_WORLD_COUNT];
+#define persistent_opaque_bootstrap (pr_warm_storage_34[pr_warm_owner].persistent_opaque_bootstrap)
+#else
 static __thread bool persistent_opaque_bootstrap;
+#endif
 static bool pr_tracked_object(zend_object *obj){
     zend_ulong id=(zend_ulong)(uintptr_t)obj;
     return (persistent_object_ids&&zend_hash_index_exists(persistent_object_ids,id))||
@@ -1629,7 +1815,12 @@ static void pr_object_apply(void){
 // materialized static table has no baseline; recycle rather than guess
 // defaults, especially for inherited statics and dynamic class loading.
 typedef struct {zend_class_entry *ce;uint32_t count;zval *table;zval *values;bool *direct;} pr_boot_static;
+#ifdef SAKER_FIXED32
+static __thread struct { HashTable *persistent_class_statics; } pr_warm_storage_35[PR_WARM_WORLD_COUNT];
+#define persistent_class_statics (pr_warm_storage_35[pr_warm_owner].persistent_class_statics)
+#else
 static __thread HashTable *persistent_class_statics;
+#endif
 static void pr_static_entry_dtor(zval *entry){
     pr_boot_static *p=Z_PTR_P(entry);
     if(p->values){
@@ -1709,8 +1900,18 @@ static void pr_static_apply(void){
 // opcodes, including shared inherited method tables and fake closures.
 typedef struct {HashTable *table;HashTable *values;HashTable *refs;} pr_function_static;
 typedef struct {zval owner;uint32_t count;} pr_static_ref;
+#ifdef SAKER_FIXED32
+static __thread struct { HashTable *persistent_static_refs; } pr_warm_storage_36[PR_WARM_WORLD_COUNT];
+#define persistent_static_refs (pr_warm_storage_36[pr_warm_owner].persistent_static_refs)
+#else
 static __thread HashTable *persistent_static_refs;
+#endif
+#ifdef SAKER_FIXED32
+static __thread struct { HashTable *persistent_function_statics; } pr_warm_storage_37[PR_WARM_WORLD_COUNT];
+#define persistent_function_statics (pr_warm_storage_37[pr_warm_owner].persistent_function_statics)
+#else
 static __thread HashTable *persistent_function_statics;
+#endif
 static void pr_function_static_dtor(zval *entry){
     pr_function_static *p=Z_PTR_P(entry);
     if(p->values){zend_hash_destroy(p->values);FREE_HASHTABLE(p->values);}
@@ -2612,6 +2813,13 @@ int pr_persistent_execute(const pr_request *req,pr_response *res,const char *boo
         if(!persistent_boot(bootstrap,generation)) return -1;
         if(req->profile)res->startup_ns=pr_elapsed(begin,pr_now_ns());
     }
+#ifdef SAKER_FIXED32
+    if(pr_warm_owner&&!persistent_native_http){
+        /* First integration gate supports the real native SAPI contract,
+         * never silently switch to the legacy tuple adapter. */
+        pr_persistent_shutdown();res->failed=1;return -1;
+    }
+#endif
     ++persistent_count;
     uint64_t execute_begin=req->profile?pr_now_ns():0;
     if(persistent_native_http){
@@ -2732,3 +2940,52 @@ int pr_auto_execute(const pr_request *req,pr_response *res,uint64_t generation){
     if(!persistent_started)pr_auto_forget();
     return rc;
 }
+
+
+#ifdef SAKER_FIXED32
+/* Phase 1: isolate all existing Warm lifecycle metadata and execute the
+ * existing guarded native HTTP lifecycle in selected TSRM worlds. There
+ * are 32 retained bootstraps but only one executing callback at a time.
+ * Do not suspend across this synchronous C boundary. Phase 2 will split
+ * prepare/dispatch/cleanup and join the readiness scheduler. */
+static void pr_fixed32_warm_select(int id){
+    pr_fixed32_root_check();
+    F32_CHECK(pr_warm_owner==0&&id>=0&&id<PR_FIXED32_CAP,"warm owner admission");
+    pr_fixed32_slot *s=&pr_fixed32_slots[id];
+    if(!s->created){F32_CHECK(saker_tsrm_probe_create(id),"warm slot create");s->created=1;}
+    F32_CHECK(saker_tsrm_probe_select(id),"warm slot select");
+    pr_warm_owner=(unsigned)id+1;
+    F32_CHECK(tsrm_get_ls_cache()!=pr_fixed32_root_cache,"warm distinct TSRM");
+    F32_CHECK(!pr_registration_open&&!pr_auto_registered,"warm registration boundary");
+}
+static void pr_fixed32_warm_root(void){
+    F32_CHECK(pr_warm_owner!=0&&!pr_registration_open,"warm root transition");
+    pr_diagnostic_response=NULL;pr_diagnostic_mode=0;
+    pr_warm_owner=0;
+    pr_fixed32_restore_root();
+}
+int pr_fixed32_warm_execute(int id,const pr_request *req,pr_response *res,const char *path,uint64_t generation){
+    pr_fixed32_warm_select(id);
+    if(!persistent_started||persistent_generation!=generation||persistent_count>=10000){
+        fprintf(stderr,"ISEKAI_WARM_SLOT_BOOT slot=%d generation=%llu\n",id,(unsigned long long)generation);
+    }
+    int rc=pr_persistent_execute(req,res,path,generation);
+    F32_CHECK(!SG(server_context),"warm logical SAPI detached");
+    if(persistent_started){
+        F32_CHECK(persistent_http_idle&&!EG(current_execute_data)&&!EG(active_fiber)&&!zend_fiber_switch_blocked(),"warm resident idle boundary");
+        F32_CHECK(zend_mm_get_heap()!=pr_fixed32_root_heap,"warm distinct heap");
+    }
+    pr_fixed32_warm_root();
+    return rc;
+}
+void pr_fixed32_warm_shutdown(void){
+    pr_fixed32_root_check();
+    for(int id=0;id<PR_FIXED32_CAP;id++){
+        if(!pr_fixed32_slots[id].created)continue;
+        pr_fixed32_warm_select(id);
+        pr_persistent_shutdown();
+        pr_fixed32_warm_root();
+    }
+    pr_fixed32_root_shutdown();
+}
+#endif

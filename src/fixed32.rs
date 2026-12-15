@@ -5,14 +5,16 @@ use isekai_fixed32_readiness as broker;
 use std::os::fd::{AsRawFd,FromRawFd,OwnedFd};
 const CAP:usize=32;
 extern "C"{
-    fn pr_fixed32_compatible()->i32;
+    fn pr_fixed32_compatible(warm:i32)->i32;
+    fn pr_fixed32_warm_execute(id:i32,req:*const NativeRequest,res:*mut NativeResponse,path:*const c_char,generation:u64)->i32;
+    fn pr_fixed32_warm_shutdown();
     fn pr_fixed32_root_init()->i32;
     fn pr_fixed32_begin(id:i32,req:*const NativeRequest,res:*mut NativeResponse)->i32;
     fn pr_fixed32_resume(id:i32,cancel:i32)->i32;
     fn pr_fixed32_end(id:i32)->i32;
     fn pr_fixed32_root_shutdown();
 }
-pub fn compatible()->bool{unsafe{pr_fixed32_compatible()!=0}}
+pub fn compatible(warm:bool)->bool{unsafe{pr_fixed32_compatible(i32::from(warm))!=0}}
 struct Frame {
     job:Job,
     // Buffers and all pointed-to fields remain allocated until native end.
@@ -55,9 +57,12 @@ impl Frame{
         self.ticket=broker::isekai_ready_submit(id as u32,self.generation,fd.as_raw_fd(),5000);
         assert_ne!(self.ticket,0);self.timer=Some(fd);
     }
-    fn complete(mut self:Box<Self>,id:usize,abandoned:bool){
+    fn complete(self:Box<Self>,id:usize,abandoned:bool){
         assert!(self.timer.is_none());
         let rc=unsafe{pr_fixed32_end(id as i32)};
+        self.respond(rc,abandoned);
+    }
+    fn respond(mut self:Box<Self>,rc:i32,abandoned:bool){
         let out=&mut self.response;
         let status=StatusCode::from_u16(out.status as u16).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
         let body=copy_bytes(out.body,out.body_len);let headers=copy_bytes(out.headers,out.headers_len);
@@ -135,4 +140,35 @@ pub fn run(rx:crossbeam_channel::Receiver<Job>,ready:std::sync::mpsc::SyncSender
     unsafe{pr_fixed32_root_shutdown()};
     assert_eq!(admitted,completed+abandoned);
     println!("SAKER_FIXED32_MAIN_DRAINED admitted={admitted} completed={completed} abandoned={abandoned} peak={peak}");
+}
+
+
+/// First integration gate: use existing native Warm request restoration in
+/// each of 32 independently retained worlds. Round-robin selection deliberately
+/// visits every world even under sequential load, to exercise ownership.
+/// No concurrency claim until the native callback boundary can suspend safely.
+pub fn run_warm(rx:crossbeam_channel::Receiver<Job>,ready:std::sync::mpsc::SyncSender<()>,p:Arc<Persistent>){
+    struct FailClosed;
+    impl Drop for FailClosed{fn drop(&mut self){if std::thread::panicking(){std::process::abort()}}}
+    let _guard=FailClosed;
+    assert!(!p.auto);
+    assert_eq!(unsafe{pr_fixed32_root_init()},1);
+    println!("ISEKAI_WARM_FIXED32_READY capacity=32 dispatch=serial");
+    ready.send(()).unwrap();
+    let(mut next,mut requests)=(0usize,0u64);
+    while let Ok(job)=rx.recv(){
+        if job.reply.as_ref().is_none_or(|r|r.is_closed()){continue}
+        let generation=match p.generation(){
+            Ok(g)=>g,Err(_)=>{
+                if let Some(tx)=job.reply{let _=tx.send(plain(StatusCode::SERVICE_UNAVAILABLE,"Persistent generation unavailable"));}
+                continue
+            }
+        };
+        let mut f=Frame::new(job);
+        let id=next;next=(next+1)%CAP;
+        let rc=unsafe{pr_fixed32_warm_execute(id as i32,&f.request,&mut f.response,p.bootstrap.as_ptr(),generation)};
+        let abandoned=f.closed();f.respond(rc,abandoned);requests+=1;
+    }
+    unsafe{pr_fixed32_warm_shutdown()};
+    println!("ISEKAI_WARM_FIXED32_DRAINED requests={requests}");
 }
