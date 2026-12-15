@@ -571,6 +571,7 @@ jobs:
         run: |
           set -euo pipefail
           baseline=06d7e5677900611b93051a103538ff3376099eeb
+          if [[ "${{ contains(github.event.head_commit.message, '[isekai-warm-pair]') }}" == true ]]; then baseline=a41968d8a60f1ba5f4ad36445c839657cb0ebadc; fi
           git merge-base --is-ancestor "$baseline" HEAD
           while IFS= read -r path; do
             case "$path" in
@@ -578,7 +579,7 @@ jobs:
               *) echo "Runtime artifact invalidated by $path"; exit 1 ;;
             esac
           done < <(git diff --name-only "$baseline" HEAD)
-          echo 'Reuse verified SDK and runtime from #39 (engine and real frameworks green)'
+          echo "Reuse verified SDK and runtime from source $baseline (engine and real frameworks green)"
       - name: Install runtime dependencies
         run: |
           # Microsoft packages are unrelated to this Linux build. Keep
@@ -596,13 +597,13 @@ jobs:
           name: fixed32-runtime
           path: fixed32-runtime
           github-token: ${{ github.token }}
-          run-id: ${{ needs.engine-fixed.result == 'skipped' && '49472572988' || github.run_id }}
+          run-id: ${{ needs.engine-fixed.result == 'skipped' && (contains(github.event.head_commit.message, '[isekai-warm-pair]') && '49496271571' || '49472572988') || github.run_id }}
       - uses: actions/download-artifact@v4
         with:
           name: fixed32-php-cli
           path: fixed32-cli
           github-token: ${{ github.token }}
-          run-id: ${{ needs.engine-fixed.result == 'skipped' && '49472572988' || github.run_id }}
+          run-id: ${{ needs.engine-fixed.result == 'skipped' && (contains(github.event.head_commit.message, '[isekai-warm-pair]') && '49496271571' || '49472572988') || github.run_id }}
       - name: Resolve and export pinned real framework
         shell: bash
         env:
@@ -618,7 +619,7 @@ jobs:
           esac
           printf '{"name":"saker/competitive-fixture","require":{"%s":"%s"},"config":{"platform":{"php":"8.5.13"}}}\n' "$package" "$version" > "$RUNNER_TEMP/framework-vendor/composer.json"
           suite_extra=()
-          if [[ "${{ contains(github.event.head_commit.message, '[isekai-optimized]') || contains(github.event.head_commit.message, '[isekai-restore-plan]') }}" == true ]]; then
+          if [[ "${{ contains(github.event.head_commit.message, '[isekai-optimized]') || contains(github.event.head_commit.message, '[isekai-restore-plan]') || contains(github.event.head_commit.message, '[isekai-warm-pair]') }}" == true ]]; then
             case "$FRAMEWORK" in
               laravel)
                 printf '%s\n' '{"name":"saker/competitive-fixture","require":{"laravel/framework":"13.46.0","laravel/octane":"2.27.0"},"config":{"platform":{"php":"8.5.13"}}}' > "$RUNNER_TEMP/framework-vendor/composer.json"
@@ -697,6 +698,48 @@ jobs:
             fi
             timeout 500s python3 -u "$client" "${common[@]}" "framework-results/bench-$variant" --tracing --benchmark --focused "${args[@]}" 2>&1 | tee "framework-results/bench-$variant.log"
           done
+      - name: Repeated same-host Warm versus Isekai (ABBA)
+        if: contains(github.event.head_commit.message, '[isekai-warm-pair]')
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get install -y wrk
+          sha256sum fixed32-runtime/phrunner fixed32-cli/php | tee framework-results/paired-binary-sha256.txt
+          lscpu | tee framework-results/paired-cpu.txt
+          client=experiments/isekai-tsrm/framework-client.py
+          common=(fixed32-runtime/phrunner fixed32-cli/php "$RUNNER_TEMP/framework-app" "$RUNNER_TEMP/framework-suite.json" '${{ matrix.framework }}')
+          for variant in warm-a isekai-a isekai-b warm-b; do
+            args=()
+            if [[ "$variant" == warm-* ]]; then
+              args=(--legacy)
+            else
+              args=(--adaptive --cache --sync --prewarm --direct --restore-plan)
+              if [[ '${{ matrix.framework }}' == symfony ]]; then args+=(--neutral --dispatcher); fi
+            fi
+            timeout 500s python3 -u "$client" "${common[@]}" "framework-results/paired-$variant" --tracing --benchmark --focused "${args[@]}" 2>&1 | tee "framework-results/paired-$variant.log"
+          done
+          python3 - <<'PY'
+          import json,pathlib,statistics
+          root=pathlib.Path('framework-results')
+          report={}
+          for variant in ('warm-a','isekai-a','isekai-b','warm-b'):
+              rows=json.loads((root/('paired-'+variant)/'samples.json').read_text())
+              assert len(rows)==4
+              report[variant]={str(c):[r['rps'] for r in rows if r['concurrency']==c] for c in (1,64)}
+          for mode in ('warm','isekai'):
+              report[mode]={str(c):statistics.mean(report[mode+'-a'][str(c)]+report[mode+'-b'][str(c)]) for c in (1,64)}
+          (root/'paired-summary.json').write_text(json.dumps(report,indent=2))
+          print('ISEKAI_WARM_PAIRED_SUMMARY',json.dumps(report),flush=True)
+          PY
+      - name: Diagnostic native Warm (no Fixed32; must pass identity gate before timing)
+        if: contains(github.event.head_commit.message, '[isekai-warm-pair]')
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -euo pipefail
+          client=experiments/isekai-tsrm/framework-client.py
+          common=(fixed32-runtime/phrunner fixed32-cli/php "$RUNNER_TEMP/framework-app" "$RUNNER_TEMP/framework-suite.json" '${{ matrix.framework }}')
+          timeout 500s python3 -u "$client" "${common[@]}" framework-results/native-warm-diagnostic --tracing --native-warm --benchmark --focused 2>&1 | tee framework-results/native-warm-diagnostic.log
       - name: Native crash backtrace
         if: always()
         run: |
