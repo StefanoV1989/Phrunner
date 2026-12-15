@@ -488,7 +488,7 @@ jobs:
   framework-fixed32:
     name: Fixed32 real ${{ matrix.framework }} compatibility
     needs: engine-fixed
-    if: ${{ always() && !cancelled() && ((needs.engine-fixed.result == 'success' && (github.event_name != 'workflow_dispatch' || inputs.database == 'both')) || (needs.engine-fixed.result == 'skipped' && github.event_name == 'push' && contains(github.event.head_commit.message, '[isekai-framework-retry]'))) }}
+    if: ${{ always() && !cancelled() && !(github.event_name == 'push' && contains(github.event.head_commit.message, '[isekai-boundary-retry]')) && ((needs.engine-fixed.result == 'success' && (github.event_name != 'workflow_dispatch' || inputs.database == 'both')) || (needs.engine-fixed.result == 'skipped' && github.event_name == 'push' && contains(github.event.head_commit.message, '[isekai-framework-retry]'))) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     strategy:
@@ -503,15 +503,15 @@ jobs:
         if: needs.engine-fixed.result == 'skipped'
         run: |
           set -euo pipefail
-          baseline=db53f963767f3ae82cfa0ddaac88fcb831256e99
+          baseline=06d7e5677900611b93051a103538ff3376099eeb
           git merge-base --is-ancestor "$baseline" HEAD
           while IFS= read -r path; do
             case "$path" in
-              adapters/php/src/*|experiments/isekai-tsrm/framework-client.py|tests/laravel_native_lifecycle.py|tests/symfony_native_lifecycle.py|benchmarks/competitive_suite.py|ROADMAP.md|experiments/isekai-tsrm/README.md|.github/workflows/isekai-tsrm.yml|.github/workflows/sandbox-snapshot-probe.yml) ;;
+              adapters/php/src/*|experiments/isekai-tsrm/boundary-client.py|experiments/isekai-tsrm/boundary-fixture.php|experiments/isekai-tsrm/framework-client.py|tests/laravel_native_lifecycle.py|tests/symfony_native_lifecycle.py|benchmarks/competitive_suite.py|ROADMAP.md|experiments/isekai-tsrm/README.md|.github/workflows/isekai-tsrm.yml|.github/workflows/sandbox-snapshot-probe.yml) ;;
               *) echo "Runtime artifact invalidated by $path"; exit 1 ;;
             esac
           done < <(git diff --name-only "$baseline" HEAD)
-          echo 'Reuse verified SDK and runtime from #36 (main and Warm engine gates green)'
+          echo 'Reuse verified SDK and runtime from #39 (engine and real frameworks green)'
       - name: Install runtime dependencies
         run: |
           # Microsoft packages are unrelated to this Linux build. Keep
@@ -529,13 +529,13 @@ jobs:
           name: fixed32-runtime
           path: fixed32-runtime
           github-token: ${{ github.token }}
-          run-id: ${{ needs.engine-fixed.result == 'skipped' && '49470898791' || github.run_id }}
+          run-id: ${{ needs.engine-fixed.result == 'skipped' && '49472572988' || github.run_id }}
       - uses: actions/download-artifact@v4
         with:
           name: fixed32-php-cli
           path: fixed32-cli
           github-token: ${{ github.token }}
-          run-id: ${{ needs.engine-fixed.result == 'skipped' && '49470898791' || github.run_id }}
+          run-id: ${{ needs.engine-fixed.result == 'skipped' && '49472572988' || github.run_id }}
       - name: Resolve and export pinned real framework
         shell: bash
         env:
@@ -581,3 +581,84 @@ jobs:
             framework-results
             !framework-results/core.*
             framework-results/*.backtrace.txt
+
+  boundary-fixed32:
+    name: Fixed32 retained binary ${{ matrix.gate }}
+    needs: engine-fixed
+    if: ${{ always() && !cancelled() && ((needs.engine-fixed.result == 'skipped' && github.event_name == 'push' && contains(github.event.head_commit.message, '[isekai-boundary-retry]')) || (needs.engine-fixed.result == 'success' && !(github.event_name == 'push' && contains(github.event.head_commit.message, '[isekai-native-framework-retry]')))) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        gate: ${{ fromJSON(needs.engine-fixed.result == 'skipped' && '["negative","multi-owner","accelerator"]' || '["negative"]') }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Verify test-only retry source and retained runtime
+        if: needs.engine-fixed.result == 'skipped'
+        run: |
+          set -euo pipefail
+          baseline=06d7e5677900611b93051a103538ff3376099eeb
+          git merge-base --is-ancestor "$baseline" HEAD
+          while IFS= read -r path; do
+            case "$path" in
+              experiments/isekai-tsrm/boundary-client.py|experiments/isekai-tsrm/boundary-fixture.php|.github/workflows/isekai-tsrm.yml|ROADMAP.md) ;;
+              *) echo "Runtime artifact invalidated by $path"; exit 1 ;;
+            esac
+          done < <(git diff --name-only "$baseline" HEAD)
+          echo 'Reuse exact tested runtime #39 without a build'
+      - name: Install runtime dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get -o Acquire::Retries=3 update
+          sudo apt-get install -y libxml2-dev libssl-dev libcurl4-openssl-dev libonig-dev libicu-dev libpq-dev libzip-dev libjpeg-dev libpng-dev libfreetype6-dev libsodium-dev libsqlite3-dev zlib1g-dev
+      - uses: actions/download-artifact@v4
+        with:
+          name: fixed32-runtime
+          path: fixed32-runtime
+          github-token: ${{ github.token }}
+          run-id: ${{ needs.engine-fixed.result == 'skipped' && '49472572988' || github.run_id }}
+      - name: Run selected isolation gate
+        shell: bash
+        env:
+          GATE: ${{ matrix.gate }}
+        run: |
+          set -euo pipefail
+          chmod +x fixed32-runtime/phrunner
+          ldd fixed32-runtime/phrunner | tee runtime-libraries.log
+          if grep -q 'not found' runtime-libraries.log; then exit 1; fi
+          mkdir -p isekai-tsrm-results
+          case "$GATE" in
+            negative)
+              timeout 100s python3 -u experiments/isekai-tsrm/boundary-client.py fixed32-runtime/phrunner 2>&1 | tee isekai-tsrm-results/boundaries.log
+              grep -q ISEKAI_BOUNDARY_GATE_OK isekai-tsrm-results/boundaries.log
+              ;;
+            multi-owner)
+              for owners in 2 4; do
+                for mode in classic warm; do
+                  log="isekai-tsrm-results/main-multi-$owners-$mode.log"
+                  timeout 120s python3 experiments/isekai-tsrm/multi-client.py fixed32-runtime/phrunner "$owners" "$mode" 2>&1 | tee "$log"
+                  grep -q "ISEKAI_MULTI_GATE_OK owners=$owners mode=$mode capacity=$((owners*32))" "$log"
+                done
+              done
+              ;;
+            accelerator)
+              for owners in 1 4; do
+                for jit in disable function tracing; do
+                  log="isekai-tsrm-results/accelerator-$owners-$jit.log"
+                  timeout 120s python3 experiments/isekai-tsrm/accelerator-client.py fixed32-runtime/phrunner "$owners" "$jit" 2>&1 | tee "$log"
+                  grep -q "ISEKAI_ACCELERATOR_GATE_OK owners=$owners jit=$jit capacity=$((owners*32))" "$log"
+                done
+              done
+              ;;
+            *) exit 1 ;;
+          esac
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: isekai-tsrm-boundary-${{ matrix.gate }}
+          path: |
+            isekai-tsrm-results
+            runtime-libraries.log
