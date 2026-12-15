@@ -26,7 +26,9 @@ final class Symfony
             // Force materialization of the metadata class's static table,
             // not an artificial HTTP request and not a route/controller call.
             // Reflection is temporary; no opaque reflector is retained.
-            (new \ReflectionClass(ArgumentMetadataFactory::class))->getStaticProperties();
+            foreach ([ArgumentMetadataFactory::class, \Symfony\Component\HttpFoundation\JsonResponse::class] as $metadataClass) {
+                (new \ReflectionClass($metadataClass))->getStaticProperties();
+            }
             $stack = $container->get('request_stack');
             if (!$stack instanceof RequestStack || $stack->getCurrentRequest() !== null) {
                 throw new \RuntimeException('Native warm bootstrap requires a neutral request stack');

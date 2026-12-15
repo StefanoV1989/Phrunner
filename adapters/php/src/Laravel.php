@@ -70,6 +70,12 @@ final class Laravel
                 foreach ([\Carbon\Carbon::class, \Carbon\CarbonImmutable::class, \Illuminate\Support\Carbon::class] as $dateClass) {
                     (new \ReflectionClass($dateClass))->getStaticProperties();
                 }
+                // JsonResponse can inherit an OPcache immutable class entry
+                // with lazy runtime statics and unresolved constant flags.
+                // Materialize only known neutral class metadata before snapshot.
+                foreach ([\Symfony\Component\HttpFoundation\JsonResponse::class, \Illuminate\Http\JsonResponse::class] as $responseClass) {
+                    (new \ReflectionClass($responseClass))->getStaticProperties();
+                }
                 // Materialize the ordinary auth/view manager graph before
                 // snapshot. Their service-provider closures form cycles if
                 // the entire graph is first created and dropped per request.

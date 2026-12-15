@@ -8,10 +8,14 @@ suite=json.loads(pathlib.Path(sys.argv[4]).read_text())
 framework=sys.argv[5]
 output=pathlib.Path(sys.argv[6]).resolve();output.mkdir(parents=True,exist_ok=True)
 assert framework in ('laravel','symfony')
+tracing='--tracing' in sys.argv[7:]
+assert not set(sys.argv[7:])-{'--tracing'}
 with tempfile.TemporaryDirectory(prefix='isekai-real-framework-') as td:
     root=pathlib.Path(td)
     ini=root/'php.ini'
     ini.write_text('max_execution_time=0\nmax_input_time=-1\nopcache.enable=0\nopcache.enable_cli=0\nvariables_order=GPCS\nsession.use_only_cookies=1\nsession.use_trans_sid=0\nsession.auto_start=0\ndisplay_errors=0\nlog_errors=1\n')
+    if tracing:
+        ini.write_text(ini.read_text().replace('opcache.enable=0','opcache.enable=1').replace('opcache.enable_cli=0','opcache.enable_cli=1')+'opcache.validate_timestamps=0\nopcache.file_update_protection=0\nopcache.force_restart_timeout=0\nopcache.protect_memory=0\nopcache.memory_consumption=128\nopcache.jit=tracing\nopcache.jit_buffer_size=128M\n')
     env=dict(os.environ,**suite['environment'])
     env.update(suite['warm_env'])
     env.update(SAKER_COMPARE_CALLBACK='1',USE_ZEND_ALLOC='1',PHP_INI_SCAN_DIR='')
@@ -27,11 +31,12 @@ $app->instance('request',\Illuminate\Http\Request::create('/')); $app->make(\Ill
     else:
         code=r"""require 'vendor/autoload.php';require 'Kernel.php';$kernel=new FixtureKernel('preflight');$kernel->boot();$kernel->shutdown();"""
         subprocess.run([php,'-c',str(ini),'-r',code],cwd=app,env=env,check=True,timeout=60)
-    for mode in ('classic','warm','fixed32'):
+    for mode in (('fixed32',) if tracing else ('classic','warm','fixed32')):
         e=dict(env)
         if mode=='fixed32':
             e['SAKER_EXPERIMENTAL_FIXED32']='1'
             e['SAKER_TRACE_WARM_SHUTDOWN']='1'
+            if tracing:e['SAKER_EXPERIMENTAL_FIXED32_ACCELERATOR']='1'
         else:e.pop('SAKER_EXPERIMENTAL_FIXED32',None)
         with socket.socket() as s:
             s.bind(('127.0.0.1',0));port=s.getsockname()[1]
@@ -78,6 +83,22 @@ $app->instance('request',\Illuminate\Http\Request::create('/')); $app->make(\Ill
                         more=list(pool.map(call,[cases[i%len(cases)] for i in range(64)]))
                     assert {r['boot'] for r in more}<=boots
                     assert {r['autoload'] for r in more}<=autos
+                if tracing:
+                    def endpoint(path):
+                        c=http.client.HTTPConnection('127.0.0.1',port,timeout=30)
+                        try:
+                            c.request('GET',path)
+                            r=c.getresponse();body=r.read()
+                            assert r.status==200,(path,r.status,body[:400])
+                            return body
+                        finally:c.close()
+                    status=json.loads(endpoint('/__jit'))
+                    assert status['opcache'] and status['jit']['on'] and status['jit']['kind']==5,status
+                    for workload in suite['workloads']:
+                        assert endpoint(workload['path']).decode()==workload['expected']
+                    assert {call(cases[i%len(cases)])['boot'] for i in range(64)}<=boots
+                    print('ISEKAI_FRAMEWORK_TRACING_OK',framework,json.dumps(status),flush=True)
+                assert 'SAKER_NATIVE_RECYCLE' not in log.read_text() if mode=='fixed32' else True
                 print('ISEKAI_FRAMEWORK_GATE_OK',framework,mode,'boots='+str(len(boots)),flush=True)
                 (output/(mode+'.json')).write_text(json.dumps({'framework':framework,'mode':mode,'boots':len(boots),'rows':rows},indent=2))
             finally:

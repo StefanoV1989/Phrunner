@@ -29,7 +29,7 @@ jobs:
           git merge-base --is-ancestor "$baseline" HEAD
           while IFS= read -r path; do
             case "$path" in
-              experiments/isekai-tsrm/boundary-client.py|experiments/isekai-tsrm/boundary-fixture.php|.github/workflows/isekai-tsrm.yml|.github/workflows/isekai-competitive.yml|benchmarks/competitive_framework.py|ROADMAP.md) ;;
+              adapters/php/src/Laravel.php|adapters/php/src/Symfony.php|experiments/isekai-tsrm/framework-client.py|experiments/isekai-tsrm/boundary-client.py|experiments/isekai-tsrm/boundary-fixture.php|.github/workflows/isekai-tsrm.yml|.github/workflows/isekai-competitive.yml|benchmarks/competitive_framework.py|ROADMAP.md) ;;
               *) echo "Runtime artifact invalidated by $path"; exit 1 ;;
             esac
           done < <(git diff --name-only "$baseline" HEAD)
@@ -79,8 +79,10 @@ jobs:
           opcache.protect_memory=0
           opcache.memory_consumption=128
           INI
-          bash scripts/build-competitive-images.sh
-          docker run --rm -v "$RUNNER_TEMP/isekai-bin:/opt/phrunner:ro" saker-competitive-native /opt/phrunner/phrunner --help
+          if [[ "${{ contains(github.event.head_commit.message, '[isekai-routing-probe]') }}" != true ]]; then
+            bash scripts/build-competitive-images.sh
+            docker run --rm -v "$RUNNER_TEMP/isekai-bin:/opt/phrunner:ro" saker-competitive-native /opt/phrunner/phrunner --help
+          fi
       - name: Prepare same framework fixture for all arms
         env:
           FRAMEWORK: ${{ matrix.framework }}
@@ -105,12 +107,22 @@ jobs:
           python3 "tests/${FRAMEWORK}_native_lifecycle.py" --vendor "$base/vendor-source/vendor" --export-app "$base/app" --output competitive-results/fixture
           chmod -R a+rwX "$base/app/storage"
           if [ -d "$base/app/bootstrap/cache" ]; then chmod -R a+rwX "$base/app/bootstrap/cache"; fi
-          if [ "$FRAMEWORK" = symfony ]; then
-            docker run --rm -v "$base/app:/app" --entrypoint php saker-competitive-fpm -r 'require "/app/vendor/autoload.php"; require "/app/Kernel.php"; $k=new FixtureKernel("preflight");$k->boot();$k->shutdown();'
+          if [[ "$FRAMEWORK" = symfony && "${{ contains(github.event.head_commit.message, '[isekai-routing-probe]') }}" != true ]]; then
+            docker run --rm --user "$(id -u):$(id -g)" -v "$base/app:/app" --entrypoint php saker-competitive-fpm -r 'require "/app/vendor/autoload.php"; require "/app/Kernel.php"; $k=new FixtureKernel("preflight");$k->boot();$k->shutdown();'
             chmod -R a+rwX "$base/app/storage"
           fi
           python3 benchmarks/competitive_suite.py "$FRAMEWORK" "$base/suite.json" "$extra"
+      - name: Retained runtime real framework acceptance without Docker builds
+        if: contains(github.event.head_commit.message, '[isekai-routing-probe]')
+        env:
+          FRAMEWORK: ${{ matrix.framework }}
+        run: |
+          set -euo pipefail
+          base="$RUNNER_TEMP/competitive"
+          python3 -u experiments/isekai-tsrm/framework-client.py fixed32-runtime/phrunner fixed32-cli/php "$base/app" "$base/suite.json" "$FRAMEWORK" competitive-results/no-jit
+          python3 -u experiments/isekai-tsrm/framework-client.py fixed32-runtime/phrunner fixed32-cli/php "$base/app" "$base/suite.json" "$FRAMEWORK" competitive-results/tracing --tracing
       - name: Matched four-thread routing benchmark
+        if: "!contains(github.event.head_commit.message, '[isekai-routing-probe]')"
         env:
           FRAMEWORK: ${{ matrix.framework }}
         run: |

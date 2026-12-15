@@ -539,7 +539,7 @@ jobs:
   framework-fixed32:
     name: Fixed32 real ${{ matrix.framework }} compatibility
     needs: engine-fixed
-    if: ${{ always() && !cancelled() && !(github.event_name == 'push' && (contains(github.event.head_commit.message, '[isekai-boundary-retry]') || contains(github.event.head_commit.message, '[isekai-db-retry]'))) && ((needs.engine-fixed.result == 'success' && (github.event_name != 'workflow_dispatch' || inputs.database == 'both')) || (needs.engine-fixed.result == 'skipped' && github.event_name == 'push' && contains(github.event.head_commit.message, '[isekai-framework-retry]'))) }}
+    if: ${{ always() && !cancelled() && !(github.event_name == 'push' && (contains(github.event.head_commit.message, '[isekai-boundary-retry]') || contains(github.event.head_commit.message, '[isekai-db-retry]') || contains(github.event.head_commit.message, '[isekai-routing-probe]'))) && ((needs.engine-fixed.result == 'success' && (github.event_name != 'workflow_dispatch' || inputs.database == 'both')) || (needs.engine-fixed.result == 'skipped' && github.event_name == 'push' && contains(github.event.head_commit.message, '[isekai-framework-retry]'))) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     strategy:
