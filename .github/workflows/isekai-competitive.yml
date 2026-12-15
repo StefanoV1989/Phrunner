@@ -51,6 +51,13 @@ jobs:
           path: fixed32-cli
           github-token: ${{ github.token }}
           run-id: '49472572988'
+      - name: Restore reference container images
+        if: "!contains(github.event.head_commit.message, '[isekai-routing-probe]')"
+        id: image-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: .isekai-routing-images.tar
+          key: isekai-routing-images-ubuntu24-${{ runner.arch }}-${{ hashFiles('scripts/build-competitive-images.sh','benchmark-preflight/docker/**') }}
       - name: Build only reference containers and prepare exact retained binary
         run: |
           set -euo pipefail
@@ -80,9 +87,20 @@ jobs:
           opcache.memory_consumption=128
           INI
           if [[ "${{ contains(github.event.head_commit.message, '[isekai-routing-probe]') }}" != true ]]; then
-            bash scripts/build-competitive-images.sh
+            if [[ "${{ steps.image-cache.outputs.cache-hit }}" == true ]]; then
+              docker load -i .isekai-routing-images.tar
+            else
+              bash scripts/build-competitive-images.sh
+              docker save -o .isekai-routing-images.tar saker-competitive-native saker-competitive-franken saker-competitive-fpm
+            fi
             docker run --rm -v "$RUNNER_TEMP/isekai-bin:/opt/phrunner:ro" saker-competitive-native /opt/phrunner/phrunner --help
           fi
+      - name: Save reference container images
+        if: "!contains(github.event.head_commit.message, '[isekai-routing-probe]') && steps.image-cache.outputs.cache-hit != 'true' && matrix.framework == 'laravel'"
+        uses: actions/cache/save@v4
+        with:
+          path: .isekai-routing-images.tar
+          key: ${{ steps.image-cache.outputs.cache-primary-key }}
       - name: Prepare same framework fixture for all arms
         env:
           FRAMEWORK: ${{ matrix.framework }}

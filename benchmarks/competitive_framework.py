@@ -463,7 +463,7 @@ def callback_jit_matrix(config):
                 if ('SAKER_NATIVE_RECYCLE' in log or 'SAKER_NATIVE_REQUEST_REJECTED' in log or 'COMPETITIVE_EXIT_CODE 0\n' not in log):
                     probes[mode+'-'+jit].update(accepted=False,reason='Fixed32 probe recycled or failed shutdown')
             persist()
-    if args.matrix_fail_fast or args.matrix_probes_only:
+    if args.matrix_fail_fast or args.matrix_probes_only or args.fixed32_screen:
         rejected=[key for key,state in probes.items() if not state['accepted']]
         assert not rejected,('required callback probes rejected',rejected)
     if args.matrix_probes_only:
