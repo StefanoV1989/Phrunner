@@ -12,6 +12,8 @@ import sys
 import time
 
 env=dict(os.environ, ISEKAI_HTTP_FIXTURE=str(Path(__file__).with_name("http-fixture.php").resolve()))
+shutdown_signal=getattr(signal,sys.argv[2]) if len(sys.argv)>2 else signal.SIGINT
+assert shutdown_signal in (signal.SIGINT,signal.SIGTERM)
 p=subprocess.Popen([sys.argv[1]],stdout=subprocess.PIPE,text=True,env=env)
 def status():
     c=http.client.HTTPConnection("127.0.0.1",port,timeout=3)
@@ -81,9 +83,20 @@ try:
     assert status()[2]==before[2]
     final=status()
     assert final[0]==0 and final[1]==32 and final[2]==final[3]+final[4] and final[4]>=1 and final[5]>=1,final
-    p.send_signal(signal.SIGINT)
+    # Verify actual graceful shutdown while both a normal request and
+    # a deadline/cancel request still own suspended Zend contexts.
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        normal=pool.submit(call,7001,0,1200)
+        deadline=pool.submit(call,7002,1,1200)
+        live=wait_for(lambda s:s[0]==2)
+        assert live[2]==final[2]+2,live
+        p.send_signal(shutdown_signal)
+        assert normal.result()==201
+        assert deadline.result()==409
     out,_=p.communicate(timeout=15);print(out,end="")
-    assert p.returncode==0 and "ISEKAI_ROUTER_OWNER_DRAINED" in out,(p.returncode,out)
-    print("ISEKAI_AXUM_ROUTER_GATE_OK active peak admitted completed abandoned rejected:",*final)
+    expected=f"ISEKAI_ROUTER_OWNER_DRAINED admitted={final[2]+2} completed={final[3]+2} abandoned={final[4]}"
+    assert p.returncode==0 and expected in out,(p.returncode,out,expected)
+    assert f"ISEKAI_ROUTER_STOP signal={int(shutdown_signal)}" in out,out
+    print("ISEKAI_AXUM_ROUTER_GATE_OK",shutdown_signal.name,"active peak admitted completed abandoned rejected:",*final)
 finally:
     if p.poll() is None:p.kill();p.wait()

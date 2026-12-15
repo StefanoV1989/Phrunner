@@ -133,8 +133,11 @@ jobs:
         run: |
           set -euo pipefail
           export USE_ZEND_ALLOC=1
-          timeout 120s python3 experiments/isekai-tsrm/router-client.py .build-isekai-tsrm/tokio-target/release/isekai-router-probe 2>&1 | tee isekai-tsrm-results/axum-router.log
-          grep -q ISEKAI_AXUM_ROUTER_GATE_OK isekai-tsrm-results/axum-router.log
+          for signal in SIGINT SIGTERM; do
+            log="isekai-tsrm-results/axum-router-$signal.log"
+            timeout 120s python3 experiments/isekai-tsrm/router-client.py .build-isekai-tsrm/tokio-target/release/isekai-router-probe "$signal" 2>&1 | tee "$log"
+            grep -q "ISEKAI_AXUM_ROUTER_GATE_OK $signal" "$log"
+          done
       - uses: actions/upload-artifact@v4
         if: always()
         with:

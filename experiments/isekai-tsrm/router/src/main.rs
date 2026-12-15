@@ -4,6 +4,9 @@
 use axum::{body::{Body,to_bytes},extract::{Request,State},http::{HeaderMap,HeaderName,HeaderValue,StatusCode},response::Response,routing::{get,post},Router};
 use std::{ffi::CString,sync::{Arc,mpsc,atomic::{AtomicUsize,Ordering}},time::Duration};
 use tokio::sync::{Semaphore,OwnedSemaphorePermit,oneshot};
+// Use exactly the Linux process-signal implementation of the main server.
+#[path="../../../../src/shutdown.rs"]
+mod shutdown;
 const CAP:usize=32;
 #[repr(C)]
 struct NativeResponse { status:i32, headers_len:usize, body_len:usize, headers:[u8;4096],body:[u8;2048] }
@@ -124,9 +127,18 @@ fn owner(rx:mpsc::Receiver<Job>,s:Arc<Stats>,started:mpsc::SyncSender<()>) {
         }
     }
     assert_eq!(unsafe{isekai_router_shutdown()},1);
-    println!("ISEKAI_ROUTER_OWNER_DRAINED");
+    assert_eq!(s.active.load(Ordering::SeqCst),0);
+    let admitted=s.admitted.load(Ordering::SeqCst);
+    let completed=s.completed.load(Ordering::SeqCst);
+    let abandoned=s.abandoned.load(Ordering::SeqCst);
+    assert_eq!(admitted,completed+abandoned);
+    println!("ISEKAI_ROUTER_OWNER_DRAINED admitted={admitted} completed={completed} abandoned={abandoned}");
 }
 fn main(){
+    // Reserve SIGINT/SIGTERM before spawning PHP or any Tokio worker.
+    // Zend may install signal handlers; blocked control signals are consumed
+    // through signalfd instead of competing process-wide async handlers.
+    let shutdown_fd=shutdown::reserve().expect("reserve process shutdown signals");
     let (tx,rx)=mpsc::sync_channel(CAP);let (started,ready)=mpsc::sync_channel(1);
     let stats=Arc::new(Stats::default());let worker_stats=stats.clone();
     let worker=std::thread::Builder::new().name("isekai-owner".into()).spawn(move||owner(rx,worker_stats,started)).unwrap();
@@ -134,10 +146,17 @@ fn main(){
     let app=App{tx,admission:Arc::new(Semaphore::new(CAP)),stats};
     let rt=tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
     rt.block_on(async move{
+        let signal_fd=tokio::io::unix::AsyncFd::new(shutdown_fd).expect("register shutdown fd");
         let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        println!("ISEKAI_ROUTER_READY {}",listener.local_addr().unwrap().port());
+        let admission=app.admission.clone();
         let router=Router::new().route("/isekai",post(route)).route("/stats",get(stats_handler)).with_state(app);
-        axum::serve(listener,router).with_graceful_shutdown(async{tokio::signal::ctrl_c().await.unwrap()}).await.unwrap();
+        println!("ISEKAI_ROUTER_READY {}",listener.local_addr().unwrap().port());
+        axum::serve(listener,router).with_graceful_shutdown(async move{
+            let signo=shutdown::wait(signal_fd).await.expect("read shutdown signal");
+            assert!(signo==libc::SIGINT as u32||signo==libc::SIGTERM as u32);
+            admission.close();
+            println!("ISEKAI_ROUTER_STOP signal={signo}");
+        }).await.unwrap();
     });
     worker.join().unwrap();
 }
