@@ -6,3 +6,6 @@ Gate: real Zend objects, aliases, nested arrays, class/function statics, supergl
 
 
 CI #2: Release passed 1/2/4 worlds (7,168 total synthetic requests), discard ~7.47–7.76 us, ~17.2k synthetic operations/s on one owner. Debug failed during custom heap initialization in zend_mm_update_hard_limit, assertion percent >= 100. PHP 8.5.13 zend_mm_startup_ex() omits hard_limit/hard_limit_percent defaults present in zend_mm_init(); patch only the experimental SDK's custom-storage constructor to initialize both identically, and explicitly exercise memory_limit INI updates. Release success alone is not proof of correctness. No production readiness or HTTP throughput claim.
+
+
+CI #3 Debug passes custom heap startup and neutral capture but fails stock custom chunk allocator assertion on first growth. PHP 8.5.13 incorrectly compares masked low address bits to the full pointer. Replace with the same alignment invariant used by zend_mm_chunk_alloc_int, allowing NULL on allocation failure; independently assert alignment in the arena allocator in both build modes. Debug stays enabled. Tensekai is the chosen project name, Tensei the snapshot/reincarnation engine, Isekai an execution context, Kami the supervisor, Summon request dispatch, Madousho.toml planned configuration filename. Branding rename deferred until architecture is validated.

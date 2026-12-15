@@ -42,6 +42,13 @@ old='\theap->limit = ZEND_MM_LIMIT_MAX;\n\theap->overflow = 0;'
 new='\theap->limit = ZEND_MM_LIMIT_MAX;\n\theap->hard_limit = ZEND_MM_LIMIT_MAX;\n\theap->hard_limit_percent = -1;\n\theap->overflow = 0;'
 assert tail.count(old)==1,'custom heap memory limit initialization changed'
 s=prefix+marker+tail.replace(old,new,1)
+# Upstream's custom-storage alignment assertion masks off every high
+# address bit before comparing with the entire pointer. Check the actual
+# alignment invariant instead, and allow NULL for failed allocations.
+old='ZEND_ASSERT(((uintptr_t)((char*)ptr + (alignment-1)) & (alignment-1)) == (uintptr_t)ptr);'
+new='ZEND_ASSERT(ptr == NULL || ZEND_MM_ALIGNED_OFFSET(ptr, alignment) == 0);'
+assert s.count(old)==1,'custom chunk alignment assertion changed'
+s=s.replace(old,new)
 p.write_text(s)
 
 p=root/'TSRM/TSRM.c';s=p.read_text()

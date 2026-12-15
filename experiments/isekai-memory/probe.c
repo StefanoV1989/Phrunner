@@ -49,6 +49,7 @@ static void *chunk_alloc(zend_mm_storage *storage,size_t size,size_t alignment){
     size_t start=(a->used+alignment-1)&~(alignment-1);
     if(start>CAPACITY||size>CAPACITY-start)return NULL;
     void *p=a->base+start;
+    CHECK(((uintptr_t)p&(alignment-1))==0,"custom chunk alignment");
     a->used=start+size;
     if(a->used>a->peak)a->peak=a->used;
     ++a->alloc_calls;
