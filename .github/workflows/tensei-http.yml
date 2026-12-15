@@ -103,6 +103,14 @@ jobs:
           timeout 500s python3 -u "$client" "${common[@]}" tensei-results/warm-a --tracing --benchmark --focused --legacy 2>&1 | tee tensei-results/warm-a.log
           timeout 500s python3 -u "$client" "${common[@]}" tensei-results/strict --tracing --benchmark --focused --adaptive --cache --sync --prewarm --direct --restore-plan --neutral --dispatcher 2>&1 | tee tensei-results/strict.log
           timeout 500s python3 -u experiments/isekai-memory/http-client.py .build-tensei-http/target/release/tensei-http-probe .build-tensei-http/php/bin/php "$RUNNER_TEMP/framework-app" "$RUNNER_TEMP/framework-suite.json" tensei-results/tensei 2>&1 | tee tensei-results/tensei.log
+          for mode in resident warm-diagnostic; do
+            if TENSEI_RESET_MODE="$mode" timeout 500s python3 -u experiments/isekai-memory/http-client.py .build-tensei-http/target/release/tensei-http-probe .build-tensei-http/php/bin/php "$RUNNER_TEMP/framework-app" "$RUNNER_TEMP/framework-suite.json" "tensei-results/$mode" 2>&1 | tee "tensei-results/$mode.log"; then
+              echo "TENSEI_VARIANT_OK $mode"
+            else
+              echo "TENSEI_VARIANT_FAILED $mode (excluded from valid results)"
+              rm -f "tensei-results/$mode/samples.json"
+            fi
+          done
           timeout 500s python3 -u "$client" "${common[@]}" tensei-results/warm-b --tracing --benchmark --focused --legacy 2>&1 | tee tensei-results/warm-b.log
           python3 - <<'PY'
           import json,pathlib,statistics
@@ -112,6 +120,13 @@ jobs:
               rows=json.loads((root/v/'samples.json').read_text())
               assert len(rows)==4
               report[v]={str(c):statistics.mean(r['rps'] for r in rows if r['concurrency']==c) for c in (1,64)}
+          for v in ('resident','warm-diagnostic'):
+              path=root/v/'samples.json'
+              if path.is_file():
+                  rows=json.loads(path.read_text())
+                  assert len(rows)==4
+                  report[v]={str(c):statistics.mean(r['rps'] for r in rows if r['concurrency']==c) for c in (1,64)}
+              else: report[v]=None
           print('TENSEI_MATCHED_SUMMARY',json.dumps(report),flush=True)
           (root/'summary.json').write_text(json.dumps(report,indent=2))
           PY

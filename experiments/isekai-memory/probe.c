@@ -47,6 +47,7 @@ typedef struct {
     size_t used,baseline,peak;
     uint64_t alloc_calls,free_calls;
     int fd;
+    const unsigned char *resident_image;
     void *tsrm_image;
     void *gc_image;
     void **map_image;
@@ -59,6 +60,8 @@ typedef struct {
     int marker;
 } arena;
 static _Thread_local arena worlds[4];
+static _Thread_local bool resident_reset;
+static _Thread_local uint64_t resident_compared,resident_copied;
 typedef struct {
     int id,width,rounds;
     uint64_t dispatch,reset,elapsed;
@@ -209,8 +212,16 @@ static void seal(arena *a,int id){
         memcpy(a->map_image,CG(map_ptr_real_base),entries*sizeof(void*));
     }
     // Replace exactly our own reserved mapping, not any external address.
-    void *p=mmap(a->base,CAPACITY,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_FIXED,a->fd,0);
-    CHECK(p==a->base,"same-address private image");
+    if(resident_reset){
+        // Same virtual addresses as bootstrap; retain writable anonymous
+        // pages. Sealed read-only image is a separate source for comparisons.
+        void *p=mmap(NULL,a->baseline,PROT_READ,MAP_SHARED,a->fd,0);
+        CHECK(p!=MAP_FAILED,"resident baseline map");
+        a->resident_image=p;
+    }else{
+        void *p=mmap(a->base,CAPACITY,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_FIXED,a->fd,0);
+        CHECK(p==a->base,"same-address private image");
+    }
     CHECK(zend_mm_get_heap()==a->heap,"heap identity after mapping");
     fprintf(stderr,"ISEKAI_MEMORY_BASELINE world=%d heap_bytes=%zu tsrm_bytes=%zu\n",id,a->baseline,isekai_tsrm_image_size(a->tsrm_image));
 }
@@ -268,7 +279,22 @@ static void restore_world(int id){
     if(map_last>a->map_last)
         memset((void**)map_real+a->map_static_size+a->map_last,0,(map_last-a->map_last)*sizeof(void*));
     size_t len=(a->used+4095)&~(size_t)4095;
-    CHECK(madvise(a->base,len,MADV_DONTNEED)==0,"discard private pages");
+    if(a->resident_image){
+        // Compare only committed bootstrap pages, copy changed pages, discard
+        // post-bootstrap anonymous growth. No pointer/object walks.
+        size_t baseline_len=(a->baseline+4095)&~(size_t)4095;
+        CHECK(baseline_len<=len,"resident baseline bounds");
+        for(size_t off=0;off<baseline_len;off+=4096){
+            size_t bytes=a->baseline-off<4096?a->baseline-off:4096;
+            if(memcmp(a->base+off,a->resident_image+off,bytes)){
+                memcpy(a->base+off,a->resident_image+off,bytes);
+                ++resident_copied;
+            }
+            ++resident_compared;
+        }
+        if(a->baseline<baseline_len)memset(a->base+a->baseline,0,baseline_len-a->baseline);
+        if(len>baseline_len)CHECK(madvise(a->base+baseline_len,len-baseline_len,MADV_DONTNEED)==0,"discard resident growth");
+    }else CHECK(madvise(a->base,len,MADV_DONTNEED)==0,"discard private pages");
     a->used=a->baseline;
     CHECK(isekai_tsrm_restore(id,a->tsrm_image),"restore TSRM resource bytes");
     tensei_pcre_restore_cache(&pcre_cache);
@@ -302,7 +328,7 @@ static void destroy_worlds(int width){
         SG(server_context)=NULL;
         CHECK(saker_tsrm_probe_select(-1),"root for shutdown");
         CHECK(saker_tsrm_probe_destroy(i),"destroy TSRM");
-        free(a->tsrm_image);free(a->gc_image);free(a->map_image);for(int t=0;t<3;t++)free(a->native_tables[t].data);CHECK(munmap(a->base,CAPACITY)==0,"release arena");close(a->fd);
+        free(a->tsrm_image);free(a->gc_image);free(a->map_image);for(int t=0;t<3;t++)free(a->native_tables[t].data);if(a->resident_image)CHECK(munmap((void*)a->resident_image,a->baseline)==0,"release resident image");CHECK(munmap(a->base,CAPACITY)==0,"release arena");close(a->fd);
     }
 }
 static void *owner_main(void *arg){

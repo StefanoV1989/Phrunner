@@ -35,3 +35,29 @@ function tensei_http_dispatch(string $method,string $uri,string $body,array $hea
     foreach($response->headers->all() as $name=>$values)foreach($values as $value)$out[]=[$name,$value];
     return [$response->getStatusCode(),$out,$content];
 }
+
+/* Bootstrap before any snapshot: exercise both actual controller paths and
+ * framework terminate/listener resolution, using ONLY neutral data. */
+for($i=0;$i<64;$i++){
+    [$status,$headers,$body]=tensei_http_dispatch('GET','/probe?bench=1','',[]);
+    if($status!==200||$body!=='{"identity":null,"header":null,"cookie":null,"boot":null,"autoload":null}')
+        throw new RuntimeException('neutral prewarm mismatch');
+}
+foreach(['GET','POST'] as $method){
+    [$status,$headers,$body]=tensei_http_dispatch($method,'/probe',$method==='POST'?'{}':'', $method==='POST'?[['content-type','application/json']]:[]);
+    $row=json_decode($body,true,512,JSON_THROW_ON_ERROR);
+    if($status!==200||$row['identity']!==null||$row['header']!==null||$row['cookie']!==null)
+        throw new RuntimeException('neutral input prewarm mismatch');
+}
+[$status,$headers,$body]=tensei_http_dispatch('GET','/__sandbox/prewarm','',[]);
+$row=json_decode($body,true,512,JSON_THROW_ON_ERROR);
+if($status!==200||$row['previous']!==null||$row['identity']!==null||!$row['kernel_binding'])
+    throw new RuntimeException('neutral sandbox prewarm mismatch');
+tensei_http_dispatch('GET','/__jit','',[]);
+$k=$GLOBALS['tensei_kernel'];
+$container=$k->getContainer();
+if($container->get('fixture.state')->identity!==null||$container->get('fixture.unreset')->identity!==null||
+   $container->get('request_stack')->getCurrentRequest()!==null)
+    throw new RuntimeException('non-neutral baseline');
+unset($i,$status,$headers,$body,$row,$method,$k,$container);
+gc_collect_cycles();

@@ -157,16 +157,13 @@ s=s.replace(marker,r'''
 PHPAPI int tensei_pcre_quiesce(HashTable *image)
 {
     pcre_cache_entry *pce;
-    if(!image||mdata_used)return 0;
-    ZEND_HASH_MAP_FOREACH_PTR(&PCRE_G(pcre_cache),pce){
-        if(!pce||pce->refcount)return 0;
-    }ZEND_HASH_FOREACH_END();
-    ZEND_HASH_MAP_FOREACH_PTR(&PCRE_G(pcre_cache),pce){
-        if(pce->subpats_table){
-            free_subpats_table(pce->subpats_table,pce->capture_count+1);
-            pce->subpats_table=NULL;
-        }
-    }ZEND_HASH_FOREACH_END();
+    if(!image||mdata_used||PCRE_G(tensei_refs))return 0;
+    while((pce=PCRE_G(tensei_named_head))!=NULL){
+        if(!pce->subpats_table||pce->refcount)return 0;
+        tensei_named_unlink(pce);
+        free_subpats_table(pce->subpats_table,pce->capture_count+1);
+        pce->subpats_table=NULL;
+    }
     *image=PCRE_G(pcre_cache);
     return 1;
 }
@@ -177,3 +174,47 @@ PHPAPI void tensei_pcre_restore_cache(const HashTable *image)
 '''+marker)
 p.write_text(s)
 print('TENSEI_PCRE_CACHE_BOUNDARY_PATCH_OK')
+
+# PCRE compiled patterns remain native/persistent; only the intrusive list
+# of touched named-capture records needs cleanup. Track every refcount
+# increment/decrement (including public APIs) to retain the idle guard.
+p=root/'ext/pcre/php_pcre.h';s=p.read_text()
+old='\tHashTable pcre_cache;'
+assert s.count(old)==1
+s=s.replace(old,old+'\n\tpcre_cache_entry *tensei_named_head;\n\tuint32_t tensei_refs;')
+p.write_text(s)
+p=root/'ext/pcre/php_pcre.c';s=p.read_text()
+def once(a,b):
+    global s
+    assert s.count(a)==1,a
+    s=s.replace(a,b)
+once('\tuint32_t refcount;','\tuint32_t refcount;\n\tpcre_cache_entry *tensei_next;\n\tpcre_cache_entry **tensei_prev;')
+once('static void php_free_pcre_cache(zval *data)',r'''
+static void tensei_named_unlink(pcre_cache_entry *pce)
+{
+    if(!pce->tensei_prev)return;
+    *pce->tensei_prev=pce->tensei_next;
+    if(pce->tensei_next)pce->tensei_next->tensei_prev=pce->tensei_prev;
+    pce->tensei_prev=NULL;pce->tensei_next=NULL;
+}
+static void tensei_named_link(pcre_cache_entry *pce)
+{
+    ZEND_ASSERT(!pce->tensei_prev);
+    pce->tensei_next=PCRE_G(tensei_named_head);
+    pce->tensei_prev=&PCRE_G(tensei_named_head);
+    if(pce->tensei_next)pce->tensei_next->tensei_prev=&pce->tensei_next;
+    PCRE_G(tensei_named_head)=pce;
+}
+static void php_free_pcre_cache(zval *data)''')
+once('\tif (!pce) return;','\tif (!pce) return;\n\ttensei_named_unlink(pce);')
+once('\tzend_hash_init(&pcre_globals->pcre_cache, 0, NULL, php_free_pcre_cache, 1);',
+'\tzend_hash_init(&pcre_globals->pcre_cache, 0, NULL, php_free_pcre_cache, 1);\n\tpcre_globals->tensei_named_head=NULL;\n\tpcre_globals->tensei_refs=0;')
+once('\tnew_entry.refcount = 0;','\tnew_entry.refcount = 0;\n\tnew_entry.tensei_next=NULL;\n\tnew_entry.tensei_prev=NULL;')
+once('\t\tpce->subpats_table = make_subpats_table(name_cnt, pce);','\t\tpce->subpats_table = make_subpats_table(name_cnt, pce);\n\t\tif(pce->subpats_table)tensei_named_link(pce);')
+once('\t\t\tfree_subpats_table(pce->subpats_table, pce->capture_count + 1);\n\t\t\tpce->subpats_table = NULL;',
+'\t\t\ttensei_named_unlink(pce);\n\t\t\tfree_subpats_table(pce->subpats_table, pce->capture_count + 1);\n\t\t\tpce->subpats_table = NULL;')
+assert s.count('pce->refcount++;')==7 and s.count('pce->refcount--;')==7
+s=s.replace('pce->refcount++;','pce->refcount++; PCRE_G(tensei_refs)++;')
+s=s.replace('pce->refcount--;','pce->refcount--; ZEND_ASSERT(PCRE_G(tensei_refs)>0); PCRE_G(tensei_refs)--;')
+p.write_text(s)
+print('TENSEI_PCRE_TOUCHED_CACHE_PATCH_OK')

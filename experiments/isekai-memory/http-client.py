@@ -7,6 +7,9 @@ suite=json.loads(pathlib.Path(suite_path).read_text());out=pathlib.Path(output).
 assert os.environ.get('GITHUB_ACTIONS')=='true'
 diagnostic=os.environ.get('TENSEI_DIAGNOSTIC_NO_ACCEL')=='1'
 gate_only=diagnostic or os.environ.get('TENSEI_GATE_ONLY')=='1'
+mode=os.environ.get('TENSEI_RESET_MODE','cow');assert mode in ('cow','resident','warm-diagnostic')
+warm_diagnostic=mode=='warm-diagnostic'
+assert not(warm_diagnostic and gate_only)
 cpus=','.join(map(str,sorted(os.sched_getaffinity(0))[:4]));assert len(cpus.split(','))==4
 with tempfile.TemporaryDirectory(prefix='tensei-http-') as td:
     ini=pathlib.Path(td)/'php.ini'
@@ -46,11 +49,14 @@ with tempfile.TemporaryDirectory(prefix='tensei-http-') as td:
             while 'TENSEI_HTTP_READY' not in log.read_text():
                 assert p.poll() is None and time.monotonic()<until,log.read_text()[-12000:]
                 time.sleep(.05)
-            cases=suite['probes'];rows=[call(cases[i%len(cases)]) for i in range(64)]
+            # The no-reset ceiling receives only neutral input. Never call
+            # this an isolation gate; it cannot guarantee request isolation.
+            cases=[x for x in suite['probes'] if x['expected_json']['identity'] is None] if warm_diagnostic else suite['probes']
+            rows=[call(cases[i%len(cases)]) for i in range(64)]
             with concurrent.futures.ThreadPoolExecutor(max_workers=16) as pool:
                 rows+=list(pool.map(call,[cases[i%len(cases)] for i in range(128)]))
             for i in range(64):
-                token='tensei-'+str(i) if i%2==0 else None
+                token='tensei-'+str(i) if i%2==0 and not warm_diagnostic else None
                 rows.append(call(dict(path='/__sandbox/'+str(i),headers={'X-Fixture-Identity':token} if token else {},expected_json=dict(previous=None,identity=token,route=str(i),kernel_binding=True))))
             boots={}
             for row,owner in rows:
@@ -65,7 +71,7 @@ with tempfile.TemporaryDirectory(prefix='tensei-http-') as td:
                 assert all(not row['opcache'] for row,_ in jit),jit
             else:
                 assert all(row['opcache'] and row['jit']['on'] and row['jit']['kind']==5 for row,_ in jit),jit
-            print('TENSEI_HTTP_ISOLATION_OK requests=256 owners=4',flush=True)
+            print('TENSEI_WARM_DIAGNOSTIC_NEUTRAL_ONLY' if warm_diagnostic else 'TENSEI_HTTP_ISOLATION_OK requests=256 owners=4',flush=True)
             workload=suite['workloads'][0];lua=pathlib.Path(__file__).resolve().parents[2]/'benchmark-preflight/scripts/wrk.lua'
             samples=[]
             for repeat,levels in enumerate(() if gate_only else ((1,64),(64,1))):
@@ -75,7 +81,7 @@ with tempfile.TemporaryDirectory(prefix='tensei-http-') as td:
                         m=re.search(r'BENCH_METRIC requests=(\d+) checked=(\d+) bad=(\d+) duration_us=(\d+) p50_us=(\d+) p95_us=(\d+) p99_us=(\d+)',raw)
                         assert m and 'Socket errors:' not in raw and 'Non-2xx or 3xx responses:' not in raw,raw
                         n,checked,bad,elapsed,p50,p95,p99=map(int,m.groups());assert n>0 and n==checked and bad==0 and elapsed>0,raw
-                        return dict(rps=n*1e6/elapsed,p95_ms=p95/1000,p99_ms=p99/1000,concurrency=c,repeat=repeat)
+                        return dict(rps=n*1e6/elapsed,p95_ms=p95/1000,p99_ms=p99/1000,concurrency=c,repeat=repeat,mode=mode)
                     load(2);sample=load(5);samples.append(sample)
                     print('TENSEI_HTTP_SAMPLE',json.dumps(sample),flush=True)
             for i in range(32):
@@ -91,4 +97,4 @@ with tempfile.TemporaryDirectory(prefix='tensei-http-') as td:
             assert p.returncode==0,p.returncode
     text=log.read_text()
     assert text.count('TENSEI_HTTP_OWNER_DRAINED')==4 and 'TENSEI_HTTP_DRAINED owners=4' in text,text[-12000:]
-    print('TENSEI_HTTP_DIAGNOSTIC_OK' if diagnostic else 'TENSEI_HTTP_GATE_ONLY_OK' if gate_only else 'TENSEI_HTTP_BENCH_OK',flush=True)
+    print('TENSEI_WARM_DIAGNOSTIC_OK' if warm_diagnostic else 'TENSEI_HTTP_DIAGNOSTIC_OK' if diagnostic else 'TENSEI_HTTP_GATE_ONLY_OK' if gate_only else 'TENSEI_HTTP_BENCH_OK',flush=True)
