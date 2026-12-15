@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""First Warm+Fixed32 main-runtime gate: 32 resident worlds, serial dispatch."""
+"""Warm+Fixed32 main-runtime gate: resident worlds and actual concurrent yields."""
+import concurrent.futures
 import http.client
 import json
 import os
@@ -14,7 +15,7 @@ import time
 binary=str(Path(sys.argv[1]).resolve())
 fixture=Path(__file__).with_name("warm-fixture.php").read_text()
 with tempfile.TemporaryDirectory() as td:
-    root=Path(td);app=root/"app";(app/"public").mkdir(parents=True);(root/"boots").mkdir()
+    root=Path(td);app=root/"app";(app/"public").mkdir(parents=True);(root/"boots").mkdir();(root/"signals").mkdir()
     (app/"public/index.php").write_text(fixture)
     marker=app/".phrunner-generation";marker.write_text("one")
     (root/"php.ini").write_text("max_execution_time=0\nmax_input_time=-1\nopcache.enable=0\nopcache.enable_cli=0\nprecision=14\nvariables_order=GPCS\nsession.use_only_cookies=1\nsession.use_trans_sid=0\nsession.auto_start=0\ndisplay_errors=0\nlog_errors=1\n")
@@ -27,10 +28,10 @@ with tempfile.TemporaryDirectory() as td:
     log=root/"server.log"
     with log.open("w+") as output:
         p=subprocess.Popen([binary,"--config",str(cfg)],env=env,stdout=output,stderr=subprocess.STDOUT)
-        def call(token,fail=False,expected=200):
+        def call(token,fail=False,expected=200,delay=0):
             c=http.client.HTTPConnection("127.0.0.1",port,timeout=6)
             try:
-                c.request("POST",f"/api?token={token}"+("&fail=1" if fail else ""),f"value=b{token}",{
+                c.request("POST",f"/api?token={token}&delay={delay}"+("&fail=1" if fail else ""),f"value=b{token}",{
                     "Content-Type":"application/x-www-form-urlencoded","X-Probe":f"h{token}","Cookie":f"probe=c{token}"})
                 r=c.getresponse();body=r.read()
                 assert r.status==expected,(token,r.status,body,log.read_text())
@@ -76,16 +77,52 @@ with tempfile.TemporaryDirectory() as td:
             assert len(set(ids(rotated)))==32 and not set(ids(rotated))&set(ids(recovered))
             assert len(files())==65,(len(files()),log.read_text())
             assert ids(wave(1100))==ids(rotated)
-            p.send_signal(signal.SIGTERM)
+            # All 32 resident handlers must suspend at once, without any
+            # rebootstrap, response/state crossing or batch barrier.
+            def wait_for(test,seconds=5):
+                deadline=time.monotonic()+seconds
+                while time.monotonic()<deadline:
+                    assert p.poll() is None,log.read_text()
+                    if test():return
+                    time.sleep(.005)
+                raise AssertionError(log.read_text())
+            def ready(token):return (root/"signals"/f"{token}.ready").exists()
+            def done(token):return (root/"signals"/f"{token}.done").exists()
+            with concurrent.futures.ThreadPoolExecutor(max_workers=32) as pool:
+                futures=[pool.submit(call,2000+i,delay=1800) for i in range(32)]
+                wait_for(lambda:all(ready(2000+i) for i in range(32)),1.5)
+                assert not any(done(2000+i) for i in range(32))
+                call(2999,expected=503)
+                concurrent_ids={f.result()["boot"] for f in futures}
+            assert concurrent_ids==set(ids(rotated)) and len(files())==65
+            # Actual disconnect while suspended, only that generation may
+            # be rejected/recycled; keep all 31 siblings resident.
+            token=5000
+            body=b"value=b5000"
+            with socket.create_connection(("127.0.0.1",port),timeout=3) as sock:
+                sock.sendall((f"POST /api?token={token}&delay=1800 HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Probe: h{token}\r\nCookie: probe=c{token}\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {len(body)}\r\nConnection: close\r\n\r\n").encode()+body)
+                wait_for(lambda:ready(token))
+                sock.shutdown(socket.SHUT_RDWR)
+            wait_for(lambda:done(token),1)
+            after_disconnect=wave(5100)
+            assert len(set(ids(after_disconnect))&set(ids(rotated)))==31
+            assert len(files())==66
+            # Drain two still-suspended requests on process shutdown.
+            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+                a=pool.submit(call,6001,delay=500);b=pool.submit(call,6002,delay=500)
+                wait_for(lambda:ready(6001) and ready(6002))
+                p.send_signal(signal.SIGTERM)
+                assert a.result()["token"]==6001 and b.result()["token"]==6002
             assert p.wait(timeout=15)==0,log.read_text()
             out=log.read_text();print(out,end="")
             assert "ISEKAI_WARM_FIXED32_DRAINED" in out
-            assert "ISEKAI_WARM_FIXED32_READY capacity=32 dispatch=serial" in out
+            assert "ISEKAI_WARM_FIXED32_READY capacity=32 dispatch=concurrent" in out
+            assert "abandoned=1 peak=32" in out,out
             assert "SAKER_NATIVE_RECYCLE" not in out,out
-            assert out.count("SAKER_NATIVE_REQUEST_REJECTED")==1,out
-            assert out.count("ISEKAI_WARM_SLOT_BOOT slot=")==65,out
+            assert out.count("SAKER_NATIVE_REQUEST_REJECTED")==2,out
+            assert out.count("ISEKAI_WARM_SLOT_BOOT slot=")==66,out
             assert out.count("SAKER_PERSISTENT_GENERATION epoch=")==1,out
-            print("ISEKAI_WARM_FIXED32_GATE_OK worlds=32 retained=32 rotated=32 isolated_failure=1")
+            print("ISEKAI_WARM_FIXED32_GATE_OK worlds=32 retained=32 rotated=32 concurrent=32 isolated_failure=1 disconnect=1")
         finally:
             if p.poll() is None:p.kill();p.wait()
             if p.returncode!=0:print(log.read_text())

@@ -18,6 +18,9 @@
 #include <Zend/zend_gc.h>
 #include <Zend/zend_closures.h>
 #include <Zend/zend_fibers.h>
+#ifdef SAKER_FIXED32
+#include <Zend/zend_interfaces.h>
+#endif
 #include <strings.h>
 #include <sapi/embed/php_embed.h>
 #include <Zend/zend_signal.h>
@@ -984,6 +987,9 @@ enum { PR_FIXED32_CAP=32 };
 typedef struct {
     pr_context context;
     int created,live;
+    zval warm_fiber;
+    zend_long warm_resource_floor;
+    int warm_rc;
 } pr_fixed32_slot;
 static __thread pr_fixed32_slot pr_fixed32_slots[PR_FIXED32_CAP];
 static __thread void *pr_fixed32_root_cache,*pr_fixed32_root_heap;
@@ -2662,38 +2668,32 @@ bootstrap_done:;
 }
 // New native path: regular SAPI variables and I/O, no framework adapter.
 // The Zend application context stays alive on successful logical requests.
-static int pr_native_http_execute(const pr_request *req,pr_response *res) {
-    pr_context context={req,res,0,0,0};
-    volatile int good=0,recycle=0;
-    const char *volatile stage="bootstrap-http-cleanup";
-    pr_diagnostic_mode=req->diagnostic_mode;
-    pr_diagnostic_response=pr_diagnostic_mode?res:NULL;
-    zend_first_try {
+static int pr_native_http_prepare(const pr_request *req,pr_context *context,zend_long *resource_floor,const char *volatile *stage){
         zend_set_timeout(persistent_timeout,0);
         if(!persistent_http_idle){
             // First logical request: discard all bootstrap HTTP state.
             php_output_discard_all();
             php_output_deactivate();
-            if(pr_http_unsupported_state()||pr_session_dirty()||SG(rfc1867_uploaded_files)||EG(exception))goto finished;
+            if(pr_http_unsupported_state()||pr_session_dirty()||SG(rfc1867_uploaded_files)||EG(exception))return 0;
             pr_http_clear_globals();
-            if(pr_http_unsupported_state()||pr_session_dirty()||EG(exception))goto finished;
+            if(pr_http_unsupported_state()||pr_session_dirty()||EG(exception))return 0;
             pr_http_end_sapi();
-            if(!pr_global_snapshot()||!pr_object_snapshot()||!pr_static_snapshot()||!pr_function_snapshot())goto finished;
+            if(!pr_global_snapshot()||!pr_object_snapshot()||!pr_static_snapshot()||!pr_function_snapshot())return 0;
             pr_opaque_bootstrap_check();
         }
-        const zend_long resource_floor=EG(regular_list).nNextFreeElement;
+        *resource_floor=EG(regular_list).nNextFreeElement;
         // Standard multipart POST is parsed by PHP's RFC1867 handler via
         // sapi_activate/php_hash_environment. No parallel custom parser.
         // Native session upload-progress callbacks are not supported here.
         // Disable them while SAPI parses input, then restore the setting.
-        stage="session-init/shutdown-clone";
-        if(!pr_session_begin()||!pr_http_clone_shutdown())goto finished;
+        *stage="session-init/shutdown-clone";
+        if(!pr_session_begin()||!pr_http_clone_shutdown())return 0;
         EG(exit_status)=0;
         EG(error_reporting)=persistent_error_reporting;
         pr_http_clear_last_error();
         const bool upload_progress=PS(rfc1867_enabled);
         PS(rfc1867_enabled)=false;
-        SG(server_context)=&context;
+        SG(server_context)=context;
         SG(request_info).request_method=req->method;
         SG(request_info).request_uri=(char *)req->uri;
         SG(request_info).query_string=(char *)req->query;
@@ -2717,73 +2717,68 @@ static int pr_native_http_execute(const pr_request *req,pr_response *res) {
         }else if(PG(output_buffering)){
             php_output_start_user(NULL,PG(output_buffering)>1?PG(output_buffering):0,PHP_OUTPUT_HANDLER_STDFLAGS);
         }else if(PG(implicit_flush))php_output_set_implicit_flush(1);
-        stage="http-environment";
+        *stage="http-environment";
         php_hash_environment();
         PS(rfc1867_enabled)=upload_progress;
         // Cached opcodes may fetch an auto-global without compiling again.
         zend_is_auto_global_str("_SERVER",sizeof("_SERVER")-1);
         zend_is_auto_global_str("_ENV",sizeof("_ENV")-1);
         zend_is_auto_global_str("_REQUEST",sizeof("_REQUEST")-1);
-        zval arg,result;ZVAL_COPY(&arg,&persistent_handler);ZVAL_UNDEF(&result);
-        // The owning closure remains live for this generation; cache is
-        // cleared before destroying it. No per-request callable resolution.
-        stage="dispatch";
-        zend_execute_data *frame=pr_http_enter_boundary();
-        zend_call_known_fcc(&persistent_dispatch_fcc,&result,1,&arg,NULL);
-        good=EG(exception)?pr_http_consume_exit():Z_TYPE(result)==IS_TRUE;
-        pr_http_leave_boundary(frame);
-        zval_ptr_dtor(&arg);
-        if(!Z_ISUNDEF(result))zval_ptr_dtor(&result);
+    return 1;
+}
+static int pr_native_http_cleanup(pr_response *res,zend_long resource_floor,volatile int *recycle,const char *volatile *stage){
+    int good=1;
+        *stage="shutdown-callbacks";
+        if(!pr_http_run_shutdown()){good=0;return 0;}
         if(pr_has_retained_fiber())pr_fiber_fail_closed();
-        if(!good)goto finished;
-        stage="shutdown-callbacks";
-        if(!pr_http_run_shutdown()){good=0;goto finished;}
-        if(pr_has_retained_fiber())pr_fiber_fail_closed();
-        stage="session-finish";
-        if(pr_http_unsupported_state()||!pr_session_files_only()||!pr_session_finish()){good=0;goto finished;}
-        stage="output-finish";
+        *stage="session-finish";
+        if(pr_http_unsupported_state()||!pr_session_files_only()||!pr_session_finish()){good=0;return 0;}
+        *stage="output-finish";
         // Buffered output only, no streaming claim.
         php_output_end_all();
         if(sapi_send_headers()==FAILURE||EG(exception)||res->failed||
-           BG(user_shutdown_function_names)||pr_http_unsupported_state()||pr_session_dirty()||!pr_session_files_only()||INI_INT("max_execution_time")!=persistent_timeout){good=0;goto finished;}
+           BG(user_shutdown_function_names)||pr_http_unsupported_state()||pr_session_dirty()||!pr_session_files_only()||INI_INT("max_execution_time")!=persistent_timeout){good=0;return 0;}
         if(pr_has_retained_fiber())pr_fiber_fail_closed();
-        stage="request-cleanup";
+        *stage="request-cleanup";
         pr_isekai_before_teardown();
         php_output_deactivate();
         pr_http_clear_globals();
         if(EG(exception)||BG(user_shutdown_function_names)||pr_http_unsupported_state()||pr_session_dirty()||
-           !pr_http_release_default_context()){good=0;goto finished;}
+           !pr_http_release_default_context()){good=0;return 0;}
         int retained=pr_http_new_resources_retained(resource_floor);
-        if(retained==1){good=0;goto finished;}
+        if(retained==1){good=0;return 0;}
         if(retained==2){
-            fprintf(stderr,"SAKER_NATIVE_RECYCLE stage=output-resource\n");recycle=1;
+            fprintf(stderr,"SAKER_NATIVE_RECYCLE stage=output-resource\n");*recycle=1;
         }
-        stage="sapi-deactivate";
+        *stage="sapi-deactivate";
         pr_http_end_sapi();
-        stage="session-ini-restore";
+        *stage="session-ini-restore";
         good=pr_session_restore_ini()&&!EG(exception)&&!res->failed;
-        if(good&&!recycle&&!pr_runtime_restore()){
-            fprintf(stderr,"SAKER_NATIVE_RECYCLE stage=runtime-state\n");recycle=1;
-        }else if(good&&!recycle&&!pr_global_matches()){
-            fprintf(stderr,"SAKER_NATIVE_RECYCLE stage=bootstrap-globals\n");recycle=1;
-        }else if(good&&!recycle&&!pr_boot_state_restore()){
-            fprintf(stderr,"SAKER_NATIVE_RECYCLE stage=bootstrap-objects\n");recycle=1;
+        if(good&&!*recycle&&!pr_runtime_restore()){
+            fprintf(stderr,"SAKER_NATIVE_RECYCLE stage=runtime-state\n");*recycle=1;
+        }else if(good&&!*recycle&&!pr_global_matches()){
+            fprintf(stderr,"SAKER_NATIVE_RECYCLE stage=bootstrap-globals\n");*recycle=1;
+        }else if(good&&!*recycle&&!pr_boot_state_restore()){
+            fprintf(stderr,"SAKER_NATIVE_RECYCLE stage=bootstrap-objects\n");*recycle=1;
         }
         EG(error_reporting)=persistent_error_reporting;
         EG(exit_status)=0;
         pr_http_clear_last_error();
-finished:
+    return good;
+}
+static void pr_native_http_finalize(volatile int *good){
         if(pr_has_retained_fiber())pr_fiber_fail_closed();
         pr_isekai_before_teardown();
         zend_unset_timeout();
-        if(EG(exception)){zend_clear_exception();good=0;}
+        if(EG(exception)){zend_clear_exception();*good=0;}
         // Do not persist a still-open built-in session on a rejected
         // request. An explicit earlier session_write_close cannot be undone.
-        if(!good&&PS(session_status)==php_session_active&&pr_session_files_only()){
+        if(!*good&&PS(session_status)==php_session_active&&pr_session_files_only()){
             php_session_flush(0);
             if(EG(exception))zend_clear_exception();
         }
-    } zend_catch {fprintf(stderr,"PHrunner: native HTTP bailout; refusing reuse\n");abort();} zend_end_try();
+}
+static int pr_native_http_result(pr_response *res,int good,int recycle,const char *stage){
     SG(server_context)=NULL;
     pr_diagnostic_response=NULL;pr_diagnostic_mode=0;
     if(!good){
@@ -2797,8 +2792,35 @@ finished:
     if(recycle)pr_persistent_shutdown();
     return 0;
 }
+static int pr_native_http_execute(const pr_request *req,pr_response *res) {
+    pr_context context={req,res,0,0,0};
+    volatile int good=0,recycle=0;
+    const char *volatile stage="bootstrap-http-cleanup";
+    pr_diagnostic_mode=req->diagnostic_mode;
+    pr_diagnostic_response=pr_diagnostic_mode?res:NULL;
+    zend_first_try {
+        zend_long resource_floor=0;
+        if(!pr_native_http_prepare(req,&context,&resource_floor,&stage))goto finished;
+        zval arg,result;ZVAL_COPY(&arg,&persistent_handler);ZVAL_UNDEF(&result);
+        // The owning closure remains live for this generation; cache is
+        // cleared before destroying it. No per-request callable resolution.
+        stage="dispatch";
+        zend_execute_data *frame=pr_http_enter_boundary();
+        zend_call_known_fcc(&persistent_dispatch_fcc,&result,1,&arg,NULL);
+        good=EG(exception)?pr_http_consume_exit():Z_TYPE(result)==IS_TRUE;
+        pr_http_leave_boundary(frame);
+        zval_ptr_dtor(&arg);
+        if(!Z_ISUNDEF(result))zval_ptr_dtor(&result);
+        if(pr_has_retained_fiber())pr_fiber_fail_closed();
+        if(!good)goto finished;
+        good=pr_native_http_cleanup(res,resource_floor,&recycle,&stage);
+finished:
+        pr_native_http_finalize(&good);
+    } zend_catch {fprintf(stderr,"PHrunner: native HTTP bailout; refusing reuse\n");abort();} zend_end_try();
+    return pr_native_http_result(res,good,recycle,(const char *)stage);
+}
 
-int pr_persistent_execute(const pr_request *req,pr_response *res,const char *bootstrap,uint64_t generation) {
+static int pr_persistent_prepare(const pr_request *req,pr_response *res,const char *bootstrap,uint64_t generation) {
     memset(res,0,sizeof(*res));res->status=500;
     if (persistent_started && (persistent_generation!=generation || persistent_count>=10000)) {
         /* Distinguish routine lifecycle rotation from isolation failures. */
@@ -2821,6 +2843,10 @@ int pr_persistent_execute(const pr_request *req,pr_response *res,const char *boo
     }
 #endif
     ++persistent_count;
+    return 0;
+}
+int pr_persistent_execute(const pr_request *req,pr_response *res,const char *bootstrap,uint64_t generation) {
+    if(pr_persistent_prepare(req,res,bootstrap,generation)!=0)return -1;
     uint64_t execute_begin=req->profile?pr_now_ns():0;
     if(persistent_native_http){
         int rc=pr_native_http_execute(req,res);
@@ -2943,11 +2969,9 @@ int pr_auto_execute(const pr_request *req,pr_response *res,uint64_t generation){
 
 
 #ifdef SAKER_FIXED32
-/* Phase 1: isolate all existing Warm lifecycle metadata and execute the
- * existing guarded native HTTP lifecycle in selected TSRM worlds. There
- * are 32 retained bootstraps but only one executing callback at a time.
- * Do not suspend across this synchronous C boundary. Phase 2 will split
- * prepare/dispatch/cleanup and join the readiness scheduler. */
+/* Each warm request has a stable native slot and owns exactly one scheduler
+ * Fiber. All Zend methods run on the original OS thread with selected TSRM
+ * and Warm state. No suspended C function crosses the Rust boundary. */
 static void pr_fixed32_warm_select(int id){
     pr_fixed32_root_check();
     F32_CHECK(pr_warm_owner==0&&id>=0&&id<PR_FIXED32_CAP,"warm owner admission");
@@ -2957,6 +2981,10 @@ static void pr_fixed32_warm_select(int id){
     pr_warm_owner=(unsigned)id+1;
     F32_CHECK(tsrm_get_ls_cache()!=pr_fixed32_root_cache,"warm distinct TSRM");
     F32_CHECK(!pr_registration_open&&!pr_auto_registered,"warm registration boundary");
+    if(s->live&&s->context.request){
+        pr_diagnostic_mode=s->context.request->diagnostic_mode;
+        pr_diagnostic_response=pr_diagnostic_mode?s->context.response:NULL;
+    }
 }
 static void pr_fixed32_warm_root(void){
     F32_CHECK(pr_warm_owner!=0&&!pr_registration_open,"warm root transition");
@@ -2964,24 +2992,114 @@ static void pr_fixed32_warm_root(void){
     pr_warm_owner=0;
     pr_fixed32_restore_root();
 }
-int pr_fixed32_warm_execute(int id,const pr_request *req,pr_response *res,const char *path,uint64_t generation){
-    pr_fixed32_warm_select(id);
-    if(!persistent_started||persistent_generation!=generation||persistent_count>=10000){
-        fprintf(stderr,"ISEKAI_WARM_SLOT_BOOT slot=%d generation=%llu\n",id,(unsigned long long)generation);
-    }
-    int rc=pr_persistent_execute(req,res,path,generation);
+static void pr_fixed32_warm_finish_selected(pr_fixed32_slot *s,int success,const char *initial_stage){
+    pr_response *res=s->context.response;
+    volatile int good=success,recycle=0;
+    const char *volatile stage=initial_stage;
+    zend_first_try {
+        if(!Z_ISUNDEF(s->warm_fiber)){
+            zend_fiber *fiber=(zend_fiber *)Z_OBJ(s->warm_fiber);
+            F32_CHECK(fiber->context.status==ZEND_FIBER_STATUS_DEAD||
+                      fiber->context.status==ZEND_FIBER_STATUS_INIT,"no suspended fiber destruction");
+            zval_ptr_dtor(&s->warm_fiber);ZVAL_UNDEF(&s->warm_fiber);
+        }
+        if(pr_has_retained_fiber())pr_fiber_fail_closed();
+        if(good)good=pr_native_http_cleanup(res,s->warm_resource_floor,&recycle,&stage);
+        pr_native_http_finalize(&good);
+    } zend_catch { F32_CHECK(0,"warm cleanup bailout"); } zend_end_try();
+    s->warm_rc=pr_native_http_result(res,good,recycle,(const char *)stage);
     F32_CHECK(!SG(server_context),"warm logical SAPI detached");
     if(persistent_started){
         F32_CHECK(persistent_http_idle&&!EG(current_execute_data)&&!EG(active_fiber)&&!zend_fiber_switch_blocked(),"warm resident idle boundary");
         F32_CHECK(zend_mm_get_heap()!=pr_fixed32_root_heap,"warm distinct heap");
     }
-    pr_fixed32_warm_root();
+}
+/* Return bounded positive timer delay or 0 when native cleanup completed.
+ * The retained scheduler Fiber is destroyed before the original Warm
+ * retained-fiber and snapshot guards. No exception may escape to Rust. */
+static int pr_fixed32_warm_step(pr_fixed32_slot *s,int start,int cancel){
+    zval result,arg,ignored;
+    ZVAL_UNDEF(&result);ZVAL_UNDEF(&arg);ZVAL_UNDEF(&ignored);
+    volatile int wait=0,good=0;
+    F32_CHECK(!zend_fiber_switch_blocked()&&!EG(current_execute_data),"warm owner fiber boundary");
+    zend_first_try {
+        zend_execute_data *frame=pr_http_enter_boundary();
+        if(start){
+            object_init_ex(&s->warm_fiber,zend_ce_fiber);
+            zend_call_method_with_1_params(Z_OBJ(s->warm_fiber),zend_ce_fiber,NULL,"__construct",&ignored,&persistent_dispatch);
+            if(!EG(exception))zend_call_method_with_1_params(Z_OBJ(s->warm_fiber),zend_ce_fiber,NULL,"start",&result,&persistent_handler);
+        }else if(cancel){
+            zend_throw_exception(zend_ce_exception,"Isekai request cancelled",0);
+            F32_CHECK(EG(exception),"warm cancellation exception");
+            ZVAL_OBJ_COPY(&arg,EG(exception));zend_clear_exception();
+            zend_call_method_with_1_params(Z_OBJ(s->warm_fiber),zend_ce_fiber,NULL,"throw",&result,&arg);
+        }else{
+            ZVAL_TRUE(&arg);
+            zend_call_method_with_1_params(Z_OBJ(s->warm_fiber),zend_ce_fiber,NULL,"resume",&result,&arg);
+        }
+        zend_fiber *fiber=(zend_fiber *)Z_OBJ(s->warm_fiber);
+        if(fiber->context.status==ZEND_FIBER_STATUS_SUSPENDED){
+            F32_CHECK(!EG(exception)&&!cancel&&Z_TYPE(result)==IS_LONG&&Z_LVAL(result)>0&&Z_LVAL(result)<=2000,"warm suspension contract");
+            wait=(int)Z_LVAL(result);
+        }else{
+            F32_CHECK(fiber->context.status==ZEND_FIBER_STATUS_DEAD||fiber->context.status==ZEND_FIBER_STATUS_INIT,"warm fiber termination");
+            good=EG(exception)?pr_http_consume_exit():
+                (fiber->context.status==ZEND_FIBER_STATUS_DEAD&&Z_TYPE(fiber->result)==IS_TRUE);
+            if(cancel)good=0;
+        }
+        pr_http_leave_boundary(frame);
+        if(!Z_ISUNDEF(arg))zval_ptr_dtor(&arg);
+        if(!Z_ISUNDEF(ignored))zval_ptr_dtor(&ignored);
+        if(!Z_ISUNDEF(result))zval_ptr_dtor(&result);
+    } zend_catch { F32_CHECK(0,"warm dispatch bailout"); } zend_end_try();
+    if(!wait)pr_fixed32_warm_finish_selected(s,good,cancel?"disconnect":"dispatch");
+    else F32_CHECK(SG(server_context)==&s->context&&!EG(current_execute_data)&&!EG(active_fiber),"warm suspended root boundary");
+    return wait;
+}
+int pr_fixed32_warm_begin(int id,const pr_request *req,pr_response *res,const char *path,uint64_t generation){
+    pr_fixed32_warm_select(id);
+    pr_fixed32_slot *s=&pr_fixed32_slots[id];
+    F32_CHECK(!s->live&&Z_ISUNDEF(s->warm_fiber),"warm free slot");
+    s->context=(pr_context){req,res,0,0,0};s->live=1;s->warm_rc=-1;s->warm_resource_floor=0;
+    if(!persistent_started||persistent_generation!=generation||persistent_count>=10000)
+        fprintf(stderr,"ISEKAI_WARM_SLOT_BOOT slot=%d generation=%llu\n",id,(unsigned long long)generation);
+    if(pr_persistent_prepare(req,res,path,generation)!=0){
+        res->failed=1;res->execution_failed=1;
+        F32_CHECK(!persistent_started&&!SG(server_context),"warm bootstrap failure detached");
+        pr_fixed32_warm_root();return 0;
+    }
+    pr_diagnostic_mode=req->diagnostic_mode;pr_diagnostic_response=pr_diagnostic_mode?res:NULL;
+    const char *volatile stage="bootstrap-http-cleanup";
+    volatile int prepared=0;
+    zend_first_try {
+        prepared=pr_native_http_prepare(req,&s->context,&s->warm_resource_floor,&stage);
+    } zend_catch { F32_CHECK(0,"warm prepare bailout"); } zend_end_try();
+    int wait=0;
+    if(prepared)wait=pr_fixed32_warm_step(s,1,0);
+    else pr_fixed32_warm_finish_selected(s,0,(const char *)stage);
+    pr_fixed32_warm_root();return wait;
+}
+int pr_fixed32_warm_resume(int id,int cancel){
+    pr_fixed32_warm_select(id);
+    pr_fixed32_slot *s=&pr_fixed32_slots[id];
+    F32_CHECK(s->live&&!Z_ISUNDEF(s->warm_fiber)&&SG(server_context)==&s->context,"warm live resume");
+    int wait=pr_fixed32_warm_step(s,0,cancel);
+    pr_fixed32_warm_root();return wait;
+}
+int pr_fixed32_warm_end(int id){
+    pr_fixed32_root_check();
+    F32_CHECK(id>=0&&id<PR_FIXED32_CAP,"warm end slot");
+    pr_fixed32_slot *s=&pr_fixed32_slots[id];
+    F32_CHECK(s->live&&Z_ISUNDEF(s->warm_fiber),"warm completed slot");
+    int rc=s->warm_rc;
+    s->live=0;memset(&s->context,0,sizeof(s->context));
     return rc;
 }
 void pr_fixed32_warm_shutdown(void){
     pr_fixed32_root_check();
     for(int id=0;id<PR_FIXED32_CAP;id++){
         if(!pr_fixed32_slots[id].created)continue;
+        F32_CHECK(!pr_fixed32_slots[id].live,"warm drained slot");
         pr_fixed32_warm_select(id);
         pr_persistent_shutdown();
         pr_fixed32_warm_root();

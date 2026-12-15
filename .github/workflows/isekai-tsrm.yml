@@ -161,7 +161,7 @@ jobs:
           set -euo pipefail
           timeout 120s python3 experiments/isekai-tsrm/main-client.py .build-isekai-tsrm/main-target/release/phrunner 2>&1 | tee isekai-tsrm-results/main-http.log
           grep -q SAKER_FIXED32_MAIN_GATE_OK isekai-tsrm-results/main-http.log
-      - name: Warm Fixed32 resident bootstrap ownership and rotation
+      - name: Warm Fixed32 resident bootstrap, concurrent Fiber and rotation
         if: matrix.sdk == 'full-release'
         shell: bash
         run: |

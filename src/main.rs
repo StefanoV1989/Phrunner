@@ -1036,8 +1036,7 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
         workers.push(std::thread::Builder::new().name(format!("php-{i}")).spawn(move||{
             #[cfg(feature="experimental-fixed32")]
             if experimental_fixed32 {
-                if let Some(p)=persistent{fixed32::run_warm(rx,fixed_ready_tx,p);}
-                else{fixed32::run(rx,fixed_ready_tx);}
+                fixed32::run(rx,fixed_ready_tx,persistent);
                 return
             }
             unsafe{pr_thread_init()};

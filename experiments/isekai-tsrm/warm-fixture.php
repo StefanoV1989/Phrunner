@@ -31,5 +31,21 @@ saker_on_request(static function() use($state):void {
     header('Content-Type: application/json');
     header('X-Isekai-Token: '.$token);
     setcookie('probe','r'.$token);
+    $delay=(int)($_GET['delay']??0);
+    if($delay>0){
+        $signals=dirname(__DIR__,2).'/signals';
+        ob_start();echo 'private:'.$token;
+        file_put_contents($signals.'/'.$token.'.ready','1');
+        try {
+            isekai_warm_check(Fiber::suspend($delay)===true,'first resume');
+            isekai_warm_check($state['object']->value===$token&&IsekaiWarmState::$counter===$token,'dirty state private');
+            isekai_warm_check(ini_get('precision')==='9'&&$_COOKIE===['probe'=>'c'.$token]&&$_POST===['value'=>'b'.$token]&&file_get_contents('php://input')==='value=b'.$token,'suspended request state');
+            isekai_warm_check(Fiber::suspend(5)===true,'second resume');
+            isekai_warm_check(ob_get_contents()==='private:'.$token&&!headers_sent(),'private output buffer');
+        } finally {
+            ob_end_clean();
+            file_put_contents($signals.'/'.$token.'.done','1');
+        }
+    }
     echo json_encode(['boot'=>$state['id'],'epoch'=>$state['epoch'],'token'=>$token],JSON_THROW_ON_ERROR);
 },true);
