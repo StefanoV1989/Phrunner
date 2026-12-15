@@ -29,7 +29,9 @@ $app->instance('request',\Illuminate\Http\Request::create('/')); $app->make(\Ill
         subprocess.run([php,'-c',str(ini),'-r',code],cwd=app,env=env,check=True,timeout=60)
     for mode in ('classic','warm','fixed32'):
         e=dict(env)
-        if mode=='fixed32':e['SAKER_EXPERIMENTAL_FIXED32']='1'
+        if mode=='fixed32':
+            e['SAKER_EXPERIMENTAL_FIXED32']='1'
+            e['SAKER_TRACE_WARM_SHUTDOWN']='1'
         else:e.pop('SAKER_EXPERIMENTAL_FIXED32',None)
         with socket.socket() as s:
             s.bind(('127.0.0.1',0));port=s.getsockname()[1]
@@ -82,4 +84,7 @@ $app->instance('request',\Illuminate\Http\Request::create('/')); $app->make(\Ill
                 if p.poll() is None:p.send_signal(signal.SIGTERM)
                 try:p.wait(timeout=30)
                 except subprocess.TimeoutExpired:p.kill();p.wait()
+            if p.returncode!=0:
+                print('ISEKAI_FRAMEWORK_SHUTDOWN_FAILED',framework,mode,p.returncode,flush=True)
+                for line in log.read_text().splitlines()[-35:]:print(line,flush=True)
             assert p.returncode==0,(mode,p.returncode,log.read_text()[-12000:])

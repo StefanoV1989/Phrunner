@@ -558,10 +558,25 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          # Capture a local synthetic-fixture core only on native crashes.
+          # Never upload raw memory; retain symbolic backtraces instead.
+          sudo sysctl -w "kernel.core_pattern=$PWD/framework-results/core.%p"
+          ulimit -c unlimited
           timeout 500s python3 -u experiments/isekai-tsrm/framework-client.py fixed32-runtime/phrunner fixed32-cli/php "$RUNNER_TEMP/framework-app" "$RUNNER_TEMP/framework-suite.json" '${{ matrix.framework }}' framework-results 2>&1 | tee framework-results/gate.log
           grep -q 'ISEKAI_FRAMEWORK_GATE_OK ${{ matrix.framework }} fixed32 boots=32' framework-results/gate.log
+      - name: Native crash backtrace
+        if: always()
+        run: |
+          shopt -s nullglob
+          for core in framework-results/core.*; do
+            gdb -batch -ex 'set pagination off' -ex 'thread apply all bt 30' fixed32-runtime/phrunner "$core" 2>&1 | tee "framework-results/$(basename "$core").backtrace.txt" || true
+            rm -f "$core"
+          done
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: isekai-tsrm-framework-${{ matrix.framework }}-results
-          path: framework-results
+          path: |
+            framework-results
+            !framework-results/core.*
+            framework-results/*.backtrace.txt

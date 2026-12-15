@@ -2101,7 +2101,9 @@ static void pr_static_apply(void){
         for(uint32_t i=0;i<(uint32_t)ce->default_static_members_count;i++){
             zval *raw=&table[i],*before=&ce->default_static_members_table[i];
             if(Z_TYPE_P(raw)==IS_INDIRECT||pr_global_value_same(before,raw))continue;
-            zval_ptr_dtor(raw);ZVAL_COPY(raw,before);
+            // Match zend_class_init_statics: persistent refcounted defaults
+            // must be duplicated into the owning request allocator.
+            zval_ptr_dtor(raw);ZVAL_COPY_OR_DUP(raw,before);
         }
     }ZEND_HASH_FOREACH_END();
 }
@@ -2306,7 +2308,7 @@ static void pr_function_apply(HashTable *plan){
             // Preserve original reference identity; a first-use static
             // must return to the original unbound slot.
             zval *target=original?current:raw;
-            zval_ptr_dtor(target);ZVAL_COPY(target,old);
+            zval_ptr_dtor(target);ZVAL_COPY_OR_DUP(target,old);
         }ZEND_HASH_FOREACH_END();
     }ZEND_HASH_FOREACH_END();
 }
@@ -2378,7 +2380,17 @@ static int pr_verify_request_objects(void){
     ZEND_HASH_FOREACH_VAL(&EG(regular_list),v){
         if(Z_TYPE_P(v)==IS_RESOURCE&&Z_RES_P(v)->type>=0){gc_safe=false;break;}
     }ZEND_HASH_FOREACH_END();
-    if(!gc_safe||!gc_enabled()||gc_protected())return 0;
+    if(!gc_safe||!gc_enabled()||gc_protected()){
+        fprintf(stderr,"SAKER_NATIVE_SURVIVOR_GC_BLOCKED safe=%d enabled=%d protected=%d\n",(int)gc_safe,(int)gc_enabled(),(int)gc_protected());
+        unsigned logged=0;
+        for(uint32_t i=1;i<store->top&&logged<32;i++){
+            zend_object *obj=store->object_buckets[i];
+            if(!obj||!IS_OBJ_VALID(obj)||pr_tracked_object(obj))continue;
+            fprintf(stderr,"SAKER_NATIVE_OBJECT_SURVIVOR class=%s refs=%u weak=%d destructor=%d\n",ZSTR_VAL(obj->ce->name),GC_REFCOUNT(obj),(int)((GC_FLAGS(obj)&IS_OBJ_WEAKLY_REFERENCED)!=0),(int)(obj->ce->destructor!=NULL));
+            logged++;
+        }
+        return 0;
+    }
     zend_gc_collect_cycles();
     if(EG(exception))return 0;
     for(uint32_t i=1;i<store->top;i++){
@@ -2406,6 +2418,7 @@ static int pr_boot_state_restore(void){
         gc_enable(false);
         pr_object_apply();pr_static_apply();pr_function_apply(&plan);
         gc_enable(gc_was_enabled);
+        if(EG(exception))fprintf(stderr,"SAKER_NATIVE_RESTORE_EXCEPTION\n");
         ok=!EG(exception)&&pr_verify_request_objects();
         for(uint32_t i=0;ok&&i<persistent_objects_count;i++)
             if(persistent_objects[i].weakmap_entries&&!pr_weakmap_compare(&persistent_objects[i]))ok=0;
@@ -2413,10 +2426,22 @@ static int pr_boot_state_restore(void){
     zend_hash_destroy(&plan);
     return ok;
 }
+static void pr_shutdown_trace(const char *phase){
+#ifdef SAKER_FIXED32
+    if(pr_warm_owner&&getenv("SAKER_TRACE_WARM_SHUTDOWN")){
+        fprintf(stderr,"ISEKAI_SHUTDOWN_TRACE owner=%u phase=%s\n",pr_warm_owner,phase);
+        fflush(stderr);
+    }
+#endif
+}
 static void pr_runtime_release(void){
+    pr_shutdown_trace("function-baselines");
     pr_function_static_release();
+    pr_shutdown_trace("class-baselines");
     pr_static_release();
+    pr_shutdown_trace("object-baselines");
     pr_object_release();
+    pr_shutdown_trace("global-baselines");
     if(persistent_global_baseline){
         zend_hash_destroy(persistent_global_baseline);
         FREE_HASHTABLE(persistent_global_baseline);
@@ -2426,6 +2451,7 @@ static void pr_runtime_release(void){
     persistent_runtime_ini_count=0;
     if(persistent_timezone){efree(persistent_timezone);persistent_timezone=NULL;}
     persistent_date_globals=NULL;
+    pr_shutdown_trace("handler-baselines");
     zval_ptr_dtor(&persistent_error_handler);ZVAL_UNDEF(&persistent_error_handler);
     zval_ptr_dtor(&persistent_exception_handler);ZVAL_UNDEF(&persistent_exception_handler);
     memset(persistent_db_classes,0,sizeof(persistent_db_classes));
@@ -2752,14 +2778,21 @@ void pr_persistent_shutdown(void) {
     zend_first_try {
         pr_http_neutral_sapi();
         pr_session_release_ini();
-        if(persistent_native_http){pr_runtime_release();pr_http_free_shutdown_templates();}
+        if(persistent_native_http){
+            pr_runtime_release();
+            pr_shutdown_trace("shutdown-templates");
+            pr_http_free_shutdown_templates();
+        }
+        pr_shutdown_trace("dispatch-and-handler");
         persistent_boundary_function=NULL;
         memset(&persistent_dispatch_fcc,0,sizeof(persistent_dispatch_fcc));
         if (!Z_ISUNDEF(persistent_dispatch)) zval_ptr_dtor(&persistent_dispatch);
         ZVAL_UNDEF(&persistent_dispatch);
         if (!Z_ISUNDEF(persistent_handler)) zval_ptr_dtor(&persistent_handler);
         ZVAL_UNDEF(&persistent_handler);
+        pr_shutdown_trace("php-request-shutdown");
         php_request_shutdown(NULL);
+        pr_shutdown_trace("php-request-shutdown-done");
     } zend_catch {
         fprintf(stderr,"PHrunner: persistent shutdown failed\n");
         abort();
