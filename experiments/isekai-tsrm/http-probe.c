@@ -19,6 +19,7 @@
 #include "sapi/embed/php_embed.h"
 #include "zend_alloc.h"
 #include "zend_exceptions.h"
+#include "zend_fibers.h"
 #include "TSRM.h"
 extern int saker_tsrm_probe_create(int);
 extern int saker_tsrm_probe_select(int);
@@ -152,6 +153,7 @@ static void begin(int id,int create,void *root_cache,void *root_heap) {
     SG(request_info).argc=0; SG(request_info).argv=NULL;
     CHECK(php_request_startup()==SUCCESS,"request startup");
     CHECK(!SG(headers_sent)&&!SG(request_info).no_headers,"unsent headers");
+    CHECK(!zend_fiber_switch_blocked(),"new request fiber guard clear");
     r->cache=tsrm_get_ls_cache(); r->heap=zend_mm_get_heap();
     r->eg=&EG(symbol_table); r->sg=&SG(request_info);
     CHECK(r->cache!=root_cache&&r->heap!=root_heap,"distinct root");
@@ -166,15 +168,22 @@ static void begin(int id,int create,void *root_cache,void *root_heap) {
 }
 static void finish(int id,int destroy) {
     request *r=&slots[id]; select_slot(id); verify(id);
+    if(zend_fiber_switch_blocked()) {
+        fprintf(stderr,"ISEKAI_HTTP_GUARD_LEAK slot=%d token=%d\n",id,r->token);
+        CHECK(0,"live request guard contaminated");
+    }
     if(r->cancel)eval_ok("$GLOBALS['http_fiber']->throw(new RuntimeException('scheduler cancel'));","cancel HTTP Fiber");
     else eval_ok("$GLOBALS['http_fiber']->resume('ready');","resume HTTP Fiber");
     eval_ok("if(!$GLOBALS['http_fiber']->isTerminated())throw new Exception('not terminated'); unset($GLOBALS['http_fiber']);","HTTP completion");
     CHECK(sapi_send_headers()==SUCCESS,"commit response headers");
     php_request_shutdown(NULL);
+    CHECK(zend_fiber_switch_blocked(),"shutdown retains own fiber guard");
     CHECK(r->sent && r->output_len>0,"complete response");
     SG(server_context)=NULL;
     select_slot(-1);
+    CHECK(!zend_fiber_switch_blocked(),"root guard unaffected by request shutdown");
     if(destroy)CHECK(saker_tsrm_probe_destroy(id),"destroy slot");
+    CHECK(!zend_fiber_switch_blocked(),"root guard unaffected by slot destruction");
     char line[256];
     int n=snprintf(line,sizeof(line),"HTTP/1.1 %d %s\r\nContent-Length: %zu\r\nConnection: close\r\n",
         r->status,r->status==201?"Created":"Conflict",r->output_len);
@@ -214,6 +223,28 @@ int main(int argc,char **argv) {
             begin(i,!reuse||g==0,root_cache,root_heap);
         }
         CHECK(!saker_tsrm_probe_create(0)&&!saker_tsrm_probe_select(CAP),"slot guard");
+        /* Native guard semantics: nested block in slot 0 must survive
+         * switching to root and a live sibling, but never affect them.
+         * No PHP executes under the deliberately blocked guard. */
+        CHECK(!zend_fiber_switch_blocked(),"root initially unblocked");
+        select_slot(0);
+        CHECK(!zend_fiber_switch_blocked(),"slot initially unblocked");
+        zend_fiber_switch_block();
+        zend_fiber_switch_block();
+        select_slot(-1);
+        CHECK(!zend_fiber_switch_blocked(),"blocked slot does not block root");
+        if(width>1) {
+            select_slot(1);
+            CHECK(!zend_fiber_switch_blocked(),"blocked slot does not block sibling");
+            select_slot(-1);
+        }
+        select_slot(0);
+        CHECK(zend_fiber_switch_blocked(),"slot retains guard");
+        zend_fiber_switch_unblock();
+        CHECK(zend_fiber_switch_blocked(),"nested guard retained");
+        zend_fiber_switch_unblock();
+        CHECK(!zend_fiber_switch_blocked(),"balanced guard");
+        select_slot(-1);
         struct pollfd ready[CAP];
         /* All slots suspended before readiness. Vary order across generations. */
         for(int i=0;i<width;i++) {

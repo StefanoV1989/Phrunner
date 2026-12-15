@@ -127,3 +127,29 @@ marker='static PHP_MINIT_FUNCTION(uri)\n{'
 assert s.count(marker)==1
 p.write_text(s.replace(marker,marker+'\n#ifdef ZTS\n\tsaker_whatwg_register_globals();\n#endif'))
 print('SAKER_TSRM_WHATWG_GLOBALS_PATCH_OK')
+
+
+# A completed request calls zend_fiber_shutdown(), which blocks Fiber switching.
+# With detached live siblings on one OS thread, raw TLS incorrectly blocks
+# those siblings and the root. Keep the guard in the owning executor globals.
+# Preserve the original increments/decrements, assertions and RINIT/RSHUTDOWN.
+p=root/'Zend/zend_globals.h'
+s=p.read_text()
+old='\tzend_fiber *active_fiber;'
+assert s.count(old)==1, 'pinned executor globals changed'
+p.write_text(s.replace(old,old+'\n\n#ifdef ZTS\n\tuint32_t saker_fiber_switch_blocking;\n#endif'))
+p=root/'Zend/zend.c'
+s=p.read_text()
+old='\texecutor_globals->active_fiber = NULL;'
+assert s.count(old)==1, 'pinned executor globals constructor changed'
+p.write_text(s.replace(old,old+'\n#ifdef ZTS\n\texecutor_globals->saker_fiber_switch_blocking = 0;\n#endif'))
+p=root/'Zend/zend_fibers.c'
+s=p.read_text()
+old='ZEND_TLS uint32_t zend_fiber_switch_blocking = 0;'
+assert s.count(old)==1, 'pinned Fiber guard changed'
+new='''#ifdef ZTS
+#define zend_fiber_switch_blocking EG(saker_fiber_switch_blocking)
+#else
+''' + old + '\n#endif'
+p.write_text(s.replace(old,new))
+print('ISEKAI_TSRM_FIBER_GUARD_PATCH_OK')
