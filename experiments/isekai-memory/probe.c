@@ -80,7 +80,8 @@ typedef struct {
     uint64_t *epoch_seen,*epoch_now;
     size_t epoch_words;
     unsigned epoch_pos;
-    uint64_t epoch_generation;
+    uint64_t epoch_generation,restore_seq,verify_seed;
+    bool verify_this;
     void *tsrm_image;
     void *gc_image;
     void **map_image;
@@ -94,13 +95,21 @@ typedef struct {
 } arena;
 static _Thread_local arena worlds[4];
 static _Thread_local bool resident_reset,tracked_reset,tracked_verify;
-static _Thread_local unsigned epoch_k;
+static _Thread_local unsigned epoch_k,owner_rank;
+static uint64_t mix64(uint64_t x){
+    x+=UINT64_C(0x9e3779b97f4a7c15);x=(x^(x>>30))*UINT64_C(0xbf58476d1ce4e5b9);
+    x=(x^(x>>27))*UINT64_C(0x94d049bb133111eb);return x^(x>>31);
+}
+static bool block_pick(uint64_t seq,uint64_t seed,unsigned bits){
+    uint64_t mask=(UINT64_C(1)<<bits)-1;
+    return (seq&mask)==(mix64(seed^(seq>>bits))&mask);
+}
 static _Thread_local bool epoch_detail;
 static _Thread_local uint64_t epoch_new,epoch_overlap,epoch_final_diff,epoch_final_same,epoch_rearms,epoch_verify_ns,epoch_profiled,epoch_peak,epoch_growth_bytes;
 static _Thread_local uint64_t step_ns[10],step_bytes[10],step_calls[10];
 static void epoch_config(void){
     const char *s=getenv("TENSEI_TRACKED_EPOCH");
-    if(s){CHECK(!strcmp(s,"1")||!strcmp(s,"8")||!strcmp(s,"32"),"epoch K");epoch_k=(unsigned)atoi(s);}
+    if(s){CHECK(!strcmp(s,"1")||!strcmp(s,"8")||!strcmp(s,"32")||!strcmp(s,"64")||!strcmp(s,"128"),"epoch K");epoch_k=(unsigned)atoi(s);}
     epoch_detail=getenv("TENSEI_DETAIL")&&!strcmp(getenv("TENSEI_DETAIL"),"1");
     CHECK(!epoch_k||tracked_reset,"epoch requires tracked mode");
 }
@@ -346,7 +355,7 @@ static void tracked_restore(arena *a,size_t len){
     start=ns();tracked_arm(a);tracked_arm_ns+=ns()-start;
     // Independent full-image verification, every gate request and sampled
     // during timing. Failure terminates the experimental server.
-    if(tracked_verify||((tracked_scans&1023)==1)){
+    if(a->verify_this){
         CHECK(memcmp(a->base,a->resident_image,a->baseline)==0,"tracked full-image mismatch");
         for(size_t i=a->baseline;i<a->tracked_len;i++)CHECK(a->base[i]==0,"tracked tail mismatch");
         CHECK(tracked_scan(a)==0,"tracked rearm mismatch");
@@ -464,6 +473,7 @@ static void create_with_boot(int id,const char *bootstrap,const char *function){
     a->heap=zend_mm_get_heap();
     CHECK((uintptr_t)a->heap>=(uintptr_t)a->base&&(uintptr_t)a->heap<(uintptr_t)a->base+CAPACITY,"heap in arena");
     a->marker=id;
+    a->verify_seed=mix64(UINT64_C(0x7ef105ac)^((uint64_t)owner_rank<<32)^(unsigned)id);
     SG(server_context)=&a->marker;
     SG(options)|=SAPI_OPTION_NO_CHDIR;
     SG(request_info).request_method="GET";
@@ -519,6 +529,8 @@ static void detail_step(unsigned i,uint64_t *t,size_t bytes){
 static void restore_world(int id){
     arena *a=&worlds[id];
     CHECK(!EG(current_execute_data)&&!EG(exception),"idle discard");
+    a->verify_this=tracked_verify||a->restore_seq==0||block_pick(a->restore_seq,a->verify_seed,10);
+    ++a->restore_seq;
     uint64_t phase=restore_sample?ns():0,detail=phase;
     HashTable pcre_cache;
     CHECK(tensei_pcre_quiesce(&pcre_cache),"PCRE idle/cache boundary");detail_step(0,&detail,0);
@@ -571,14 +583,14 @@ static void restore_world(int id){
     if(restore_sample){restore_memory_ns+=ns()-phase;phase=ns();}
     a->used=a->baseline;
     CHECK(isekai_tsrm_restore(id,a->tsrm_image),"restore TSRM resource bytes");
-    if(epoch_k&&(tracked_verify||((tracked_scans&1023)==1)))CHECK(isekai_tsrm_verify(id,a->tsrm_image),"epoch TSRM image bytes before live-cache rebind");
+    if(epoch_k&&a->verify_this)CHECK(isekai_tsrm_verify(id,a->tsrm_image),"epoch TSRM image bytes before live-cache rebind");
     tensei_pcre_restore_cache(&pcre_cache);
     CG(map_ptr_real_base)=map_real;CG(map_ptr_base)=map_base;
     CG(map_ptr_size)=map_size;CG(map_ptr_last)=map_last;
     CHECK(zend_mm_get_heap()==a->heap&&!strcmp(SG(request_info).request_uri,"/neutral"),"restored heap/SAPI");
     detail_step(8,&detail,epoch_detail?isekai_tsrm_image_size(a->tsrm_image):0);
     if(restore_sample){restore_context_ns+=ns()-phase;++restore_samples;}
-    if(epoch_k&&(tracked_verify||((tracked_scans&1023)==1))){
+    if(epoch_k&&a->verify_this){
         uint64_t t=ns();
         CHECK(!memcmp(a->base,a->resident_image,a->baseline),"epoch final full-image mismatch");
         for(size_t i=a->baseline;i<a->tracked_len;i++)CHECK(a->base[i]==0,"epoch final tail mismatch");
@@ -625,6 +637,7 @@ static void destroy_worlds(int width){
 }
 static void *owner_main(void *arg){
     owner_job *job=arg;
+    owner_rank=(unsigned)job->id;
     const char *mode=getenv("TENSEI_RESET_MODE");
     tracked_reset=mode&&(!strcmp(mode,"tracked")||!strcmp(mode,"tracked-verified"));
     tracked_verify=tracked_reset;

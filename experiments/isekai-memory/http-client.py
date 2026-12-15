@@ -13,7 +13,7 @@ disposable=mode=='disposable'
 warm_diagnostic=mode=='warm-diagnostic'
 assert not(warm_diagnostic and gate_only)
 allowed=sorted(os.sched_getaffinity(0));assert len(allowed)>=4
-owners=int(os.environ.get('TENSEI_OWNERS','4'));assert owners in (1,4)
+owners=int(os.environ.get('TENSEI_OWNERS','4'));assert owners in (1,2,4)
 cpus=','.join(map(str,allowed[:4]))
 driver_cpus=','.join(map(str,allowed[4:8] if len(allowed)>=8 else allowed[:4]))
 repeats=int(os.environ.get('TENSEI_REPEATS','2'));duration=int(os.environ.get('TENSEI_SECONDS','5'))
@@ -144,6 +144,7 @@ with tempfile.TemporaryDirectory(prefix='tensei-http-') as td:
     if mode.startswith('tracked'):
         assert text.count('TENSEI_TRACKED_READY')==owners and text.count('TENSEI_TRACKED_PROFILE')==owners,text[-12000:]
     metrics=parse_windows(text,owners)
+    if os.environ.get('TENSEI_TRACKED_EPOCH') and os.environ.get('TENSEI_PHASE_TELEMETRY')!='0':assert metrics['phase'],'missing phase telemetry'
     (out/'windows.json').write_text(json.dumps(metrics,indent=2))
     if os.environ.get('TENSEI_TRACKED_EPOCH'):
         assert text.count('TENSEI_EPOCH_PROFILE')==owners and text.count('TENSEI_EPOCH_SELFTEST_OK')==owners,text[-12000:]

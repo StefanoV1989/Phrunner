@@ -33,7 +33,36 @@ def parse_windows(text,owners):
     totals=[sum(x['requests'] for x in native if x['thread']==t) for o,t in owner_threads]
     if sorted(drained)!=sorted(totals):
         raise ValueError('drain/window request counts mismatch')
-    return dict(native=native,rust=rust)
+    phase=[]
+    for line in text.splitlines():
+        if not line.startswith('TENSEI_PHASE '):continue
+        row={}
+        for field in line.split()[1:]:
+            k,v=field.split('=',1)
+            if k in row:raise ValueError('duplicate phase field')
+            row[k]=[int(x) for x in v.split(',')] if k.endswith('_hist') else int(v)
+        phase.append(row)
+    if phase:
+        seen=set();counts={}
+        for x in phase:
+            key=(x['thread'],x['window']);ph=key+(x['phase'],)
+            if key not in n or ph in seen or x['world']!=0 or x['owner']!=r[key]['owner'] or x['K'] not in (1,8,32,64,128) or not 0<=x['phase']<x['K'] or not 0<=x['samples']<=x['jobs'] or not 0<=x['verified']<=x['jobs'] or x['rearmed']!=(x['jobs'] if x['phase']==x['K']-1 else 0) or x['gen_last']-x['gen_first']!=x['jobs']-1:
+                raise ValueError('invalid phase record: '+repr(x))
+            for hist in ('dispatch_hist','reset_hist'):
+                if len(x[hist])!=24 or min(x[hist])<0 or sum(x[hist])!=x['samples']:raise ValueError('invalid phase histogram')
+            seen.add(ph)
+            totals=counts.setdefault(key,[0,0]);totals[0]+=x['jobs'];totals[1]+=x['samples']
+        if counts!={k:[v['requests'],v['samples']] for k,v in n.items()}:raise ValueError('phase coverage mismatch')
+    # Population-weighted phase means; refuse to extrapolate an unsampled stratum.
+    weighted={}
+    for w in sorted({x['window'] for x in phase}):
+        a=[x for x in phase if x['window']==w];groups={}
+        for x in a:
+            g=groups.setdefault(x['phase'],dict(jobs=0,samples=0,minflt=0,dispatch_ns=0,reset_ns=0,dispatch_cpu_ns=0,reset_cpu_ns=0))
+            for k in g:g[k]+=x[k]
+        total=sum(g['jobs'] for g in groups.values())
+        weighted[w]={k:sum(g['jobs']*g[k]/g['samples'] for g in groups.values())/total if all(g['samples'] for g in groups.values()) else None for k in ('minflt','dispatch_ns','reset_ns','dispatch_cpu_ns','reset_cpu_ns')}
+    return dict(native=native,rust=rust,phase=phase,phase_weighted=weighted)
 if __name__=='__main__':
     def record(tag,keys,values):
         return tag+' '+' '.join(f'{k}={v}' for k,v in zip(keys,values))

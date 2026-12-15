@@ -18,6 +18,20 @@ static _Thread_local uint64_t disposable_boot_ns,disposable_shutdown_ns;
 static _Thread_local uint64_t php_handle_ns,php_terminate_ns,php_resets,php_detail_calls;
 typedef struct {uint64_t requests,dispatch_ns,reset_ns,samples,cpu_ns,minflt,majflt;} window_metrics;
 static _Thread_local window_metrics windows[64];
+typedef struct {
+    uint64_t jobs,samples,verified,rearmed,gen_first,gen_last;
+    uint64_t dispatch_ns,reset_ns,dispatch_cpu_ns,reset_cpu_ns,minflt,majflt;
+    uint64_t dispatch_hist[24],reset_hist[24];
+} phase_metrics;
+static _Thread_local phase_metrics *phases;
+static _Thread_local bool phase_enabled;
+static _Thread_local uint64_t sample_seed;
+static unsigned hist_bin(uint64_t ns){
+    unsigned b=ns?63u-(unsigned)__builtin_clzll(ns):0;return b<23?b:23;
+}
+static uint64_t usage_ns(const struct rusage *a,const struct rusage *b){
+    return (uint64_t)((b->ru_utime.tv_sec-a->ru_utime.tv_sec+b->ru_stime.tv_sec-a->ru_stime.tv_sec)*1000000LL+b->ru_utime.tv_usec-a->ru_utime.tv_usec+b->ru_stime.tv_usec-a->ru_stime.tv_usec)*1000;
+}
 static void disposable_start(zval *callable){
     SG(options)|=SAPI_OPTION_NO_CHDIR;
     SG(server_context)=&worlds[0].marker;
@@ -43,7 +57,10 @@ int tensei_global_init(const char *ini){
     return php_embed_init(1,embed_argv)==SUCCESS;
 }
 void tensei_global_end(void){php_embed_shutdown();}
-int tensei_owner_init(void){
+int tensei_owner_init(uint32_t owner){
+    owner_rank=owner;
+    phase_enabled=!(getenv("TENSEI_PHASE_TELEMETRY")&&!strcmp(getenv("TENSEI_PHASE_TELEMETRY"),"0"));
+    sample_seed=mix64(UINT64_C(0x20261215)^owner);
     (void)ts_resource(0);
     const char *mode=getenv("TENSEI_RESET_MODE");
     http_mode=mode?mode:"cow";
@@ -54,6 +71,7 @@ int tensei_owner_init(void){
     tracked_reset=mode&&(!strcmp(mode,"tracked")||!strcmp(mode,"tracked-verified"));
     tracked_verify=mode&&!strcmp(mode,"tracked-verified");
     epoch_config();
+    if(phase_enabled&&epoch_k){phases=calloc(64*epoch_k,sizeof(*phases));CHECK(phases,"phase telemetry allocation");}
     resident_reset=tracked_reset||block_reset||bulk_reset||(mode&&!strcmp(mode,"resident"));
     warm_diagnostic=mode&&!strcmp(mode,"warm-diagnostic");
     CHECK(!mode||resident_reset||warm_diagnostic||disposable||!strcmp(mode,"cow"),"reset mode");
@@ -87,7 +105,15 @@ int tensei_http_request(span method,span uri,span body,const http_header *header
     }
     bool trace=http_requests<4||(uri.len>=11&&!memcmp(uri.ptr,"/__sandbox/",11));
     if(trace)fprintf(stderr,"TENSEI_HTTP_DISPATCH_BEGIN thread=%lu seq=%llu uri=%.*s map_last=%zu map_size=%zu\n",(unsigned long)pthread_self(),(unsigned long long)http_requests,(int)uri.len,uri.ptr,CG(map_ptr_last),CG(map_ptr_size));
-    bool sample=(http_requests%64)==0;
+    unsigned pre_phase=a->epoch_pos;
+    uint64_t pre_generation=a->epoch_generation;
+    phase_metrics *pm=phases?&phases[window*epoch_k+pre_phase]:NULL;
+    // Independent reproducible positions per block; additionally oversample
+    // the first/last phase. The analyzer weights by actual phase populations.
+    bool edge=epoch_k&&(pre_phase==0||pre_phase+1==epoch_k);
+    bool sample=phase_enabled&&(block_pick(http_requests,sample_seed,6)||
+        (edge&&(mix64(sample_seed^UINT64_C(0xc5f99)^http_requests)&7)==0));
+    if(pm){if(!pm->jobs)pm->gen_first=pre_generation;pm->gen_last=pre_generation;++pm->jobs;}
     struct rusage before,after_dispatch,after_reset;
     if(sample)thread_usage(&before);
     uint64_t start=ns();
@@ -142,7 +168,8 @@ int tensei_http_request(span method,span uri,span body,const http_header *header
     for(int i=0;i<4;i++)zval_ptr_dtor(&params[i]);
     uint64_t dispatch_end=ns();
     http_marshal+=dispatch_end-marshal_start;
-    http_dispatch+=dispatch_end-start;wm->dispatch_ns+=dispatch_end-start;
+    uint64_t dispatch_elapsed=dispatch_end-start;
+    http_dispatch+=dispatch_elapsed;wm->dispatch_ns+=dispatch_elapsed;
     if(sample)thread_usage(&after_dispatch);
     start=ns();
     restore_sample=sample;
@@ -152,8 +179,20 @@ int tensei_http_request(span method,span uri,span body,const http_header *header
     }else if(!warm_diagnostic)restore_world(0);
     restore_sample=false;
     uint64_t reset_elapsed=ns()-start;http_reset+=reset_elapsed;wm->reset_ns+=reset_elapsed;++wm->requests;
+    if(pm){
+        pm->verified+=a->verify_this;pm->rearmed+=a->epoch_generation!=pre_generation;
+        if(sample){
+            ++pm->samples;pm->dispatch_ns+=dispatch_elapsed;
+            pm->reset_ns+=reset_elapsed;
+        }
+    }
     if(sample){
         thread_usage(&after_reset);++fault_samples;++wm->samples;
+        if(pm){
+            pm->dispatch_cpu_ns+=usage_ns(&before,&after_dispatch);pm->reset_cpu_ns+=usage_ns(&after_dispatch,&after_reset);
+            pm->minflt+=after_reset.ru_minflt-before.ru_minflt;pm->majflt+=after_reset.ru_majflt-before.ru_majflt;
+            ++pm->dispatch_hist[hist_bin(dispatch_elapsed)];++pm->reset_hist[hist_bin(reset_elapsed)];
+        }
         wm->minflt+=after_reset.ru_minflt-before.ru_minflt;wm->majflt+=after_reset.ru_majflt-before.ru_majflt;
         wm->cpu_ns+=(uint64_t)((after_reset.ru_utime.tv_sec-before.ru_utime.tv_sec+after_reset.ru_stime.tv_sec-before.ru_stime.tv_sec)*1000000LL+after_reset.ru_utime.tv_usec-before.ru_utime.tv_usec+after_reset.ru_stime.tv_usec-before.ru_stime.tv_usec)*1000;
         dispatch_minor+=after_dispatch.ru_minflt-before.ru_minflt;
@@ -175,6 +214,20 @@ void tensei_log_rust_window(uint32_t owner,uint32_t window,const uint64_t *m){
         (unsigned long long)m[3],(unsigned long long)m[4],(unsigned long long)m[5]);
 }
 void tensei_owner_end(void){
+    if(phases){
+        for(unsigned w=0;w<64;w++)for(unsigned ph=0;ph<epoch_k;ph++){
+            phase_metrics *m=&phases[w*epoch_k+ph];if(!m->jobs)continue;
+            char dh[512],rh[512];size_t d=0,r=0;
+            for(unsigned i=0;i<24;i++){
+                d+=(size_t)snprintf(dh+d,sizeof(dh)-d,"%s%llu",i?",":"",(unsigned long long)m->dispatch_hist[i]);
+                r+=(size_t)snprintf(rh+r,sizeof(rh)-r,"%s%llu",i?",":"",(unsigned long long)m->reset_hist[i]);
+                CHECK(d<sizeof(dh)&&r<sizeof(rh),"phase histogram");
+            }
+            fprintf(stderr,"TENSEI_PHASE owner=%u thread=%lu world=0 window=%u K=%u phase=%u jobs=%llu samples=%llu verified=%llu rearmed=%llu gen_first=%llu gen_last=%llu dispatch_ns=%llu reset_ns=%llu dispatch_cpu_ns=%llu reset_cpu_ns=%llu minflt=%llu majflt=%llu dispatch_hist=%s reset_hist=%s\n",
+                owner_rank,(unsigned long)pthread_self(),w,epoch_k,ph,(unsigned long long)m->jobs,(unsigned long long)m->samples,(unsigned long long)m->verified,(unsigned long long)m->rearmed,(unsigned long long)m->gen_first,(unsigned long long)m->gen_last,(unsigned long long)m->dispatch_ns,(unsigned long long)m->reset_ns,(unsigned long long)m->dispatch_cpu_ns,(unsigned long long)m->reset_cpu_ns,(unsigned long long)m->minflt,(unsigned long long)m->majflt,dh,rh);
+        }
+        free(phases);phases=NULL;
+    }
     for(unsigned i=0;i<64;i++)if(windows[i].requests){window_metrics *v=&windows[i];fprintf(stderr,"TENSEI_NATIVE_WINDOW thread=%lu window=%u requests=%llu dispatch_ns=%llu reset_ns=%llu samples=%llu sampled_cpu_ns=%llu sampled_minflt=%llu sampled_majflt=%llu\n",(unsigned long)pthread_self(),i,(unsigned long long)v->requests,(unsigned long long)v->dispatch_ns,(unsigned long long)v->reset_ns,(unsigned long long)v->samples,(unsigned long long)v->cpu_ns,(unsigned long long)v->minflt,(unsigned long long)v->majflt);}
     fprintf(stderr,"TENSEI_HTTP_OWNER_DRAINED requests=%llu dispatch_mean_us=%.3f reset_mean_us=%.3f\n",(unsigned long long)http_requests,http_requests?(double)http_dispatch/http_requests/1000:0,http_requests?(double)http_reset/http_requests/1000:0);
     fprintf(stderr,"TENSEI_HTTP_PROFILE mode=%s requests=%llu prepare_mean_us=%.3f execute_mean_us=%.3f marshal_mean_us=%.3f fault_samples=%llu dispatch_minor_per_sample=%.3f dispatch_major_per_sample=%.3f reset_minor_per_sample=%.3f reset_major_per_sample=%.3f resident_pages_compared=%llu resident_pages_copied=%llu\n",

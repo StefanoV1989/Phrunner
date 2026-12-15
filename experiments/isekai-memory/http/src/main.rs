@@ -16,7 +16,7 @@ struct Reply {body:*mut u8,headers:*mut u8,body_cap:usize,header_cap:usize,body_
 extern "C" {
     fn tensei_global_init(ini:*const c_char)->i32;
     fn tensei_global_end();
-    fn tensei_owner_init()->i32;
+    fn tensei_owner_init(owner:u32)->i32;
     fn tensei_owner_end();
     fn tensei_log_rust_window(owner:u32,window:u32,metrics:*const u64);
     fn tensei_http_request(method:Span,uri:Span,body:Span,headers:*const Header,n:usize,out:*mut Reply,window:u32)->i32;
@@ -44,7 +44,7 @@ async fn route(State(app):State<App>,req:Request)->Response{
         Err(_)=>plain(StatusCode::GATEWAY_TIMEOUT,"deadline")}
 }
 fn owner(rx:crossbeam_channel::Receiver<Job>,ready:mpsc::Sender<()>,id:usize){
-    assert_eq!(unsafe{tensei_owner_init()},1);
+    assert_eq!(unsafe{tensei_owner_init(id as u32)},1);
     let mut body=vec![0u8;65536];let mut headers=vec![0u8;16384];
     let owner_header=HeaderValue::from_str(&id.to_string()).unwrap();
     ready.send(()).unwrap();drop(ready);
