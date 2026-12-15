@@ -214,3 +214,39 @@ PHPAPI bool saker_reflection_property_metadata(zend_object *obj,
 '''
 p.write_text(s.replace(marker,code+'\n'+marker))
 print('ISEKAI_REFLECTION_METADATA_AUDIT_PATCH_OK')
+
+
+# PHP 8.5 moved SPL autoload state into raw thread-local variables.
+# Detached TSRM worlds on the same OS thread otherwise overwrite each
+# other's autoload registry and free it from the wrong Zend heap at RSHUTDOWN.
+# Preserve stock registration, ordering, callback ownership and shutdown.
+p=root/'ext/spl/php_spl.c'
+s=p.read_text()
+old='''ZEND_TLS zend_string *spl_autoload_extensions;
+ZEND_TLS HashTable *spl_autoload_functions;'''
+new=r'''#ifdef ZTS
+typedef struct {
+    zend_string *extensions;
+    HashTable *functions;
+} saker_spl_globals;
+static ts_rsrc_id saker_spl_globals_id;
+static void saker_spl_globals_ctor(void *storage)
+{
+    memset(storage, 0, sizeof(saker_spl_globals));
+}
+#define SAKER_SPL_G() TSRMG_BULK(saker_spl_globals_id, saker_spl_globals *)
+#define spl_autoload_extensions (SAKER_SPL_G()->extensions)
+#define spl_autoload_functions (SAKER_SPL_G()->functions)
+#else
+''' + old + '\n#endif'
+assert s.count(old)==1, 'pinned SPL TLS declarations changed'
+s=s.replace(old,new)
+marker='PHP_MINIT_FUNCTION(spl)\n{'
+assert s.count(marker)==1, 'pinned SPL MINIT changed'
+p.write_text(s.replace(marker,marker+'''
+#ifdef ZTS
+    ts_allocate_id(&saker_spl_globals_id, sizeof(saker_spl_globals),
+        saker_spl_globals_ctor, NULL);
+#endif
+'''))
+print('ISEKAI_TSRM_SPL_AUTOLOAD_GLOBALS_PATCH_OK')

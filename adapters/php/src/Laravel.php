@@ -70,6 +70,13 @@ final class Laravel
                 foreach ([\Carbon\Carbon::class, \Carbon\CarbonImmutable::class, \Illuminate\Support\Carbon::class] as $dateClass) {
                     (new \ReflectionClass($dateClass))->getStaticProperties();
                 }
+                // Materialize the ordinary auth/view manager graph before
+                // snapshot. Their service-provider closures form cycles if
+                // the entire graph is first created and dropped per request.
+                // No guard, user, view render or database query is resolved.
+                foreach (['auth','view'] as $service) {
+                    if ($app->bound($service)) $app->make($service);
+                }
                 // Capture only neutral container registries in this owning world.
                 $baseline = (static function (Application $app): array {
                     return [

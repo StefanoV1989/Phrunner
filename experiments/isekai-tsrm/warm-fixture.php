@@ -12,17 +12,23 @@ $state=saker_run_once(static function():array {
     // Still mutate the static and object on EVERY logical request below.
     IsekaiWarmState::$counter=11;
     $id=bin2hex(random_bytes(12));
+    // Distinct real SPL callback and extensions in each resident world.
+    $loader=static function(string $class) use($id):void {};
+    spl_autoload_register($loader);
+    spl_autoload_extensions('.'.$id.'.php');
     $epoch=file_get_contents($root.'/.phrunner-generation');
     // Test instrumentation is not application code. Keep it outside
     // the watched app tree so a bootstrap does not trigger a deploy.
     file_put_contents(dirname($root).'/boots/'.$id,$epoch);
-    return ['id'=>$id,'epoch'=>$epoch,'object'=>new IsekaiWarmState()];
+    return ['id'=>$id,'epoch'=>$epoch,'object'=>new IsekaiWarmState(),'loader'=>$loader];
 });
 saker_on_request(static function() use($state):void {
     $token=(int)($_GET['token']??0);
     isekai_warm_check($token>0,'token');
     isekai_warm_check($state['object']->value===7&&IsekaiWarmState::$counter===11,'resident state restored');
     isekai_warm_check(ini_get('precision')==='14','precision restored');
+    isekai_warm_check(spl_autoload_functions()===[$state['loader']],'autoload callback world ownership');
+    isekai_warm_check(spl_autoload_extensions()==='.' . $state['id'] . '.php','autoload extensions world ownership');
     isekai_warm_check($_COOKIE===['probe'=>'c'.$token],'cookie');
     isekai_warm_check($_POST===['value'=>'b'.$token]&&file_get_contents('php://input')==='value=b'.$token,'body');
     isekai_warm_check($_SERVER['HTTP_X_PROBE']==='h'.$token,'header');

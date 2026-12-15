@@ -211,9 +211,10 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             .build-isekai-tsrm/main-target
-          key: isekai-cargo-ubuntu24-${{ runner.arch }}-${{ hashFiles('Cargo.lock','Cargo.toml','rust-toolchain*','experiments/isekai-tsrm/build.sh','experiments/isekai-tsrm/patch.py','scripts/patch-mysqlnd-handle.py') }}-${{ github.sha }}
+          key: isekai-cargo-ubuntu24-${{ runner.arch }}-${{ hashFiles('Cargo.lock','Cargo.toml','rust-toolchain*') }}-${{ github.sha }}
           restore-keys: |
-            isekai-cargo-ubuntu24-${{ runner.arch }}-${{ hashFiles('Cargo.lock','Cargo.toml','rust-toolchain*','experiments/isekai-tsrm/build.sh','experiments/isekai-tsrm/patch.py','scripts/patch-mysqlnd-handle.py') }}-
+            isekai-cargo-ubuntu24-${{ runner.arch }}-${{ hashFiles('Cargo.lock','Cargo.toml','rust-toolchain*') }}-
+            isekai-cargo-ubuntu24-${{ runner.arch }}-37d871a22d77ad2f5b7b51ddaebec1775159d5a0dc8cddbb0c4bc58b693a0bc1-
       - name: Build actual main runtime against disposable Fixed32 SDK
         if: matrix.sdk == 'full-release'
         shell: bash
