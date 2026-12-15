@@ -14,6 +14,29 @@
 #include <stdatomic.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
+#include <sys/ioctl.h>
+#include <sys/syscall.h>
+#include <linux/userfaultfd.h>
+#include <linux/fs.h>
+#ifndef UFFD_FEATURE_WP_ASYNC
+#define UFFD_FEATURE_WP_ASYNC (1ULL<<15)
+#endif
+#ifndef UFFD_FEATURE_WP_UNPOPULATED
+#define UFFD_FEATURE_WP_UNPOPULATED (1ULL<<13)
+#endif
+#ifndef UFFD_USER_MODE_ONLY
+#define UFFD_USER_MODE_ONLY 1
+#endif
+#ifndef PAGEMAP_SCAN
+struct page_region {uint64_t start,end,categories;};
+struct pm_scan_arg {
+    uint64_t size,flags,start,end,walk_end,vec,vec_len,max_pages;
+    uint64_t category_inverted,category_mask,category_anyof_mask,return_mask;
+};
+#define PAGEMAP_SCAN _IOWR('f',16,struct pm_scan_arg)
+#define PAGE_IS_WRITTEN (1U<<1)
+#define PM_SCAN_CHECK_WPASYNC (1U<<1)
+#endif
 #include "php.h"
 #include "SAPI.h"
 #include "sapi/embed/php_embed.h"
@@ -48,6 +71,9 @@ typedef struct {
     uint64_t alloc_calls,free_calls;
     int fd;
     const unsigned char *resident_image;
+    int uffd,pagemap;
+    struct page_region *dirty_regions;
+    size_t dirty_capacity,tracked_len;
     void *tsrm_image;
     void *gc_image;
     void **map_image;
@@ -60,8 +86,9 @@ typedef struct {
     int marker;
 } arena;
 static _Thread_local arena worlds[4];
-static _Thread_local bool resident_reset;
+static _Thread_local bool resident_reset,tracked_reset,tracked_verify;
 static _Thread_local uint64_t resident_compared,resident_copied;
+static _Thread_local uint64_t tracked_scans,tracked_pages,tracked_ranges,tracked_checks,tracked_scan_ns,tracked_copy_ns,tracked_arm_ns;
 typedef struct {
     int id,width,rounds;
     uint64_t dispatch,reset,elapsed;
@@ -104,7 +131,7 @@ static void reserve(arena *a){
     size_t lead=aligned-raw,tail=ALIGN-lead;
     if(lead)CHECK(munmap(p,lead)==0,"unmap alignment lead");
     if(tail)CHECK(munmap((void*)(aligned+CAPACITY),tail)==0,"unmap alignment tail");
-    a->base=(unsigned char*)aligned;a->fd=-1;
+    a->base=(unsigned char*)aligned;a->fd=a->uffd=a->pagemap=-1;
 }
 static void eval_ok(const char *code,const char *label){
     volatile int ok=0;
@@ -173,6 +200,93 @@ static void table_restore(table_image *im,HashTable *ht){
     memcpy(HT_GET_DATA_ADDR(ht),im->data,im->length);
     *ht=im->header;
 }
+/* Linux 6.7+ async UFFD-WP dirty tracking. Per-world disjoint ranges,
+ * no global clear_refs and no userspace fault handler. ABI from Linux v6.11.
+ * Unsupported kernels fail explicitly; no silent resident fallback. */
+static void tracked_arm(arena *a){
+    struct uffdio_writeprotect wp={.range={.start=(uintptr_t)a->base,.len=a->tracked_len},.mode=UFFDIO_WRITEPROTECT_MODE_WP};
+    CHECK(ioctl(a->uffd,UFFDIO_WRITEPROTECT,&wp)==0,"tracked writeprotect");
+}
+static size_t tracked_scan(arena *a){
+    struct pm_scan_arg scan={
+        .size=sizeof(scan),.flags=PM_SCAN_CHECK_WPASYNC,
+        .start=(uintptr_t)a->base,.end=(uintptr_t)a->base+a->tracked_len,
+        .vec=(uintptr_t)a->dirty_regions,.vec_len=a->dirty_capacity,
+        .category_mask=PAGE_IS_WRITTEN,.return_mask=PAGE_IS_WRITTEN
+    };
+    int n=ioctl(a->pagemap,PAGEMAP_SCAN,&scan);
+    CHECK(n>=0&&(size_t)n<=a->dirty_capacity&&scan.walk_end==scan.end,"tracked complete pagemap scan");
+    uintptr_t last=(uintptr_t)a->base;
+    for(int i=0;i<n;i++){
+        struct page_region *r=&a->dirty_regions[i];
+        CHECK(r->start>=last&&r->end>r->start&&r->end<=scan.end&&
+              !(r->start&4095)&&!(r->end&4095)&&(r->categories&PAGE_IS_WRITTEN),"tracked region bounds");
+        last=r->end;
+    }
+    return (size_t)n;
+}
+static void tracked_setup(arena *a){
+    CHECK(sysconf(_SC_PAGESIZE)==4096,"tracked 4K pages");
+    a->tracked_len=(a->baseline+4095)&~(size_t)4095;
+    CHECK(a->tracked_len<=CAPACITY,"tracked length");
+    CHECK(madvise(a->base,a->tracked_len,MADV_NOHUGEPAGE)==0,"tracked no hugepage");
+    for(size_t off=0;off<a->tracked_len;off+=4096){
+        volatile unsigned char *p=a->base+off;unsigned char v=*p;*p=v;
+    }
+    a->uffd=(int)syscall(SYS_userfaultfd,O_CLOEXEC|O_NONBLOCK|UFFD_USER_MODE_ONLY);
+    CHECK(a->uffd>=0,"tracked userfaultfd unavailable");
+    struct uffdio_api api={.api=UFFD_API,.features=UFFD_FEATURE_WP_ASYNC|UFFD_FEATURE_WP_UNPOPULATED};
+    CHECK(ioctl(a->uffd,UFFDIO_API,&api)==0&&
+          (api.features&UFFD_FEATURE_WP_ASYNC)&&(api.features&UFFD_FEATURE_WP_UNPOPULATED),"tracked WP_ASYNC unavailable");
+    struct uffdio_register reg={.range={.start=(uintptr_t)a->base,.len=a->tracked_len},.mode=UFFDIO_REGISTER_MODE_WP};
+    CHECK(ioctl(a->uffd,UFFDIO_REGISTER,&reg)==0,"tracked register");
+    a->pagemap=open("/proc/self/pagemap",O_RDONLY|O_CLOEXEC);
+    CHECK(a->pagemap>=0,"tracked pagemap open");
+    a->dirty_capacity=a->tracked_len/4096;
+    a->dirty_regions=calloc(a->dirty_capacity,sizeof(*a->dirty_regions));
+    CHECK(a->dirty_regions,"tracked region vector");
+    tracked_arm(a);
+    CHECK(tracked_scan(a)==0,"tracked initially clean");
+    volatile unsigned char *p=a->base;unsigned char v=*p;*p=v^0x5a;
+    CHECK(tracked_scan(a)==1&&a->dirty_regions[0].start==(uintptr_t)a->base&&
+          a->dirty_regions[0].end==(uintptr_t)a->base+4096,"tracked first write detected");
+    *p=v;tracked_arm(a);CHECK(tracked_scan(a)==0,"tracked selftest clean");
+    fprintf(stderr,"TENSEI_TRACKED_READY pages=%zu verify=%d\n",a->dirty_capacity,(int)tracked_verify);
+}
+static void tracked_restore(arena *a,size_t len){
+    CHECK(len>=a->tracked_len,"tracked range");
+    uint64_t start=ns();
+    size_t n=tracked_scan(a);tracked_scan_ns+=ns()-start;++tracked_scans;
+    start=ns();
+    for(size_t i=0;i<n;i++){
+        struct page_region *r=&a->dirty_regions[i];
+        size_t off=r->start-(uintptr_t)a->base,bytes=r->end-r->start;
+        size_t copy=off<a->baseline?a->baseline-off:0;
+        if(copy>bytes)copy=bytes;
+        if(copy)memcpy(a->base+off,a->resident_image+off,copy);
+        if(copy<bytes)memset(a->base+off+copy,0,bytes-copy);
+        tracked_pages+=bytes/4096;
+    }
+    tracked_ranges+=n;
+    if(len>a->tracked_len)CHECK(madvise(a->base+a->tracked_len,len-a->tracked_len,MADV_DONTNEED)==0,"tracked discard growth");
+    tracked_copy_ns+=ns()-start;
+    start=ns();tracked_arm(a);tracked_arm_ns+=ns()-start;
+    // Independent full-image verification, every gate request and sampled
+    // during timing. Failure terminates the experimental server.
+    if(tracked_verify||((tracked_scans&1023)==1)){
+        CHECK(memcmp(a->base,a->resident_image,a->baseline)==0,"tracked full-image mismatch");
+        for(size_t i=a->baseline;i<a->tracked_len;i++)CHECK(a->base[i]==0,"tracked tail mismatch");
+        CHECK(tracked_scan(a)==0,"tracked rearm mismatch");
+        ++tracked_checks;
+    }
+}
+static void tracked_release(arena *a){
+    if(a->uffd<0)return;
+    struct uffdio_range range={.start=(uintptr_t)a->base,.len=a->tracked_len};
+    CHECK(ioctl(a->uffd,UFFDIO_UNREGISTER,&range)==0,"tracked unregister");
+    close(a->uffd);close(a->pagemap);free(a->dirty_regions);
+    a->uffd=a->pagemap=-1;
+}
 static void seal(arena *a,int id){
     CHECK(!EG(current_execute_data)&&!EG(exception),"idle capture");
     HashTable pcre_cache;
@@ -222,6 +336,7 @@ static void seal(arena *a,int id){
         void *p=mmap(a->base,CAPACITY,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_FIXED,a->fd,0);
         CHECK(p==a->base,"same-address private image");
     }
+    if(tracked_reset)tracked_setup(a);
     CHECK(zend_mm_get_heap()==a->heap,"heap identity after mapping");
     fprintf(stderr,"ISEKAI_MEMORY_BASELINE world=%d heap_bytes=%zu tsrm_bytes=%zu\n",id,a->baseline,isekai_tsrm_image_size(a->tsrm_image));
 }
@@ -279,7 +394,9 @@ static void restore_world(int id){
     if(map_last>a->map_last)
         memset((void**)map_real+a->map_static_size+a->map_last,0,(map_last-a->map_last)*sizeof(void*));
     size_t len=(a->used+4095)&~(size_t)4095;
-    if(a->resident_image){
+    if(a->uffd>=0){
+        tracked_restore(a,len);
+    }else if(a->resident_image){
         // Compare only committed bootstrap pages, copy changed pages, discard
         // post-bootstrap anonymous growth. No pointer/object walks.
         size_t baseline_len=(a->baseline+4095)&~(size_t)4095;
@@ -323,6 +440,7 @@ static void destroy_worlds(int width){
     for(int i=width-1;i>=0;i--){
         arena *a=&worlds[i];
         CHECK(saker_tsrm_probe_select(i),"select for shutdown");
+        tracked_release(a);
         zval_ptr_dtor(&a->callable);
         php_request_shutdown(NULL);
         SG(server_context)=NULL;
@@ -333,6 +451,11 @@ static void destroy_worlds(int width){
 }
 static void *owner_main(void *arg){
     owner_job *job=arg;
+    const char *mode=getenv("TENSEI_RESET_MODE");
+    tracked_reset=mode&&(!strcmp(mode,"tracked")||!strcmp(mode,"tracked-verified"));
+    tracked_verify=tracked_reset;
+    resident_reset=tracked_reset||(mode&&!strcmp(mode,"resident"));
+    CHECK(!mode||resident_reset||!strcmp(mode,"cow"),"synthetic reset mode");
     (void)ts_resource(0);
     SG(options)|=SAPI_OPTION_NO_CHDIR;
     CHECK(php_request_startup()==SUCCESS,"owner root startup");
@@ -361,6 +484,10 @@ static void *owner_main(void *arg){
     atomic_fetch_sub(&active,1);
     barrier(&finished);
     eval_ok("if(isset($GLOBALS['snapshot_obj'])||class_exists('SnapshotObject',false))throw new Exception('owner root polluted');","owner root check");
+    if(tracked_reset){
+        CHECK(tracked_scans==(uint64_t)job->width*job->rounds&&tracked_checks==tracked_scans&&tracked_pages>0,"tracked synthetic coverage");
+        fprintf(stderr,"TENSEI_TRACKED_SYNTHETIC_OK scans=%llu checks=%llu pages=%llu ranges=%llu\n",(unsigned long long)tracked_scans,(unsigned long long)tracked_checks,(unsigned long long)tracked_pages,(unsigned long long)tracked_ranges);
+    }
     destroy_worlds(job->width);
     php_request_shutdown(NULL);
     SG(server_context)=NULL;

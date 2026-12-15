@@ -93,6 +93,14 @@ jobs:
           ulimit -c unlimited
           TENSEI_GATE_ONLY=1 timeout 180s python3 -u experiments/isekai-memory/http-client.py .build-tensei-http/target/release/tensei-http-probe .build-tensei-http/php/bin/php "$RUNNER_TEMP/framework-app" "$RUNNER_TEMP/framework-suite.json" tensei-results/jit-gate 2>&1 | tee tensei-results/jit-gate.log
           grep -q 'TENSEI_HTTP_GATE_ONLY_OK' tensei-results/jit-gate.log
+      - name: Tracked Symfony full-image verification gate
+        id: tracked-gate
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          uname -a
+          TENSEI_RESET_MODE=tracked-verified TENSEI_GATE_ONLY=1 timeout 180s python3 -u experiments/isekai-memory/http-client.py .build-tensei-http/target/release/tensei-http-probe .build-tensei-http/php/bin/php "$RUNNER_TEMP/framework-app" "$RUNNER_TEMP/framework-suite.json" tensei-results/tracked-verified 2>&1 | tee tensei-results/tracked-verified.log
+          grep -q 'TENSEI_HTTP_GATE_ONLY_OK' tensei-results/tracked-verified.log
       - name: Matched Warm, strict and Tensei HTTP with tracing JIT
         run: |
           set -euo pipefail
@@ -103,7 +111,11 @@ jobs:
           timeout 500s python3 -u "$client" "${common[@]}" tensei-results/warm-a --tracing --benchmark --focused --legacy 2>&1 | tee tensei-results/warm-a.log
           timeout 500s python3 -u "$client" "${common[@]}" tensei-results/strict --tracing --benchmark --focused --adaptive --cache --sync --prewarm --direct --restore-plan --neutral --dispatcher 2>&1 | tee tensei-results/strict.log
           timeout 500s python3 -u experiments/isekai-memory/http-client.py .build-tensei-http/target/release/tensei-http-probe .build-tensei-http/php/bin/php "$RUNNER_TEMP/framework-app" "$RUNNER_TEMP/framework-suite.json" tensei-results/tensei 2>&1 | tee tensei-results/tensei.log
-          for mode in resident warm-diagnostic; do
+          for mode in resident warm-diagnostic tracked; do
+            if [[ "$mode" == tracked && '${{ steps.tracked-gate.outcome }}' != success ]]; then
+              echo "TENSEI_VARIANT_FAILED tracked (verified gate failed)"
+              continue
+            fi
             if TENSEI_RESET_MODE="$mode" timeout 500s python3 -u experiments/isekai-memory/http-client.py .build-tensei-http/target/release/tensei-http-probe .build-tensei-http/php/bin/php "$RUNNER_TEMP/framework-app" "$RUNNER_TEMP/framework-suite.json" "tensei-results/$mode" 2>&1 | tee "tensei-results/$mode.log"; then
               echo "TENSEI_VARIANT_OK $mode"
             else
@@ -120,7 +132,7 @@ jobs:
               rows=json.loads((root/v/'samples.json').read_text())
               assert len(rows)==4
               report[v]={str(c):statistics.mean(r['rps'] for r in rows if r['concurrency']==c) for c in (1,64)}
-          for v in ('resident','warm-diagnostic'):
+          for v in ('resident','warm-diagnostic','tracked'):
               path=root/v/'samples.json'
               if path.is_file():
                   rows=json.loads(path.read_text())
@@ -130,6 +142,11 @@ jobs:
           print('TENSEI_MATCHED_SUMMARY',json.dumps(report),flush=True)
           (root/'summary.json').write_text(json.dumps(report,indent=2))
           PY
+      - name: Require verified tracked result
+        run: |
+          set -euo pipefail
+          test -f tensei-results/tracked/samples.json
+          grep -q TENSEI_HTTP_BENCH_OK tensei-results/tracked.log
       - name: Native crash backtrace
         if: always()
         run: |

@@ -27,7 +27,9 @@ int tensei_owner_init(void){
     SG(options)|=SAPI_OPTION_NO_CHDIR;
     CHECK(php_request_startup()==SUCCESS,"HTTP owner root startup");
     const char *mode=getenv("TENSEI_RESET_MODE");
-    resident_reset=mode&&!strcmp(mode,"resident");
+    tracked_reset=mode&&(!strcmp(mode,"tracked")||!strcmp(mode,"tracked-verified"));
+    tracked_verify=mode&&!strcmp(mode,"tracked-verified");
+    resident_reset=tracked_reset||(mode&&!strcmp(mode,"resident"));
     warm_diagnostic=mode&&!strcmp(mode,"warm-diagnostic");
     CHECK(!mode||resident_reset||warm_diagnostic||!strcmp(mode,"cow"),"reset mode");
     create_with_boot(0,"require getenv('TENSEI_BOOTSTRAP');","tensei_http_dispatch");
@@ -110,9 +112,17 @@ int tensei_http_request(span method,span uri,span body,const http_header *header
 void tensei_owner_end(void){
     fprintf(stderr,"TENSEI_HTTP_OWNER_DRAINED requests=%llu dispatch_mean_us=%.3f reset_mean_us=%.3f\n",(unsigned long long)http_requests,http_requests?(double)http_dispatch/http_requests/1000:0,http_requests?(double)http_reset/http_requests/1000:0);
     fprintf(stderr,"TENSEI_HTTP_PROFILE mode=%s requests=%llu prepare_mean_us=%.3f execute_mean_us=%.3f marshal_mean_us=%.3f fault_samples=%llu dispatch_minor_per_sample=%.3f dispatch_major_per_sample=%.3f reset_minor_per_sample=%.3f reset_major_per_sample=%.3f resident_pages_compared=%llu resident_pages_copied=%llu\n",
-        warm_diagnostic?"warm-diagnostic":resident_reset?"resident":"cow",(unsigned long long)http_requests,
+        warm_diagnostic?"warm-diagnostic":tracked_reset?(tracked_verify?"tracked-verified":"tracked"):resident_reset?"resident":"cow",(unsigned long long)http_requests,
         http_requests?(double)http_prepare/http_requests/1000:0,http_requests?(double)http_execute/http_requests/1000:0,http_requests?(double)http_marshal/http_requests/1000:0,
         (unsigned long long)fault_samples,fault_samples?(double)dispatch_minor/fault_samples:0,fault_samples?(double)dispatch_major/fault_samples:0,
         fault_samples?(double)reset_minor/fault_samples:0,fault_samples?(double)reset_major/fault_samples:0,(unsigned long long)resident_compared,(unsigned long long)resident_copied);
+    if(tracked_reset){
+        CHECK(tracked_scans==http_requests&&tracked_pages>0&&tracked_checks>0,"tracked HTTP coverage");
+        if(tracked_verify)CHECK(tracked_checks==tracked_scans,"tracked verified coverage");
+        fprintf(stderr,"TENSEI_TRACKED_PROFILE mode=%s scans=%llu checks=%llu pages_mean=%.3f ranges_mean=%.3f scan_mean_us=%.3f copy_mean_us=%.3f arm_mean_us=%.3f\n",
+            tracked_verify?"tracked-verified":"tracked",(unsigned long long)tracked_scans,(unsigned long long)tracked_checks,
+            (double)tracked_pages/tracked_scans,(double)tracked_ranges/tracked_scans,
+            (double)tracked_scan_ns/tracked_scans/1000,(double)tracked_copy_ns/tracked_scans/1000,(double)tracked_arm_ns/tracked_scans/1000);
+    }
     destroy_worlds(1);php_request_shutdown(NULL);SG(server_context)=NULL;ts_free_thread();
 }

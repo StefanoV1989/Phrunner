@@ -7,7 +7,7 @@ suite=json.loads(pathlib.Path(suite_path).read_text());out=pathlib.Path(output).
 assert os.environ.get('GITHUB_ACTIONS')=='true'
 diagnostic=os.environ.get('TENSEI_DIAGNOSTIC_NO_ACCEL')=='1'
 gate_only=diagnostic or os.environ.get('TENSEI_GATE_ONLY')=='1'
-mode=os.environ.get('TENSEI_RESET_MODE','cow');assert mode in ('cow','resident','warm-diagnostic')
+mode=os.environ.get('TENSEI_RESET_MODE','cow');assert mode in ('cow','resident','warm-diagnostic','tracked','tracked-verified')
 warm_diagnostic=mode=='warm-diagnostic'
 assert not(warm_diagnostic and gate_only)
 cpus=','.join(map(str,sorted(os.sched_getaffinity(0))[:4]));assert len(cpus.split(','))==4
@@ -97,4 +97,6 @@ with tempfile.TemporaryDirectory(prefix='tensei-http-') as td:
             assert p.returncode==0,p.returncode
     text=log.read_text()
     assert text.count('TENSEI_HTTP_OWNER_DRAINED')==4 and 'TENSEI_HTTP_DRAINED owners=4' in text,text[-12000:]
+    if mode.startswith('tracked'):
+        assert text.count('TENSEI_TRACKED_READY')==4 and text.count('TENSEI_TRACKED_PROFILE')==4,text[-12000:]
     print('TENSEI_WARM_DIAGNOSTIC_OK' if warm_diagnostic else 'TENSEI_HTTP_DIAGNOSTIC_OK' if diagnostic else 'TENSEI_HTTP_GATE_ONLY_OK' if gate_only else 'TENSEI_HTTP_BENCH_OK',flush=True)

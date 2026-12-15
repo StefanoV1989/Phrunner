@@ -73,6 +73,19 @@ jobs:
               test "$(grep -c '^ISEKAI_MEMORY_OWNER_OK ' "$log")" -eq "$owners"
             done
           done
+      - name: Tracked resident restore with full byte verification on every request
+        run: |
+          set -euo pipefail
+          uname -a
+          export USE_ZEND_ALLOC=1 TENSEI_RESET_MODE=tracked-verified
+          for owners in 1 2 4; do
+            for worlds in 1 4; do
+              log="isekai-memory-results/tracked-owners-$owners-worlds-$worlds.log"
+              timeout 180s .build-isekai-memory/probe "$worlds" 1024 "$owners" 2>&1 | tee "$log"
+              grep -q "ISEKAI_MEMORY_GATE_OK worlds=$worlds owners=$owners requests=$((owners*worlds*1024)) peak_owners=$owners" "$log"
+              test "$(grep -c '^TENSEI_TRACKED_SYNTHETIC_OK ' "$log")" -eq "$owners"
+            done
+          done
       - uses: actions/upload-artifact@v4
         if: always()
         with:
