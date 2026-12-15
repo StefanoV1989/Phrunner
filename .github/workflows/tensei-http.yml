@@ -86,6 +86,13 @@ jobs:
           sudo sysctl -w "kernel.core_pattern=$PWD/tensei-results/core.%p"
           ulimit -c unlimited
           TENSEI_DIAGNOSTIC_NO_ACCEL=1 timeout 180s python3 -u experiments/isekai-memory/http-client.py .build-tensei-http/target/release/tensei-http-probe .build-tensei-http/php/bin/php "$RUNNER_TEMP/framework-app" "$RUNNER_TEMP/framework-suite.json" tensei-results/no-accelerator 2>&1 | tee tensei-results/no-accelerator.log
+      - name: Symfony tracing JIT identity gate before benchmarking
+        run: |
+          set -euo pipefail
+          sudo sysctl -w "kernel.core_pattern=$PWD/tensei-results/core.%p"
+          ulimit -c unlimited
+          TENSEI_GATE_ONLY=1 timeout 180s python3 -u experiments/isekai-memory/http-client.py .build-tensei-http/target/release/tensei-http-probe .build-tensei-http/php/bin/php "$RUNNER_TEMP/framework-app" "$RUNNER_TEMP/framework-suite.json" tensei-results/jit-gate 2>&1 | tee tensei-results/jit-gate.log
+          grep -q 'TENSEI_HTTP_GATE_ONLY_OK' tensei-results/jit-gate.log
       - name: Matched Warm, strict and Tensei HTTP with tracing JIT
         run: |
           set -euo pipefail

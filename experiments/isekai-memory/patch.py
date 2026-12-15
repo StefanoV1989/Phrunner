@@ -145,3 +145,35 @@ ZEND_API int isekai_gc_restore(void *image)
 '''+marker)
 p.write_text(s)
 print('TENSEI_EXTERNAL_GC_IMAGE_PATCH_OK')
+
+# PCRE's compiled code/cache is persistent, but named-capture tables
+# point into request ZendMM. Standard PCRE RSHUTDOWN clears those pointers.
+# Preserve the live persistent cache header across TSRM rollback; clear
+# request-local subpattern tables while their arena is still mapped.
+p=root/'ext/pcre/php_pcre.c';s=p.read_text()
+marker='static PHP_RSHUTDOWN_FUNCTION(pcre)\n{'
+assert s.count(marker)==1
+s=s.replace(marker,r'''
+PHPAPI int tensei_pcre_quiesce(HashTable *image)
+{
+    pcre_cache_entry *pce;
+    if(!image||mdata_used)return 0;
+    ZEND_HASH_MAP_FOREACH_PTR(&PCRE_G(pcre_cache),pce){
+        if(!pce||pce->refcount)return 0;
+    }ZEND_HASH_FOREACH_END();
+    ZEND_HASH_MAP_FOREACH_PTR(&PCRE_G(pcre_cache),pce){
+        if(pce->subpats_table){
+            free_subpats_table(pce->subpats_table,pce->capture_count+1);
+            pce->subpats_table=NULL;
+        }
+    }ZEND_HASH_FOREACH_END();
+    *image=PCRE_G(pcre_cache);
+    return 1;
+}
+PHPAPI void tensei_pcre_restore_cache(const HashTable *image)
+{
+    PCRE_G(pcre_cache)=*image;
+}
+'''+marker)
+p.write_text(s)
+print('TENSEI_PCRE_CACHE_BOUNDARY_PATCH_OK')

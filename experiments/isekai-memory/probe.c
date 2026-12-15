@@ -31,6 +31,8 @@ extern size_t isekai_tsrm_image_size(void*);
 extern int isekai_tsrm_restore(int,void*);
 extern void *isekai_gc_capture(void);
 extern int isekai_gc_restore(void*);
+extern int tensei_pcre_quiesce(HashTable*);
+extern void tensei_pcre_restore_cache(const HashTable*);
 #define CHECK(x,label) do{if(!(x)){fprintf(stderr,"ISEKAI_MEMORY_FAIL %s line=%d errno=%d\n",label,__LINE__,errno);fflush(stderr);_Exit(1);}}while(0)
 #define ALIGN (2ul*1024*1024)
 #define CAPACITY (64ul*1024*1024)
@@ -132,6 +134,9 @@ static const char boot[]=
     "if(class_exists('TenseiTransient',false)||function_exists('tensei_transient')||defined('TENSEI_TRANSIENT'))throw new Exception('dirty symbol registry');"
     "eval('class TenseiTransient {} function tensei_transient(){return 17;}');"
     "define('TENSEI_TRANSIENT',$token);if(tensei_transient()!==17||TENSEI_TRANSIENT!==$token)throw new Exception('symbol mutation');"
+    "if(preg_match('/^(?<tensei_value>[0-9]+)$/',(string)$token,$match)!==1||$match['tensei_value']!==(string)$token)throw new Exception('named PCRE capture');"
+    "if(preg_match('/^(?<tensei_other>v[0-9]+)$/','v'.$token,$other)!==1||$other['tensei_other']!=='v'.$token)throw new Exception('second PCRE capture');"
+    "if($large&&preg_match('/^'.($token%127).'(?<dynamic>[0-9]+)$/',($token%127).'42',$dynamic)!==1)throw new Exception('dynamic PCRE pattern');"
     "$GLOBALS['snapshot_gc']->value=$token;"
     "$GLOBALS['snapshot_alias']->value=$token;"
     "$GLOBALS['snapshot_obj']->nested['x']=$token;SnapshotObject::$counter=$token;"
@@ -167,6 +172,8 @@ static void table_restore(table_image *im,HashTable *ht){
 }
 static void seal(arena *a,int id){
     CHECK(!EG(current_execute_data)&&!EG(exception),"idle capture");
+    HashTable pcre_cache;
+    CHECK(tensei_pcre_quiesce(&pcre_cache),"PCRE neutral snapshot");
     table_capture(&a->native_tables[0],CG(class_table));
     table_capture(&a->native_tables[1],CG(function_table));
     table_capture(&a->native_tables[2],EG(zend_constants));
@@ -236,6 +243,8 @@ static void create(int id){create_with_boot(id,boot,"snapshot_request");}
 static void restore_world(int id){
     arena *a=&worlds[id];
     CHECK(!EG(current_execute_data)&&!EG(exception),"idle discard");
+    HashTable pcre_cache;
+    CHECK(tensei_pcre_quiesce(&pcre_cache),"PCRE idle/cache boundary");
     // Private dirty pages revert to sealed file bytes (including zero tail).
     // No per-object traversal, allocator metadata reconstruction, or fork.
     // Restore the explicitly supported external regions before discarding
@@ -262,6 +271,7 @@ static void restore_world(int id){
     CHECK(madvise(a->base,len,MADV_DONTNEED)==0,"discard private pages");
     a->used=a->baseline;
     CHECK(isekai_tsrm_restore(id,a->tsrm_image),"restore TSRM resource bytes");
+    tensei_pcre_restore_cache(&pcre_cache);
     CG(map_ptr_real_base)=map_real;CG(map_ptr_base)=map_base;
     CG(map_ptr_size)=map_size;CG(map_ptr_last)=map_last;
     CHECK(zend_mm_get_heap()==a->heap&&!strcmp(SG(request_info).request_uri,"/neutral"),"restored heap/SAPI");

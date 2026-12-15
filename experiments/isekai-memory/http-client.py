@@ -6,6 +6,7 @@ binary,php,app=map(lambda x:str(pathlib.Path(x).resolve()),(binary,php,app))
 suite=json.loads(pathlib.Path(suite_path).read_text());out=pathlib.Path(output).resolve();out.mkdir(parents=True,exist_ok=True)
 assert os.environ.get('GITHUB_ACTIONS')=='true'
 diagnostic=os.environ.get('TENSEI_DIAGNOSTIC_NO_ACCEL')=='1'
+gate_only=diagnostic or os.environ.get('TENSEI_GATE_ONLY')=='1'
 cpus=','.join(map(str,sorted(os.sched_getaffinity(0))[:4]));assert len(cpus.split(','))==4
 with tempfile.TemporaryDirectory(prefix='tensei-http-') as td:
     ini=pathlib.Path(td)/'php.ini'
@@ -18,11 +19,19 @@ with tempfile.TemporaryDirectory(prefix='tensei-http-') as td:
     subprocess.run([php,'-c',str(ini),'-r',preflight],cwd=app,env=env,check=True,timeout=60)
     with socket.socket() as s:s.bind(('127.0.0.1',0));port=s.getsockname()[1]
     log=out/'tensei.log'
+    def backtrace_live():
+        if p.poll() is not None:return
+        try:
+            raw=subprocess.run(['sudo','-n','gdb','-batch','-ex','set pagination off','-ex','thread apply all bt 40','-ex','detach','-p',str(p.pid)],stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,timeout=20)
+            (out/'live-backtrace.txt').write_text(raw.stdout)
+            print('TENSEI_LIVE_BACKTRACE',raw.stdout[-20000:],flush=True)
+        except (OSError,subprocess.TimeoutExpired) as e:print('TENSEI_LIVE_BACKTRACE_FAILED',repr(e),flush=True)
     def call(case):
         c=http.client.HTTPConnection('127.0.0.1',port,timeout=30)
         try:
             c.request(case.get('method','GET'),case['path'],case.get('body'),case.get('headers',{}))
             r=c.getresponse();body=r.read()
+            if r.status==504:backtrace_live()
             assert r.status==200,(case['path'],r.status,body[:400])
             row=json.loads(body)
             for k,v in case.get('expected_json',{}).items():assert k in row and row[k]==v,(case,k,v,row)
@@ -59,7 +68,7 @@ with tempfile.TemporaryDirectory(prefix='tensei-http-') as td:
             print('TENSEI_HTTP_ISOLATION_OK requests=256 owners=4',flush=True)
             workload=suite['workloads'][0];lua=pathlib.Path(__file__).resolve().parents[2]/'benchmark-preflight/scripts/wrk.lua'
             samples=[]
-            for repeat,levels in enumerate(() if diagnostic else ((1,64),(64,1))):
+            for repeat,levels in enumerate(() if gate_only else ((1,64),(64,1))):
                 for c in levels:
                     def load(sec):
                         raw=subprocess.check_output(['taskset','-c',cpus,'wrk','-t'+str(min(c,4)),'-c'+str(c),'-d'+str(sec)+'s','--timeout','10s','--latency','-s',str(lua),'http://127.0.0.1:'+str(port)+workload['path'],'--','GET',workload['expected']],text=True,timeout=40)
@@ -82,4 +91,4 @@ with tempfile.TemporaryDirectory(prefix='tensei-http-') as td:
             assert p.returncode==0,p.returncode
     text=log.read_text()
     assert text.count('TENSEI_HTTP_OWNER_DRAINED')==4 and 'TENSEI_HTTP_DRAINED owners=4' in text,text[-12000:]
-    print('TENSEI_HTTP_DIAGNOSTIC_OK' if diagnostic else 'TENSEI_HTTP_BENCH_OK',flush=True)
+    print('TENSEI_HTTP_DIAGNOSTIC_OK' if diagnostic else 'TENSEI_HTTP_GATE_ONLY_OK' if gate_only else 'TENSEI_HTTP_BENCH_OK',flush=True)
