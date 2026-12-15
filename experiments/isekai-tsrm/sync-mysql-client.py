@@ -1,0 +1,98 @@
+#!/usr/bin/env python3
+"""Real synchronous PDO/mysqlnd physical lease gate. No shared PHP handles."""
+import base64, concurrent.futures, http.client, json, os, re, signal, socket, subprocess, sys, tempfile, time
+from pathlib import Path
+
+binary=str(Path(sys.argv[1]).resolve()); owners=int(sys.argv[2])
+assert owners in (1,4)
+# Use only the public key exported by the trusted disposable CI service.
+raw=subprocess.check_output(['docker','exec',os.environ['ISEKAI_MYSQL_SERVICE'],'cat','/var/lib/mysql/public_key.pem'],timeout=10).decode('ascii').replace('\x00','').strip()
+match=re.fullmatch(r'-----BEGIN PUBLIC KEY-----\s+([A-Za-z0-9+/=\s]+?)\s+-----END PUBLIC KEY-----',raw)
+assert match,'invalid fixture public key'
+der=base64.b64decode(''.join(match.group(1).split()),validate=True)
+rsa=subprocess.run(['openssl','rsa','-pubin','-inform','DER','-pubout'],input=der,capture_output=True,check=True,timeout=10).stdout.decode('ascii')
+with tempfile.TemporaryDirectory() as td:
+    root=Path(td); app=root/'app'; (app/'public').mkdir(parents=True); (root/'signals').mkdir()
+    (app/'public/index.php').write_text(Path(__file__).with_name('sync-mysql-fixture.php').read_text())
+    (root/'php.ini').write_text('max_execution_time=0\nmax_input_time=-1\nopcache.enable=0\nopcache.enable_cli=0\nvariables_order=GPCS\ndisplay_errors=0\nlog_errors=1\n')
+    with socket.socket() as s:
+        s.bind(('127.0.0.1',0)); port=s.getsockname()[1]
+    cfg=root/'server.toml'
+    cfg.write_text(f'[server]\nlisten="127.0.0.1:{port}"\nphp_threads={owners}\nmax_inflight={32*owners}\n[application]\nroot="app"\n[php]\nini="php.ini"\npersistent=true\n')
+    env=dict(os.environ,SAKER_EXPERIMENTAL_FIXED32='1',SAKER_EXPERIMENTAL_FIXED32_MYSQL_POOL='1',USE_ZEND_ALLOC='1',
+        PHRUNNER_DB_POOL_MAX_TOTAL='2',PHRUNNER_MYSQL_POOL_COUNT='1',
+        PHRUNNER_MYSQL_POOL_1_NAME='isekai',PHRUNNER_MYSQL_POOL_1_UPSTREAM='127.0.0.1:3306',
+        PHRUNNER_MYSQL_POOL_1_USER='isekai',PHRUNNER_MYSQL_POOL_1_DB='isekai',PHRUNNER_MYSQL_POOL_1_PASSWORD='isekai-ci-password',
+        PHRUNNER_MYSQL_POOL_1_RSA_PUBLIC_KEY=rsa,PHRUNNER_MYSQL_POOL_1_MAX='2',PHRUNNER_MYSQL_POOL_1_KEEPALIVE_SECONDS='0',
+        PHRUNNER_NATIVE_PHYSICAL='1',PHRUNNER_NATIVE_BATCH_RESET='1',PHRUNNER_NATIVE_MYSQL_SYNC_RESET='1',PHRUNNER_NATIVE_MYSQL_POLL_READ='1')
+    log=root/'server.log'
+    subprocess.run([binary,'--check-config',str(cfg)],env=env,check=True,timeout=15)
+    with log.open('w+') as out:
+        p=subprocess.Popen([binary,'--config',str(cfg)],env=env,stdout=out,stderr=subprocess.STDOUT)
+        def call(action,token=0):
+            c=http.client.HTTPConnection('127.0.0.1',port,timeout=10)
+            try:
+                c.request('GET',f'/api?action={action}&token={token}')
+                r=c.getresponse(); body=r.read()
+                assert r.status==200,(action,token,r.status,body,log.read_text()[-6000:])
+                return json.loads(body)
+            finally:c.close()
+        def wait_for(check,seconds=5):
+            deadline=time.monotonic()+seconds
+            while time.monotonic()<deadline:
+                assert p.poll() is None,log.read_text()
+                if check():return
+                time.sleep(.005)
+            raise AssertionError(log.read_text()[-6000:])
+        def marker(token,suffix):return root/'signals'/f'{token}.{suffix}'
+        try:
+            wait_for(lambda:'PHrunner listening on' in log.read_text(),30)
+            first=call('setup')['pid']
+            # Reuse the same physical session across distinct resident worlds.
+            rows=[call('clean',i) for i in range(1,33)]
+            assert all(r['pid']==first for r in rows),rows
+            assert len({r['boot'] for r in rows})>=8,rows
+            assert call('bad')=={'rejected':True}
+            # Two worlds retain distinct leases through suspension. A third
+            # must fail fast rather than block the owner that can release it.
+            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ex:
+                a=ex.submit(call,'hold',101); b=ex.submit(call,'hold',102)
+                wait_for(lambda:all(marker(t,'ready').exists() for t in (101,102)),1.5)
+                ids={int(marker(t,'ready').read_text()) for t in (101,102)}
+                assert len(ids)==2 and first in ids,ids
+                start=time.monotonic()
+                assert call('saturated')=={'rejected':True}
+                assert time.monotonic()-start<1.2,'checkout blocked the owner'
+                assert not a.done() and not b.done(),'leases already released'
+                assert {a.result()['pid'],b.result()['pid']}==ids
+            assert all(call('clean',i)['pid'] in ids for i in range(40,72))
+            # Drop an actual HTTP connection while its PDO transaction is live.
+            with socket.create_connection(('127.0.0.1',port),timeout=3) as s:
+                s.sendall(b'GET /api?action=hold&token=201 HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n')
+                wait_for(lambda:marker(201,'ready').exists())
+                s.shutdown(socket.SHUT_RDWR)
+            wait_for(lambda:marker(201,'done').exists(),1.2)
+            # Hold both physical sessions again: cancelled lease must be
+            # available and reset, not merely replaced by a direct connection.
+            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ex:
+                a=ex.submit(call,'hold',301);b=ex.submit(call,'hold',302)
+                wait_for(lambda:all(marker(t,'ready').exists() for t in (301,302)),1.5)
+                assert {int(marker(t,'ready').read_text()) for t in (301,302)}==ids
+                p.send_signal(signal.SIGTERM)
+                assert {a.result()['pid'],b.result()['pid']}==ids
+        finally:
+            if p.poll() is None:p.send_signal(signal.SIGTERM)
+            try:p.wait(timeout=20)
+            except subprocess.TimeoutExpired:p.kill();p.wait();raise
+            out.flush();print(log.read_text()[-14000:],flush=True)
+        assert p.returncode==0,p.returncode
+    data=log.read_text()
+    m=re.search(r'MYSQL_NATIVE_STATS created=(\d+) reused=(\d+) reset=(\d+) discarded=(\d+) drained=true',data)
+    assert m and int(m[1])==2 and int(m[2])>=64 and int(m[4])==0,data[-6000:]
+    auth=re.search(r'MYSQL_NATIVE_DIRECT_AUTH authenticated=(\d+)',data)
+    physical=re.search(r'MYSQL_NATIVE_PHYSICAL leases=(\d+)',data)
+    assert auth and physical and int(auth[1])==int(physical[1])==int(m[3]),data[-6000:]
+    assert 'MYSQL_NATIVE_RESET_PATH sync=true' in data,data[-6000:]
+    drains=re.findall(r'ISEKAI_WARM_FIXED32_DRAINED admitted=(\d+) completed=(\d+) abandoned=(\d+) peak=(\d+) owner=(\d+)',data)
+    assert len(drains)==owners and sum(int(d[2]) for d in drains)==1 and all(int(d[0])==int(d[1])+int(d[2]) for d in drains),drains
+    print(f'ISEKAI_SYNC_MYSQL_GATE_OK owners={owners} physical=2 exclusive rollback reset saturation cancellation drain',flush=True)

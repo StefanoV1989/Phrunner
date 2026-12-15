@@ -6,6 +6,9 @@ on:
       - 'experiments/isekai-tsrm/**'
       - 'src/isekai_io.rs'
       - 'src/libpq_pool.rs'
+      - 'src/mysql_wire.rs'
+      - 'src/mysql_direct.rs'
+      - 'src/mysql_framing.rs'
       - 'src/db_profiles.rs'
       - 'src/fixed32.rs'
       - 'src/main.rs'
@@ -27,6 +30,15 @@ jobs:
       matrix:
         sdk: [minimal-debug, full-release]
     services:
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_ROOT_PASSWORD: root-ci-password
+          MYSQL_DATABASE: isekai
+          MYSQL_USER: isekai
+          MYSQL_PASSWORD: isekai-ci-password
+        ports: ['3306:3306']
+        options: --health-cmd="mysqladmin ping -h localhost" --health-interval=10s --health-timeout=5s --health-retries=10
       postgres:
         image: postgres:17
         env:
@@ -220,6 +232,18 @@ jobs:
             log="isekai-tsrm-results/sync-pg-$owners.log"
             timeout 100s python3 experiments/isekai-tsrm/sync-pg-client.py .build-isekai-tsrm/main-target/release/phrunner "$owners" 2>&1 | tee "$log"
             grep -q "ISEKAI_SYNC_PG_GATE_OK owners=$owners" "$log"
+          done
+      - name: Synchronous MySQL physical pool across resident Fixed32 worlds
+        if: matrix.sdk == 'full-release'
+        shell: bash
+        env:
+          ISEKAI_MYSQL_SERVICE: ${{ job.services.mysql.id }}
+        run: |
+          set -euo pipefail
+          for owners in 1 4; do
+            log="isekai-tsrm-results/sync-mysql-$owners.log"
+            timeout 100s python3 experiments/isekai-tsrm/sync-mysql-client.py .build-isekai-tsrm/main-target/release/phrunner "$owners" 2>&1 | tee "$log"
+            grep -q "ISEKAI_SYNC_MYSQL_GATE_OK owners=$owners" "$log"
           done
       - uses: actions/upload-artifact@v4
         if: always()

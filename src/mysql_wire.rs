@@ -5,7 +5,7 @@
 use sha2::{Digest,Sha256};
 use subtle::ConstantTimeEq;
 use rsa::{RsaPublicKey,Oaep,pkcs8::DecodePublicKey,pkcs1::DecodeRsaPublicKey,traits::PublicKeyParts,rand_core::OsRng};
-use std::{io,net::SocketAddr,os::fd::AsRawFd,sync::{Arc,Mutex,atomic::{AtomicU32,AtomicU64,Ordering}},time::{Duration,Instant}};
+use std::{io,net::SocketAddr,os::fd::AsRawFd,sync::{Arc,Mutex,atomic::{AtomicBool,AtomicU32,AtomicU64,Ordering}},time::{Duration,Instant}};
 use tokio::{io::{AsyncRead,AsyncWrite,AsyncReadExt,AsyncWriteExt,BufReader,ReadBuf},net::{TcpListener,TcpStream},sync::{Semaphore,OwnedSemaphorePermit},task::JoinSet,time::timeout};
 
 #[path="mysql_direct.rs"]
@@ -502,6 +502,10 @@ struct NativeService {
     keepalive_tasks:Vec<tokio::task::JoinHandle<()>>,
 }
 static NATIVE:Mutex<Option<NativeService>>=Mutex::new(None);
+// A synchronous checkout must never wait for a sibling suspended PHP
+// world on the same OS thread. Enabled only by the Fixed32 startup gate.
+static FIXED32_FAIL_FAST:AtomicBool=AtomicBool::new(false);
+pub fn enable_fixed32_fail_fast(){FIXED32_FAIL_FAST.store(true,Ordering::Release);}
 enum NativeIo { Duplex(tokio::io::DuplexStream), Physical(direct::Lease) }
 struct NativeStream {
     io:NativeIo,
@@ -683,9 +687,21 @@ pub unsafe extern "C" fn pr_mysql_native_open_authenticated(
                 lease
             },
             None=>{
-                let lease=rt.block_on(async{
-                    timeout(Duration::from_secs(5),pool.acquire_slow(profile)).await.map_err(|_|timed_out())?
-                }).ok()?;
+                let lease=if FIXED32_FAIL_FAST.load(Ordering::Acquire){
+                    // Claim capacity atomically, then recheck idle. If no
+                    // permit is available, return immediately; only a new
+                    // physical connect may perform bounded synchronous I/O.
+                    let slot=pool.slots.clone().try_acquire_owned().ok()?;
+                    let back=match pool.take_idle().ok()?{
+                        Some(back)=>back,
+                        None=>rt.block_on(async{timeout(Duration::from_secs(5),pool.connect_new()).await}).ok()?.ok()?
+                    };
+                    (slot,back)
+                }else{
+                    rt.block_on(async{
+                        timeout(Duration::from_secs(5),pool.acquire_slow(profile)).await.map_err(|_|timed_out())?
+                    }).ok()?
+                };
                 pool.slow_leases.fetch_add(1,Ordering::Relaxed);lease
             }
         };
