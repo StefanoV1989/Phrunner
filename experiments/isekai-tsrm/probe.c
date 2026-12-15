@@ -143,6 +143,13 @@ static void begin_fiber(int id,int generation){
         "return $GLOBALS['probe_object']->value;});"
         "if($GLOBALS['probe_fiber']->start()!==%d)throw new Exception('first suspend');",
         diagnostic_no_output?"":"echo 'token-',$GLOBALS['probe'];",token);
+    if(getenv("ISEKAI_COMPILED_FIXTURE")) {
+        eval_ok("if(in_array(getenv('ISEKAI_COMPILED_FIXTURE'),get_included_files(),true))"
+                "throw new Exception('dirty included file table');"
+                "require_once getenv('ISEKAI_COMPILED_FIXTURE');"
+                "require_once getenv('ISEKAI_COMPILED_FIXTURE');"
+                "isekai_compiled_begin($GLOBALS['probe']);","compiled file and extension initialization");
+    }
     phase("fiber-start",id,generation);
     eval_ok(code,"start Fiber");
     phase("fiber-suspended",id,generation);
@@ -174,6 +181,9 @@ static void finish_fiber(int id,int generation){
         token,token,token,token+1,10+id%10,token,token,!diagnostic_no_output,token,(generation%4==3&&id%4==3),token+1,!diagnostic_no_output,token);
     phase("fiber-resume",id,generation);
     eval_ok(code,"resume Fiber");
+    if(getenv("ISEKAI_COMPILED_FIXTURE")) {
+        eval_ok("isekai_compiled_finish($GLOBALS['probe']);","compiled file and extension isolation");
+    }
     phase("fiber-finished",id,generation);
     select_slot(-1);
 }

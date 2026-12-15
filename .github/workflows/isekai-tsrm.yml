@@ -66,6 +66,24 @@ jobs:
               timeout 120s "$probe" 64 "$width" "$mode" 2>&1 | tee "isekai-tsrm-results/$width-$mode.log"
             done
           done
+      - name: Compiled file and native extension isolation
+        shell: bash
+        run: |
+          set -euo pipefail
+          export USE_ZEND_ALLOC=1
+          export ISEKAI_COMPILED_FIXTURE="$PWD/experiments/isekai-tsrm/compiled-fixture.php"
+          export ISEKAI_SESSION_DIR="$(mktemp -d)"
+          trap 'rm -rf "$ISEKAI_SESSION_DIR"' EXIT
+          export ISEKAI_FULL_EXTENSIONS=0
+          if [[ '${{ matrix.sdk }}' == full-release ]]; then export ISEKAI_FULL_EXTENSIONS=1; fi
+          probe=.build-isekai-tsrm/isekai-tsrm-probe
+          for width in 2 32; do
+            for mode in fresh reuse; do
+              timeout 120s "$probe" 64 "$width" "$mode" 2>&1 | tee "isekai-tsrm-results/compiled-$width-$mode.log"
+              grep -q "SAKER_TSRM_FIXED_GATE_OK width=$width rounds=64 mode=$mode" "isekai-tsrm-results/compiled-$width-$mode.log"
+            done
+          done
+          echo ISEKAI_COMPILED_EXTENSIONS_GATE_OK
       - uses: actions/upload-artifact@v4
         if: always()
         with:
