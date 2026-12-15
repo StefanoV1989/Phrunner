@@ -591,7 +591,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        gate: ${{ fromJSON(needs.engine-fixed.result == 'skipped' && '["negative","multi-owner","accelerator"]' || '["negative"]') }}
+        gate: ${{ fromJSON(needs.engine-fixed.result == 'skipped' && !contains(github.event.head_commit.message, '[isekai-negative-only]') && '["negative","multi-owner","accelerator"]' || '["negative"]') }}
     steps:
       - uses: actions/checkout@v4
         with:

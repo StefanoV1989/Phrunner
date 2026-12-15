@@ -7,12 +7,14 @@ with tempfile.TemporaryDirectory(prefix="isekai-boundary-") as td:
     root=pathlib.Path(td)
     app=root/"app";(app/"public").mkdir(parents=True)
     (app/"public/index.php").write_text(fixture)
+    (app/".phrunner-generation").write_text("one")
     (root/"php.ini").write_text("max_execution_time=0\nmax_input_time=-1\nopcache.enable=0\nopcache.enable_cli=0\nvariables_order=GPCS\nsession.use_only_cookies=1\nsession.use_trans_sid=0\nsession.auto_start=0\ndisplay_errors=0\nlog_errors=1\n")
     with socket.socket() as s:
         s.bind(("127.0.0.1",0));port=s.getsockname()[1]
     cfg=root/"server.toml"
-    cfg.write_text(f'[server]\nlisten="127.0.0.1:{port}"\nphp_threads=1\nmax_inflight=32\n[application]\nroot="app"\n[php]\nini="php.ini"\npersistent=true\n')
+    cfg.write_text(f'[server]\nlisten="127.0.0.1:{port}"\nphp_threads=1\nmax_inflight=32\n[application]\nroot={json.dumps(str(app))}\n[php]\nini={json.dumps(str(root/"php.ini"))}\npersistent=true\n')
     env=dict(os.environ,SAKER_EXPERIMENTAL_FIXED32="1",USE_ZEND_ALLOC="1",PHP_INI_SCAN_DIR="")
+    subprocess.run([binary,"--check-config",str(cfg)],env=env,check=True,timeout=15)
     log=root/"server.log"
     with log.open("w+") as out:
         p=subprocess.Popen([binary,"--config",str(cfg)],env=env,stdout=out,stderr=subprocess.STDOUT)
