@@ -1,0 +1,93 @@
+#!/usr/bin/env python3
+"""Experimental PHP 8.5.13 SDK only; no changes to production allocator."""
+import pathlib,sys
+root=pathlib.Path(sys.argv[1])
+p=root/'Zend/zend_alloc.c'
+s=p.read_text()
+marker='static void alloc_globals_ctor(zend_alloc_globals *alloc_globals)'
+assert s.count(marker)==1
+s=s.replace(marker,r'''
+#ifdef ZTS
+/* Only the owner creating a detached experimental world can arm a
+ * custom chunk allocator. Root and all ordinary PHP heaps stay stock. */
+static ZEND_TLS const zend_mm_handlers *isekai_next_handlers;
+static ZEND_TLS void *isekai_next_data;
+static ZEND_TLS size_t isekai_next_data_size;
+ZEND_API void isekai_mm_arm(const zend_mm_handlers *handlers,void *data,size_t size)
+{
+    isekai_next_handlers=handlers;
+    isekai_next_data=data;
+    isekai_next_data_size=size;
+}
+#endif
+'''+marker)
+old='alloc_globals->mm_heap = zend_mm_init();'
+assert s.count(old)==1
+s=s.replace(old,r'''
+#ifdef ZTS
+    if (isekai_next_handlers) {
+        alloc_globals->mm_heap=zend_mm_startup_ex(isekai_next_handlers,isekai_next_data,isekai_next_data_size);
+        if (!alloc_globals->mm_heap) abort();
+        isekai_mm_arm(NULL,NULL,0);
+    } else
+#endif
+    alloc_globals->mm_heap = zend_mm_init();''')
+p.write_text(s)
+
+p=root/'TSRM/TSRM.c';s=p.read_text()
+marker='/* fetches the requested resource for the current thread */'
+assert s.count(marker)==1 and 'probe_slots[SAKER_TSRM_CAPACITY]' in s
+s=s.replace(marker,r'''
+/* This snapshot owns copies of the registered TSRM resource bytes only.
+ * It is NOT a recursive snapshot of arbitrary native allocations or OS
+ * resources. The caller must prove that all mutable referents are in its
+ * private arena and that no active PHP frame remains. */
+typedef struct {
+    tsrm_tls_entry *entry;
+    int count;
+    size_t total;
+    unsigned char bytes[];
+} isekai_tsrm_image;
+TSRM_API void *isekai_tsrm_capture(int slot)
+{
+    if(slot<0||slot>=SAKER_TSRM_CAPACITY||!probe_slots[slot]||
+        tsrm_tls_get()!=probe_slots[slot]||id_count!=probe_resource_count)return NULL;
+    tsrm_tls_entry *entry=probe_slots[slot];
+    size_t total=0;
+    for(int i=0;i<id_count;i++)if(!resource_types_table[i].done){
+        if(!entry->storage[i]||resource_types_table[i].size>SIZE_MAX-total)return NULL;
+        total+=resource_types_table[i].size;
+    }
+    if(total>SIZE_MAX-sizeof(isekai_tsrm_image))return NULL;
+    isekai_tsrm_image *im=malloc(sizeof(*im)+total);
+    if(!im)return NULL;
+    im->entry=entry;im->count=id_count;im->total=total;
+    size_t pos=0;
+    for(int i=0;i<id_count;i++)if(!resource_types_table[i].done){
+        size_t n=resource_types_table[i].size;
+        memcpy(im->bytes+pos,entry->storage[i],n);pos+=n;
+    }
+    return im;
+}
+TSRM_API size_t isekai_tsrm_image_size(void *image)
+{
+    return image?((isekai_tsrm_image*)image)->total:0;
+}
+TSRM_API int isekai_tsrm_restore(int slot,void *image)
+{
+    isekai_tsrm_image *im=image;
+    if(!im||slot<0||slot>=SAKER_TSRM_CAPACITY||!probe_slots[slot]||
+       im->entry!=probe_slots[slot]||tsrm_tls_get()!=im->entry||
+       im->count!=id_count||id_count!=probe_resource_count)return 0;
+    size_t pos=0;
+    for(int i=0;i<id_count;i++)if(!resource_types_table[i].done){
+        size_t n=resource_types_table[i].size;
+        if(!im->entry->storage[i]||n>im->total-pos)return 0;
+        memcpy(im->entry->storage[i],im->bytes+pos,n);pos+=n;
+    }
+    return pos==im->total;
+}
+
+'''+marker)
+p.write_text(s)
+print('ISEKAI_MEMORY_SNAPSHOT_SDK_PATCH_OK')

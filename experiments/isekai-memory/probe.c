@@ -1,0 +1,202 @@
+/* CI-only experiment: fixed-address private Zend chunk arena plus TSRM
+ * resource image. No fork, no HTTP, no framework, no extension safety claim. */
+#define _GNU_SOURCE
+#include <stdio.h>
+#include <stdlib.h>
+#include <stdint.h>
+#include <stdbool.h>
+#include <string.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <time.h>
+#include <sys/mman.h>
+#include <sys/resource.h>
+#include "php.h"
+#include "SAPI.h"
+#include "sapi/embed/php_embed.h"
+#include "zend_alloc.h"
+#include "zend_exceptions.h"
+#include "TSRM.h"
+extern int saker_tsrm_probe_create(int);
+extern int saker_tsrm_probe_select(int);
+extern int saker_tsrm_probe_destroy(int);
+extern void isekai_mm_arm(const zend_mm_handlers*,void*,size_t);
+extern void *isekai_tsrm_capture(int);
+extern size_t isekai_tsrm_image_size(void*);
+extern int isekai_tsrm_restore(int,void*);
+#define CHECK(x,label) do{if(!(x)){fprintf(stderr,"ISEKAI_MEMORY_FAIL %s line=%d errno=%d\n",label,__LINE__,errno);fflush(stderr);_Exit(1);}}while(0)
+#define ALIGN (2ul*1024*1024)
+#define CAPACITY (64ul*1024*1024)
+typedef struct {
+    unsigned char *base;
+    size_t used,baseline,peak;
+    uint64_t alloc_calls,free_calls;
+    int fd;
+    void *tsrm_image;
+    zend_mm_heap *heap;
+    zval callable;
+    int marker;
+} arena;
+static arena worlds[4];
+static uint64_t ns(void){
+    struct timespec t;CHECK(clock_gettime(CLOCK_MONOTONIC,&t)==0,"clock");
+    return (uint64_t)t.tv_sec*1000000000ull+t.tv_nsec;
+}
+static void *chunk_alloc(zend_mm_storage *storage,size_t size,size_t alignment){
+    arena *a=*(arena**)storage->data;
+    if(!alignment||(alignment&(alignment-1))||alignment>ALIGN)return NULL;
+    size_t start=(a->used+alignment-1)&~(alignment-1);
+    if(start>CAPACITY||size>CAPACITY-start)return NULL;
+    void *p=a->base+start;
+    a->used=start+size;
+    if(a->used>a->peak)a->peak=a->used;
+    ++a->alloc_calls;
+    return p;
+}
+static void chunk_free(zend_mm_storage *storage,void *ptr,size_t size){
+    arena *a=*(arena**)storage->data;
+    uintptr_t p=(uintptr_t)ptr,b=(uintptr_t)a->base;
+    CHECK(p>=b&&p-b<=CAPACITY&&size<=CAPACITY-(p-b),"foreign chunk free");
+    ++a->free_calls;
+    // Bump storage: Zend can reuse its own cached chunks, but physical
+    // reclamation is deferred until whole-world discard.
+}
+static const zend_mm_handlers handlers={chunk_alloc,chunk_free,NULL,NULL};
+static void reserve(arena *a){
+    void *p=mmap(NULL,CAPACITY+ALIGN,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
+    CHECK(p!=MAP_FAILED,"reserve arena");
+    uintptr_t raw=(uintptr_t)p,aligned=(raw+ALIGN-1)&~(ALIGN-1);
+    size_t lead=aligned-raw,tail=ALIGN-lead;
+    if(lead)CHECK(munmap(p,lead)==0,"unmap alignment lead");
+    if(tail)CHECK(munmap((void*)(aligned+CAPACITY),tail)==0,"unmap alignment tail");
+    a->base=(unsigned char*)aligned;a->fd=-1;
+}
+static void eval_ok(const char *code,const char *label){
+    volatile int ok=0;
+    zend_first_try{ok=zend_eval_string((char*)code,NULL,(char*)label)==SUCCESS&&!EG(exception);}
+    zend_catch{ok=0;}zend_end_try();
+    if(!ok&&EG(exception))fprintf(stderr,"ISEKAI_MEMORY_EXCEPTION class=%s\n",ZSTR_VAL(EG(exception)->ce->name));
+    CHECK(ok,label);
+}
+static const char boot[]=
+    "class SnapshotObject {public static int $counter=11;public int $value=17;public array $nested=['x'=>23];}"
+    "function snapshot_counter(bool $mutate){static $n=7;if($mutate)++$n;return $n;}"
+    "$GLOBALS['snapshot_obj']=new SnapshotObject();"
+    "$GLOBALS['snapshot_alias']=&$GLOBALS['snapshot_obj'];"
+    "$GLOBALS['snapshot_arr']=['x'=>31,'nested'=>['a','b']];"
+    "$GLOBALS['snapshot_ref']=&$GLOBALS['snapshot_arr']['x'];"
+    "$GLOBALS['snapshot_id']=spl_object_id($GLOBALS['snapshot_obj']);"
+    "$_GET=['neutral'=>true]; snapshot_counter(false);"
+    "function snapshot_request(int $token,bool $large):int{"
+    "if($GLOBALS['snapshot_obj']->value!==17||$GLOBALS['snapshot_obj']->nested!==['x'=>23]"
+    "||$GLOBALS['snapshot_alias']!==$GLOBALS['snapshot_obj']||SnapshotObject::$counter!==11"
+    "||snapshot_counter(false)!==7||$GLOBALS['snapshot_arr']!==['x'=>31,'nested'=>['a','b']]"
+    "||$GLOBALS['snapshot_ref']!==31||$_GET!==['neutral'=>true]"
+    "||spl_object_id($GLOBALS['snapshot_obj'])!==$GLOBALS['snapshot_id']"
+    "||isset($GLOBALS['snapshot_transient']))throw new Exception('dirty snapshot');"
+    "$GLOBALS['snapshot_alias']->value=$token;"
+    "$GLOBALS['snapshot_obj']->nested['x']=$token;SnapshotObject::$counter=$token;"
+    "$GLOBALS['snapshot_ref']=$token;$GLOBALS['snapshot_arr']['nested'][]=$token;"
+    "$_GET=['token'=>$token];if(snapshot_counter(true)!==8)throw new Exception('static mutation');"
+    "$GLOBALS['snapshot_transient']=$large?str_repeat('x',3*1024*1024):array_fill(0,512,$token);"
+    "if($GLOBALS['snapshot_obj']->value!==$token||$GLOBALS['snapshot_arr']['x']!==$token)"
+    "throw new Exception('reference mutation');return $token;}";
+static void seal(arena *a,int id){
+    CHECK(!EG(current_execute_data)&&!EG(exception),"idle capture");
+    a->baseline=a->used;
+    CHECK(a->baseline&&a->baseline<=CAPACITY,"baseline range");
+    a->fd=memfd_create("isekai-zend-image",MFD_CLOEXEC|MFD_ALLOW_SEALING);
+    CHECK(a->fd>=0&&ftruncate(a->fd,CAPACITY)==0,"memfd");
+    for(size_t off=0;off<a->baseline;){
+        ssize_t n=pwrite(a->fd,a->base+off,a->baseline-off,(off_t)off);
+        if(n<0&&errno==EINTR)continue;
+        CHECK(n>0,"write baseline");off+=(size_t)n;
+    }
+    CHECK(fcntl(a->fd,F_ADD_SEALS,F_SEAL_WRITE|F_SEAL_GROW|F_SEAL_SHRINK|F_SEAL_SEAL)==0,"seal baseline");
+    a->tsrm_image=isekai_tsrm_capture(id);CHECK(a->tsrm_image,"TSRM image");
+    // Replace exactly our own reserved mapping, not any external address.
+    void *p=mmap(a->base,CAPACITY,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_FIXED,a->fd,0);
+    CHECK(p==a->base,"same-address private image");
+    CHECK(zend_mm_get_heap()==a->heap,"heap identity after mapping");
+    fprintf(stderr,"ISEKAI_MEMORY_BASELINE world=%d heap_bytes=%zu tsrm_bytes=%zu\n",id,a->baseline,isekai_tsrm_image_size(a->tsrm_image));
+}
+static void create(int id){
+    arena *a=&worlds[id];reserve(a);arena *ptr=a;
+    isekai_mm_arm(&handlers,&ptr,sizeof(ptr));
+    CHECK(saker_tsrm_probe_create(id),"create detached TSRM");
+    isekai_mm_arm(NULL,NULL,0);
+    CHECK(saker_tsrm_probe_select(id),"select detached TSRM");
+    a->heap=zend_mm_get_heap();
+    CHECK((uintptr_t)a->heap>=(uintptr_t)a->base&&(uintptr_t)a->heap<(uintptr_t)a->base+CAPACITY,"heap in arena");
+    a->marker=id;
+    SG(server_context)=&a->marker;
+    SG(options)|=SAPI_OPTION_NO_CHDIR;
+    SG(request_info).request_method="GET";
+    SG(request_info).request_uri="/neutral";
+    SG(request_info).argc=0;SG(request_info).argv=NULL;
+    CHECK(php_request_startup()==SUCCESS,"request startup");
+    SG(headers_sent)=1;SG(request_info).no_headers=1;
+    eval_ok(boot,"bootstrap");
+    ZVAL_STRING(&a->callable,"snapshot_request");
+    seal(a,id);
+    CHECK(saker_tsrm_probe_select(-1),"root after capture");
+}
+static void run(int id,int token,bool large,uint64_t *dispatch,uint64_t *reset){
+    arena *a=&worlds[id];
+    CHECK(saker_tsrm_probe_select(id),"select request");
+    CHECK(zend_mm_get_heap()==a->heap&&SG(server_context)==&a->marker&&!strcmp(SG(request_info).request_uri,"/neutral"),"native baseline");
+    SG(request_info).request_uri="/dirty";
+    zval params[2],retval;ZVAL_LONG(&params[0],token);ZVAL_BOOL(&params[1],large);ZVAL_UNDEF(&retval);
+    uint64_t start=ns();volatile int ok=0;
+    zend_first_try{
+        ok=call_user_function(EG(function_table),NULL,&a->callable,&retval,2,params)==SUCCESS&&!EG(exception)&&Z_TYPE(retval)==IS_LONG&&Z_LVAL(retval)==token;
+    }zend_catch{ok=0;}zend_end_try();
+    if(!ok&&EG(exception))fprintf(stderr,"ISEKAI_MEMORY_EXCEPTION class=%s token=%d\n",ZSTR_VAL(EG(exception)->ce->name),token);
+    CHECK(ok,"mutate/verify PHP state");
+    zval_ptr_dtor(&retval);
+    *dispatch+=ns()-start;
+    CHECK(!EG(current_execute_data)&&!EG(exception),"idle discard");
+    start=ns();
+    // Private dirty pages revert to sealed file bytes (including zero tail).
+    // No per-object traversal, allocator metadata reconstruction, or fork.
+    size_t len=(a->used+4095)&~(size_t)4095;
+    CHECK(madvise(a->base,len,MADV_DONTNEED)==0,"discard private pages");
+    a->used=a->baseline;
+    CHECK(isekai_tsrm_restore(id,a->tsrm_image),"restore TSRM resource bytes");
+    *reset+=ns()-start;
+    CHECK(zend_mm_get_heap()==a->heap&&!strcmp(SG(request_info).request_uri,"/neutral"),"restored heap/SAPI");
+    CHECK(saker_tsrm_probe_select(-1),"root after discard");
+}
+int main(int argc,char **argv){
+    int width=argc>1?atoi(argv[1]):2,rounds=argc>2?atoi(argv[2]):512;
+    CHECK(width>=1&&width<=4&&rounds>=1&&rounds<=100000,"bounds");
+    CHECK(sysconf(_SC_PAGESIZE)==4096,"4k page size");
+    php_embed_module.php_ini_ignore=1;
+    CHECK(php_embed_init(1,argv)==SUCCESS,"embed startup");
+    void *root=tsrm_get_ls_cache(),*heap=zend_mm_get_heap();
+    for(int i=0;i<width;i++)create(i);
+    uint64_t dispatch=0,reset=0,start=ns();
+    for(int g=0;g<rounds;g++)for(int j=0;j<width;j++){
+        int i=g%2?width-1-j:j;
+        run(i,1+g*width+i,g%32==0,&dispatch,&reset);
+        CHECK(tsrm_get_ls_cache()==root&&zend_mm_get_heap()==heap,"root untouched");
+    }
+    uint64_t elapsed=ns()-start;
+    eval_ok("if(isset($GLOBALS['snapshot_obj'])||class_exists('SnapshotObject',false))throw new Exception('root polluted');","root check");
+    for(int i=width-1;i>=0;i--){
+        arena *a=&worlds[i];
+        CHECK(saker_tsrm_probe_select(i),"select for shutdown");
+        zval_ptr_dtor(&a->callable);
+        php_request_shutdown(NULL);
+        SG(server_context)=NULL;
+        CHECK(saker_tsrm_probe_select(-1),"root for shutdown");
+        CHECK(saker_tsrm_probe_destroy(i),"destroy TSRM");
+        free(a->tsrm_image);CHECK(munmap(a->base,CAPACITY)==0,"release arena");close(a->fd);
+        fprintf(stderr,"ISEKAI_MEMORY_ARENA_STATS world=%d peak_bytes=%zu allocations=%llu frees=%llu\n",i,a->peak,(unsigned long long)a->alloc_calls,(unsigned long long)a->free_calls);
+    }
+    php_embed_shutdown();
+    int n=width*rounds;
+    printf("ISEKAI_MEMORY_GATE_OK worlds=%d requests=%d dispatch_mean_us=%.3f reset_mean_us=%.3f synthetic_ops_per_s=%.3f\n",width,n,(double)dispatch/n/1000,(double)reset/n/1000,n*1e9/elapsed);
+    return 0;
+}
