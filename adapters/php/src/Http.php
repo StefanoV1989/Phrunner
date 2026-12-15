@@ -34,9 +34,39 @@ final class Http
         if ($api === null) return false;
         [$once, $onRequest] = $api;
         $resident = $once(static fn() => $warm ? $factory() : null);
-        $onRequest(static function (array $input) use ($factory, $handle, $resident, $warm): array {
-            return self::dispatch($input, static fn(Request $request) => $handle($warm ? $resident : $factory(), $request));
-        });
+        if (getenv('SAKER_EXPERIMENTAL_FIXED32') === '1') {
+            // Fixed32 only admits the native SAPI lifecycle. Retain the same
+            // buffered adapter validation and framework cleanup, but emit the
+            // validated tuple through the real logical SAPI response.
+            $onRequest(static function () use ($factory, $handle, $resident, $warm): void {
+                $server = $_SERVER;
+                $input = [
+                    'method' => (string)($server['REQUEST_METHOD'] ?? 'GET'),
+                    'uri' => (string)($server['REQUEST_URI'] ?? '/'),
+                    'query' => (string)($server['QUERY_STRING'] ?? ''),
+                    'cookie' => (string)($server['HTTP_COOKIE'] ?? ''),
+                    'body' => (string)file_get_contents('php://input'),
+                    'server' => $server,
+                ];
+                $result = self::dispatch($input, static fn(Request $request) => $handle($warm ? $resident : $factory(), $request));
+                if (!is_int($result['status']) || $result['status'] < 200 || $result['status'] > 599 ||
+                    !is_string($result['body']) || !is_array($result['headers'])) {
+                    throw new \RuntimeException('Invalid native callback response');
+                }
+                foreach ($result['headers'] as $line) {
+                    if (!is_string($line) || !str_contains($line, ':') || strpbrk($line, "\r\n\0") !== false) {
+                        throw new \RuntimeException('Invalid native callback header');
+                    }
+                }
+                foreach ($result['headers'] as $line) header($line, false);
+                http_response_code($result['status']);
+                echo $result['body'];
+            }, true);
+        } else {
+            $onRequest(static function (array $input) use ($factory, $handle, $resident, $warm): array {
+                return self::dispatch($input, static fn(Request $request) => $handle($warm ? $resident : $factory(), $request));
+            });
+        }
         return true;
     }
 
