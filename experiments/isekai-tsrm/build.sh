@@ -2,6 +2,8 @@
 set -euo pipefail
 root="$(cd "$(dirname "$0")/../.." && pwd)"
 work="$root/.build-isekai-tsrm"
+mode="${1:-minimal-debug}"
+case "$mode" in minimal-debug|full-release) ;; *) exit 2 ;; esac
 mkdir -p "$work"
 cd "$work"
 version=8.5.13
@@ -10,11 +12,20 @@ echo "607602acaf0c3061818e9916ec44a058e8b3d43959a83862b9cd3ec7bf5b785f  php-$ver
 tar -xf "php-$version.tar.xz"
 cd "php-$version"
 python3 "$root/experiments/isekai-tsrm/patch.py" "$PWD"
-./configure --prefix="$work/php" --disable-all --enable-zts --enable-debug --enable-embed=static --disable-cgi --without-pear --enable-session
+common=(--prefix="$work/php" --enable-zts --enable-embed=static --disable-cgi --without-pear)
+if [[ "$mode" == minimal-debug ]]; then
+  ./configure "${common[@]}" --disable-all --enable-debug --enable-session
+else
+  ./configure "${common[@]}" \
+    --with-openssl --with-curl --with-zlib --enable-mbstring --enable-bcmath --enable-intl \
+    --with-mysqli=mysqlnd --with-pdo-mysql=mysqlnd --with-pdo-pgsql --with-pgsql \
+    --with-zip --enable-gd --with-jpeg --with-freetype --with-sodium --enable-exif --enable-sockets
+fi
 make -j"$(nproc)"
 make install
 pc="$work/php/bin/php-config"
-"$work/php/bin/php" -n -r 'echo PHP_VERSION," ZTS=",PHP_ZTS," DEBUG=",PHP_DEBUG,PHP_EOL; if(!PHP_ZTS||!PHP_DEBUG)exit(1);'
+"$work/php/bin/php" -n -r 'echo PHP_VERSION," ZTS=",PHP_ZTS," DEBUG=",PHP_DEBUG,PHP_EOL; if(!PHP_ZTS || PHP_DEBUG !== (int)($argv[1]==="minimal-debug"))exit(1);' "$mode"
+"$work/php/bin/php" -n -m
 # The installed headers define the ZTS ABI. The patched TSRM symbols exist
 # only in this isolated SDK. Keep the production cache and build untouched.
 cc -D_GNU_SOURCE -std=gnu11 -g -O1 $("$pc" --includes) "$root/experiments/isekai-tsrm/probe.c" \

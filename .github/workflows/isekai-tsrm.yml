@@ -9,27 +9,36 @@ on:
 permissions:
   contents: read
 jobs:
-  engine-pair:
+  engine-fixed:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        sdk: [minimal-debug, full-release]
     steps:
       - uses: actions/checkout@v4
-      - name: Install minimal debug SDK dependencies
+      - name: Install SDK dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential pkg-config autoconf bison re2c curl xz-utils libxml2-dev
+          sudo apt-get install -y build-essential pkg-config autoconf bison re2c curl xz-utils libxml2-dev libssl-dev libcurl4-openssl-dev libonig-dev libicu-dev libpq-dev libzip-dev libjpeg-dev libpng-dev libfreetype6-dev libsodium-dev libsqlite3-dev zlib1g-dev
       - name: Build disposable patched PHP ZTS SDK
         run: |
           mkdir -p isekai-tsrm-results
-          bash experiments/isekai-tsrm/build.sh 2>&1 | tee isekai-tsrm-results/build.log
-      - name: Two live Zend requests with independent Fibers on same thread
+          bash experiments/isekai-tsrm/build.sh '${{ matrix.sdk }}' 2>&1 | tee isekai-tsrm-results/build.log
+      - name: Fixed 32 distinct Zend request lifecycles and resource reuse
         run: |
           set -o pipefail
           export USE_ZEND_ALLOC=1
-          timeout 30s .build-isekai-tsrm/isekai-tsrm-probe 1 2>&1 | tee isekai-tsrm-results/pair-smoke.log
-          /usr/bin/time -v timeout 60s .build-isekai-tsrm/isekai-tsrm-probe 64 2>&1 | tee isekai-tsrm-results/pair-recycle.log
+          probe=.build-isekai-tsrm/isekai-tsrm-probe
+          timeout 30s "$probe" 1 2 fresh 2>&1 | tee isekai-tsrm-results/pair-smoke.log
+          for width in 1 2 8 32; do
+            for mode in fresh reuse; do
+              timeout 120s "$probe" 64 "$width" "$mode" 2>&1 | tee "isekai-tsrm-results/$width-$mode.log"
+            done
+          done
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: isekai-tsrm-results
+          name: isekai-tsrm-results-${{ matrix.sdk }}
           path: isekai-tsrm-results
