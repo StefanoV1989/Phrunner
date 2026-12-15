@@ -1,10 +1,10 @@
-# Tensekai Server — brand identity
+# Tensekai — brand identity
 
 <div align="center">
   <img src="tensekai-mark.png" alt="Tensekai mark" width="192">
 </div>
 
-**TENSEKAI SERVER · 転世界 (てんせかい)**
+**TENSEKAI · 転世界 (てんせかい)**
 
 *Another World. Another Level of Performance.*
 
@@ -31,8 +31,8 @@ The mark also uses lighter and darker tones of ochre and turquoise for depth. Fo
 
 Use a clean geometric sans-serif for display text, and an accessible sans-serif for body text. Use a monospace font for code and technical identifiers.
 
-- Product: **Tensekai Server**.
-- Display wordmark: **TENSEKAI** (one word), optionally followed by SERVER.
+- Product: **Tensekai**.
+- Display wordmark: **TENSEKAI** (one word), without a SERVER suffix. Use “high-performance web server and PHP runtime” as a technical descriptor, not as part of the product name.
 - Japanese brand spelling: **転世界**, a coined name, not an established dictionary word.
 - Runtime vocabulary: Tensei, Sekai, Isekai, Kami, Madosho.
 
