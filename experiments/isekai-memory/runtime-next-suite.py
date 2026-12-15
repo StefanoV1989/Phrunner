@@ -87,3 +87,101 @@ with patched(app,out,php):
         for arm in ('D0','T'):
             http(f'f0-{o}-{arm}',dict(TENSEI_F0=1,TENSEI_DETAIL=1,TENSEI_NEUTRAL_CORPUS=1),owners=o,diag=arm=='D0')
 if not all(status.values()):raise SystemExit('incomplete next tranche; inspect status')
+
+# F1 bounded origin-form parser: preserve the original factory, query/form parsing,
+# defaults, bags, listeners, and full fallback. Fixture-only vendor experiment.
+f1_old="        if (($i = strcspn($uri, ':/?#')) && ':' === ($uri[$i] ?? null) && (strspn($uri, 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+-.') !== $i || strcspn($uri, 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ'))) {\n            throw new BadRequestException('Invalid URI: Scheme is malformed.');\n        }\n        if (false === $components = parse_url(\\strlen($uri) !== strcspn($uri, '?#') ? $uri : $uri.'#')) {\n            throw new BadRequestException('Invalid URI.');\n        }\n\n        $part = ($components['user'] ?? '').':'.($components['pass'] ?? '');\n\n        if (':' !== $part && \\strlen($part) !== strcspn($part, '[]')) {\n            throw new BadRequestException('Invalid URI: Userinfo is malformed.');\n        }\n        if (($part = $components['host'] ?? '') && !self::isHostValid($part)) {\n            throw new BadRequestException('Invalid URI: Host is malformed.');\n        }\n        if (isset($components['scheme']) && !isset($components['host']) && \\in_array(strtolower($components['scheme']), ['http', 'https'], true)) {\n            // Clients read \"http:example.com\" or \"http:/example.com\" as a URL on example.com, not as a path on the current host\n            throw new BadRequestException('Invalid URI: Host is missing.');\n        }\n        if (false !== ($i = strpos($uri, '\\\\')) && $i < strcspn($uri, '?#')) {\n            throw new BadRequestException('Invalid URI: A URI cannot contain a backslash.');\n        }\n        if (\\strlen($uri) !== strcspn($uri, \"\\r\\n\\t\")) {\n            throw new BadRequestException('Invalid URI: A URI cannot contain CR/LF/TAB characters.');\n        }\n        if ('' !== $uri && (\\ord($uri[0]) <= 32 || \\ord($uri[-1]) <= 32)) {\n            throw new BadRequestException('Invalid URI: A URI must not start nor end with ASCII control characters or spaces.');\n        }\n\n"
+f1_new="        // F1 experimental: strict ASCII origin-form only. Everything else\n        // executes the exact original Symfony URI parser and validation.\n        if ('' !== $uri && '/' === $uri[0] && '/' !== ($uri[1] ?? '')\n            && \\strlen($uri) === strspn($uri, 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789/-._~?=&%+[]')) {\n            $f1Query = strpos($uri, '?');\n            $components = false === $f1Query\n                ? ['path' => $uri]\n                : ['path' => substr($uri, 0, $f1Query), 'query' => substr($uri, $f1Query + 1)];\n        } else {\n            if (($i = strcspn($uri, ':/?#')) && ':' === ($uri[$i] ?? null) && (strspn($uri, 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+-.') !== $i || strcspn($uri, 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ'))) {\n                throw new BadRequestException('Invalid URI: Scheme is malformed.');\n            }\n            if (false === $components = parse_url(\\strlen($uri) !== strcspn($uri, '?#') ? $uri : $uri.'#')) {\n                throw new BadRequestException('Invalid URI.');\n            }\n\n            $part = ($components['user'] ?? '').':'.($components['pass'] ?? '');\n\n            if (':' !== $part && \\strlen($part) !== strcspn($part, '[]')) {\n                throw new BadRequestException('Invalid URI: Userinfo is malformed.');\n            }\n            if (($part = $components['host'] ?? '') && !self::isHostValid($part)) {\n                throw new BadRequestException('Invalid URI: Host is malformed.');\n            }\n            if (isset($components['scheme']) && !isset($components['host']) && \\in_array(strtolower($components['scheme']), ['http', 'https'], true)) {\n                // Clients read \"http:example.com\" or \"http:/example.com\" as a URL on example.com, not as a path on the current host\n                throw new BadRequestException('Invalid URI: Host is missing.');\n            }\n            if (false !== ($i = strpos($uri, '\\\\')) && $i < strcspn($uri, '?#')) {\n                throw new BadRequestException('Invalid URI: A URI cannot contain a backslash.');\n            }\n            if (\\strlen($uri) !== strcspn($uri, \"\\r\\n\\t\")) {\n                throw new BadRequestException('Invalid URI: A URI cannot contain CR/LF/TAB characters.');\n            }\n            if ('' !== $uri && (\\ord($uri[0]) <= 32 || \\ord($uri[-1]) <= 32)) {\n                throw new BadRequestException('Invalid URI: A URI must not start nor end with ASCII control characters or spaces.');\n            }\n\n        }\n\n"
+
+f1_path=pathlib.Path(app)/'vendor/symfony/http-foundation/Request.php'
+f1_original=f1_path.read_bytes()
+f1_source=f1_original.decode()
+if f1_source.count(f1_old)!=1:raise SystemExit('F1 exact source mismatch; no candidate applied')
+f1_candidate=f1_source.replace(f1_old,f1_new).encode()
+# Differential test against the untouched library, including a custom factory,
+# unusual query strings, duplicates, malformed URIs, methods, cookies and form data.
+f1_test=out/'f1-request-equivalence.php'
+f1_test.write_text(r"""<?php
+require $argv[1].'/vendor/autoload.php';
+use Symfony\Component\HttpFoundation\Request;
+class TenseiF1Request extends Request {}
+$uris=['/','/probe?bench=1','/probe?','/probe??','/x?a=1&a=2','/x?a[]=1&a[]=2',
+    '/x?x=a+b&y=%2F','/x?a=1&amp;b=2','/x?x=%00','/x/%FF','/x//y','//host/path',
+    'https://example.com:8443/a?x=1','http:/example.com','/a#fragment','/a?x=#y',
+    '/a?x=1;y=2','/a?x=@:!','/a\\b',"/a\r\nb","/a\tb","/a\0b",' /a','/a ',
+    'foo:bar','http://user:pass@example.com/','/a?x=%','/a?x=%ZZ','/./../a',
+    '/a?x=1?y=2','/a?=x&&y=','/a?x.y=1','/a?x%5By%5D=z',''];
+mt_srand(140871);
+$alphabet='abcdefghijklmnopqrstuvwxyz0123456789/-._~?=&%+[]:;#@! ';
+for($i=0;$i<1024;$i++){
+    $u='/';
+    for($j=0,$n=mt_rand(0,48);$j<$n;$j++)$u.=$alphabet[mt_rand(0,strlen($alphabet)-1)];
+    $uris[]=$u;
+}
+$methods=['GET','HEAD','POST','PUT','DELETE','PATCH','QUERY','OPTIONS','get'];
+$rows=[];$factoryCalls=0;
+foreach([false,true] as $custom){
+    Request::setFactory($custom?function(...$args)use(&$factoryCalls){++$factoryCalls;return new TenseiF1Request(...$args);}:null);
+    foreach($uris as $i=>$uri){
+        $method=$methods[$i%count($methods)];
+        $form=$i%3===0?['x'=>['1','2'],'dup'=>'form']:[];
+        $cookies=['a'=>'b','encoded'=>'a+b'];
+        $server=['REQUEST_TIME'=>123456789,'REQUEST_TIME_FLOAT'=>123456789.25,
+            'HTTP_HOST'=>'localhost','HTTP_X_TEST'=>['a','b'],'CONTENT_TYPE'=>'application/x-www-form-urlencoded'];
+        try{
+            $r=Request::create($uri,$method,$form,$cookies,[],$server,'x=body');
+            $rows[]=[get_class($r),$r->query->all(),$r->request->all(),$r->attributes->all(),
+                $r->cookies->all(),$r->files->all(),$r->server->all(),$r->headers->all(),
+                $r->getContent(),$r->getMethod(),$r->getRequestUri(),$r->getPathInfo(),$r->getUri()];
+        }catch(Throwable $e){$rows[]=[get_class($e),$e->getMessage()];}
+    }
+}
+Request::setFactory(null);
+echo serialize([$rows,$factoryCalls]);
+""")
+import hashlib
+def f1_differential():
+    return subprocess.run([php,'-n',str(f1_test.resolve()),str(pathlib.Path(app).resolve())],
+        check=True,stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=90).stdout
+def f1_write(candidate):
+    f1_path.write_bytes(f1_candidate if candidate else f1_original)
+try:
+    f1_write(False)
+    expected=f1_differential()
+    f1_write(True)
+    subprocess.run([php,'-n','-l',str(f1_path)],check=True)
+    actual=f1_differential()
+    if not expected or actual!=expected:raise SystemExit('F1 Request differential failed; no timing')
+    (out/'f1-equivalence.json').write_text(json.dumps(dict(
+        original=hashlib.sha256(f1_original).hexdigest(),
+        candidate=hashlib.sha256(f1_candidate).hexdigest(),
+        differential=hashlib.sha256(actual).hexdigest()),indent=2))
+    print('TENSEI_F1_DIFFERENTIAL_OK',flush=True)
+    for k in (1,8,32,64,128):
+        for o in (1,4):
+            if not http(f'f1-gate-k{k}-{o}',dict(TENSEI_TRACKED_EPOCH=k),True,o):
+                raise SystemExit('F1 isolation gate failed; no timing')
+    f1_pairs=[]
+    for rep in range(6):
+        pair={}
+        for arm in (('control','f1') if rep%2==0 else ('f1','control')):
+            f1_write(arm=='f1')
+            label=f'f1-pair-{rep}-{arm}'
+            if not http(label,order=rep%2,seconds=10):
+                raise SystemExit('F1 benchmark failed')
+            pair[arm]=json.loads((out/label/'samples.json').read_text())
+        f1_pairs.append(pair)
+    f1_summary={}
+    for c in (1,64):
+        rows=[]
+        for pair in f1_pairs:
+            a=next(x for x in pair['f1'] if x['concurrency']==c)
+            b=next(x for x in pair['control'] if x['concurrency']==c)
+            rows.append(dict(rps=a['rps']/b['rps'],cpu=a['cpu_us_per_response']/b['cpu_us_per_response'],
+                p99=a['p99_ms']/b['p99_ms']))
+        f1_summary[str(c)]={key:statistics.median(row[key] for row in rows) for key in ('rps','cpu','p99')}
+        f1_summary[str(c)]['pairs']=rows
+    (out/'f1-summary.json').write_text(json.dumps(f1_summary,indent=2))
+    print('TENSEI_F1_SUMMARY',json.dumps(f1_summary),flush=True)
+finally:
+    f1_write(False)
