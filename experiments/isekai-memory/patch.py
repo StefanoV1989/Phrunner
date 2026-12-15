@@ -10,9 +10,9 @@ s=s.replace(marker,r'''
 #ifdef ZTS
 /* Only the owner creating a detached experimental world can arm a
  * custom chunk allocator. Root and all ordinary PHP heaps stay stock. */
-static ZEND_TLS const zend_mm_handlers *isekai_next_handlers;
-static ZEND_TLS void *isekai_next_data;
-static ZEND_TLS size_t isekai_next_data_size;
+ZEND_TLS const zend_mm_handlers *isekai_next_handlers;
+ZEND_TLS void *isekai_next_data;
+ZEND_TLS size_t isekai_next_data_size;
 ZEND_API void isekai_mm_arm(const zend_mm_handlers *handlers,void *data,size_t size)
 {
     isekai_next_handlers=handlers;
