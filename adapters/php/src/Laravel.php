@@ -53,7 +53,7 @@ final class Laravel
     public static function serve(callable $factory, bool $warm = false, ?callable $reset = null, bool $sandbox = false): bool
     {
         if ($sandbox) return LaravelSandbox::serve($factory,$reset);
-        $nativeWarm = $warm && getenv('SAKER_EXPERIMENTAL_FIXED32') === '1';
+        $nativeWarm = $warm && Http::nativeWarm();
         $boot = static function () use ($factory, $warm, $nativeWarm): Application|array {
             $app = $factory();
             Application::setInstance($app);

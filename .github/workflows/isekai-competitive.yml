@@ -25,11 +25,11 @@ jobs:
       - name: Verify retained runtime and validate harness
         run: |
           set -euo pipefail
-          baseline=06d7e5677900611b93051a103538ff3376099eeb
+          baseline=34eb800a1be0266d8b00b8879b4686c7219650cd
           git merge-base --is-ancestor "$baseline" HEAD
           while IFS= read -r path; do
             case "$path" in
-              adapters/php/src/Laravel.php|adapters/php/src/Symfony.php|experiments/isekai-tsrm/framework-client.py|experiments/isekai-tsrm/boundary-client.py|experiments/isekai-tsrm/boundary-fixture.php|.github/workflows/isekai-tsrm.yml|.github/workflows/isekai-competitive.yml|benchmarks/competitive_framework.py|ROADMAP.md) ;;
+              adapters/php/src/Http.php|adapters/php/src/Laravel.php|adapters/php/src/Symfony.php|experiments/isekai-tsrm/framework-client.py|experiments/isekai-tsrm/boundary-client.py|experiments/isekai-tsrm/boundary-fixture.php|.github/workflows/isekai-tsrm.yml|.github/workflows/isekai-competitive.yml|benchmarks/competitive_framework.py|ROADMAP.md) ;;
               *) echo "Runtime artifact invalidated by $path"; exit 1 ;;
             esac
           done < <(git diff --name-only "$baseline" HEAD)
@@ -44,15 +44,15 @@ jobs:
           name: fixed32-runtime
           path: fixed32-runtime
           github-token: ${{ github.token }}
-          run-id: '49472572988'
+          run-id: '49487555323'
       - uses: actions/download-artifact@v4
         with:
           name: fixed32-php-cli
           path: fixed32-cli
           github-token: ${{ github.token }}
-          run-id: '49472572988'
+          run-id: '49487555323'
       - name: Restore reference container images
-        if: "!contains(github.event.head_commit.message, '[isekai-routing-probe]')"
+        if: "!contains(github.event.head_commit.message, '[isekai-routing-probe]') && !contains(github.event.head_commit.message, '[isekai-warm-parity]')"
         id: image-cache
         uses: actions/cache/restore@v4
         with:
@@ -86,7 +86,7 @@ jobs:
           opcache.protect_memory=0
           opcache.memory_consumption=128
           INI
-          if [[ "${{ contains(github.event.head_commit.message, '[isekai-routing-probe]') }}" != true ]]; then
+          if [[ "${{ contains(github.event.head_commit.message, '[isekai-routing-probe]') || contains(github.event.head_commit.message, '[isekai-warm-parity]') }}" != true ]]; then
             if [[ "${{ steps.image-cache.outputs.cache-hit }}" == true ]]; then
               docker load -i .isekai-routing-images.tar
             else
@@ -96,7 +96,7 @@ jobs:
             docker run --rm -v "$RUNNER_TEMP/isekai-bin:/opt/phrunner:ro" saker-competitive-native /opt/phrunner/phrunner --help
           fi
       - name: Save reference container images
-        if: "!contains(github.event.head_commit.message, '[isekai-routing-probe]') && steps.image-cache.outputs.cache-hit != 'true' && matrix.framework == 'laravel'"
+        if: "!contains(github.event.head_commit.message, '[isekai-routing-probe]') && !contains(github.event.head_commit.message, '[isekai-warm-parity]') && steps.image-cache.outputs.cache-hit != 'true' && matrix.framework == 'laravel'"
         uses: actions/cache/save@v4
         with:
           path: .isekai-routing-images.tar
@@ -125,7 +125,7 @@ jobs:
           python3 "tests/${FRAMEWORK}_native_lifecycle.py" --vendor "$base/vendor-source/vendor" --export-app "$base/app" --output competitive-results/fixture
           chmod -R a+rwX "$base/app/storage"
           if [ -d "$base/app/bootstrap/cache" ]; then chmod -R a+rwX "$base/app/bootstrap/cache"; fi
-          if [[ "$FRAMEWORK" = symfony && "${{ contains(github.event.head_commit.message, '[isekai-routing-probe]') }}" != true ]]; then
+          if [[ "$FRAMEWORK" = symfony && "${{ contains(github.event.head_commit.message, '[isekai-routing-probe]') || contains(github.event.head_commit.message, '[isekai-warm-parity]') }}" != true ]]; then
             docker run --rm --user "$(id -u):$(id -g)" -v "$base/app:/app" --entrypoint php saker-competitive-fpm -r 'require "/app/vendor/autoload.php"; require "/app/Kernel.php"; $k=new FixtureKernel("preflight");$k->boot();$k->shutdown();'
             chmod -R a+rwX "$base/app/storage"
           fi
@@ -139,8 +139,47 @@ jobs:
           base="$RUNNER_TEMP/competitive"
           python3 -u experiments/isekai-tsrm/framework-client.py fixed32-runtime/phrunner fixed32-cli/php "$base/app" "$base/suite.json" "$FRAMEWORK" competitive-results/no-jit
           python3 -u experiments/isekai-tsrm/framework-client.py fixed32-runtime/phrunner fixed32-cli/php "$base/app" "$base/suite.json" "$FRAMEWORK" competitive-results/tracing --tracing
+      - name: Matched Warm lifecycle and adapter cost screen
+        if: contains(github.event.head_commit.message, '[isekai-warm-parity]')
+        env:
+          FRAMEWORK: ${{ matrix.framework }}
+        run: |
+          set -euo pipefail
+          base="$RUNNER_TEMP/competitive"
+          client=experiments/isekai-tsrm/framework-client.py
+          common=(fixed32-runtime/phrunner fixed32-cli/php "$base/app" "$base/suite.json" "$FRAMEWORK")
+          # Compare every arm on the same retained binary and CPU set.
+          # Native Warm outside isolated contexts may reject unsupported
+          # extension state; record that honestly instead of weakening guards.
+          for variant in legacy native-warm single sync concurrent direct neutral; do
+            if [[ "$variant" == neutral && "$FRAMEWORK" != symfony ]]; then continue; fi
+            args=()
+            case "$variant" in
+              legacy) args=(--legacy) ;;
+              native-warm) args=(--native-warm) ;;
+              single) args=(--adaptive --cache --sync --prewarm --single) ;;
+              sync) args=(--adaptive --cache --sync --prewarm) ;;
+              concurrent) args=(--adaptive --cache --prewarm) ;;
+              direct) args=(--adaptive --cache --sync --prewarm --direct) ;;
+              neutral) args=(--adaptive --cache --sync --prewarm --direct --neutral) ;;
+            esac
+            if ! timeout 500s python3 -u "$client" "${common[@]}" "competitive-results/$variant" --tracing "${args[@]}" 2>&1 | tee "competitive-results/$variant-gate.log"; then
+              echo "ISEKAI_PARITY_GATE_REJECTED $variant"
+              continue
+            fi
+            if ! timeout 500s python3 -u "$client" "${common[@]}" "competitive-results/bench-$variant" --tracing --benchmark "${args[@]}" 2>&1 | tee "competitive-results/$variant-bench.log"; then
+              echo "ISEKAI_PARITY_SAMPLE_REJECTED $variant"
+              continue
+            fi
+            echo "ISEKAI_PARITY_ARM_OK $variant"
+          done
+          grep -q 'ISEKAI_PARITY_ARM_OK legacy' competitive-results/legacy-bench.log || test -s competitive-results/bench-legacy/samples.json
+          for variant in single sync concurrent direct; do
+            test -s "competitive-results/bench-$variant/samples.json"
+            grep -q ISEKAI_OPTIMIZED_BENCH_OK "competitive-results/$variant-bench.log"
+          done
       - name: Matched four-thread routing benchmark
-        if: "!contains(github.event.head_commit.message, '[isekai-routing-probe]')"
+        if: "!contains(github.event.head_commit.message, '[isekai-routing-probe]') && !contains(github.event.head_commit.message, '[isekai-warm-parity]')"
         env:
           FRAMEWORK: ${{ matrix.framework }}
         run: |

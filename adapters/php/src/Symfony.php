@@ -16,7 +16,7 @@ final class Symfony
     public static function serve(callable $factory, bool $warm = false, ?callable $reset = null, bool $sandbox = false): bool
     {
         if ($sandbox) return SymfonySandbox::serve($factory, $reset);
-        $nativeWarm = $warm && getenv('SAKER_EXPERIMENTAL_FIXED32') === '1';
+        $nativeWarm = $warm && Http::nativeWarm();
         $boot = static function () use ($factory, $nativeWarm): Kernel|array {
             $kernel = $factory();
             if (!$nativeWarm) return $kernel;
@@ -41,6 +41,14 @@ final class Symfony
             $stack = $container->get('request_stack');
             if (!$stack instanceof RequestStack || $stack->getCurrentRequest() !== null) {
                 throw new \RuntimeException('Native warm bootstrap requires a neutral request stack');
+            }
+            if (getenv('ISEKAI_SYMFONY_NEUTRAL_SERVICES') === '1') {
+                // Framework-owned shared infrastructure only. No fake
+                // request, controller, authentication or arbitrary service
+                // traversal. Native snapshot still audits all objects.
+                foreach (['http_kernel', 'event_dispatcher', 'router', 'services_resetter'] as $id) {
+                    if ($container->has($id)) $container->get($id);
+                }
             }
             // Snapshot after resolving the neutral stack. In Symfony 8.2
             // ServicesResetter caches temporary ReflectionClass objects.

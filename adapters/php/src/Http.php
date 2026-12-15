@@ -28,17 +28,23 @@ final class Http
         return self::nativeFunctions() !== null;
     }
 
+    public static function nativeWarm(): bool
+    {
+        return getenv('SAKER_EXPERIMENTAL_FIXED32') === '1' || getenv('ISEKAI_NATIVE_WARM') === '1';
+    }
+
     public static function register(callable $factory, callable $handle, bool $warm): bool
     {
         $api = self::nativeFunctions();
         if ($api === null) return false;
         [$once, $onRequest] = $api;
         $resident = $once(static fn() => $warm ? $factory() : null);
-        if (getenv('SAKER_EXPERIMENTAL_FIXED32') === '1') {
+        if (self::nativeWarm()) {
             // Fixed32 only admits the native SAPI lifecycle. Retain the same
             // buffered adapter validation and framework cleanup, but emit the
             // validated tuple through the real logical SAPI response.
-            $onRequest(static function () use ($factory, $handle, $resident, $warm): void {
+            $direct = getenv('ISEKAI_NATIVE_HTTP_DIRECT') === '1';
+            $onRequest(static function () use ($factory, $handle, $resident, $warm, $direct): void {
                 $server = $_SERVER;
                 $input = [
                     'method' => (string)($server['REQUEST_METHOD'] ?? 'GET'),
@@ -49,7 +55,7 @@ final class Http
                     'server' => $server,
                 ];
                 try {
-                    $result = self::dispatch($input, static fn(Request $request) => $handle($warm ? $resident : $factory(), $request), true);
+                    $result = self::dispatch($input, static fn(Request $request) => $handle($warm ? $resident : $factory(), $request), true, $direct);
                 } catch (\Throwable $error) {
                     // Do not log messages or request data from application exceptions.
                     error_log('SAKER_NATIVE_ADAPTER_REJECTED phase=dispatch type='.get_class($error));
@@ -76,7 +82,7 @@ final class Http
         return true;
     }
 
-    public static function dispatch(array $input, callable $handle, bool $nativeSapi = false): array
+    public static function dispatch(array $input, callable $handle, bool $nativeSapi = false, bool $direct = false): array
     {
         // Native SAPI may install its own expose_php header before dispatch.
         // The tuple path must still start empty; never accept arbitrary headers.
@@ -95,9 +101,18 @@ final class Http
         if (str_starts_with($type, 'multipart/')) {
             return ['status'=>501, 'headers'=>['Content-Type: application/json'], 'body'=>'{"error":"multipart requires classic PHP"}'];
         }
-        parse_str($input['query'], $query);
+        // Native SAPI has already applied PHP input limits and decoded the
+        // GET and POST bags. Do not parse them a second time. Keep the
+        // existing cookie grammar, non-POST form handling and response/
+        // session/output guards unchanged. Restore superglobals before
+        // application shutdown callbacks just as in the original adapter.
+        if ($nativeSapi && $direct) $query = $_GET;
+        else parse_str($input['query'], $query);
         $form = [];
-        if ($type === 'application/x-www-form-urlencoded') parse_str($input['body'], $form);
+        if ($type === 'application/x-www-form-urlencoded') {
+            if ($nativeSapi && $direct && $input['method'] === 'POST') $form = $_POST;
+            else parse_str($input['body'], $form);
+        }
         $cookies = [];
         foreach (explode(';', $input['cookie']) as $part) {
             $pair = explode('=', trim($part), 2);

@@ -16,7 +16,14 @@ assert not prewarm or adaptive
 cache_enabled='--cache' in sys.argv[7:]
 sync_only='--sync' in sys.argv[7:]
 benchmark='--benchmark' in sys.argv[7:]
-assert not set(sys.argv[7:])-{'--tracing','--profile','--adaptive','--cache','--sync','--benchmark','--prewarm'}
+legacy='--legacy' in sys.argv[7:]
+native_warm='--native-warm' in sys.argv[7:]
+single='--single' in sys.argv[7:]
+direct='--direct' in sys.argv[7:]
+neutral='--neutral' in sys.argv[7:]
+assert not set(sys.argv[7:])-{'--tracing','--profile','--adaptive','--cache','--sync','--benchmark','--prewarm','--legacy','--native-warm','--single','--direct','--neutral'}
+assert not (legacy and native_warm) and not ((legacy or native_warm) and (adaptive or prewarm or sync_only or cache_enabled or single or profile))
+assert not single or (adaptive and prewarm)
 assert not (profile and benchmark) and (not (profile or adaptive or cache_enabled or sync_only or benchmark) or tracing)
 with tempfile.TemporaryDirectory(prefix='isekai-real-framework-') as td:
     root=pathlib.Path(td)
@@ -39,8 +46,11 @@ $app->instance('request',\Illuminate\Http\Request::create('/')); $app->make(\Ill
     else:
         code=r"""require 'vendor/autoload.php';require 'Kernel.php';$kernel=new FixtureKernel('preflight');$kernel->boot();$kernel->shutdown();"""
         subprocess.run([php,'-c',str(ini),'-r',code],cwd=app,env=env,check=True,timeout=60)
-    for mode in (('fixed32',) if tracing else ('classic','warm','fixed32')):
+    for mode in (('warm',) if legacy or native_warm else ('fixed32',) if tracing else ('classic','warm','fixed32')):
         e=dict(env)
+        if native_warm:e['ISEKAI_NATIVE_WARM']='1'
+        if direct:e['ISEKAI_NATIVE_HTTP_DIRECT']='1'
+        if neutral:e['ISEKAI_SYMFONY_NEUTRAL_SERVICES']='1'
         if mode=='fixed32':
             e['SAKER_EXPERIMENTAL_FIXED32']='1'
             e['SAKER_TRACE_WARM_SHUTDOWN']='1'
@@ -54,8 +64,9 @@ $app->instance('request',\Illuminate\Http\Request::create('/')); $app->make(\Ill
             s.bind(('127.0.0.1',0));port=s.getsockname()[1]
         cfg=root/(mode+'.toml')
         owners=4 if benchmark else 1
-        cfg.write_text(f'[server]\nlisten="127.0.0.1:{port}"\nphp_threads={owners}\nmax_inflight={owners*32}\n[application]\nroot={json.dumps(str(app))}\n[php]\nini={json.dumps(str(ini))}\npersistent={str(mode!="classic").lower()}\n')
-        if prewarm:cfg.write_text(cfg.read_text()+'[php.isekai]\n')
+        capacity=1 if single else 32
+        cfg.write_text(f'[server]\nlisten="127.0.0.1:{port}"\nphp_threads={owners}\nmax_inflight={owners*capacity}\n[application]\nroot={json.dumps(str(app))}\n[php]\nini={json.dumps(str(ini))}\npersistent={str(mode!="classic").lower()}\n')
+        if prewarm:cfg.write_text(cfg.read_text()+f'[php.isekai]\ncount={capacity}\n')
         log=output/(mode+'.log')
         with log.open('w+') as out:
             cpus=','.join(map(str,sorted(os.sched_getaffinity(0))[:4]))
@@ -81,7 +92,7 @@ $app->instance('request',\Illuminate\Http\Request::create('/')); $app->make(\Ill
                     time.sleep(.05)
                 if prewarm:
                     startup_log=log.read_text()
-                    assert startup_log.count('ISEKAI_PREWARM_SLOT_READY slot=')==owners*32,startup_log[-12000:]
+                    assert startup_log.count('ISEKAI_PREWARM_SLOT_READY slot=')==owners*capacity,startup_log[-12000:]
                     assert startup_log.count('ISEKAI_PREWARM_READY owner=')==owners
                 # Alternate distinct users and clean requests, then revisit all
                 # worlds. A 200 obtained by recycling is not persistent reuse.
@@ -145,7 +156,7 @@ $app->instance('request',\Illuminate\Http\Request::create('/')); $app->make(\Ill
                                 load(2)
                                 cpu_before=time.monotonic()
                                 row=load(5)
-                                row.update(concurrency=c,repeat=repeat,adaptive=adaptive,prewarm=prewarm,cache=cache_enabled,sync=sync_only,wall_s=time.monotonic()-cpu_before)
+                                row.update(concurrency=c,repeat=repeat,variant=output.name,adaptive=adaptive,prewarm=prewarm,cache=cache_enabled,sync=sync_only,legacy=legacy,native_warm=native_warm,single=single,direct=direct,neutral=neutral,wall_s=time.monotonic()-cpu_before)
                                 samples.append(row)
                                 print('ISEKAI_OPTIMIZED_SAMPLE',framework,json.dumps(row),flush=True)
                                 (output/'samples.json').write_text(json.dumps(samples,indent=2))
@@ -176,7 +187,7 @@ $app->instance('request',\Illuminate\Http\Request::create('/')); $app->make(\Ill
                 # Unexpected recycle or rejection invalidates all samples.
                 content=log.read_text()
                 assert 'SAKER_NATIVE_REQUEST_REJECTED' not in content and 'SAKER_NATIVE_RECYCLE' not in content
-                assert 'ISEKAI_WARM_FIXED32_DRAINED' in content
+                if mode=='fixed32':assert 'ISEKAI_WARM_FIXED32_DRAINED' in content
                 print('ISEKAI_OPTIMIZED_BENCH_OK',framework,output.name,flush=True)
             if profile:
                 phases={}
