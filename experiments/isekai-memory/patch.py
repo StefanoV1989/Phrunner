@@ -250,8 +250,8 @@ assert s.count(marker)==1
 s=s.replace(marker,r'''
 #ifdef ZTS
 typedef struct { void *base; size_t size; } tensei_hash_region;
-static ZEND_TLS tensei_hash_region tensei_hash_regions[12];
-static ZEND_TLS uintptr_t tensei_hash_low,tensei_hash_high;
+ZEND_TLS tensei_hash_region tensei_hash_regions[12];
+ZEND_TLS uintptr_t tensei_hash_low,tensei_hash_high;
 static void tensei_hash_bounds(void)
 {
     tensei_hash_low=UINTPTR_MAX;tensei_hash_high=0;
