@@ -99,28 +99,54 @@ impl Frame{
         // Bytes owner drops; only the native buffers remain in the dirty FIFO.
     }
 }
+// Coordinated owner-local cleaner. An owner can clean only its own Zend
+// contexts; other owners continue executing on their respective OS threads.
+// The global lease is a scheduling preference, never an isolation bypass.
+static CLEANER_LEASE:std::sync::atomic::AtomicBool=std::sync::atomic::AtomicBool::new(false);
+static ACTIVE_EXECUTIONS:AtomicU64=AtomicU64::new(0);
+static ACTIVE_CLEANUPS:AtomicU64=AtomicU64::new(0);
 // Owner-local FIFO cleaner. No migration of Zend heap or TSRM.
 fn run_deferred_sync(rx:crossbeam_channel::Receiver<Job>,p:&Persistent,owner:usize,accelerator:bool,capacity:usize){
     use std::collections::VecDeque;
     let mut dirty:VecDeque<(usize,Box<Frame>)>=VecDeque::with_capacity(capacity);
     let mut occupied=[false;CAP];
+    let proactive=std::env::var("ISEKAI_PROACTIVE_CLEANER").as_deref()==Ok("1");
+    let high=(capacity*3/4).max(1);
+    let low=capacity/4;
+    let(mut batches,mut proactive_cleaned,mut overlaps)=(0u64,0u64,0u64);
     let(mut next,mut peak)=(0usize,0usize);
     let(mut admitted,mut completed,mut abandoned,mut deferred,mut cleaned,mut pressure)=(0u64,0u64,0u64,0u64,0u64,0u64);
-    let clean=|id:usize,mut f:Box<Frame>|{
+    let clean=|id:usize,mut f:Box<Frame>|->bool{
+        if proactive{ACTIVE_CLEANUPS.fetch_add(1,Ordering::SeqCst);}
+        let overlap=proactive&&ACTIVE_EXECUTIONS.load(Ordering::SeqCst)>0;
         let rc=unsafe{pr_fixed32_warm_clean(id as i32)};
+        if proactive{ACTIVE_CLEANUPS.fetch_sub(1,Ordering::SeqCst);}
         assert_eq!(unsafe{pr_fixed32_warm_end(id as i32)},rc);
         if rc!=0 {
             if let Some((log,request_id))=&f.telemetry{log.runtime("php_execution_failed",Some(request_id));}
         }
         assert!(f.job.is_none(),"dirty slot retained HTTP admission");
         f.dispose();
+        overlap
     };
     loop{
+        // Start cleaning before every slot is dirty. Other owners continue
+        // draining the shared HTTP queue. Bound the batch and reserve clean
+        // slots; at hard saturation the original oldest-first fallback stays.
+        if proactive&&dirty.len()>=high&&CLEANER_LEASE.compare_exchange(false,true,Ordering::AcqRel,Ordering::Relaxed).is_ok(){
+            batches+=1;
+            while dirty.len()>low{
+                let(id,f)=dirty.pop_front().unwrap();
+                overlaps+=u64::from(clean(id,f));occupied[id]=false;
+                cleaned+=1;proactive_cleaned+=1;
+            }
+            CLEANER_LEASE.store(false,Ordering::Release);
+        }
         let job=match rx.try_recv(){
             Ok(j)=>Some(j),
             Err(crossbeam_channel::TryRecvError::Empty)=>{
                 if let Some((id,f))=dirty.pop_front(){
-                    clean(id,f);occupied[id]=false;cleaned+=1;continue
+                    overlaps+=u64::from(clean(id,f));occupied[id]=false;cleaned+=1;continue
                 }
                 rx.recv().ok()
             },
@@ -143,12 +169,14 @@ fn run_deferred_sync(rx:crossbeam_channel::Receiver<Job>,p:&Persistent,owner:usi
             Some(id)=>id,
             None=>{
                 let(id,f)=dirty.pop_front().expect("all slots occupied without dirty owner");
-                clean(id,f);occupied[id]=false;cleaned+=1;pressure+=1;id
+                overlaps+=u64::from(clean(id,f));occupied[id]=false;cleaned+=1;pressure+=1;id
             }
         };
         next=(id+1)%capacity;
         let mut f=Frame::new(job);admitted+=1;
+        if proactive{ACTIVE_EXECUTIONS.fetch_add(1,Ordering::SeqCst);}
         let wait=unsafe{pr_fixed32_warm_begin(id as i32,&f.request,&mut f.response,p.bootstrap.as_ptr(),generation)};
+        if proactive{ACTIVE_EXECUTIONS.fetch_sub(1,Ordering::SeqCst);}
         assert_eq!(wait,0,"deferred cleaner requires synchronous dispatch");
         let cancelled=f.closed();
         if unsafe{pr_fixed32_warm_dirty(id as i32)}!=0 {
@@ -159,9 +187,12 @@ fn run_deferred_sync(rx:crossbeam_channel::Receiver<Job>,p:&Persistent,owner:usi
         }else{f.complete(id,cancelled,true);}
         if cancelled{abandoned+=1}else{completed+=1}
     }
-    while let Some((id,f))=dirty.pop_front(){clean(id,f);occupied[id]=false;cleaned+=1;}
+    while let Some((id,f))=dirty.pop_front(){overlaps+=u64::from(clean(id,f));occupied[id]=false;cleaned+=1;}
     assert!(occupied.iter().all(|x|!*x));
     assert_eq!(admitted,completed+abandoned);assert_eq!(deferred,cleaned);
+    if proactive{
+        println!("ISEKAI_PROACTIVE_CLEANER_DRAINED owner={owner} batches={batches} proactive_cleaned={proactive_cleaned} overlaps={overlaps}");
+    }
     println!("ISEKAI_DEFERRED_CLEANUP_DRAINED owner={owner} deferred={deferred} cleaned={cleaned} pressure={pressure} peak_dirty={peak}");
     println!("ISEKAI_WARM_FIXED32_DRAINED admitted={admitted} completed={completed} abandoned={abandoned} peak={peak} owner={owner}");
 }
