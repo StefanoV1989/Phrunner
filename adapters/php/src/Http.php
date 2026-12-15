@@ -48,7 +48,14 @@ final class Http
         return getenv('SAKER_EXPERIMENTAL_FIXED32') === '1' || getenv('ISEKAI_NATIVE_WARM') === '1';
     }
 
-    public static function register(callable $factory, callable $handle, bool $warm): bool
+    public static function deferContainer(): bool
+    {
+        return self::nativeWarm() && getenv('ISEKAI_DEFER_CONTAINER') === '1'
+            && getenv('ISEKAI_DEFERRED_CLEANUP') === '1'
+            && function_exists('saker_on_clean');
+    }
+
+    public static function register(callable $factory, callable $handle, bool $warm, ?callable $clean = null): bool
     {
         $api = self::nativeFunctions();
         if ($api === null) return false;
@@ -91,6 +98,9 @@ final class Http
                 http_response_code($result['status']);
                 echo $result['body'];
             }, true);
+            if ($clean !== null && $warm && self::deferContainer()) {
+                saker_on_clean(static function () use ($clean, $resident): void { $clean($resident); });
+            }
         } else {
             $onRequest(static function (array $input) use ($factory, $handle, $resident, $warm): array {
                 return self::dispatch($input, static fn(Request $request) => $handle($warm ? $resident : $factory(), $request));

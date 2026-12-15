@@ -147,7 +147,28 @@ final class Laravel
             }
             return $app;
         };
-        return Http::register($boot, static function (Application|array $resident, Request $request) use ($warm, $reset, $nativeWarm): Response {
+        $defer = $nativeWarm && Http::deferContainer();
+        $restore = static function (array $resident): void {
+            [$app, $baseline, $applicationBaseline, $requestBaseline, $requestStatics, $baseStatics] = $resident;
+            // Restore known Laravel registries after lifecycle and DB
+            // cleanup. Native nested object and global guards remain.
+            (static function (Application $app, array $baseline): void {
+                foreach ($baseline as $name => $value) $app->{$name} = $value;
+            })->bindTo(null, \Illuminate\Container\Container::class)($app, $baseline);
+            (static function (Application $app, array $baseline): void {
+                foreach ($baseline as $name => $value) $app->{$name} = $value;
+            })->bindTo(null, Application::class)($app, $applicationBaseline);
+            (static function (LaravelRequest $request, array $baseline): void {
+                [$request->userResolver, $request->routeResolver] = $baseline;
+            })->bindTo(null, LaravelRequest::class)($baseline['instances']['request'], $requestBaseline);
+            (static function (array $baseline): void {
+                foreach ($baseline as $name => $value) LaravelRequest::${$name} = $value;
+            })->bindTo(null, LaravelRequest::class)($requestStatics);
+            (static function (array $baseline): void {
+                foreach ($baseline as $name => $value) Request::${$name} = $value;
+            })->bindTo(null, Request::class)($baseStatics);
+        };
+        return Http::register($boot, static function (Application|array $resident, Request $request) use ($warm, $reset, $nativeWarm, $defer, $restore): Response {
             if ($nativeWarm) [$app, $baseline, $applicationBaseline, $requestBaseline, $requestStatics, $baseStatics] = $resident;
             else $app = $resident;
             $kernel = $app->make(Kernel::class);
@@ -176,25 +197,7 @@ final class Laravel
                     $app->forgetInstance('route');
                     $app->instance('request', $nativeWarm ? $baseline['instances']['request'] : LaravelRequest::create('/'));
                     if (class_exists(\Illuminate\Support\Once::class, false)) \Illuminate\Support\Once::flush();
-                    if ($nativeWarm) {
-                        // Restore known Laravel registries after lifecycle and DB
-                        // cleanup. Native nested object and global guards remain.
-                        (static function (Application $app, array $baseline): void {
-                            foreach ($baseline as $name => $value) $app->{$name} = $value;
-                        })->bindTo(null, \Illuminate\Container\Container::class)($app, $baseline);
-                        (static function (Application $app, array $baseline): void {
-                            foreach ($baseline as $name => $value) $app->{$name} = $value;
-                        })->bindTo(null, Application::class)($app, $applicationBaseline);
-                        (static function (LaravelRequest $request, array $baseline): void {
-                            [$request->userResolver, $request->routeResolver] = $baseline;
-                        })->bindTo(null, LaravelRequest::class)($baseline['instances']['request'], $requestBaseline);
-                        (static function (array $baseline): void {
-                            foreach ($baseline as $name => $value) LaravelRequest::${$name} = $value;
-                        })->bindTo(null, LaravelRequest::class)($requestStatics);
-                        (static function (array $baseline): void {
-                            foreach ($baseline as $name => $value) Request::${$name} = $value;
-                        })->bindTo(null, Request::class)($baseStatics);
-                    }
+                    if ($nativeWarm && !$defer) $restore($resident);
                     if (!$warm) $app->flush();
                 } finally {
                     Facade::clearResolvedInstances();
@@ -204,6 +207,6 @@ final class Laravel
                     }
                 }
             }
-        }, $warm);
+        }, $warm, $defer ? $restore : null);
     }
 }

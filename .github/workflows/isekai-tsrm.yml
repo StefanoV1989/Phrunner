@@ -739,16 +739,14 @@ jobs:
           sudo apt-get install -y wrk
           client=experiments/isekai-tsrm/framework-client.py
           common=(fixed32-runtime/phrunner fixed32-cli/php "$RUNNER_TEMP/framework-app" "$RUNNER_TEMP/framework-suite.json" '${{ matrix.framework }}')
-          for variant in legacy sync deferred proactive immediate; do
+          for variant in legacy sync combined; do
             args=()
             if [[ "$variant" == legacy ]]; then
               args=(--legacy)
             else
               args=(--adaptive --cache --sync --prewarm --direct --restore-plan)
               if [[ '${{ matrix.framework }}' == symfony ]]; then args+=(--neutral --dispatcher); fi
-              if [[ "$variant" == deferred || "$variant" == proactive || "$variant" == immediate ]]; then args+=(--deferred-cleanup); fi
-              if [[ "$variant" == proactive || "$variant" == immediate ]]; then args+=(--proactive-cleaner); fi
-              if [[ "$variant" == immediate ]]; then args+=(--immediate-cleaner); fi
+              if [[ "$variant" == combined ]]; then args+=(--deferred-cleanup --proactive-cleaner --immediate-cleaner --combined-cleaner); fi
             fi
             timeout 500s python3 -u "$client" "${common[@]}" "framework-results/bench-$variant" --tracing --benchmark --focused "${args[@]}" 2>&1 | tee "framework-results/bench-$variant.log"
           done

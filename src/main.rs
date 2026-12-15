@@ -1072,7 +1072,12 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
     // Immutable startup opt-in; disabled by default, no scheduler change for normal requests.
     let experimental_io=std::env::var("SAKER_EXPERIMENTAL_ISEKAI_IO").as_deref()==Ok("1");
     let experimental_db=if experimental_io{let _entered=rt.enter();isekai_io::DbPools::from_env()?}else{None};
-    for i in 0..threads{
+    #[cfg(feature="experimental-fixed32")]
+    let scale_owners=experimental_fixed32&&std::env::var("ISEKAI_SCALE_OWNERS").as_deref()==Ok("1");
+    #[cfg(not(feature="experimental-fixed32"))]
+    let scale_owners=false;
+    let initial_threads=if scale_owners{1}else{threads};
+    for i in 0..initial_threads{
         let rx=rx.clone();let runtime=rt.handle().clone();let persistent=persistent.clone();let experimental_db=experimental_db.clone();
         #[cfg(feature="experimental-fixed32")]
         let (fixed_ready_tx,fixed_ready_rx)=std::sync::mpsc::sync_channel::<()>(1);
@@ -1104,6 +1109,34 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
         #[cfg(feature="experimental-fixed32")]
         if experimental_fixed32 {fixed_ready_rx.recv()?;}
     }
+    #[cfg(feature="experimental-fixed32")]
+    let scaler_stop=Arc::new(std::sync::atomic::AtomicBool::new(false));
+    #[cfg(feature="experimental-fixed32")]
+    let scaler=if scale_owners{
+        let rx=rx.clone();let persistent=persistent.clone();let stop=scaler_stop.clone();
+        let max=threads.min(std::thread::available_parallelism().map_or(1,|v|v.get()));
+        Some(std::thread::Builder::new().name("isekai-owner-scaler".into()).spawn(move||{
+            let mut extra=Vec::new();
+            let mut pressure=0usize;
+            // Scale on sustained queue pressure, before admission exhaustion.
+            // Spawn only fully initialized owners, never migrate live heaps.
+            while !stop.load(Ordering::Acquire)&&extra.len()+1<max{
+                if rx.len()>=2{pressure+=1;}else{pressure=0;}
+                if pressure>=2{
+                    let i=extra.len()+1;
+                    let worker_rx=rx.clone();let p=persistent.clone();
+                    let (ready_tx,ready_rx)=std::sync::mpsc::sync_channel::<()>(1);
+                    let worker=std::thread::Builder::new().name(format!("php-{i}")).spawn(move||
+                        fixed32::run(worker_rx,ready_tx,p,i,fixed32_accelerator,isekai)).expect("Isekai owner spawn");
+                    ready_rx.recv().expect("Isekai scaled owner ready");
+                    extra.push(worker);pressure=0;
+                    println!("ISEKAI_OWNER_SCALE_READY active={} max={max}",extra.len()+1);
+                }else{std::thread::sleep(Duration::from_millis(1));}
+            }
+            drop(rx);
+            extra
+        })?)
+    }else{None};
     drop(rx);
     let (logging,log_writer,metrics_endpoint)=match logging{Some(settings)=>{let (log,writer,endpoint)=telemetry::start(settings)?;(Some(log),writer,endpoint)},None=>(None,None,None)};
     if private_delivery.as_ref().is_some_and(|p|p.ghosts_enabled()){if let Some(log)=&logging{ghost_delivery::install_audit(log.clone());}}
@@ -1210,7 +1243,13 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
         }
         serve_worker!(listener,Router::new().fallback(handle).with_state(app),SocketAddr,|p|p)
     });
+    #[cfg(feature="experimental-fixed32")]
+    scaler_stop.store(true,Ordering::Release);
     drop(rules);drop(rt);drop(tx);
+    #[cfg(feature="experimental-fixed32")]
+    if let Some(scaler)=scaler{
+        workers.extend(scaler.join().unwrap_or_else(|_|std::process::abort()));
+    }
     for w in workers { if w.join().is_err()&&experimental_fixed32{std::process::abort();} }
     drop(persistent_watcher);
     if let Some(log)=shutdown_log{log.runtime("worker_stopped",None);drop(log);}

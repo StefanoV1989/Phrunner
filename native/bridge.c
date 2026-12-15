@@ -219,6 +219,10 @@ static __thread struct { int persistent_native_http; } pr_warm_storage_1[PR_WARM
 static __thread int persistent_native_http;
 #endif
 
+#ifdef SAKER_FIXED32
+static __thread zval pr_clean_callbacks[PR_WARM_WORLD_COUNT];
+#define persistent_clean_callback (pr_clean_callbacks[pr_warm_owner])
+#endif
 ZEND_BEGIN_ARG_INFO_EX(arginfo_phrunner_callback, 0, 0, 1)
     ZEND_ARG_CALLABLE_INFO(0, callback, 0)
 ZEND_END_ARG_INFO()
@@ -228,6 +232,21 @@ ZEND_BEGIN_ARG_INFO_EX(arginfo_phrunner_on_request, 0, 0, 1)
     ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, native_http, _IS_BOOL, 0, "false")
 ZEND_END_ARG_INFO()
 
+#ifdef SAKER_FIXED32
+PHP_FUNCTION(saker_on_clean) {
+    zval *callback;
+    ZEND_PARSE_PARAMETERS_START(1,1)
+        Z_PARAM_ZVAL(callback)
+    ZEND_PARSE_PARAMETERS_END();
+    if(!pr_registration_open||!pr_warm_owner||!Z_ISUNDEF(persistent_clean_callback)||
+       !zend_is_callable(callback,0,NULL)){
+        zend_throw_error(NULL,"Isekai cleaner requires one callable at neutral slot bootstrap");
+        RETURN_THROWS();
+    }
+    ZVAL_COPY(&persistent_clean_callback,callback);
+    RETURN_NULL();
+}
+#endif
 PHP_FUNCTION(phrunner_run_once) {
     zval *callback;
     ZEND_PARSE_PARAMETERS_START(1,1)
@@ -723,6 +742,9 @@ static const zend_function_entry pr_inline_functions[] = {
     PHP_FE(phrunner_on_request,arginfo_phrunner_on_request)
     PHP_FALIAS(saker_run_once,phrunner_run_once,arginfo_phrunner_callback)
     PHP_FALIAS(saker_on_request,phrunner_on_request,arginfo_phrunner_on_request)
+#ifdef SAKER_FIXED32
+    PHP_FE(saker_on_clean,arginfo_phrunner_callback)
+#endif
     PHP_FE_END
 };
 
@@ -2956,6 +2978,10 @@ void pr_persistent_shutdown(void) {
         }
         pr_shutdown_trace("dispatch-and-handler");
         persistent_boundary_function=NULL;
+#ifdef SAKER_FIXED32
+        if(!Z_ISUNDEF(persistent_clean_callback))zval_ptr_dtor(&persistent_clean_callback);
+        ZVAL_UNDEF(&persistent_clean_callback);
+#endif
         memset(&persistent_dispatch_fcc,0,sizeof(persistent_dispatch_fcc));
         if (!Z_ISUNDEF(persistent_dispatch)) zval_ptr_dtor(&persistent_dispatch);
         ZVAL_UNDEF(&persistent_dispatch);
@@ -3023,6 +3049,9 @@ static int persistent_boot(const char *path,uint64_t generation) {
     SG(request_info).argv=NULL;
     SG(sapi_headers).http_response_code=200;
     ZVAL_UNDEF(&persistent_handler);
+#ifdef SAKER_FIXED32
+    ZVAL_UNDEF(&persistent_clean_callback);
+#endif
     ZVAL_UNDEF(&persistent_dispatch);
     memset(&persistent_dispatch_fcc,0,sizeof(persistent_dispatch_fcc));
     persistent_native_http=0;
@@ -3301,7 +3330,7 @@ static int pr_persistent_prepare(const pr_request *req,pr_response *res,const ch
         if(req->profile)res->startup_ns=pr_elapsed(begin,pr_now_ns());
     }
 #ifdef SAKER_FIXED32
-    if(pr_warm_owner&&!persistent_native_http){
+    if(pr_warm_owner&&(!persistent_native_http||(!Z_ISUNDEF(persistent_clean_callback)&&!pr_opt_deferred_cleanup))){
         /* First integration gate supports the real native SAPI contract,
          * never silently switch to the legacy tuple adapter. */
         pr_persistent_shutdown();res->failed=1;return -1;
@@ -3632,6 +3661,32 @@ int pr_fixed32_warm_dirty(int id){
     F32_CHECK(id>=0&&id<PR_FIXED32_CAP&&pr_fixed32_slots[id].live,"dirty query slot");
     return pr_fixed32_slots[id].dirty;
 }
+// Run only the adapter's neutral registry restore after the HTTP body is
+// committed. No request context is installed. Any output, session, new
+// shutdown callback, resource or exception rejects reuse of this generation.
+static int pr_fixed32_clean_adapter(void){
+    if(Z_ISUNDEF(persistent_clean_callback))return 1;
+    zend_long floor=EG(regular_list).nNextFreeElement;
+    pr_http_neutral_sapi();
+    int level=php_output_get_level();
+    if(php_output_start_default()!=SUCCESS)return 0;
+    zval result,contents;ZVAL_UNDEF(&result);ZVAL_UNDEF(&contents);
+    zend_execute_data *frame=pr_http_enter_boundary();
+    int ok=call_user_function(EG(function_table),NULL,&persistent_clean_callback,&result,0,NULL)==SUCCESS&&!EG(exception);
+    pr_http_leave_boundary(frame);
+    if(!Z_ISUNDEF(result))zval_ptr_dtor(&result);
+    if(php_output_get_level()!=level+1||php_output_get_contents(&contents)!=SUCCESS||
+       Z_TYPE(contents)!=IS_STRING||Z_STRLEN(contents)!=0)ok=0;
+    if(!Z_ISUNDEF(contents))zval_ptr_dtor(&contents);
+    php_output_discard_all();php_output_deactivate();
+    if(EG(exception)||BG(user_shutdown_function_names)||pr_session_dirty()||
+       pr_http_unsupported_state()||pr_has_retained_fiber())ok=0;
+    if(!ok)return 0; // normal generation shutdown owns remaining state
+    pr_http_clear_globals();
+    if(EG(exception)||!pr_http_release_default_context()||pr_http_new_resources_retained(floor)!=0)return 0;
+    pr_http_end_sapi();
+    return pr_session_restore_ini()&&!EG(exception);
+}
 int pr_fixed32_warm_clean(int id){
     pr_fixed32_root_check();
     F32_CHECK(id>=0&&id<PR_FIXED32_CAP,"clean slot");
@@ -3641,7 +3696,10 @@ int pr_fixed32_warm_clean(int id){
     F32_CHECK(persistent_started&&persistent_http_idle&&!SG(server_context),"clean detached SAPI");
     volatile int good=1,recycle=0;
     zend_first_try {
-        pr_native_http_restore_reuse(1,&recycle);
+        if(!pr_fixed32_clean_adapter()){
+            fprintf(stderr,"SAKER_NATIVE_RECYCLE stage=deferred-adapter\n");recycle=1;
+        }
+        if(!recycle)pr_native_http_restore_reuse(1,&recycle);
         pr_native_http_finalize(&good);
     } zend_catch { F32_CHECK(0,"deferred cleanup bailout"); } zend_end_try();
     s->warm_rc=pr_native_http_result(s->context.response,good,recycle,"deferred-cleanup");

@@ -127,7 +127,36 @@ final class Symfony
             })->bindTo(null, ServicesResetter::class)();
             return [$kernel, $container, $baseline, $stack, $reflectors, $dispatcherState];
         };
-        return Http::register($boot, static function (Kernel|array $resident, Request $request) use ($warm, $reset, $nativeWarm): Response {
+        $defer = $nativeWarm && Http::deferContainer();
+        $restore = static function (array $resident): void {
+            [$kernel, $container, $baseline, $stack, $reflectors, $dispatcherState] = $resident;
+            if ($dispatcherState !== null) {
+                [$dispatcher, $dispatcherBaseline, $restoreDispatcher] = $dispatcherState;
+                $restoreDispatcher($dispatcher, $dispatcherBaseline);
+            }
+            // RequestStack::pop uses array_pop by reference. Do
+            // not mask an unbalanced request stack: only detach
+            // the empty reference cell left by normal dispatch.
+            (static function (RequestStack $stack): void {
+                if ($stack->requests !== []) {
+                    throw new \RuntimeException('Unbalanced Symfony request stack');
+                }
+                unset($stack->requests);
+                $stack->requests = [];
+            })->bindTo(null, RequestStack::class)($stack);
+            // Do not carry request-created ReflectionClass objects
+            // across native boundaries. Restore the neutral cache.
+            (static function (array $baseline): void {
+                ServicesResetter::$reflectors = $baseline;
+            })->bindTo(null, ServicesResetter::class)($reflectors);
+            // Drop request-created service references only after
+            // kernel.reset. Existing objects are independently
+            // audited by the native snapshot and survivor checks.
+            (static function (Container $container, array $baseline): void {
+                [$container->services, $container->privates] = $baseline;
+            })->bindTo(null, Container::class)($container, $baseline);
+        };
+        return Http::register($boot, static function (Kernel|array $resident, Request $request) use ($warm, $reset, $nativeWarm, $defer, $restore): Response {
             if ($nativeWarm) [$kernel, $container, $baseline, $stack, $reflectors, $dispatcherState] = $resident;
             else $kernel = $resident;
             try {
@@ -147,36 +176,11 @@ final class Symfony
                     // the previous main request has left the request stack.
                     if ($warm) $kernel->boot();
                     else $kernel->shutdown();
-                    if ($nativeWarm) {
-                        if ($dispatcherState !== null) {
-                            [$dispatcher, $dispatcherBaseline, $restoreDispatcher] = $dispatcherState;
-                            $restoreDispatcher($dispatcher, $dispatcherBaseline);
-                        }
-                        // RequestStack::pop uses array_pop by reference. Do
-                        // not mask an unbalanced request stack: only detach
-                        // the empty reference cell left by normal dispatch.
-                        (static function (RequestStack $stack): void {
-                            if ($stack->requests !== []) {
-                                throw new \RuntimeException('Unbalanced Symfony request stack');
-                            }
-                            unset($stack->requests);
-                            $stack->requests = [];
-                        })->bindTo(null, RequestStack::class)($stack);
-                        // Do not carry request-created ReflectionClass objects
-                        // across native boundaries. Restore the neutral cache.
-                        (static function (array $baseline): void {
-                            ServicesResetter::$reflectors = $baseline;
-                        })->bindTo(null, ServicesResetter::class)($reflectors);
-                        // Drop request-created service references only after
-                        // kernel.reset. Existing objects are independently
-                        // audited by the native snapshot and survivor checks.
-                        (static function (Container $container, array $baseline): void {
-                            [$container->services, $container->privates] = $baseline;
-                        })->bindTo(null, Container::class)($container, $baseline);
-                    }
+                    if ($nativeWarm && $stack->getCurrentRequest() !== null) throw new \RuntimeException('Unbalanced Symfony request stack');
+                    if ($nativeWarm && !$defer) $restore($resident);
                     Http::phaseEnd('kernel_reset', $resetPhase);
                 }
             }
-        }, $warm);
+        }, $warm, $defer ? $restore : null);
     }
 }

@@ -27,12 +27,14 @@ restore_plan='--restore-plan' in sys.argv[7:]
 deferred='--deferred-cleanup' in sys.argv[7:]
 proactive='--proactive-cleaner' in sys.argv[7:]
 immediate='--immediate-cleaner' in sys.argv[7:]
+combined='--combined-cleaner' in sys.argv[7:]
+assert not combined or immediate
 assert not immediate or proactive
 assert not proactive or deferred
 assert not deferred or (sync_only and prewarm and benchmark)
 adapter_profile='--adapter-profile' in sys.argv[7:]
 assert not dispatcher or (neutral and framework=='symfony')
-assert not set(sys.argv[7:])-{'--tracing','--profile','--adaptive','--cache','--sync','--benchmark','--prewarm','--legacy','--native-warm','--single','--direct','--neutral','--focused','--dispatcher','--adapter-profile','--restore-plan','--deferred-cleanup','--proactive-cleaner','--immediate-cleaner'}
+assert not set(sys.argv[7:])-{'--tracing','--profile','--adaptive','--cache','--sync','--benchmark','--prewarm','--legacy','--native-warm','--single','--direct','--neutral','--focused','--dispatcher','--adapter-profile','--restore-plan','--deferred-cleanup','--proactive-cleaner','--immediate-cleaner','--combined-cleaner'}
 assert not (legacy and native_warm) and not ((legacy or native_warm) and (adaptive or prewarm or sync_only or cache_enabled or single or profile))
 assert not single or (adaptive and prewarm)
 assert not (profile and benchmark) and (not (profile or adaptive or cache_enabled or sync_only or benchmark) or tracing)
@@ -86,6 +88,7 @@ echo json_encode($ids,JSON_THROW_ON_ERROR);$k->shutdown();"""
         if deferred:e['ISEKAI_DEFERRED_CLEANUP']='1'
         if proactive:e['ISEKAI_PROACTIVE_CLEANER']='1'
         if immediate:e['ISEKAI_IMMEDIATE_CLEANER']='1'
+        if combined:e.update(ISEKAI_DEFER_CONTAINER='1',ISEKAI_SCALE_OWNERS='1')
         if mode=='fixed32':
             e['SAKER_EXPERIMENTAL_FIXED32']='1'
             e['SAKER_TRACE_WARM_SHUTDOWN']='1'
@@ -127,8 +130,9 @@ echo json_encode($ids,JSON_THROW_ON_ERROR);$k->shutdown();"""
                     time.sleep(.05)
                 if prewarm:
                     startup_log=log.read_text()
-                    assert startup_log.count('ISEKAI_PREWARM_SLOT_READY slot=')==owners*capacity,startup_log[-12000:]
-                    assert startup_log.count('ISEKAI_PREWARM_READY owner=')==owners
+                    initial=1 if combined else owners
+                    assert startup_log.count('ISEKAI_PREWARM_SLOT_READY slot=')==initial*capacity,startup_log[-12000:]
+                    assert startup_log.count('ISEKAI_PREWARM_READY owner=')==initial
                 # Alternate distinct users and clean requests, then revisit all
                 # worlds. A 200 obtained by recycling is not persistent reuse.
                 cases=suite['probes']
@@ -213,7 +217,7 @@ echo json_encode($ids,JSON_THROW_ON_ERROR);$k->shutdown();"""
                                 load(2)
                                 cpu_before=time.monotonic()
                                 row=load(5)
-                                row.update(concurrency=c,repeat=repeat,variant=output.name,adaptive=adaptive,prewarm=prewarm,cache=cache_enabled,sync=sync_only,legacy=legacy,native_warm=native_warm,single=single,direct=direct,neutral=neutral,dispatcher=dispatcher,restore_plan=restore_plan,deferred_cleanup=deferred,proactive_cleaner=proactive,immediate_cleaner=immediate,wall_s=time.monotonic()-cpu_before)
+                                row.update(concurrency=c,repeat=repeat,variant=output.name,adaptive=adaptive,prewarm=prewarm,cache=cache_enabled,sync=sync_only,legacy=legacy,native_warm=native_warm,single=single,direct=direct,neutral=neutral,dispatcher=dispatcher,restore_plan=restore_plan,deferred_cleanup=deferred,proactive_cleaner=proactive,immediate_cleaner=immediate,combined_cleaner=combined,wall_s=time.monotonic()-cpu_before)
                                 samples.append(row)
                                 print('ISEKAI_OPTIMIZED_SAMPLE',framework,json.dumps(row),flush=True)
                                 (output/'samples.json').write_text(json.dumps(samples,indent=2))
@@ -246,6 +250,8 @@ echo json_encode($ids,JSON_THROW_ON_ERROR);$k->shutdown();"""
                 content=log.read_text()
                 assert 'SAKER_NATIVE_REQUEST_REJECTED' not in content and 'SAKER_NATIVE_RECYCLE' not in content
                 if mode=='fixed32':assert 'ISEKAI_WARM_FIXED32_DRAINED' in content
+                if combined:
+                    assert f'ISEKAI_OWNER_SCALE_READY active={owners} max={owners}' in content,content[-12000:]
                 if deferred:
                     stats=re.findall(r'ISEKAI_DEFERRED_CLEANUP_DRAINED owner=(\d+) deferred=(\d+) cleaned=(\d+) pressure=(\d+) peak_dirty=(\d+)',content)
                     assert len(stats)==owners and sum(int(s[1]) for s in stats)>0 and all(s[1]==s[2] and int(s[4])<=capacity for s in stats),stats
