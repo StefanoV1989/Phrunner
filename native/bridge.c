@@ -994,9 +994,21 @@ typedef struct {
 static __thread pr_fixed32_slot pr_fixed32_slots[PR_FIXED32_CAP];
 static __thread void *pr_fixed32_root_cache,*pr_fixed32_root_heap;
 #define F32_CHECK(c,m) do{if(!(c)){fprintf(stderr,"SAKER_FIXED32_FAIL %s\n",m);fflush(stderr);abort();}}while(0)
-int pr_fixed32_compatible(int warm){
-    return pr_inline_mode==(warm?1:0)&&!pr_isekai_enabled&&!INI_BOOL("opcache.enable")&&
-           INI_INT("max_execution_time")==0&&INI_INT("max_input_time")<=0;
+int pr_fixed32_compatible(int warm,int accelerator){
+    if(pr_inline_mode!=(warm?1:0)||pr_isekai_enabled||
+       INI_INT("max_execution_time")!=0||INI_INT("max_input_time")>0)return 0;
+    if(!accelerator)return !INI_BOOL("opcache.enable");
+    /* Experimental immutable process generation. No shared-cache reset,
+       preloading, disk cache, protected mappings or forced restart. */
+    const char *disk=INI_STR("opcache.file_cache"),*preload=INI_STR("opcache.preload"),
+               *restrict_api=INI_STR("opcache.restrict_api"),*jit=INI_STR("opcache.jit");
+    return warm&&INI_BOOL("opcache.enable")&&
+        !INI_BOOL("opcache.validate_timestamps")&&!INI_BOOL("opcache.file_cache_only")&&
+        !INI_BOOL("opcache.protect_memory")&&!INI_BOOL("opcache.enable_file_override")&&
+        INI_INT("opcache.force_restart_timeout")==0&&
+        INI_INT("opcache.file_update_protection")==0&&
+        (!disk||!*disk)&&(!preload||!*preload)&&(!restrict_api||!*restrict_api)&&
+        jit&&(!strcmp(jit,"disable")||!strcmp(jit,"function")||!strcmp(jit,"tracing"));
 }
 static void pr_fixed32_root_check(void){
     F32_CHECK(tsrm_get_ls_cache()==pr_fixed32_root_cache&&zend_mm_get_heap()==pr_fixed32_root_heap,"root ownership");

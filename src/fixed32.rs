@@ -5,7 +5,7 @@ use isekai_fixed32_readiness as broker;
 use std::os::fd::{AsRawFd,FromRawFd,OwnedFd};
 const CAP:usize=32;
 extern "C"{
-    fn pr_fixed32_compatible(warm:i32)->i32;
+    fn pr_fixed32_compatible(warm:i32,accelerator:i32)->i32;
     fn pr_fixed32_warm_begin(id:i32,req:*const NativeRequest,res:*mut NativeResponse,path:*const c_char,generation:u64)->i32;
     fn pr_fixed32_warm_resume(id:i32,cancel:i32)->i32;
     fn pr_fixed32_warm_end(id:i32)->i32;
@@ -16,7 +16,7 @@ extern "C"{
     fn pr_fixed32_end(id:i32)->i32;
     fn pr_fixed32_root_shutdown();
 }
-pub fn compatible(warm:bool)->bool{unsafe{pr_fixed32_compatible(i32::from(warm))!=0}}
+pub fn compatible(warm:bool,accelerator:bool)->bool{unsafe{pr_fixed32_compatible(i32::from(warm),i32::from(accelerator))!=0}}
 struct Frame {
     job:Job,
     // Buffers and all pointed-to fields remain allocated until native end.
@@ -84,7 +84,7 @@ impl Frame{
         if let Some(tx)=self.job.reply.take(){let _=tx.send(r);}
     }
 }
-pub fn run(rx:crossbeam_channel::Receiver<Job>,ready:std::sync::mpsc::SyncSender<()>,persistent:Option<Arc<Persistent>>,owner:usize){
+pub fn run(rx:crossbeam_channel::Receiver<Job>,ready:std::sync::mpsc::SyncSender<()>,persistent:Option<Arc<Persistent>>,owner:usize,accelerator:bool){
     let warm=persistent.is_some();
     assert!(persistent.as_ref().is_none_or(|p|!p.auto));
     // Any unexpected native or Rust failure must not leave live detached
@@ -119,7 +119,12 @@ pub fn run(rx:crossbeam_channel::Receiver<Job>,ready:std::sync::mpsc::SyncSender
             if job.reply.as_ref().is_none_or(|r|r.is_closed()){continue}
             let boot_generation=if let Some(p)=persistent.as_ref(){
                 match p.generation(){
-                    Ok(g)=>g,Err(_)=>{
+                    Ok(g) if !accelerator||g==1=>g,
+                    Ok(_)=>{
+                        if let Some(tx)=job.reply{let _=tx.send(plain(StatusCode::SERVICE_UNAVAILABLE,"Immutable accelerator generation changed; restart required"));}
+                        continue
+                    },
+                    Err(_)=>{
                         if let Some(tx)=job.reply{let _=tx.send(plain(StatusCode::SERVICE_UNAVAILABLE,"Persistent generation unavailable"));}
                         continue
                     }

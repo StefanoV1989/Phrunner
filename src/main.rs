@@ -928,6 +928,12 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
     let experimental_fixed32=match std::env::var_os("SAKER_EXPERIMENTAL_FIXED32"){
         None=>false,Some(v) if v=="1"=>true,Some(_)=>return Err("invalid Fixed32 opt-in".into())
     };
+    let fixed32_accelerator=match std::env::var_os("SAKER_EXPERIMENTAL_FIXED32_ACCELERATOR"){
+        None=>false,Some(v) if v=="1"=>true,Some(_)=>return Err("invalid Fixed32 accelerator opt-in".into())
+    };
+    if fixed32_accelerator&&(!experimental_fixed32||!inline_persistent){
+        return Err("Fixed32 accelerator gate requires experimental Fixed32 native Warm and immutable application code".into())
+    }
     if experimental_fixed32 {
         if !cfg!(feature="experimental-fixed32"){return Err("Fixed32 requires an explicitly patched experimental build".into())}
         if !php_enabled||!(1..=4).contains(&threads)||inflight!=threads*32||!local.ip().is_loopback()||handoff_sock.is_some()||tls.is_some()||(persistent.is_some()&&!inline_persistent)||!managed.is_empty()||proxy.is_some()||private_delivery.is_some()
@@ -1018,9 +1024,9 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
         }
     }
     #[cfg(feature="experimental-fixed32")]
-    if experimental_fixed32 && !fixed32::compatible(inline_persistent) {
+    if experimental_fixed32 && !fixed32::compatible(inline_persistent,fixed32_accelerator) {
         unsafe{pr_shutdown()};phrunner::mysql_wire::stop_native();libpq_pool::shutdown();
-        return Err("Fixed32 requires disabled OPcache and PHP execution/input timers".into())
+        return Err("Fixed32 requires disabled PHP execution/input timers and either disabled OPcache or the explicit immutable Warm accelerator policy".into())
     }
     let (tx,rx)=crossbeam_channel::bounded::<Job>(inflight);
     let admission=Arc::new(Semaphore::new(inflight));
@@ -1036,7 +1042,7 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
         workers.push(std::thread::Builder::new().name(format!("php-{i}")).spawn(move||{
             #[cfg(feature="experimental-fixed32")]
             if experimental_fixed32 {
-                fixed32::run(rx,fixed_ready_tx,persistent,i);
+                fixed32::run(rx,fixed_ready_tx,persistent,i,fixed32_accelerator);
                 return
             }
             unsafe{pr_thread_init()};

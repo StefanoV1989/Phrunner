@@ -153,3 +153,24 @@ new='''#ifdef ZTS
 ''' + old + '\n#endif'
 p.write_text(s.replace(old,new))
 print('ISEKAI_TSRM_FIBER_GUARD_PATCH_OK')
+
+
+# Linux fcntl usage locks are process-scoped: they cannot establish that a
+# different TSRM world in this same process is no longer executing cached
+# opcodes/JIT code. For the explicit immutable accelerator experiment, never
+# perform an in-place shared-memory restart. A supervisor/process replacement
+# is the recovery boundary. Leave stock behavior intact for all other runs.
+p=root/'ext/opcache/ZendAccelerator.c'
+s=p.read_text()
+old='static inline bool accel_is_inactive(void)\n{'
+new=old+'''
+#ifdef ZTS
+	const char *fixed32 = getenv("SAKER_EXPERIMENTAL_FIXED32_ACCELERATOR");
+	if (fixed32 && fixed32[0] == '1' && fixed32[1] == '\\0') {
+		return false;
+	}
+#endif
+'''
+assert s.count(old)==1, 'pinned OPcache restart boundary changed'
+p.write_text(s.replace(old,new))
+print('ISEKAI_TSRM_IMMUTABLE_OPCACHE_PATCH_OK')
