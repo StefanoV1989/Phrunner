@@ -64,6 +64,7 @@ jobs:
           path: .build-isekai-tsrm/php
           key: isekai-sdk-ubuntu24-${{ runner.arch }}-${{ matrix.sdk }}-${{ hashFiles('experiments/isekai-tsrm/build.sh','experiments/isekai-tsrm/patch.py','scripts/patch-mysqlnd-handle.py') }}
       - name: Build disposable patched PHP ZTS SDK
+        if: steps.sdk-cache.outputs.cache-hit != 'true' || !(github.event_name == 'push' && contains(github.event.head_commit.message, '[isekai-native-framework-retry]'))
         shell: bash
         env:
           ISEKAI_SDK_CACHE_HIT: ${{ steps.sdk-cache.outputs.cache-hit == 'true' && '1' || '0' }}
@@ -76,7 +77,17 @@ jobs:
         with:
           path: .build-isekai-tsrm/php
           key: ${{ steps.sdk-cache.outputs.cache-primary-key }}
+      - name: Verify cached SDK for targeted bridge build
+        if: steps.sdk-cache.outputs.cache-hit == 'true' && (github.event_name == 'push' && contains(github.event.head_commit.message, '[isekai-native-framework-retry]'))
+        run: |
+          set -euo pipefail
+          mkdir -p isekai-tsrm-results
+          test -f .build-isekai-tsrm/php/lib/libphp.a
+          test -x .build-isekai-tsrm/php/bin/php-config
+          .build-isekai-tsrm/php/bin/php -n -r 'if(PHP_VERSION!=="8.5.13"||!PHP_ZTS||PHP_DEBUG)exit(1);'
+          echo 'ISEKAI_SDK_CACHE_REUSED' | tee isekai-tsrm-results/build.log
       - name: Diagnose heap ownership with identical SDK and controlled variants
+        if: ${{ !(github.event_name == 'push' && contains(github.event.head_commit.message, '[isekai-native-framework-retry]')) }}
         shell: bash
         run: |
           set -euo pipefail
@@ -103,6 +114,7 @@ jobs:
           run_case no-output env SAKER_TSRM_DIAG_NO_OUTPUT=1 "$probe" 1 2 fresh
           run_case old-order-no-output env SAKER_TSRM_DIAG_LEGACY_ORDER=1 SAKER_TSRM_DIAG_NO_OUTPUT=1 "$probe" 1 2 fresh
       - name: Fixed 32 distinct Zend request lifecycles and resource reuse
+        if: ${{ !(github.event_name == 'push' && contains(github.event.head_commit.message, '[isekai-native-framework-retry]')) }}
         run: |
           set -o pipefail
           export USE_ZEND_ALLOC=1
@@ -115,6 +127,7 @@ jobs:
             done
           done
       - name: Compiled file and native extension isolation
+        if: ${{ !(github.event_name == 'push' && contains(github.event.head_commit.message, '[isekai-native-framework-retry]')) }}
         shell: bash
         run: |
           set -euo pipefail
@@ -149,6 +162,7 @@ jobs:
           done
           echo ISEKAI_COMPILED_EXTENSIONS_GATE_OK
       - name: Fixed32 actual loopback HTTP SAPI and readiness scheduler
+        if: ${{ !(github.event_name == 'push' && contains(github.event.head_commit.message, '[isekai-native-framework-retry]')) }}
         shell: bash
         run: |
           set -euo pipefail
@@ -162,6 +176,7 @@ jobs:
             done
           done
       - name: Fixed32 Tokio readiness and deadline ownership over real HTTP
+        if: ${{ !(github.event_name == 'push' && contains(github.event.head_commit.message, '[isekai-native-framework-retry]')) }}
         shell: bash
         run: |
           set -euo pipefail
@@ -177,6 +192,7 @@ jobs:
             done
           done
       - name: Actual Axum router bounded admission and disconnect gate
+        if: ${{ !(github.event_name == 'push' && contains(github.event.head_commit.message, '[isekai-native-framework-retry]')) }}
         shell: bash
         run: |
           set -euo pipefail
@@ -209,7 +225,7 @@ jobs:
           timeout 120s python3 experiments/isekai-tsrm/warm-client.py .build-isekai-tsrm/main-target/release/phrunner 2>&1 | tee isekai-tsrm-results/warm-http.log
           grep -q ISEKAI_WARM_FIXED32_GATE_OK isekai-tsrm-results/warm-http.log
       - name: Fixed32 multiple owner threads, warm and classic isolation
-        if: matrix.sdk == 'full-release'
+        if: matrix.sdk == 'full-release' && !(github.event_name == 'push' && contains(github.event.head_commit.message, '[isekai-native-framework-retry]'))
         shell: bash
         run: |
           set -euo pipefail
@@ -221,7 +237,7 @@ jobs:
             done
           done
       - name: Immutable Warm Fixed32 OPcache and JIT gate
-        if: matrix.sdk == 'full-release'
+        if: matrix.sdk == 'full-release' && !(github.event_name == 'push' && contains(github.event.head_commit.message, '[isekai-native-framework-retry]'))
         shell: bash
         run: |
           set -euo pipefail

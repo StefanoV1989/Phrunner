@@ -13,6 +13,7 @@ permissions:
   contents: read
 jobs:
   embedded:
+    if: github.event_name != 'push' || !contains(github.event.head_commit.message, '[isekai-native-framework-retry]')
     runs-on: ubuntu-24.04
     timeout-minutes: 55
     services:

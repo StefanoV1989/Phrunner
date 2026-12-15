@@ -86,12 +86,23 @@ final class Laravel
                         'checkedForSingletonOrScopedAttributes'=>$app->checkedForSingletonOrScopedAttributes,
                     ];
                 })->bindTo(null, \Illuminate\Container\Container::class)($app);
-                return [$app, $baseline];
+                $applicationBaseline = (static function (Application $app): array {
+                    return [
+                        'serviceProviders'=>$app->serviceProviders,
+                        'loadedProviders'=>$app->loadedProviders,
+                        'deferredServices'=>$app->deferredServices,
+                        'registeredCallbacks'=>$app->registeredCallbacks,
+                        'bootingCallbacks'=>$app->bootingCallbacks,
+                        'bootedCallbacks'=>$app->bootedCallbacks,
+                        'terminatingCallbacks'=>$app->terminatingCallbacks,
+                    ];
+                })->bindTo(null, Application::class)($app);
+                return [$app, $baseline, $applicationBaseline];
             }
             return $app;
         };
         return Http::register($boot, static function (Application|array $resident, Request $request) use ($warm, $reset, $nativeWarm): Response {
-            if ($nativeWarm) [$app, $baseline] = $resident;
+            if ($nativeWarm) [$app, $baseline, $applicationBaseline] = $resident;
             else $app = $resident;
             $kernel = $app->make(Kernel::class);
             $request = LaravelRequest::createFromBase($request);
@@ -125,6 +136,9 @@ final class Laravel
                         (static function (Application $app, array $baseline): void {
                             foreach ($baseline as $name => $value) $app->{$name} = $value;
                         })->bindTo(null, \Illuminate\Container\Container::class)($app, $baseline);
+                        (static function (Application $app, array $baseline): void {
+                            foreach ($baseline as $name => $value) $app->{$name} = $value;
+                        })->bindTo(null, Application::class)($app, $applicationBaseline);
                     }
                     if (!$warm) $app->flush();
                 } finally {
