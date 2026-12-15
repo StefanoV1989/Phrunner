@@ -186,45 +186,55 @@ try:
 finally:
     f1_write(False)
 
-# N2/F1 factorial confirmation: independently measure each factor and interaction.
-# Reuse the exact F1 differential and the full N2 synthetic gates above.
-if 'block256' not in valid:
-    raise SystemExit('N2 block256 not qualified')
+
+# F2: no route/argument caching, no bypass of matching or resolver chain.
+root=pathlib.Path(app)/'vendor/symfony/http-kernel'
+f2_edits={
+    root/'Controller/ArgumentResolver.php':(
+        r'if (isset($disabledResolvers[\is_int($name)',
+        r'if ($disabledResolvers && isset($disabledResolvers[\is_int($name)'),
+    root/'EventListener/RouterListener.php':(
+        'if ($query = array_filter($query, static fn ($value) => null !== $value)) {',
+        'if ($query && ($query = array_filter($query, static fn ($value) => null !== $value))) {'),
+}
+f2_original={p:p.read_bytes() for p in f2_edits}
+f2_candidate={}
+for p,(old,new) in f2_edits.items():
+    s=f2_original[p].decode()
+    if s.count(old)!=1:raise SystemExit('F2 exact source mismatch: '+str(p))
+    f2_candidate[p]=s.replace(old,new).encode()
+def f2_write(enabled):
+    for p,data in (f2_candidate if enabled else f2_original).items():p.write_bytes(data)
 try:
     f1_write(True)
+    f2_write(True)
+    for p in f2_edits:subprocess.run([php,'-n','-l',str(p)],check=True)
     for k in (1,8,32,64,128):
         for o in (1,4):
-            if not http(f'combined-gate-k{k}-{o}',dict(TENSEI_MAP_COPY='block256',TENSEI_TRACKED_EPOCH=k),True,o):
-                raise SystemExit('combined isolation gate failed')
-    arms=[('control',False,'full'),('n2',False,'block256'),('f1',True,'full'),('both',True,'block256')]
-    blocks=[]
-    # Balanced Latin square, each arm occupies each position twice.
+            if not http(f'f2-gate-k{k}-{o}',dict(TENSEI_MAP_COPY='block256',TENSEI_TRACKED_EPOCH=k),True,o):
+                raise SystemExit('F2 gate failed')
+    pairs=[]
     for rep in range(8):
-        block={}
-        order=[0,1,3,2]
-        order=[(i+rep%4)%4 for i in order]
-        if rep>=4:order.reverse()
-        for idx in order:
-            name,enabled,copy=arms[idx]
-            f1_write(enabled)
-            label=f'combined-{rep}-{name}'
-            if not http(label,dict(TENSEI_MAP_COPY=copy),order=rep%2,seconds=10):
-                raise SystemExit('combined benchmark failed')
-            block[name]=json.loads((out/label/'samples.json').read_text())
-        blocks.append(block)
+        pair={}
+        for arm in (('control','f2') if rep%2==0 else ('f2','control')):
+            f2_write(arm=='f2')
+            label=f'f2-pair-{rep}-{arm}'
+            if not http(label,dict(TENSEI_MAP_COPY='block256'),order=rep%2,seconds=10):
+                raise SystemExit('F2 benchmark failed')
+            pair[arm]=json.loads((out/label/'samples.json').read_text())
+        pairs.append(pair)
     summary={}
     for c in (1,64):
-        summary[str(c)]={}
-        for name in ('n2','f1','both'):
-            rows=[]
-            for block in blocks:
-                a=next(x for x in block[name] if x['concurrency']==c)
-                b=next(x for x in block['control'] if x['concurrency']==c)
-                rows.append(dict(rps=a['rps']/b['rps'],cpu=a['cpu_us_per_response']/b['cpu_us_per_response'],p99=a['p99_ms']/b['p99_ms'],absolute_rps=a['rps']))
-            summary[str(c)][name]={key:statistics.median(row[key] for row in rows) for key in rows[0]}
-            summary[str(c)][name]['pairs']=rows
-    (out/'combined-raw.json').write_text(json.dumps(blocks,indent=2))
-    (out/'combined-summary.json').write_text(json.dumps(summary,indent=2))
-    print('TENSEI_COMBINED_SUMMARY',json.dumps(summary),flush=True)
+        rows=[]
+        for pair in pairs:
+            a=next(x for x in pair['f2'] if x['concurrency']==c)
+            b=next(x for x in pair['control'] if x['concurrency']==c)
+            rows.append(dict(rps=a['rps']/b['rps'],cpu=a['cpu_us_per_response']/b['cpu_us_per_response'],p99=a['p99_ms']/b['p99_ms'],absolute_rps=a['rps']))
+        summary[str(c)]={key:statistics.median(row[key] for row in rows) for key in rows[0]}
+        summary[str(c)]['pairs']=rows
+    (out/'f2-raw.json').write_text(json.dumps(pairs,indent=2))
+    (out/'f2-summary.json').write_text(json.dumps(summary,indent=2))
+    print('TENSEI_F2_SUMMARY',json.dumps(summary),flush=True)
 finally:
+    f2_write(False)
     f1_write(False)
