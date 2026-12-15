@@ -87,7 +87,10 @@ fn main(){
     assert_eq!(unsafe{tensei_global_init(ini.as_ptr())},1);
     let (tx,rx)=crossbeam_channel::bounded(CAP);let (started,ready)=mpsc::channel();
     let mut workers=Vec::new();
-    for id in 0..owners{
+    let rotate:usize=std::env::var("TENSEI_BOOT_ROTATE").unwrap_or("0".into()).parse().unwrap();
+    assert!(rotate<owners);
+    for rank in 0..owners{
+        let id=(rank+rotate)%owners;
         let r=rx.clone();let s=started.clone();
         workers.push(std::thread::Builder::new().name(format!("tensei-{id}")).spawn(move||owner(r,s,id)).unwrap());
         ready.recv_timeout(Duration::from_secs(60)).expect("owner boot");

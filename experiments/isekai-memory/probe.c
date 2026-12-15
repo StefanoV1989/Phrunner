@@ -95,7 +95,10 @@ typedef struct {
 } arena;
 static _Thread_local arena worlds[4];
 static _Thread_local bool resident_reset,tracked_reset,tracked_verify;
-static _Thread_local unsigned epoch_k,owner_rank;
+static _Thread_local unsigned epoch_k,owner_rank,scan_vec_limit,native_copy_mode;
+static _Thread_local bool native_census,scan_detail;
+static _Thread_local uint64_t scan_ioctls,scan_retries,scan_ioctl_ns,scan_validate_ns,scan_bitmap_ns,scan_wp_ns,scan_clean_ns;
+static _Thread_local uint64_t census_calls[4],census_bytes[4],census_diff[4],census_lines[4],census_pages[4],census_hash[4],census_header[4],census_tail[4],census_high[4],native_written[4];
 static uint64_t mix64(uint64_t x){
     x+=UINT64_C(0x9e3779b97f4a7c15);x=(x^(x>>30))*UINT64_C(0xbf58476d1ce4e5b9);
     x=(x^(x>>27))*UINT64_C(0x94d049bb133111eb);return x^(x>>31);
@@ -112,6 +115,10 @@ static void epoch_config(void){
     if(s){CHECK(!strcmp(s,"1")||!strcmp(s,"8")||!strcmp(s,"32")||!strcmp(s,"64")||!strcmp(s,"128"),"epoch K");epoch_k=(unsigned)atoi(s);}
     epoch_detail=getenv("TENSEI_DETAIL")&&!strcmp(getenv("TENSEI_DETAIL"),"1");
     CHECK(!epoch_k||tracked_reset,"epoch requires tracked mode");
+    s=getenv("TENSEI_SCAN_VEC");if(s){CHECK(!strcmp(s,"64")||!strcmp(s,"128")||!strcmp(s,"full"),"scan vec");scan_vec_limit=(unsigned)atoi(s);}
+    s=getenv("TENSEI_NATIVE_COPY");if(s){CHECK(!strcmp(s,"full")||!strcmp(s,"equal")||!strcmp(s,"block256")||!strcmp(s,"block4096"),"native copy mode");native_copy_mode=!strcmp(s,"equal")?1:!strcmp(s,"block256")?256:!strcmp(s,"block4096")?4096:0;}
+    native_census=getenv("TENSEI_NATIVE_CENSUS")&&!strcmp(getenv("TENSEI_NATIVE_CENSUS"),"1");
+    scan_detail=getenv("TENSEI_SCAN_DETAIL")&&!strcmp(getenv("TENSEI_SCAN_DETAIL"),"1");
 }
 static _Thread_local bool block_reset,bulk_reset,light_verify,restore_sample;
 static _Thread_local uint64_t restore_samples,restore_native_ns,restore_memory_ns,restore_context_ns,light_checks;
@@ -221,11 +228,37 @@ static void table_capture(table_image *im,HashTable *ht){
     im->data=malloc(im->length);CHECK(im->data,"native table image");
     memcpy(im->data,HT_GET_DATA_ADDR(ht),im->length);
 }
-static void table_restore(table_image *im,HashTable *ht){
+/* Exact comparison, only over the initialized captured payload. This
+ * does not assert absence of transient writes or general extension safety. */
+static void native_payload(unsigned slot,void *dst,const void *src,size_t bytes,size_t hash_bytes){
+    const unsigned char *a=dst,*b=src;
+    if(native_census){
+        ++census_calls[slot];census_bytes[slot]+=bytes;
+        size_t last_line=SIZE_MAX,last_page=SIZE_MAX;
+        for(size_t i=0;i<bytes;i++)if(a[i]!=b[i]){
+            ++census_diff[slot];if(i<hash_bytes)++census_hash[slot];
+            if(i/64!=last_line){++census_lines[slot];last_line=i/64;}
+            if(i/4096!=last_page){++census_pages[slot];last_page=i/4096;}
+        }
+    }
+    if(!native_copy_mode){memcpy(dst,src,bytes);native_written[slot]+=bytes;return;}
+    size_t block=native_copy_mode==1?bytes:native_copy_mode;
+    for(size_t off=0;off<bytes;off+=block){
+        size_t n=bytes-off<block?bytes-off:block;
+        if(memcmp(a+off,b+off,n)){memcpy((unsigned char*)dst+off,b+off,n);native_written[slot]+=n;}
+    }
+}
+static void table_restore(unsigned slot,table_image *im,HashTable *ht){
     CHECK(ht==im->address&&ht->arData==im->header.arData&&
           ht->nTableSize==im->header.nTableSize&&ht->nTableMask==im->header.nTableMask&&
           HT_IS_INITIALIZED(ht)&&!HT_IS_PACKED(ht),"native table moved");
-    memcpy(HT_GET_DATA_ADDR(ht),im->data,im->length);
+    CHECK(ht->nNumUsed<=ht->nTableSize,"native live used bound");
+    if(native_census){
+        census_header[slot]+=memcmp(ht,&im->header,sizeof(*ht))!=0;
+        if(ht->nNumUsed>census_high[slot])census_high[slot]=ht->nNumUsed;
+        if(ht->nNumUsed>im->header.nNumUsed)census_tail[slot]+=HT_USED_SIZE(ht)-im->length;
+    }
+    native_payload(slot,HT_GET_DATA_ADDR(ht),im->data,im->length,(unsigned char*)ht->arData-(unsigned char*)HT_GET_DATA_ADDR(ht));
     *ht=im->header;
 }
 /* Linux 6.7+ async UFFD-WP dirty tracking. Per-world disjoint ranges,
@@ -233,24 +266,46 @@ static void table_restore(table_image *im,HashTable *ht){
  * Unsupported kernels fail explicitly; no silent resident fallback. */
 static void tracked_arm(arena *a){
     struct uffdio_writeprotect wp={.range={.start=(uintptr_t)a->base,.len=a->tracked_len},.mode=UFFDIO_WRITEPROTECT_MODE_WP};
+    uint64_t t=scan_detail?ns():0;
     CHECK(ioctl(a->uffd,UFFDIO_WRITEPROTECT,&wp)==0,"tracked writeprotect");
+    if(scan_detail)scan_wp_ns+=ns()-t;
 }
-static size_t tracked_scan(arena *a){
-    struct pm_scan_arg scan={
-        .size=sizeof(scan),.flags=PM_SCAN_CHECK_WPASYNC,
+static bool ranges_valid(const struct page_region *v,size_t n,uintptr_t base,uintptr_t end){
+    uintptr_t last=base;
+    for(size_t i=0;i<n;i++){
+        if(v[i].start<last||v[i].end<=v[i].start||v[i].end>end||
+           (v[i].start&4095)||(v[i].end&4095)||v[i].categories!=PAGE_IS_WRITTEN)return false;
+        last=v[i].end;
+    }
+    return true;
+}
+static int scan_once(arena *a,struct pm_scan_arg *scan,size_t limit){
+    *scan=(struct pm_scan_arg){
+        .size=sizeof(*scan),.flags=PM_SCAN_CHECK_WPASYNC,
         .start=(uintptr_t)a->base,.end=(uintptr_t)a->base+a->tracked_len,
-        .vec=(uintptr_t)a->dirty_regions,.vec_len=a->dirty_capacity,
+        .vec=(uintptr_t)a->dirty_regions,.vec_len=limit,
         .category_mask=PAGE_IS_WRITTEN,.return_mask=PAGE_IS_WRITTEN
     };
-    int n=ioctl(a->pagemap,PAGEMAP_SCAN,&scan);
-    CHECK(n>=0&&(size_t)n<=a->dirty_capacity&&scan.walk_end==scan.end,"tracked complete pagemap scan");
-    uintptr_t last=(uintptr_t)a->base;
-    for(int i=0;i<n;i++){
-        struct page_region *r=&a->dirty_regions[i];
-        CHECK(r->start>=last&&r->end>r->start&&r->end<=scan.end&&
-              !(r->start&4095)&&!(r->end&4095)&&(r->categories&PAGE_IS_WRITTEN),"tracked region bounds");
-        last=r->end;
+    uint64_t t=scan_detail?ns():0;
+    int n=ioctl(a->pagemap,PAGEMAP_SCAN,scan);++scan_ioctls;
+    if(scan_detail)scan_ioctl_ns+=ns()-t;
+    t=scan_detail?ns():0;
+    CHECK(n>=0&&(size_t)n<=limit&&scan->walk_end>scan->start&&scan->walk_end<=scan->end&&!(scan->walk_end&4095),"tracked scan progress");
+    CHECK(ranges_valid(a->dirty_regions,(size_t)n,scan->start,scan->walk_end),"tracked range validation");
+    if(scan_detail)scan_validate_ns+=ns()-t;
+    return n;
+}
+static size_t tracked_scan(arena *a){
+    struct pm_scan_arg scan;
+    size_t limit=scan_vec_limit&&scan_vec_limit<a->dirty_capacity?scan_vec_limit:a->dirty_capacity;
+    int n=scan_once(a,&scan,limit);
+    if(scan.walk_end!=scan.end){
+        CHECK((size_t)n==limit&&limit<a->dirty_capacity,"tracked unexpected short result");
+        ++scan_retries;
+        // Discard entire prefix. No writes, no WP, and no copying between scans.
+        n=scan_once(a,&scan,a->dirty_capacity);
     }
+    CHECK(scan.walk_end==scan.end,"tracked complete pagemap scan");
     return (size_t)n;
 }
 static bool epoch_subset(const uint64_t *before,const uint64_t *after,size_t n){
@@ -267,7 +322,8 @@ static void epoch_bitmap(arena *a,size_t n){
     CHECK(epoch_subset(a->epoch_seen,a->epoch_now,a->epoch_words),"epoch lost previously written page");
 }
 static void epoch_clear(arena *a){
-    tracked_arm(a);CHECK(tracked_scan(a)==0,"epoch rearm clean");
+    tracked_arm(a);uint64_t t=scan_detail?ns():0;CHECK(tracked_scan(a)==0,"epoch rearm clean");
+    if(scan_detail)scan_clean_ns+=ns()-t;
     memset(a->epoch_seen,0,a->epoch_words*sizeof(uint64_t));
     a->epoch_pos=0;++a->epoch_generation;
 }
@@ -326,6 +382,18 @@ static void tracked_setup(arena *a){
     CHECK(tracked_scan(a)==1&&a->dirty_regions[0].start==(uintptr_t)a->base&&
           a->dirty_regions[0].end==(uintptr_t)a->base+4096,"tracked first write detected");
     *p=v;tracked_arm(a);CHECK(tracked_scan(a)==0,"tracked selftest clean");
+    // Deliberately saturate a short vector with 129 disjoint writes.
+    unsigned saved_limit=scan_vec_limit;
+    if(a->dirty_capacity>=258){
+        for(unsigned i=0;i<129;i++){volatile unsigned char *q=a->base+2*i*4096;*q^=0x5a;}
+        uint64_t retries=scan_retries;scan_vec_limit=64;
+        CHECK(tracked_scan(a)==129&&scan_retries==retries+1,"short-vector full retry");
+        for(unsigned i=0;i<129;i++){volatile unsigned char *q=a->base+2*i*4096;*q^=0x5a;}
+        tracked_arm(a);CHECK(tracked_scan(a)==0,"short vector selftest clean");
+    }
+    struct page_region bad={.start=(uintptr_t)a->base+1,.end=(uintptr_t)a->base+4096,.categories=PAGE_IS_WRITTEN};
+    CHECK(!ranges_valid(&bad,1,(uintptr_t)a->base,(uintptr_t)a->base+a->tracked_len),"reject malformed range");
+    scan_vec_limit=saved_limit;
     if(epoch_k){
         a->epoch_words=(a->dirty_capacity+63)/64;
         a->epoch_seen=calloc(a->epoch_words,sizeof(uint64_t));
@@ -368,6 +436,7 @@ static void tracked_restore(arena *a,size_t len){
 static void epoch_restore(arena *a,size_t len){
     CHECK(len>=a->tracked_len,"epoch range");
     uint64_t t=ns();size_t n=tracked_scan(a);
+    uint64_t bt=scan_detail?ns():0;
     epoch_bitmap(a,n);
     uint64_t total=0,added=0;
     for(size_t i=0;i<a->epoch_words;i++){
@@ -375,6 +444,7 @@ static void epoch_restore(arena *a,size_t len){
         added+=__builtin_popcountll(a->epoch_now[i]&~a->epoch_seen[i]);
         a->epoch_seen[i]=a->epoch_now[i];
     }
+    if(scan_detail)scan_bitmap_ns+=ns()-bt;
     tracked_scan_ns+=ns()-t;++tracked_scans;
     epoch_new+=added;epoch_overlap+=total-added;if(total>epoch_peak)epoch_peak=total;
     // Dedicated profiling only: final differences within the cumulative
@@ -462,7 +532,7 @@ static void seal(arena *a,int id){
     }
     if(tracked_reset)tracked_setup(a);
     CHECK(zend_mm_get_heap()==a->heap,"heap identity after mapping");
-    fprintf(stderr,"ISEKAI_MEMORY_BASELINE world=%d heap_bytes=%zu tsrm_bytes=%zu\n",id,a->baseline,isekai_tsrm_image_size(a->tsrm_image));
+    fprintf(stderr,"ISEKAI_MEMORY_BASELINE world=%d heap_bytes=%zu tsrm_bytes=%zu owner=%u thread=%lu map_last=%zu\n",id,a->baseline,isekai_tsrm_image_size(a->tsrm_image),owner_rank,(unsigned long)pthread_self(),a->map_last);
 }
 static void create_with_boot(int id,const char *bootstrap,const char *function){
     arena *a=&worlds[id];reserve(a);arena *ptr=a;
@@ -541,9 +611,9 @@ static void restore_world(int id){
     CHECK(isekai_gc_restore(a->gc_image),"GC buffer moved or active");detail_step(1,&detail,epoch_detail?isekai_gc_image_size(a->gc_image):0);
     CHECK(zend_hash_str_find_ptr(EG(ini_directives),"precision",sizeof("precision")-1)==a->precision_entry,"precision entry moved");
     *a->precision_entry=a->precision_image;detail_step(2,&detail,sizeof(a->precision_image));
-    table_restore(&a->native_tables[0],CG(class_table));detail_step(3,&detail,a->native_tables[0].length);
-    table_restore(&a->native_tables[1],CG(function_table));detail_step(4,&detail,a->native_tables[1].length);
-    table_restore(&a->native_tables[2],EG(zend_constants));detail_step(5,&detail,a->native_tables[2].length);
+    table_restore(0,&a->native_tables[0],CG(class_table));detail_step(3,&detail,a->native_tables[0].length);
+    table_restore(1,&a->native_tables[1],CG(function_table));detail_step(4,&detail,a->native_tables[1].length);
+    table_restore(2,&a->native_tables[2],EG(zend_constants));detail_step(5,&detail,a->native_tables[2].length);
     // Never restore stale map allocation metadata after a realloc. Its
     // current pointer/capacity remain owned by Zend. Static offset layout
     // cannot change after the snapshot in this experiment.
@@ -553,7 +623,8 @@ static void restore_world(int id){
     CHECK(map_last>=a->map_last&&map_last<=map_size,"map high water");
     CHECK(map_real||(!map_last&&!a->map_static_size),"map address");
     if(a->map_static_size+a->map_last)
-        memcpy(map_real,a->map_image,(a->map_static_size+a->map_last)*sizeof(void*));
+        native_payload(3,map_real,a->map_image,(a->map_static_size+a->map_last)*sizeof(void*),0);
+    if(native_census){if(map_last>census_high[3])census_high[3]=map_last;census_tail[3]+=(map_last-a->map_last)*sizeof(void*);}
     if(map_last>a->map_last)
         memset((void**)map_real+a->map_static_size+a->map_last,0,(map_last-a->map_last)*sizeof(void*));
     detail_step(6,&detail,(a->map_static_size+map_last)*sizeof(void*));

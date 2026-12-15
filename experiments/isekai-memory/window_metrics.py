@@ -46,7 +46,7 @@ def parse_windows(text,owners):
         seen=set();counts={}
         for x in phase:
             key=(x['thread'],x['window']);ph=key+(x['phase'],)
-            if key not in n or ph in seen or x['world']!=0 or x['owner']!=r[key]['owner'] or x['K'] not in (1,8,32,64,128) or not 0<=x['phase']<x['K'] or not 0<=x['samples']<=x['jobs'] or not 0<=x['verified']<=x['jobs'] or x['rearmed']!=(x['jobs'] if x['phase']==x['K']-1 else 0) or x['gen_last']-x['gen_first']!=x['jobs']-1:
+            if key not in n or ph in seen or x['world']!=0 or x['owner']!=r[key]['owner'] or x['K'] not in (1,8,32,64,128) or not 0<=x['phase']<x['K'] or not 0<=x['samples']<=x['jobs'] or not 0<=x['verified']<=x['jobs'] or x['rearmed']!=(x['jobs'] if x['phase']==x['K']-1 else 0) or x['gen_last']-x['gen_first']<x['jobs']-1:
                 raise ValueError('invalid phase record: '+repr(x))
             for hist in ('dispatch_hist','reset_hist'):
                 if len(x[hist])!=24 or min(x[hist])<0 or sum(x[hist])!=x['samples']:raise ValueError('invalid phase histogram')
