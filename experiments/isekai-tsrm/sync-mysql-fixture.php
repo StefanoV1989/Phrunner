@@ -4,7 +4,14 @@ function isekai_mysql_db(string $password='isekai-ci-password'):PDO{
     return new PDO('mysql:host=127.0.0.1;port=3306;dbname=isekai;charset=utf8mb4','isekai',$password,
         [PDO::ATTR_ERRMODE=>PDO::ERRMODE_EXCEPTION,PDO::ATTR_EMULATE_PREPARES=>false,PDO::ATTR_PERSISTENT=>false]);
 }
-$boot=saker_run_once(static fn()=>bin2hex(random_bytes(12)));
+$boot=saker_run_once(static function():string{
+    if(ini_get('opcache.enable')){
+        require_once dirname(__DIR__).'/work.php';
+        require_once dirname(__DIR__).'/db-accel.php';
+        isekai_mysql_check(opcache_is_script_cached(dirname(__DIR__).'/work.php'),'cached work at bootstrap');
+    }
+    return bin2hex(random_bytes(12));
+});
 saker_on_request(static function()use($boot):void{
     $action=$_GET['action']??'clean';$token=(int)($_GET['token']??0);
     header('Content-Type: application/json');
@@ -17,7 +24,9 @@ saker_on_request(static function()use($boot):void{
         throw new LogicException('unexpected lease');
     }
     $p=isekai_mysql_db();
+    $accel=null;
     try{
+        if(function_exists('isekai_db_accel_sample'))$accel=isekai_db_accel_sample($token);
         $id=(int)$p->query('SELECT CONNECTION_ID()')->fetchColumn();
         isekai_mysql_check($p->getAttribute(PDO::ATTR_PERSISTENT)===false,'PDO must be request local');
         if($action==='setup'){
@@ -51,11 +60,18 @@ saker_on_request(static function()use($boot):void{
                 isekai_mysql_check((int)$p->query('SELECT @isekai_private')->fetchColumn()===$token,'session variable crossed');
                 isekai_mysql_check((int)$p->query('SELECT v FROM isekai_private')->fetchColumn()===$token,'temp state crossed');
                 isekai_mysql_check($p->inTransaction(),'transaction crossed');
+                if($accel!==null){
+                    $after=isekai_db_accel_sample($token);
+                    isekai_mysql_check($after['sum']===$accel['sum'],'accelerated computation crossed');
+                    $accel=$after;
+                }
             }finally{
                 unset($p);
                 file_put_contents($signals.'/'.$token.'.done','1');
             }
         }
     }finally{unset($p);}
-    echo json_encode(['pid'=>$id,'boot'=>$boot,'token'=>$token],JSON_THROW_ON_ERROR);
+    $result=['pid'=>$id,'boot'=>$boot,'token'=>$token];
+    if($accel!==null)$result['accel']=$accel;
+    echo json_encode($result,JSON_THROW_ON_ERROR);
 },true);

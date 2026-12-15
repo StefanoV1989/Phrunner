@@ -273,9 +273,11 @@ jobs:
         run: |
           set -euo pipefail
           for owners in 1 4; do
-            log="isekai-tsrm-results/sync-pg-$owners.log"
-            timeout 100s python3 experiments/isekai-tsrm/sync-pg-client.py fixed32-runtime/phrunner "$owners" 2>&1 | tee "$log"
-            grep -q "ISEKAI_SYNC_PG_GATE_OK owners=$owners" "$log"
+            for jit in off disable function tracing; do
+              log="isekai-tsrm-results/sync-pg-$owners-$jit.log"
+              timeout 100s python3 experiments/isekai-tsrm/sync-pg-client.py fixed32-runtime/phrunner "$owners" "$jit" 2>&1 | tee "$log"
+              grep -q "ISEKAI_SYNC_PG_GATE_OK owners=$owners jit=$jit" "$log"
+            done
           done
       - uses: actions/upload-artifact@v4
         if: always()
@@ -333,9 +335,11 @@ jobs:
         run: |
           set -euo pipefail
           for owners in 1 4; do
-            log="isekai-tsrm-results/sync-mysql-$owners.log"
-            timeout 100s python3 experiments/isekai-tsrm/sync-mysql-client.py fixed32-runtime/phrunner "$owners" 2>&1 | tee "$log"
-            grep -q "ISEKAI_SYNC_MYSQL_GATE_OK owners=$owners" "$log"
+            for jit in off disable function tracing; do
+              log="isekai-tsrm-results/sync-mysql-$owners-$jit.log"
+              timeout 100s python3 experiments/isekai-tsrm/sync-mysql-client.py fixed32-runtime/phrunner "$owners" "$jit" 2>&1 | tee "$log"
+              grep -q "ISEKAI_SYNC_MYSQL_GATE_OK owners=$owners jit=$jit" "$log"
+            done
           done
       - uses: actions/upload-artifact@v4
         if: always()

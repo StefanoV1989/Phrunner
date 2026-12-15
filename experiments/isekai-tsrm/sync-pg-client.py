@@ -5,12 +5,24 @@ from pathlib import Path
 
 binary=str(Path(sys.argv[1]).resolve()); owners=int(sys.argv[2])
 assert owners in (1,4)
+jit=sys.argv[3] if len(sys.argv)>3 else 'off'
+assert jit in ('off','disable','function','tracing')
+def work(seed):
+    v=seed&65535
+    for i in range(256):v=((v*33)^(i+17))&65535
+    return v
 with tempfile.TemporaryDirectory() as td:
     root=Path(td); app=root/'app'; (app/'public').mkdir(parents=True); (root/'signals').mkdir()
     (app/'public/index.php').write_text(Path(__file__).with_name('sync-pg-fixture.php').read_text())
     # Required by the real persistent configuration and generation watcher.
     (app/'.phrunner-generation').write_text('one')
     (root/'php.ini').write_text('max_execution_time=0\nmax_input_time=-1\nopcache.enable=0\nopcache.enable_cli=0\nvariables_order=GPCS\ndisplay_errors=0\nlog_errors=1\n')
+    if jit!='off':
+        (app/'work.php').write_text(Path(__file__).with_name('accelerator-work.php').read_text())
+        (app/'db-accel.php').write_text(Path(__file__).with_name('db-accel.php').read_text())
+        ini=root/'php.ini'
+        ini.write_text(ini.read_text().replace('opcache.enable=0','opcache.enable=1').replace('opcache.enable_cli=0','opcache.enable_cli=1')
+            +'opcache.validate_timestamps=0\nopcache.file_update_protection=0\nopcache.force_restart_timeout=0\nopcache.memory_consumption=128\nopcache.protect_memory=0\nopcache.jit='+jit+'\nopcache.jit_buffer_size='+('0' if jit=='disable' else '64M')+'\nopcache.jit_hot_loop=8\nopcache.jit_hot_func=8\n')
     with socket.socket() as s:
         s.bind(('127.0.0.1',0)); port=s.getsockname()[1]
     cfg=root/'server.toml'
@@ -18,6 +30,7 @@ with tempfile.TemporaryDirectory() as td:
     env=dict(os.environ,SAKER_EXPERIMENTAL_FIXED32='1',SAKER_EXPERIMENTAL_FIXED32_PG_POOL='1',USE_ZEND_ALLOC='1',
         PHRUNNER_PG_POOL_DSN='host=127.0.0.1 port=5432 dbname=isekai user=isekai password=isekai-ci-password sslmode=disable connect_timeout=5',
         PHRUNNER_PG_POOL_SIZE='2',PHRUNNER_NATIVE_PG_KEEPALIVE_SECONDS='0')
+    if jit!='off':env['SAKER_EXPERIMENTAL_FIXED32_ACCELERATOR']='1'
     log=root/'server.log'
     subprocess.run([binary,'--check-config',str(cfg)],env=env,check=True,timeout=15)
     with log.open('w+') as out:
@@ -28,7 +41,17 @@ with tempfile.TemporaryDirectory() as td:
                 c.request('GET',f'/api?action={action}&token={token}')
                 r=c.getresponse(); body=r.read()
                 assert r.status==200,(action,token,r.status,body,log.read_text()[-6000:])
-                return json.loads(body)
+                value=json.loads(body)
+                if action not in ('bad','saturated'):
+                    assert value['token']==token,value
+                    if jit!='off':
+                        a=value['accel'];j=a['jit']
+                        assert a['sum']==sum(work(token+i) for i in range(40)),value
+                        assert a['scripts']>=3 and bool(j['on'])==(jit!='disable'),value
+                        if jit!='disable':
+                            assert j['enabled'] and j['kind']=={'function':0,'tracing':5}[jit] and j['buffer_size']>0,value
+                    else:assert 'accel' not in value,value
+                return value
             finally:c.close()
         def wait_for(check,seconds=5):
             deadline=time.monotonic()+seconds
@@ -45,6 +68,10 @@ with tempfile.TemporaryDirectory() as td:
             rows=[call('clean',i) for i in range(1,33)]
             assert all(r['pid']==first for r in rows),rows
             assert len({r['boot'] for r in rows})>=8,rows
+            if jit!='off':
+                assert max(r['accel']['hits'] for r in rows)>0,rows
+                if jit!='disable':
+                    assert any(r['accel']['jit']['buffer_free']<r['accel']['jit']['buffer_size'] for r in rows),rows
             assert call('bad')=={'rejected':True}
             # Two worlds retain distinct leases through suspension. A third
             # must fail fast rather than block the owner that can release it.
@@ -84,4 +111,4 @@ with tempfile.TemporaryDirectory() as td:
     assert m and int(m[1])==2 and int(m[2])>=64 and int(m[3])>=int(m[2]) and int(m[4])==0 and int(m[5])>=1,data[-6000:]
     drains=re.findall(r'ISEKAI_WARM_FIXED32_DRAINED admitted=(\d+) completed=(\d+) abandoned=(\d+) peak=(\d+) owner=(\d+)',data)
     assert len(drains)==owners and sum(int(d[2]) for d in drains)==1 and all(int(d[0])==int(d[1])+int(d[2]) for d in drains),drains
-    print(f'ISEKAI_SYNC_PG_GATE_OK owners={owners} physical=2 exclusive rollback reset saturation cancellation drain',flush=True)
+    print(f'ISEKAI_SYNC_PG_GATE_OK owners={owners} jit={jit} physical=2 exclusive rollback reset saturation cancellation drain',flush=True)

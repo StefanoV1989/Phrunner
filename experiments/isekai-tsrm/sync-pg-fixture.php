@@ -4,7 +4,14 @@ function isekai_pg_db(string $password='isekai-ci-password'):PDO{
     return new PDO('pgsql:host=127.0.0.1;port=5432;dbname=isekai;sslmode=disable','isekai',$password,
         [PDO::ATTR_ERRMODE=>PDO::ERRMODE_EXCEPTION,PDO::ATTR_EMULATE_PREPARES=>false,PDO::ATTR_TIMEOUT=>5]);
 }
-$boot=saker_run_once(static fn()=>bin2hex(random_bytes(12)));
+$boot=saker_run_once(static function():string{
+    if(ini_get('opcache.enable')){
+        require_once dirname(__DIR__).'/work.php';
+        require_once dirname(__DIR__).'/db-accel.php';
+        isekai_pg_check(opcache_is_script_cached(dirname(__DIR__).'/work.php'),'cached work at bootstrap');
+    }
+    return bin2hex(random_bytes(12));
+});
 saker_on_request(static function()use($boot):void{
     $action=$_GET['action']??'clean';$token=(int)($_GET['token']??0);
     header('Content-Type: application/json');
@@ -14,7 +21,9 @@ saker_on_request(static function()use($boot):void{
         throw new LogicException('unexpected lease');
     }
     $p=isekai_pg_db();
+    $accel=null;
     try{
+        if(function_exists('isekai_db_accel_sample'))$accel=isekai_db_accel_sample($token);
         $id=(int)$p->query('SELECT pg_backend_pid()')->fetchColumn();
         if($action==='setup'){
             $p->exec('CREATE TABLE IF NOT EXISTS isekai_fixed32_rollback (id bigint PRIMARY KEY)');
@@ -36,6 +45,11 @@ saker_on_request(static function()use($boot):void{
                 isekai_pg_check($p->query("SELECT current_setting('application_name')")->fetchColumn()==='private_'.$token,'application name crossed');
                 isekai_pg_check((int)$p->query('SELECT v FROM isekai_private')->fetchColumn()===$token,'temp state crossed');
                 isekai_pg_check($p->inTransaction(),'transaction crossed');
+                if($accel!==null){
+                    $after=isekai_db_accel_sample($token);
+                    isekai_pg_check($after['sum']===$accel['sum'],'accelerated computation crossed');
+                    $accel=$after;
+                }
             }finally{
                 // Leave dirty session for the real PDO destructor/pool reset.
                 unset($p);
@@ -43,5 +57,7 @@ saker_on_request(static function()use($boot):void{
             }
         }
     }finally{unset($p);}
-    echo json_encode(['pid'=>$id,'boot'=>$boot,'token'=>$token],JSON_THROW_ON_ERROR);
+    $result=['pid'=>$id,'boot'=>$boot,'token'=>$token];
+    if($accel!==null)$result['accel']=$accel;
+    echo json_encode($result,JSON_THROW_ON_ERROR);
 },true);
