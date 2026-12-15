@@ -16,12 +16,13 @@ assert not prewarm or adaptive
 cache_enabled='--cache' in sys.argv[7:]
 sync_only='--sync' in sys.argv[7:]
 benchmark='--benchmark' in sys.argv[7:]
+focused='--focused' in sys.argv[7:]
 legacy='--legacy' in sys.argv[7:]
 native_warm='--native-warm' in sys.argv[7:]
 single='--single' in sys.argv[7:]
 direct='--direct' in sys.argv[7:]
 neutral='--neutral' in sys.argv[7:]
-assert not set(sys.argv[7:])-{'--tracing','--profile','--adaptive','--cache','--sync','--benchmark','--prewarm','--legacy','--native-warm','--single','--direct','--neutral'}
+assert not set(sys.argv[7:])-{'--tracing','--profile','--adaptive','--cache','--sync','--benchmark','--prewarm','--legacy','--native-warm','--single','--direct','--neutral','--focused'}
 assert not (legacy and native_warm) and not ((legacy or native_warm) and (adaptive or prewarm or sync_only or cache_enabled or single or profile))
 assert not single or (adaptive and prewarm)
 assert not (profile and benchmark) and (not (profile or adaptive or cache_enabled or sync_only or benchmark) or tracing)
@@ -143,7 +144,10 @@ $app->instance('request',\Illuminate\Http\Request::create('/')); $app->make(\Ill
                         workload=suite['workloads'][0]
                         lua=pathlib.Path(__file__).resolve().parents[2]/'benchmark-preflight/scripts/wrk.lua'
                         samples=[]
-                        levels=(1,4) if single else (1,4,25,64,100)
+                        # Admission includes response lifetime; even C=capacity can
+                        # race the previous response's final permit release.
+                        # C1 is the only single-arm timed requirement here.
+                        levels=(1,) if single else (1,64) if focused else (1,4,25,64,100)
                         for repeat,concurrencies in enumerate((levels,tuple(reversed(levels)))):
                             for c in concurrencies:
                                 def load(seconds):

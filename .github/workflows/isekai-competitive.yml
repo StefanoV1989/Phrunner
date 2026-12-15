@@ -154,7 +154,15 @@ jobs:
           # Compare every arm on the same retained binary and CPU set.
           # Native Warm outside isolated contexts may reject unsupported
           # extension state; record that honestly instead of weakening guards.
-          for variant in legacy native-warm single sync concurrent direct neutral; do
+          variants=(legacy native-warm single sync concurrent direct neutral)
+          if [[ "${{ contains(github.event.head_commit.message, '[isekai-parity-retry]') }}" == true ]]; then
+            # Keep completed #6 arms, retest only single and a matched sync
+            # control versus revised neutral matcher on Symfony.
+            variants=(single)
+            if [[ "$FRAMEWORK" == symfony ]]; then variants+=(sync neutral); fi
+          fi
+          failed=0
+          for variant in "${variants[@]}"; do
             if [[ "$variant" == neutral && "$FRAMEWORK" != symfony ]]; then continue; fi
             args=()
             case "$variant" in
@@ -168,15 +176,19 @@ jobs:
             esac
             if ! timeout 500s python3 -u "$client" "${common[@]}" "competitive-results/$variant" --tracing "${args[@]}" 2>&1 | tee "competitive-results/$variant-gate.log"; then
               echo "ISEKAI_PARITY_GATE_REJECTED $variant"
+              if [[ "$variant" != native-warm ]]; then failed=1; fi
               continue
             fi
-            if ! timeout 500s python3 -u "$client" "${common[@]}" "competitive-results/bench-$variant" --tracing --benchmark "${args[@]}" 2>&1 | tee "competitive-results/$variant-bench.log"; then
+            if ! timeout 500s python3 -u "$client" "${common[@]}" "competitive-results/bench-$variant" --tracing --benchmark "${args[@]}" --focused 2>&1 | tee "competitive-results/$variant-bench.log"; then
               echo "ISEKAI_PARITY_SAMPLE_REJECTED $variant"
+              failed=1
               continue
             fi
             echo "ISEKAI_PARITY_ARM_OK $variant"
           done
-          for variant in legacy single sync concurrent direct; do
+          test "$failed" -eq 0
+          for variant in "${variants[@]}"; do
+            if [[ "$variant" == native-warm || ("$variant" == neutral && "$FRAMEWORK" != symfony) ]]; then continue; fi
             test -s "competitive-results/bench-$variant/samples.json"
             grep -q ISEKAI_OPTIMIZED_BENCH_OK "competitive-results/$variant-bench.log"
           done

@@ -43,11 +43,18 @@ final class Symfony
                 throw new \RuntimeException('Native warm bootstrap requires a neutral request stack');
             }
             if (getenv('ISEKAI_SYMFONY_NEUTRAL_SERVICES') === '1') {
-                // Framework-owned shared infrastructure only. No fake
-                // request, controller, authentication or arbitrary service
-                // traversal. Native snapshot still audits all objects.
-                foreach (['http_kernel', 'event_dispatcher', 'router', 'services_resetter'] as $id) {
-                    if ($container->has($id)) $container->get($id);
+                // Symfony 8.2 compiled dispatchers lazily cache service
+                // callables after the first event. Retaining a cold one in
+                // the bootstrap snapshot causes unsupported graph mutation.
+                // Do not execute events or initialize arbitrary listeners.
+                // Test the router's compiled matcher separately, using the
+                // neutral bootstrap context and exact framework class.
+                if ($container->has('router')) {
+                    $router = $container->get('router');
+                    if (get_class($router) !== \Symfony\Component\Routing\DependencyInjection\Router::class) {
+                        throw new \RuntimeException('Unsupported neutral router implementation');
+                    }
+                    $router->getMatcher();
                 }
             }
             // Snapshot after resolving the neutral stack. In Symfony 8.2
