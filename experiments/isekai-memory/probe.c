@@ -35,6 +35,12 @@ extern int isekai_gc_restore(void*);
 #define ALIGN (2ul*1024*1024)
 #define CAPACITY (64ul*1024*1024)
 typedef struct {
+    HashTable *address;
+    HashTable header;
+    unsigned char *data;
+    size_t length;
+} table_image;
+typedef struct {
     unsigned char *base;
     size_t used,baseline,peak;
     uint64_t alloc_calls,free_calls;
@@ -43,6 +49,7 @@ typedef struct {
     void *gc_image;
     void **map_image;
     size_t map_static_size,map_last;
+    table_image native_tables[3];
     zend_ini_entry *precision_entry;
     zend_ini_entry precision_image;
     zend_mm_heap *heap;
@@ -122,6 +129,9 @@ static const char boot[]=
     "if($GLOBALS['snapshot_gc']->self!==$GLOBALS['snapshot_gc']||$GLOBALS['snapshot_gc']->value!==71)"
     "throw new Exception('dirty cyclic object');"
     "if(ini_get('precision')!=='14')throw new Exception('dirty persistent INI precision');"
+    "if(class_exists('TenseiTransient',false)||function_exists('tensei_transient')||defined('TENSEI_TRANSIENT'))throw new Exception('dirty symbol registry');"
+    "eval('class TenseiTransient {} function tensei_transient(){return 17;}');"
+    "define('TENSEI_TRANSIENT',$token);if(tensei_transient()!==17||TENSEI_TRANSIENT!==$token)throw new Exception('symbol mutation');"
     "$GLOBALS['snapshot_gc']->value=$token;"
     "$GLOBALS['snapshot_alias']->value=$token;"
     "$GLOBALS['snapshot_obj']->nested['x']=$token;SnapshotObject::$counter=$token;"
@@ -132,8 +142,34 @@ static const char boot[]=
     "$GLOBALS['snapshot_transient']=$large?str_repeat('x',3*1024*1024):array_fill(0,512,$token);"
     "if($GLOBALS['snapshot_obj']->value!==$token||$GLOBALS['snapshot_arr']['x']!==$token)"
     "throw new Exception('reference mutation');return $token;}";
+/* The compiler's per-world class/function tables and executor constants
+ * use persistent backing storage even when their entries point into the
+ * request arena. A raw TSRM image restores only the table pointers.
+ * Reserve bounded capacity before capture, then copy the live region.
+ * Reject relocation/layout changes rather than copying into freed memory.
+ * This fixture is not a general persistent-allocator snapshot. */
+static void table_capture(table_image *im,HashTable *ht){
+    CHECK(ht&&HT_IS_INITIALIZED(ht)&&!HT_IS_PACKED(ht),"native mixed table");
+    CHECK(ht->nNumUsed<=UINT32_MAX-256,"native table reserve");
+    zend_hash_extend(ht,ht->nNumUsed+256,0);
+    CHECK(HT_IS_INITIALIZED(ht)&&!HT_IS_PACKED(ht),"native mixed table reserved");
+    im->address=ht;im->header=*ht;
+    im->length=HT_USED_SIZE(ht);
+    im->data=malloc(im->length);CHECK(im->data,"native table image");
+    memcpy(im->data,HT_GET_DATA_ADDR(ht),im->length);
+}
+static void table_restore(table_image *im,HashTable *ht){
+    CHECK(ht==im->address&&ht->arData==im->header.arData&&
+          ht->nTableSize==im->header.nTableSize&&ht->nTableMask==im->header.nTableMask&&
+          HT_IS_INITIALIZED(ht)&&!HT_IS_PACKED(ht),"native table moved");
+    memcpy(HT_GET_DATA_ADDR(ht),im->data,im->length);
+    *ht=im->header;
+}
 static void seal(arena *a,int id){
     CHECK(!EG(current_execute_data)&&!EG(exception),"idle capture");
+    table_capture(&a->native_tables[0],CG(class_table));
+    table_capture(&a->native_tables[1],CG(function_table));
+    table_capture(&a->native_tables[2],EG(zend_constants));
     a->baseline=a->used;
     CHECK(a->baseline&&a->baseline<=CAPACITY,"baseline range");
     a->fd=memfd_create("isekai-zend-image",MFD_CLOEXEC|MFD_ALLOW_SEALING);
@@ -207,6 +243,9 @@ static void restore_world(int id){
     CHECK(isekai_gc_restore(a->gc_image),"GC buffer moved or active");
     CHECK(zend_hash_str_find_ptr(EG(ini_directives),"precision",sizeof("precision")-1)==a->precision_entry,"precision entry moved");
     *a->precision_entry=a->precision_image;
+    table_restore(&a->native_tables[0],CG(class_table));
+    table_restore(&a->native_tables[1],CG(function_table));
+    table_restore(&a->native_tables[2],EG(zend_constants));
     // Never restore stale map allocation metadata after a realloc. Its
     // current pointer/capacity remain owned by Zend. Static offset layout
     // cannot change after the snapshot in this experiment.
@@ -253,7 +292,7 @@ static void destroy_worlds(int width){
         SG(server_context)=NULL;
         CHECK(saker_tsrm_probe_select(-1),"root for shutdown");
         CHECK(saker_tsrm_probe_destroy(i),"destroy TSRM");
-        free(a->tsrm_image);free(a->gc_image);free(a->map_image);CHECK(munmap(a->base,CAPACITY)==0,"release arena");close(a->fd);
+        free(a->tsrm_image);free(a->gc_image);free(a->map_image);for(int t=0;t<3;t++)free(a->native_tables[t].data);CHECK(munmap(a->base,CAPACITY)==0,"release arena");close(a->fd);
     }
 }
 static void *owner_main(void *arg){
