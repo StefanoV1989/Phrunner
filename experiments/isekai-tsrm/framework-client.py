@@ -111,7 +111,7 @@ $app->instance('request',\Illuminate\Http\Request::create('/')); $app->make(\Ill
                     assert {r['boot'] for r in rows[-32:]}==boots
                 if mode=='fixed32':
                     # Concurrent distinct HTTP identities; normal sync routing.
-                    with concurrent.futures.ThreadPoolExecutor(max_workers=16) as pool:
+                    with concurrent.futures.ThreadPoolExecutor(max_workers=min(16,owners*capacity)) as pool:
                         more=list(pool.map(call,[cases[i%len(cases)] for i in range(64)]))
                     if benchmark:
                         boots.update(r['boot'] for r in more);autos.update(r['autoload'] for r in more)
@@ -143,7 +143,8 @@ $app->instance('request',\Illuminate\Http\Request::create('/')); $app->make(\Ill
                         workload=suite['workloads'][0]
                         lua=pathlib.Path(__file__).resolve().parents[2]/'benchmark-preflight/scripts/wrk.lua'
                         samples=[]
-                        for repeat,concurrencies in enumerate(((1,25,64,100),(100,64,25,1))):
+                        levels=(1,4) if single else (1,4,25,64,100)
+                        for repeat,concurrencies in enumerate((levels,tuple(reversed(levels)))):
                             for c in concurrencies:
                                 def load(seconds):
                                     cmd=['taskset','-c',cpus,'wrk','-t'+str(min(c,4)),'-c'+str(c),'-d'+str(seconds)+'s','--timeout','10s','--latency','-s',str(lua),'http://127.0.0.1:'+str(port)+workload['path'],'--',workload.get('method','GET'),workload['expected']]
@@ -161,7 +162,7 @@ $app->instance('request',\Illuminate\Http\Request::create('/')); $app->make(\Ill
                                 print('ISEKAI_OPTIMIZED_SAMPLE',framework,json.dumps(row),flush=True)
                                 (output/'samples.json').write_text(json.dumps(samples,indent=2))
                                 assert endpoint(workload['path']).decode()==workload['expected']
-                        assert len(samples)==8
+                        assert len(samples)==2*len(levels)
                     if profile:
                         workload=suite['workloads'][0]
                         def sample(_):

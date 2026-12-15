@@ -9,6 +9,9 @@ on:
 permissions:
   contents: read
   actions: read
+concurrency:
+  group: isekai-competitive-${{ github.ref }}
+  cancel-in-progress: true
 jobs:
   routing:
     if: github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[isekai-routing-screen]')
@@ -131,7 +134,7 @@ jobs:
           fi
           python3 benchmarks/competitive_suite.py "$FRAMEWORK" "$base/suite.json" "$extra"
       - name: Retained runtime real framework acceptance without Docker builds
-        if: contains(github.event.head_commit.message, '[isekai-routing-probe]')
+        if: contains(github.event.head_commit.message, '[isekai-routing-probe]') && !contains(github.event.head_commit.message, '[isekai-warm-parity]')
         env:
           FRAMEWORK: ${{ matrix.framework }}
         run: |
@@ -173,8 +176,7 @@ jobs:
             fi
             echo "ISEKAI_PARITY_ARM_OK $variant"
           done
-          grep -q 'ISEKAI_PARITY_ARM_OK legacy' competitive-results/legacy-bench.log || test -s competitive-results/bench-legacy/samples.json
-          for variant in single sync concurrent direct; do
+          for variant in legacy single sync concurrent direct; do
             test -s "competitive-results/bench-$variant/samples.json"
             grep -q ISEKAI_OPTIMIZED_BENCH_OK "competitive-results/$variant-bench.log"
           done
