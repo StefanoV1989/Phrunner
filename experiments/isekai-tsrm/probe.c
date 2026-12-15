@@ -46,6 +46,16 @@ static void eval_ok(const char *script,const char *label){
         fprintf(stderr,"SAKER_TSRM_BAILOUT %s\n",label);
         fflush(stderr);_Exit(2);
     } zend_end_try();
+    if(!ok){
+        fprintf(stderr,"SAKER_TSRM_EVAL_FAILURE label=%s\n",label);
+        if(EG(exception)){
+            zend_object *ex=EG(exception);zval rv;
+            zval *msg=zend_read_property(ex->ce,ex,"message",sizeof("message")-1,1,&rv);
+            fprintf(stderr,"SAKER_TSRM_EXCEPTION class=%s message=%s\n",
+                ZSTR_VAL(ex->ce->name),msg&&Z_TYPE_P(msg)==IS_STRING?Z_STRVAL_P(msg):"(non-string)");
+        }
+        fflush(stderr);
+    }
     CHECK(ok,label);
 }
 static void start_request(int id){
@@ -84,16 +94,23 @@ static void begin_fiber(int id,int generation){
     select_slot(id);verify_owner(id);
     char code[4096];
     int token=generation*10+id+1;
+    fprintf(stderr,"SAKER_TSRM_BEGIN slot=%d generation=%d\n",id,generation);
+    /* Separate eval: declarations can be early-bound by the compiler.
+     * Checking class existence in the same compilation unit as the class
+     * declaration is not a valid isolation canary. */
+    eval_ok("if(isset($GLOBALS['probe'])||class_exists('IsekaiProbe',false)||function_exists('isekai_counter'))throw new Exception('dirty generation');","pre-declaration isolation");
+    eval_ok("function isekai_counter(){static $n=0;return ++$n;} class IsekaiProbe { public static int $n=0; public int $value=0; }","declare independent symbols");
     snprintf(code,sizeof(code),
-        "function isekai_counter(){static $n=0;return ++$n;}"
-        "if(isset($GLOBALS['probe'])||class_exists('IsekaiProbe',false))throw new Exception('dirty generation');"
-        "class IsekaiProbe { public static int $n=0; public int $value=0; }"
         "$GLOBALS['probe']=%d; $_GET=['token'=>%d];"
         "$GLOBALS['probe_object']=new IsekaiProbe();"
         "$GLOBALS['probe_object']->value=%d; IsekaiProbe::$n=%d;"
         "ini_set('precision','%d');"
         "$GLOBALS['probe_stream']=fopen('php://temp','w+');"
-        "fwrite($GLOBALS['probe_stream'],'token-%d'); rewind($GLOBALS['probe_stream']);"
+        "if(!is_resource($GLOBALS['probe_stream']))throw new Exception('stream open');"
+        "fwrite($GLOBALS['probe_stream'],'token-%d'); rewind($GLOBALS['probe_stream']);",
+        token,token,token,token,id?12:13,token);
+    eval_ok(code,"initialize private state");
+    snprintf(code,sizeof(code),
         "$GLOBALS['probe_fiber']=new Fiber(static function(){"
         "if(isekai_counter()!==1)throw new Exception('static initial');"
         "$GLOBALS['probe_object']->value++;"
@@ -101,7 +118,7 @@ static void begin_fiber(int id,int generation){
         "if(isekai_counter()!==2)throw new Exception('static resumed');"
         "return $GLOBALS['probe_object']->value;});"
         "if($GLOBALS['probe_fiber']->start()!==%d)throw new Exception('first suspend');",
-        token,token,token,token,id?12:13,token,token);
+        token);
     eval_ok(code,"start Fiber");
     select_slot(-1);
 }
