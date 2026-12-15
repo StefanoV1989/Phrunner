@@ -64,6 +64,12 @@ final class Laravel
                 $app->make(Kernel::class)->bootstrap();
             }
             if ($nativeWarm) {
+                // Carbon uses constant-expression defaults. Materialize its
+                // real Zend static table before the native baseline, without
+                // constructing a date, touching the clock or running a route.
+                foreach ([\Carbon\Carbon::class, \Carbon\CarbonImmutable::class, \Illuminate\Support\Carbon::class] as $dateClass) {
+                    (new \ReflectionClass($dateClass))->getStaticProperties();
+                }
                 // Capture only neutral container registries in this owning world.
                 $baseline = (static function (Application $app): array {
                     return [

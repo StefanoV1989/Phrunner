@@ -7,6 +7,8 @@ use Symfony\Component\HttpFoundation\Response;
 use Symfony\Component\HttpKernel\Kernel;
 use Symfony\Component\DependencyInjection\Container;
 use Symfony\Component\HttpKernel\ControllerMetadata\ArgumentMetadataFactory;
+use Symfony\Component\HttpFoundation\RequestStack;
+use Symfony\Component\DependencyInjection\ServicesResetter;
 
 final class Symfony
 {
@@ -25,13 +27,22 @@ final class Symfony
             // not an artificial HTTP request and not a route/controller call.
             // Reflection is temporary; no opaque reflector is retained.
             (new \ReflectionClass(ArgumentMetadataFactory::class))->getStaticProperties();
+            $stack = $container->get('request_stack');
+            if (!$stack instanceof RequestStack || $stack->getCurrentRequest() !== null) {
+                throw new \RuntimeException('Native warm bootstrap requires a neutral request stack');
+            }
+            // Snapshot after resolving the neutral stack. In Symfony 8.2
+            // ServicesResetter caches temporary ReflectionClass objects.
             $baseline = (static function (Container $container): array {
                 return [$container->services, $container->privates];
             })->bindTo(null, Container::class)($container);
-            return [$kernel, $container, $baseline];
+            $reflectors = (static function (): array {
+                return ServicesResetter::$reflectors;
+            })->bindTo(null, ServicesResetter::class)();
+            return [$kernel, $container, $baseline, $stack, $reflectors];
         };
         return Http::register($boot, static function (Kernel|array $resident, Request $request) use ($warm, $reset, $nativeWarm): Response {
-            if ($nativeWarm) [$kernel, $container, $baseline] = $resident;
+            if ($nativeWarm) [$kernel, $container, $baseline, $stack, $reflectors] = $resident;
             else $kernel = $resident;
             try {
                 $response = $kernel->handle($request);
@@ -46,6 +57,21 @@ final class Symfony
                     if ($warm) $kernel->boot();
                     else $kernel->shutdown();
                     if ($nativeWarm) {
+                        // RequestStack::pop uses array_pop by reference. Do
+                        // not mask an unbalanced request stack: only detach
+                        // the empty reference cell left by normal dispatch.
+                        (static function (RequestStack $stack): void {
+                            if ($stack->requests !== []) {
+                                throw new \RuntimeException('Unbalanced Symfony request stack');
+                            }
+                            unset($stack->requests);
+                            $stack->requests = [];
+                        })->bindTo(null, RequestStack::class)($stack);
+                        // Do not carry request-created ReflectionClass objects
+                        // across native boundaries. Restore the neutral cache.
+                        (static function (array $baseline): void {
+                            ServicesResetter::$reflectors = $baseline;
+                        })->bindTo(null, ServicesResetter::class)($reflectors);
                         // Drop request-created service references only after
                         // kernel.reset. Existing objects are independently
                         // audited by the native snapshot and survivor checks.

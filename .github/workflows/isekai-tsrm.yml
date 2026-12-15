@@ -502,7 +502,7 @@ jobs:
         if: needs.engine-fixed.result == 'skipped'
         run: |
           set -euo pipefail
-          baseline=f26c4ba26e1453d384dc34932018686fbc15de46
+          baseline=db53f963767f3ae82cfa0ddaac88fcb831256e99
           git merge-base --is-ancestor "$baseline" HEAD
           while IFS= read -r path; do
             case "$path" in
@@ -510,7 +510,7 @@ jobs:
               *) echo "Runtime artifact invalidated by $path"; exit 1 ;;
             esac
           done < <(git diff --name-only "$baseline" HEAD)
-          echo 'Reuse verified SDK and runtime from #34 (main and Warm engine gates green)'
+          echo 'Reuse verified SDK and runtime from #36 (main and Warm engine gates green)'
       - name: Install runtime dependencies
         run: |
           # Microsoft packages are unrelated to this Linux build. Keep
@@ -528,13 +528,13 @@ jobs:
           name: fixed32-runtime
           path: fixed32-runtime
           github-token: ${{ github.token }}
-          run-id: ${{ needs.engine-fixed.result == 'skipped' && '49469676335' || github.run_id }}
+          run-id: ${{ needs.engine-fixed.result == 'skipped' && '49470898791' || github.run_id }}
       - uses: actions/download-artifact@v4
         with:
           name: fixed32-php-cli
           path: fixed32-cli
           github-token: ${{ github.token }}
-          run-id: ${{ needs.engine-fixed.result == 'skipped' && '49469676335' || github.run_id }}
+          run-id: ${{ needs.engine-fixed.result == 'skipped' && '49470898791' || github.run_id }}
       - name: Resolve and export pinned real framework
         shell: bash
         env:
