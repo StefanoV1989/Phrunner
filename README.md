@@ -1,5 +1,5 @@
 <div align="center">
-  <img src="branding/tensekai-mark.svg" width="168" height="168" alt="Tensekai Server — three isolated execution layers and orbital streams">
+  <img src="branding/tensekai-mark.png" width="192" height="192" alt="Tensekai Server — three isolated execution layers, orbital streams and segmented targeting ring">
 
   <h1>TENSEKAI SERVER</h1>
   <p><strong>転世界</strong></p>

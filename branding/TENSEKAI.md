@@ -1,7 +1,7 @@
 # Tensekai Server — brand identity
 
 <div align="center">
-  <img src="tensekai-mark.svg" alt="Tensekai mark" width="192">
+  <img src="tensekai-mark.png" alt="Tensekai mark" width="192">
 </div>
 
 **TENSEKAI SERVER · 転世界 (てんせかい)**
@@ -12,7 +12,7 @@ Reincarnate · Isolate · Execute
 
 ## Mark
 
-[Standalone SVG](tensekai-mark.svg) — transparent background, scalable for README headers, documentation and product interfaces. Three parallel isometric layers represent isolated execution contexts, a central T represents the shared runtime, and two orbital streams suggest movement and concurrency. The external targeting ring from the initial concept is intentionally omitted.
+[Official standalone PNG](tensekai-mark.png) — extracted from the approved original brand board, with a transparent background for both GitHub themes. Three parallel isometric layers represent isolated execution contexts, a central T represents the shared runtime, and two orbital streams suggest movement and concurrency. The original segmented outer targeting ring and its four square nodes are part of the official mark. Preserve them, together with the three-dimensional gradients and orbital streams. The earlier simplified SVG is superseded.
 
 Keep the mark free of additional text, preserve its aspect ratio and leave clear space around it. Use the transparent mark over both light and dark neutral surfaces. A warm-white application-icon background is preferred for the future app treatment.
 
