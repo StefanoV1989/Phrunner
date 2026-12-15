@@ -19,6 +19,15 @@ on:
       - 'scripts/patch-mysqlnd-handle.py'
       - '.github/workflows/isekai-tsrm.yml'
   workflow_dispatch:
+    inputs:
+      database:
+        description: Database gates to execute after the common engine build
+        type: choice
+        options: [both, postgres, mysql]
+        default: both
+concurrency:
+  group: isekai-tsrm-${{ github.ref }}
+  cancel-in-progress: true
 permissions:
   contents: read
 jobs:
@@ -29,24 +38,6 @@ jobs:
       fail-fast: false
       matrix:
         sdk: [minimal-debug, full-release]
-    services:
-      mysql:
-        image: mysql:8.4
-        env:
-          MYSQL_ROOT_PASSWORD: root-ci-password
-          MYSQL_DATABASE: isekai
-          MYSQL_USER: isekai
-          MYSQL_PASSWORD: isekai-ci-password
-        ports: ['3306:3306']
-        options: --health-cmd="mysqladmin ping -h localhost" --health-interval=10s --health-timeout=5s --health-retries=10
-      postgres:
-        image: postgres:17
-        env:
-          POSTGRES_DB: isekai
-          POSTGRES_USER: isekai
-          POSTGRES_PASSWORD: isekai-ci-password
-        ports: ['5432:5432']
-        options: --health-cmd="pg_isready -U isekai" --health-interval=10s --health-timeout=5s --health-retries=10
     steps:
       - uses: actions/checkout@v4
       - name: Install SDK dependencies
@@ -223,18 +214,119 @@ jobs:
               grep -q "ISEKAI_ACCELERATOR_GATE_OK owners=$owners jit=$jit capacity=$((owners*32))" "$log"
             done
           done
-      - name: Synchronous PostgreSQL pool across resident Fixed32 worlds
+      - name: Publish the exact tested Fixed32 binary for database gates
         if: matrix.sdk == 'full-release'
+        uses: actions/upload-artifact@v4
+        with:
+          name: fixed32-runtime
+          path: .build-isekai-tsrm/main-target/release/phrunner
+          if-no-files-found: error
+          retention-days: 3
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: isekai-tsrm-results-${{ matrix.sdk }}
+          path: isekai-tsrm-results
+
+  postgres-fixed32:
+    name: Fixed32 PostgreSQL isolation
+    needs: engine-fixed
+    if: github.event_name != 'workflow_dispatch' || inputs.database == 'both' || inputs.database == 'postgres'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_DB: isekai
+          POSTGRES_USER: isekai
+          POSTGRES_PASSWORD: isekai-ci-password
+        ports: ['5432:5432']
+        options: --health-cmd="pg_isready -U isekai" --health-interval=10s --health-timeout=5s --health-retries=10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install runtime shared-library dependencies
+        run: |
+          # Microsoft packages are unrelated to this Linux build. Keep
+          # signature validation and disable only Microsoft-only source files.
+          for source in /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; do
+            [ -f "$source" ] || continue
+            if grep -q 'packages\.microsoft\.com/' "$source" && ! grep -Eo 'https?://[^ /]+' "$source" | grep -qv 'packages\.microsoft\.com$'; then
+              sudo mv "$source" "$source.disabled"
+            fi
+          done
+          sudo apt-get -o Acquire::Retries=3 update
+          sudo apt-get install -y build-essential pkg-config autoconf bison re2c curl xz-utils libxml2-dev libssl-dev libcurl4-openssl-dev libonig-dev libicu-dev libpq-dev libzip-dev libjpeg-dev libpng-dev libfreetype6-dev libsodium-dev libsqlite3-dev zlib1g-dev gdb
+      - uses: actions/download-artifact@v4
+        with:
+          name: fixed32-runtime
+          path: fixed32-runtime
+      - name: Verify downloaded binary and runtime dependencies
+        run: |
+          set -euo pipefail
+          chmod +x fixed32-runtime/phrunner
+          ldd fixed32-runtime/phrunner | tee runtime-libraries.log
+          if grep -q 'not found' runtime-libraries.log; then exit 1; fi
+          mkdir -p isekai-tsrm-results
+      - name: Synchronous PostgreSQL pool across resident Fixed32 worlds
         shell: bash
         run: |
           set -euo pipefail
           for owners in 1 4; do
             log="isekai-tsrm-results/sync-pg-$owners.log"
-            timeout 100s python3 experiments/isekai-tsrm/sync-pg-client.py .build-isekai-tsrm/main-target/release/phrunner "$owners" 2>&1 | tee "$log"
+            timeout 100s python3 experiments/isekai-tsrm/sync-pg-client.py fixed32-runtime/phrunner "$owners" 2>&1 | tee "$log"
             grep -q "ISEKAI_SYNC_PG_GATE_OK owners=$owners" "$log"
           done
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: isekai-tsrm-postgres-results
+          path: |
+            isekai-tsrm-results
+            runtime-libraries.log
+
+  mysql-fixed32:
+    name: Fixed32 MySQL isolation
+    needs: engine-fixed
+    if: github.event_name != 'workflow_dispatch' || inputs.database == 'both' || inputs.database == 'mysql'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    services:
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_ROOT_PASSWORD: root-ci-password
+          MYSQL_DATABASE: isekai
+          MYSQL_USER: isekai
+          MYSQL_PASSWORD: isekai-ci-password
+        ports: ['3306:3306']
+        options: --health-cmd="mysqladmin ping -h localhost" --health-interval=10s --health-timeout=5s --health-retries=10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install runtime shared-library dependencies
+        run: |
+          # Microsoft packages are unrelated to this Linux build. Keep
+          # signature validation and disable only Microsoft-only source files.
+          for source in /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; do
+            [ -f "$source" ] || continue
+            if grep -q 'packages\.microsoft\.com/' "$source" && ! grep -Eo 'https?://[^ /]+' "$source" | grep -qv 'packages\.microsoft\.com$'; then
+              sudo mv "$source" "$source.disabled"
+            fi
+          done
+          sudo apt-get -o Acquire::Retries=3 update
+          sudo apt-get install -y build-essential pkg-config autoconf bison re2c curl xz-utils libxml2-dev libssl-dev libcurl4-openssl-dev libonig-dev libicu-dev libpq-dev libzip-dev libjpeg-dev libpng-dev libfreetype6-dev libsodium-dev libsqlite3-dev zlib1g-dev gdb
+      - uses: actions/download-artifact@v4
+        with:
+          name: fixed32-runtime
+          path: fixed32-runtime
+      - name: Verify downloaded binary and runtime dependencies
+        run: |
+          set -euo pipefail
+          chmod +x fixed32-runtime/phrunner
+          ldd fixed32-runtime/phrunner | tee runtime-libraries.log
+          if grep -q 'not found' runtime-libraries.log; then exit 1; fi
+          mkdir -p isekai-tsrm-results
       - name: Synchronous MySQL physical pool across resident Fixed32 worlds
-        if: matrix.sdk == 'full-release'
         shell: bash
         env:
           ISEKAI_MYSQL_SERVICE: ${{ job.services.mysql.id }}
@@ -242,11 +334,13 @@ jobs:
           set -euo pipefail
           for owners in 1 4; do
             log="isekai-tsrm-results/sync-mysql-$owners.log"
-            timeout 100s python3 experiments/isekai-tsrm/sync-mysql-client.py .build-isekai-tsrm/main-target/release/phrunner "$owners" 2>&1 | tee "$log"
+            timeout 100s python3 experiments/isekai-tsrm/sync-mysql-client.py fixed32-runtime/phrunner "$owners" 2>&1 | tee "$log"
             grep -q "ISEKAI_SYNC_MYSQL_GATE_OK owners=$owners" "$log"
           done
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: isekai-tsrm-results-${{ matrix.sdk }}
-          path: isekai-tsrm-results
+          name: isekai-tsrm-mysql-results
+          path: |
+            isekai-tsrm-results
+            runtime-libraries.log
