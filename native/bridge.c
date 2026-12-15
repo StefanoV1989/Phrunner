@@ -903,7 +903,7 @@ typedef enum {
 static __thread int pr_phase_enabled;
 #ifdef SAKER_FIXED32
 // Read once per owning OS thread, never from request-mutated PHP state.
-static __thread bool pr_opt_cache,pr_opt_sync;
+static __thread bool pr_opt_cache,pr_opt_sync,pr_opt_restore_plan;
 #endif
 static __thread uint64_t pr_phase_ns[PR_PHASE_COUNT],pr_phase_calls[PR_PHASE_COUNT];
 static inline uint64_t pr_phase_begin(void){
@@ -2090,7 +2090,26 @@ static bool pr_static_default_plain(zval *v,unsigned depth,size_t *budget){
         default:return false;
     }
 }
-static int pr_static_preflight(size_t *budget){
+typedef struct { zval *target,*before; bool late; } pr_static_write;
+typedef struct { pr_static_write *items; uint32_t count,capacity; bool fallback; } pr_static_write_plan;
+static bool pr_restore_plan_enabled(void){
+#ifdef SAKER_FIXED32
+    return pr_warm_owner&&pr_opt_restore_plan;
+#else
+    return false;
+#endif
+}
+static void pr_static_write_add(pr_static_write_plan *plan,zval *target,zval *before,bool late){
+    if(!plan||plan->fallback)return;
+    if(plan->count>=8192){plan->fallback=true;return;}
+    if(plan->count==plan->capacity){
+        uint32_t next=plan->capacity?plan->capacity*2:16;
+        plan->items=plan->items?erealloc(plan->items,next*sizeof(pr_static_write)):emalloc(next*sizeof(pr_static_write));
+        plan->capacity=next;
+    }
+    plan->items[plan->count++]=(pr_static_write){target,before,late};
+}
+static int pr_static_preflight(size_t *budget,pr_static_write_plan *writes){
     if(!persistent_class_statics)return 0;
     int ok=1;unsigned logged=0;
     zend_class_entry *ce;
@@ -2124,6 +2143,12 @@ static int pr_static_preflight(size_t *budget){
                     (pr_global_value_same(before,v)||
                      (Z_TYPE_P(before)!=IS_UNDEF&&pr_plain_restore_value(raw,0,budget)));
             }
+            if(supported&&writes){
+                // Only direct validated slots. Inherited aliases are audited
+                // through their owner; any ambiguous case uses old apply.
+                if(raw!=v||Z_TYPE_P(raw)==IS_INDIRECT)writes->fallback=true;
+                else if(!pr_global_value_same(before,v))pr_static_write_add(writes,raw,before,!p);
+            }
             if(!supported){
                 if(logged++<40)fprintf(stderr,"SAKER_NATIVE_STATIC_UNRESTORABLE class=%s slot=%u late=%d before=%u current=%u\n",ZSTR_VAL(ce->name),i,p?0:1,(unsigned)Z_TYPE_P(before),(unsigned)Z_TYPE_P(v));
                 ok=0;
@@ -2133,7 +2158,20 @@ static int pr_static_preflight(size_t *budget){
     }ZEND_HASH_FOREACH_END();
     return ok;
 }
-static void pr_static_apply(void){
+static void pr_static_apply(pr_static_write_plan *writes){
+    if(writes&&!writes->fallback){
+        // Preflight audited all slots. Object restore and these writes run
+        // with GC disabled and only callback-free value destruction allowed.
+        // A duplicate class alias may name the same slot; recheck equality.
+        for(uint32_t i=0;i<writes->count;i++){
+            pr_static_write *w=&writes->items[i];
+            if(pr_global_value_same(w->before,w->target))continue;
+            zval_ptr_dtor(w->target);
+            if(w->late){ZVAL_COPY_OR_DUP(w->target,w->before);}
+            else{ZVAL_COPY(w->target,w->before);}
+        }
+        return;
+    }
     pr_boot_static *p;
     ZEND_HASH_FOREACH_PTR(persistent_class_statics,p){
         for(uint32_t i=0;i<p->count;i++){
@@ -2477,6 +2515,16 @@ static void pr_fiber_fail_closed(void){
 static int pr_verify_request_objects(void){
     zend_objects_store *store=&EG(objects_store);
     bool survivor=false,gc_safe=true;
+    // The original GC-safety scan is only relevant if a survivor exists.
+    // Membership must still be verified for every live object; no trust in
+    // allocation counts, handles or user-level declarations.
+    if(pr_restore_plan_enabled()){
+        for(uint32_t i=1;i<store->top;i++){
+            zend_object *obj=store->object_buckets[i];
+            if(obj&&IS_OBJ_VALID(obj)&&!pr_tracked_object(obj)){survivor=true;break;}
+        }
+        if(!survivor)return 1;
+    }
     for(uint32_t i=1;i<store->top;i++){
         zend_object *obj=store->object_buckets[i];
         if(!obj||!IS_OBJ_VALID(obj))continue;
@@ -2516,13 +2564,15 @@ static int pr_verify_request_objects(void){
 static int pr_boot_state_restore(void){
     size_t budget=65536;
     HashTable plan;zend_hash_init(&plan,16,NULL,NULL,0);
+    pr_static_write_plan writes={0};
+    pr_static_write_plan *selected=pr_restore_plan_enabled()?&writes:NULL;
     // All phases are read-only before apply. Report independent failures
     // even when another phase already requires recycling this world.
     uint64_t phase=pr_phase_begin();
     int objects_ok=pr_object_preflight(&budget);
     pr_phase_end(PR_PHASE_OBJECT_CHECK,phase);
     phase=pr_phase_begin();
-    int statics_ok=budget&&!EG(exception)&&pr_static_preflight(&budget);
+    int statics_ok=budget&&!EG(exception)&&pr_static_preflight(&budget,selected);
     pr_phase_end(PR_PHASE_STATIC_CHECK,phase);
     phase=pr_phase_begin();
     int functions_ok=budget&&!EG(exception)&&pr_function_preflight(&plan,&budget);
@@ -2533,7 +2583,7 @@ static int pr_boot_state_restore(void){
         bool gc_was_enabled=gc_enabled();
         gc_enable(false);
         phase=pr_phase_begin();pr_object_apply();pr_phase_end(PR_PHASE_OBJECT_APPLY,phase);
-        phase=pr_phase_begin();pr_static_apply();pr_phase_end(PR_PHASE_STATIC_APPLY,phase);
+        phase=pr_phase_begin();pr_static_apply(selected);pr_phase_end(PR_PHASE_STATIC_APPLY,phase);
         phase=pr_phase_begin();pr_function_apply(&plan);pr_phase_end(PR_PHASE_FUNCTION_APPLY,phase);
         gc_enable(gc_was_enabled);
         if(EG(exception))fprintf(stderr,"SAKER_NATIVE_RESTORE_EXCEPTION\n");
@@ -2544,6 +2594,7 @@ static int pr_boot_state_restore(void){
         pr_phase_end(PR_PHASE_WEAKMAP,phase);
     }
     zend_hash_destroy(&plan);
+    if(writes.items)efree(writes.items);
     return ok;
 }
 static void pr_shutdown_trace(const char *phase){
@@ -3500,6 +3551,8 @@ int pr_fixed32_warm_begin(int id,const pr_request *req,pr_response *res,const ch
         pr_phase_enabled=value&&strcmp(value,"1")==0;
         value=getenv("SAKER_ISEKAI_CACHE");pr_opt_cache=value&&strcmp(value,"1")==0;
         value=getenv("SAKER_ISEKAI_SYNC_ONLY");pr_opt_sync=value&&strcmp(value,"1")==0;
+        value=getenv("ISEKAI_RESTORE_PLAN");pr_opt_restore_plan=value&&strcmp(value,"1")==0;
+        if(pr_opt_restore_plan)fprintf(stderr,"ISEKAI_RESTORE_PLAN_ENABLED\n");
         if(pr_opt_cache||pr_opt_sync)fprintf(stderr,"ISEKAI_OPTIMIZATION cache=%d sync_only=%d\n",(int)pr_opt_cache,(int)pr_opt_sync);
         profile_initialized=1;
     }

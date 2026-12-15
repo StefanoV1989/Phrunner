@@ -23,9 +23,10 @@ single='--single' in sys.argv[7:]
 direct='--direct' in sys.argv[7:]
 neutral='--neutral' in sys.argv[7:]
 dispatcher='--dispatcher' in sys.argv[7:]
+restore_plan='--restore-plan' in sys.argv[7:]
 adapter_profile='--adapter-profile' in sys.argv[7:]
 assert not dispatcher or (neutral and framework=='symfony')
-assert not set(sys.argv[7:])-{'--tracing','--profile','--adaptive','--cache','--sync','--benchmark','--prewarm','--legacy','--native-warm','--single','--direct','--neutral','--focused','--dispatcher','--adapter-profile'}
+assert not set(sys.argv[7:])-{'--tracing','--profile','--adaptive','--cache','--sync','--benchmark','--prewarm','--legacy','--native-warm','--single','--direct','--neutral','--focused','--dispatcher','--adapter-profile','--restore-plan'}
 assert not (legacy and native_warm) and not ((legacy or native_warm) and (adaptive or prewarm or sync_only or cache_enabled or single or profile))
 assert not single or (adaptive and prewarm)
 assert not (profile and benchmark) and (not (profile or adaptive or cache_enabled or sync_only or benchmark) or tracing)
@@ -75,6 +76,7 @@ echo json_encode($ids,JSON_THROW_ON_ERROR);$k->shutdown();"""
         if neutral:e['ISEKAI_SYMFONY_NEUTRAL_SERVICES']='1'
         if dispatcher:e['ISEKAI_SYMFONY_PREWARM_DISPATCHER']='1'
         if adapter_profile:e['ISEKAI_ADAPTER_PHASE_PROFILE']='1'
+        if restore_plan:e['ISEKAI_RESTORE_PLAN']='1'
         if mode=='fixed32':
             e['SAKER_EXPERIMENTAL_FIXED32']='1'
             e['SAKER_TRACE_WARM_SHUTDOWN']='1'
@@ -202,7 +204,7 @@ echo json_encode($ids,JSON_THROW_ON_ERROR);$k->shutdown();"""
                                 load(2)
                                 cpu_before=time.monotonic()
                                 row=load(5)
-                                row.update(concurrency=c,repeat=repeat,variant=output.name,adaptive=adaptive,prewarm=prewarm,cache=cache_enabled,sync=sync_only,legacy=legacy,native_warm=native_warm,single=single,direct=direct,neutral=neutral,dispatcher=dispatcher,wall_s=time.monotonic()-cpu_before)
+                                row.update(concurrency=c,repeat=repeat,variant=output.name,adaptive=adaptive,prewarm=prewarm,cache=cache_enabled,sync=sync_only,legacy=legacy,native_warm=native_warm,single=single,direct=direct,neutral=neutral,dispatcher=dispatcher,restore_plan=restore_plan,wall_s=time.monotonic()-cpu_before)
                                 samples.append(row)
                                 print('ISEKAI_OPTIMIZED_SAMPLE',framework,json.dumps(row),flush=True)
                                 (output/'samples.json').write_text(json.dumps(samples,indent=2))
@@ -216,6 +218,7 @@ echo json_encode($ids,JSON_THROW_ON_ERROR);$k->shutdown();"""
                             list(pool.map(sample,range(4096)))
                         assert {call(cases[i%len(cases)])['boot'] for i in range(64)}<=boots
                     print('ISEKAI_FRAMEWORK_TRACING_OK',framework,json.dumps(status),flush=True)
+                if restore_plan:assert 'ISEKAI_RESTORE_PLAN_ENABLED' in log.read_text()
                 assert 'SAKER_NATIVE_RECYCLE' not in log.read_text() if mode=='fixed32' else True
                 print('ISEKAI_FRAMEWORK_GATE_OK',framework,mode,'boots='+str(len(boots)),flush=True)
                 (output/(mode+'.json')).write_text(json.dumps({'framework':framework,'mode':mode,'boots':len(boots),'rows':rows},indent=2))

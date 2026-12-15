@@ -618,7 +618,7 @@ jobs:
           esac
           printf '{"name":"saker/competitive-fixture","require":{"%s":"%s"},"config":{"platform":{"php":"8.5.13"}}}\n' "$package" "$version" > "$RUNNER_TEMP/framework-vendor/composer.json"
           suite_extra=()
-          if [[ "${{ contains(github.event.head_commit.message, '[isekai-optimized]') }}" == true ]]; then
+          if [[ "${{ contains(github.event.head_commit.message, '[isekai-optimized]') || contains(github.event.head_commit.message, '[isekai-restore-plan]') }}" == true ]]; then
             case "$FRAMEWORK" in
               laravel)
                 printf '%s\n' '{"name":"saker/competitive-fixture","require":{"laravel/framework":"13.46.0","laravel/octane":"2.27.0"},"config":{"platform":{"php":"8.5.13"}}}' > "$RUNNER_TEMP/framework-vendor/composer.json"
@@ -677,6 +677,25 @@ jobs:
               sync-prewarm) args=(--adaptive --cache --sync --prewarm) ;;
             esac
             timeout 500s python3 -u experiments/isekai-tsrm/framework-client.py fixed32-runtime/phrunner fixed32-cli/php "$RUNNER_TEMP/framework-app" "$RUNNER_TEMP/framework-suite.json" '${{ matrix.framework }}' "framework-results/bench-$variant" --tracing --benchmark "${args[@]}" 2>&1 | tee "framework-results/bench-$variant.log"
+          done
+      - name: Matched Warm and native restore-plan A/B
+        if: contains(github.event.head_commit.message, '[isekai-restore-plan]')
+        run: |
+          set -euo pipefail
+          sudo apt-get install -y wrk
+          client=experiments/isekai-tsrm/framework-client.py
+          common=(fixed32-runtime/phrunner fixed32-cli/php "$RUNNER_TEMP/framework-app" "$RUNNER_TEMP/framework-suite.json" '${{ matrix.framework }}')
+          for variant in legacy baseline planned; do
+            args=()
+            if [[ "$variant" == legacy ]]; then
+              args=(--legacy)
+            else
+              args=(--adaptive --cache --sync --prewarm --direct)
+              if [[ '${{ matrix.framework }}' == symfony ]]; then args+=(--neutral --dispatcher); fi
+              if [[ "$variant" == planned ]]; then args+=(--restore-plan); fi
+              timeout 120s python3 -u "$client" "${common[@]}" "framework-results/profile-$variant" --tracing --profile "${args[@]}" 2>&1 | tee "framework-results/profile-$variant.log"
+            fi
+            timeout 500s python3 -u "$client" "${common[@]}" "framework-results/bench-$variant" --tracing --benchmark --focused "${args[@]}" 2>&1 | tee "framework-results/bench-$variant.log"
           done
       - name: Native crash backtrace
         if: always()
