@@ -12,7 +12,13 @@ final class Symfony
     public static function serve(callable $factory, bool $warm = false, ?callable $reset = null, bool $sandbox = false): bool
     {
         if ($sandbox) return SymfonySandbox::serve($factory, $reset);
-        return Http::register($factory, static function (Kernel $kernel, Request $request) use ($warm, $reset): Response {
+        $boot = static function () use ($factory, $warm): Kernel {
+            $kernel = $factory();
+            // FrameworkBundle registers its error handler during boot.
+            if ($warm && getenv('SAKER_EXPERIMENTAL_FIXED32') === '1') $kernel->boot();
+            return $kernel;
+        };
+        return Http::register($boot, static function (Kernel $kernel, Request $request) use ($warm, $reset): Response {
             try {
                 $response = $kernel->handle($request);
                 $kernel->terminate($request, $response);

@@ -53,7 +53,8 @@ final class Laravel
     public static function serve(callable $factory, bool $warm = false, ?callable $reset = null, bool $sandbox = false): bool
     {
         if ($sandbox) return LaravelSandbox::serve($factory,$reset);
-        $boot = static function () use ($factory, $warm): Application {
+        $nativeWarm = $warm && getenv('SAKER_EXPERIMENTAL_FIXED32') === '1';
+        $boot = static function () use ($factory, $warm, $nativeWarm): Application|array {
             $app = $factory();
             Application::setInstance($app);
             Facade::clearResolvedInstances();
@@ -62,9 +63,24 @@ final class Laravel
                 $app->instance('request', LaravelRequest::create('/'));
                 $app->make(Kernel::class)->bootstrap();
             }
+            if ($nativeWarm) {
+                // Capture only neutral container registries in this owning world.
+                $baseline = (static function (Application $app): array {
+                    return [
+                        'resolved'=>$app->resolved, 'bindings'=>$app->bindings,
+                        'instances'=>$app->instances, 'scopedInstances'=>$app->scopedInstances,
+                        'aliases'=>$app->aliases, 'abstractAliases'=>$app->abstractAliases,
+                        'checkedForAttributeBindings'=>$app->checkedForAttributeBindings,
+                        'checkedForSingletonOrScopedAttributes'=>$app->checkedForSingletonOrScopedAttributes,
+                    ];
+                })->bindTo(null, \Illuminate\Container\Container::class)($app);
+                return [$app, $baseline];
+            }
             return $app;
         };
-        return Http::register($boot, static function (Application $app, Request $request) use ($warm, $reset): Response {
+        return Http::register($boot, static function (Application|array $resident, Request $request) use ($warm, $reset, $nativeWarm): Response {
+            if ($nativeWarm) [$app, $baseline] = $resident;
+            else $app = $resident;
             $kernel = $app->make(Kernel::class);
             $request = LaravelRequest::createFromBase($request);
             try {
@@ -89,8 +105,15 @@ final class Laravel
                         (function () { $this->currentRequest = null; $this->current = null; })->call($router);
                     }
                     $app->forgetInstance('route');
-                    $app->instance('request', LaravelRequest::create('/'));
+                    $app->instance('request', $nativeWarm ? $baseline['instances']['request'] : LaravelRequest::create('/'));
                     if (class_exists(\Illuminate\Support\Once::class, false)) \Illuminate\Support\Once::flush();
+                    if ($nativeWarm) {
+                        // Restore known Laravel registries after lifecycle and DB
+                        // cleanup. Native nested object and global guards remain.
+                        (static function (Application $app, array $baseline): void {
+                            foreach ($baseline as $name => $value) $app->{$name} = $value;
+                        })->bindTo(null, \Illuminate\Container\Container::class)($app, $baseline);
+                    }
                     if (!$warm) $app->flush();
                 } finally {
                     Facade::clearResolvedInstances();
