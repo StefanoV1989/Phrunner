@@ -889,6 +889,45 @@ static uint64_t pr_now_ns(void) {
 static uint64_t pr_elapsed(uint64_t start,uint64_t end) {
     return start && end>=start ? end-start : 0;
 }
+// Opt-in aggregate native phase diagnostics. Owner-local counters, no Zend
+// pointers, no per-request logging, no changes to cleanup or admission.
+// Phases can be inclusive; nested subphases must not be summed twice.
+typedef enum {
+    PR_PHASE_SELECT, PR_PHASE_BOOT, PR_PHASE_PREPARE, PR_PHASE_DISPATCH,
+    PR_PHASE_CLEANUP, PR_PHASE_RUNTIME, PR_PHASE_GLOBALS, PR_PHASE_RESTORE,
+    PR_PHASE_OBJECT_CHECK, PR_PHASE_STATIC_CHECK, PR_PHASE_FUNCTION_CHECK,
+    PR_PHASE_OBJECT_APPLY, PR_PHASE_STATIC_APPLY, PR_PHASE_FUNCTION_APPLY,
+    PR_PHASE_SURVIVORS, PR_PHASE_WEAKMAP, PR_PHASE_FINALIZE, PR_PHASE_ROOT,
+    PR_PHASE_COUNT
+} pr_phase;
+static __thread int pr_phase_enabled;
+static __thread uint64_t pr_phase_ns[PR_PHASE_COUNT],pr_phase_calls[PR_PHASE_COUNT];
+static inline uint64_t pr_phase_begin(void){
+    return pr_phase_enabled?pr_now_ns():0;
+}
+static inline void pr_phase_end(pr_phase phase,uint64_t start){
+    if(start){pr_phase_ns[phase]+=pr_elapsed(start,pr_now_ns());pr_phase_calls[phase]++;}
+}
+static inline int pr_phase_call(pr_phase phase,int (*fn)(void)){
+    uint64_t start=pr_phase_begin();
+    int result=fn();
+    pr_phase_end(phase,start);
+    return result;
+}
+#ifdef SAKER_FIXED32
+static void pr_phase_dump(void){
+    static const char *const names[PR_PHASE_COUNT]={
+        "select","bootstrap","prepare","dispatch","cleanup","runtime","globals","restore",
+        "object_check","static_check","function_check","object_apply","static_apply",
+        "function_apply","survivors","weakmap_recheck","finalize","root"
+    };
+    if(!pr_phase_enabled)return;
+    for(unsigned i=0;i<PR_PHASE_COUNT;i++)
+        if(pr_phase_calls[i])fprintf(stderr,"ISEKAI_PHASE_PROFILE phase=%s calls=%llu ns=%llu\n",names[i],
+            (unsigned long long)pr_phase_calls[i],(unsigned long long)pr_phase_ns[i]);
+    pr_phase_enabled=0;
+}
+#endif
 int pr_execute(const pr_request *req, pr_response *res) {
     pr_context context={req,res,0,0,0};
     volatile int started=0, failed=0;
@@ -2408,20 +2447,30 @@ static int pr_boot_state_restore(void){
     HashTable plan;zend_hash_init(&plan,16,NULL,NULL,0);
     // All phases are read-only before apply. Report independent failures
     // even when another phase already requires recycling this world.
+    uint64_t phase=pr_phase_begin();
     int objects_ok=pr_object_preflight(&budget);
+    pr_phase_end(PR_PHASE_OBJECT_CHECK,phase);
+    phase=pr_phase_begin();
     int statics_ok=budget&&!EG(exception)&&pr_static_preflight(&budget);
+    pr_phase_end(PR_PHASE_STATIC_CHECK,phase);
+    phase=pr_phase_begin();
     int functions_ok=budget&&!EG(exception)&&pr_function_preflight(&plan,&budget);
+    pr_phase_end(PR_PHASE_FUNCTION_CHECK,phase);
     int ok=!persistent_opaque_bootstrap&&objects_ok&&statics_ok&&functions_ok;
     if(!ok)fprintf(stderr,"SAKER_NATIVE_PREFLIGHT_SUMMARY opaque=%d objects=%d statics=%d functions=%d\n",(int)persistent_opaque_bootstrap,objects_ok,statics_ok,functions_ok);
     if(ok){
         bool gc_was_enabled=gc_enabled();
         gc_enable(false);
-        pr_object_apply();pr_static_apply();pr_function_apply(&plan);
+        phase=pr_phase_begin();pr_object_apply();pr_phase_end(PR_PHASE_OBJECT_APPLY,phase);
+        phase=pr_phase_begin();pr_static_apply();pr_phase_end(PR_PHASE_STATIC_APPLY,phase);
+        phase=pr_phase_begin();pr_function_apply(&plan);pr_phase_end(PR_PHASE_FUNCTION_APPLY,phase);
         gc_enable(gc_was_enabled);
         if(EG(exception))fprintf(stderr,"SAKER_NATIVE_RESTORE_EXCEPTION\n");
-        ok=!EG(exception)&&pr_verify_request_objects();
+        ok=!EG(exception)&&pr_phase_call(PR_PHASE_SURVIVORS,pr_verify_request_objects);
+        phase=pr_phase_begin();
         for(uint32_t i=0;ok&&i<persistent_objects_count;i++)
             if(persistent_objects[i].weakmap_entries&&!pr_weakmap_compare(&persistent_objects[i]))ok=0;
+        pr_phase_end(PR_PHASE_WEAKMAP,phase);
     }
     zend_hash_destroy(&plan);
     return ok;
@@ -3040,11 +3089,11 @@ static int pr_native_http_cleanup(pr_response *res,zend_long resource_floor,vola
         pr_http_end_sapi();
         *stage="session-ini-restore";
         good=pr_session_restore_ini()&&!EG(exception)&&!res->failed;
-        if(good&&!*recycle&&!pr_runtime_restore()){
+        if(good&&!*recycle&&!pr_phase_call(PR_PHASE_RUNTIME,pr_runtime_restore)){
             fprintf(stderr,"SAKER_NATIVE_RECYCLE stage=runtime-state\n");*recycle=1;
-        }else if(good&&!*recycle&&!pr_global_matches()){
+        }else if(good&&!*recycle&&!pr_phase_call(PR_PHASE_GLOBALS,pr_global_matches)){
             fprintf(stderr,"SAKER_NATIVE_RECYCLE stage=bootstrap-globals\n");*recycle=1;
-        }else if(good&&!*recycle&&!pr_boot_state_restore()){
+        }else if(good&&!*recycle&&!pr_phase_call(PR_PHASE_RESTORE,pr_boot_state_restore)){
             fprintf(stderr,"SAKER_NATIVE_RECYCLE stage=bootstrap-objects\n");*recycle=1;
         }
         EG(error_reporting)=persistent_error_reporting;
@@ -3290,8 +3339,12 @@ static void pr_fixed32_warm_finish_selected(pr_fixed32_slot *s,int success,const
             zval_ptr_dtor(&s->warm_fiber);ZVAL_UNDEF(&s->warm_fiber);
         }
         if(pr_has_retained_fiber())pr_fiber_fail_closed();
+        uint64_t phase=pr_phase_begin();
         if(good)good=pr_native_http_cleanup(res,s->warm_resource_floor,&recycle,&stage);
+        pr_phase_end(PR_PHASE_CLEANUP,phase);
+        phase=pr_phase_begin();
         pr_native_http_finalize(&good);
+        pr_phase_end(PR_PHASE_FINALIZE,phase);
     } zend_catch { F32_CHECK(0,"warm cleanup bailout"); } zend_end_try();
     s->warm_rc=pr_native_http_result(res,good,recycle,(const char *)stage);
     F32_CHECK(!SG(server_context),"warm logical SAPI detached");
@@ -3307,6 +3360,7 @@ static int pr_fixed32_warm_step(pr_fixed32_slot *s,int start,int cancel){
     zval result,arg,ignored;
     ZVAL_UNDEF(&result);ZVAL_UNDEF(&arg);ZVAL_UNDEF(&ignored);
     volatile int wait=0,good=0;
+    uint64_t phase=pr_phase_begin();
     F32_CHECK(!zend_fiber_switch_blocked()&&!EG(current_execute_data),"warm owner fiber boundary");
     zend_first_try {
         zend_execute_data *frame=pr_http_enter_boundary();
@@ -3338,18 +3392,30 @@ static int pr_fixed32_warm_step(pr_fixed32_slot *s,int start,int cancel){
         if(!Z_ISUNDEF(ignored))zval_ptr_dtor(&ignored);
         if(!Z_ISUNDEF(result))zval_ptr_dtor(&result);
     } zend_catch { F32_CHECK(0,"warm dispatch bailout"); } zend_end_try();
+    pr_phase_end(PR_PHASE_DISPATCH,phase);
     if(!wait)pr_fixed32_warm_finish_selected(s,good,cancel?"disconnect":"dispatch");
     else F32_CHECK(SG(server_context)==&s->context&&!EG(current_execute_data)&&!EG(active_fiber),"warm suspended root boundary");
     return wait;
 }
 int pr_fixed32_warm_begin(int id,const pr_request *req,pr_response *res,const char *path,uint64_t generation){
+    static __thread int profile_initialized;
+    if(!profile_initialized){
+        const char *value=getenv("SAKER_ISEKAI_PHASE_PROFILE");
+        pr_phase_enabled=value&&strcmp(value,"1")==0;
+        profile_initialized=1;
+    }
+    uint64_t phase=pr_phase_begin();
     pr_fixed32_warm_select(id);
+    pr_phase_end(PR_PHASE_SELECT,phase);
     pr_fixed32_slot *s=&pr_fixed32_slots[id];
     F32_CHECK(!s->live&&Z_ISUNDEF(s->warm_fiber),"warm free slot");
     s->context=(pr_context){req,res,0,0,0};s->live=1;s->warm_rc=-1;s->warm_resource_floor=0;
     if(!persistent_started||persistent_generation!=generation||persistent_count>=10000)
         fprintf(stderr,"ISEKAI_WARM_SLOT_BOOT slot=%d generation=%llu\n",id,(unsigned long long)generation);
-    if(pr_persistent_prepare(req,res,path,generation)!=0){
+    phase=pr_phase_begin();
+    int boot_status=pr_persistent_prepare(req,res,path,generation);
+    pr_phase_end(PR_PHASE_BOOT,phase);
+    if(boot_status!=0){
         res->failed=1;res->execution_failed=1;
         F32_CHECK(!persistent_started&&!SG(server_context),"warm bootstrap failure detached");
         pr_fixed32_warm_root();return 0;
@@ -3357,20 +3423,28 @@ int pr_fixed32_warm_begin(int id,const pr_request *req,pr_response *res,const ch
     pr_diagnostic_mode=req->diagnostic_mode;pr_diagnostic_response=pr_diagnostic_mode?res:NULL;
     const char *volatile stage="bootstrap-http-cleanup";
     volatile int prepared=0;
+    phase=pr_phase_begin();
     zend_first_try {
         prepared=pr_native_http_prepare(req,&s->context,&s->warm_resource_floor,&stage);
     } zend_catch { F32_CHECK(0,"warm prepare bailout"); } zend_end_try();
+    pr_phase_end(PR_PHASE_PREPARE,phase);
     int wait=0;
     if(prepared)wait=pr_fixed32_warm_step(s,1,0);
     else pr_fixed32_warm_finish_selected(s,0,(const char *)stage);
-    pr_fixed32_warm_root();return wait;
+    phase=pr_phase_begin();
+    pr_fixed32_warm_root();
+    pr_phase_end(PR_PHASE_ROOT,phase);return wait;
 }
 int pr_fixed32_warm_resume(int id,int cancel){
+    uint64_t phase=pr_phase_begin();
     pr_fixed32_warm_select(id);
+    pr_phase_end(PR_PHASE_SELECT,phase);
     pr_fixed32_slot *s=&pr_fixed32_slots[id];
     F32_CHECK(s->live&&!Z_ISUNDEF(s->warm_fiber)&&SG(server_context)==&s->context,"warm live resume");
     int wait=pr_fixed32_warm_step(s,0,cancel);
-    pr_fixed32_warm_root();return wait;
+    phase=pr_phase_begin();
+    pr_fixed32_warm_root();
+    pr_phase_end(PR_PHASE_ROOT,phase);return wait;
 }
 int pr_fixed32_warm_end(int id){
     pr_fixed32_root_check();
@@ -3383,6 +3457,7 @@ int pr_fixed32_warm_end(int id){
 }
 void pr_fixed32_warm_shutdown(void){
     pr_fixed32_root_check();
+    pr_phase_dump();
     for(int id=0;id<PR_FIXED32_CAP;id++){
         if(!pr_fixed32_slots[id].created)continue;
         F32_CHECK(!pr_fixed32_slots[id].live,"warm drained slot");

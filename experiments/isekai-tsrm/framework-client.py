@@ -9,7 +9,8 @@ framework=sys.argv[5]
 output=pathlib.Path(sys.argv[6]).resolve();output.mkdir(parents=True,exist_ok=True)
 assert framework in ('laravel','symfony')
 tracing='--tracing' in sys.argv[7:]
-assert not set(sys.argv[7:])-{'--tracing'}
+profile='--profile' in sys.argv[7:]
+assert not set(sys.argv[7:])-{'--tracing','--profile'} and (not profile or tracing)
 with tempfile.TemporaryDirectory(prefix='isekai-real-framework-') as td:
     root=pathlib.Path(td)
     ini=root/'php.ini'
@@ -37,6 +38,7 @@ $app->instance('request',\Illuminate\Http\Request::create('/')); $app->make(\Ill
             e['SAKER_EXPERIMENTAL_FIXED32']='1'
             e['SAKER_TRACE_WARM_SHUTDOWN']='1'
             if tracing:e['SAKER_EXPERIMENTAL_FIXED32_ACCELERATOR']='1'
+            if profile:e['SAKER_ISEKAI_PHASE_PROFILE']='1'
         else:e.pop('SAKER_EXPERIMENTAL_FIXED32',None)
         with socket.socket() as s:
             s.bind(('127.0.0.1',0));port=s.getsockname()[1]
@@ -97,6 +99,13 @@ $app->instance('request',\Illuminate\Http\Request::create('/')); $app->make(\Ill
                     for workload in suite['workloads']:
                         assert endpoint(workload['path']).decode()==workload['expected']
                     assert {call(cases[i%len(cases)])['boot'] for i in range(64)}<=boots
+                    if profile:
+                        workload=suite['workloads'][0]
+                        def sample(_):
+                            assert endpoint(workload['path']).decode()==workload['expected']
+                        with concurrent.futures.ThreadPoolExecutor(max_workers=16) as pool:
+                            list(pool.map(sample,range(4096)))
+                        assert {call(cases[i%len(cases)])['boot'] for i in range(64)}<=boots
                     print('ISEKAI_FRAMEWORK_TRACING_OK',framework,json.dumps(status),flush=True)
                 assert 'SAKER_NATIVE_RECYCLE' not in log.read_text() if mode=='fixed32' else True
                 print('ISEKAI_FRAMEWORK_GATE_OK',framework,mode,'boots='+str(len(boots)),flush=True)
@@ -109,3 +118,14 @@ $app->instance('request',\Illuminate\Http\Request::create('/')); $app->make(\Ill
                 print('ISEKAI_FRAMEWORK_SHUTDOWN_FAILED',framework,mode,p.returncode,flush=True)
                 for line in log.read_text().splitlines()[-35:]:print(line,flush=True)
             assert p.returncode==0,(mode,p.returncode,log.read_text()[-12000:])
+
+            if profile:
+                phases={}
+                for name,calls,ns in re.findall(r'ISEKAI_PHASE_PROFILE phase=(\w+) calls=(\d+) ns=(\d+)',log.read_text()):
+                    assert name not in phases,name
+                    phases[name]={'calls':int(calls),'total_ns':int(ns),'mean_us':int(ns)/int(calls)/1000}
+                required={'select','bootstrap','prepare','dispatch','cleanup','runtime','globals','restore','object_check','static_check','function_check','object_apply','static_apply','function_apply','survivors','weakmap_recheck','finalize','root'}
+                assert required<=set(phases) and all(phases[k]['calls']>=4096 for k in required),phases
+                assert 'SAKER_NATIVE_RECYCLE' not in log.read_text()
+                (output/'phase-profile.json').write_text(json.dumps(phases,indent=2))
+                print('ISEKAI_FRAMEWORK_PHASE_PROFILE',framework,json.dumps(phases),flush=True)

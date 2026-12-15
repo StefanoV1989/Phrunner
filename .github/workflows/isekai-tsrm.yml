@@ -616,6 +616,12 @@ jobs:
           ulimit -c unlimited
           timeout 500s python3 -u experiments/isekai-tsrm/framework-client.py fixed32-runtime/phrunner fixed32-cli/php "$RUNNER_TEMP/framework-app" "$RUNNER_TEMP/framework-suite.json" '${{ matrix.framework }}' framework-results 2>&1 | tee framework-results/gate.log
           grep -q 'ISEKAI_FRAMEWORK_GATE_OK ${{ matrix.framework }} fixed32 boots=32' framework-results/gate.log
+      - name: Opt-in native phase profile on real framework with tracing
+        if: contains(github.event.head_commit.message, '[isekai-phase-profile]')
+        run: |
+          set -euo pipefail
+          timeout 500s python3 -u experiments/isekai-tsrm/framework-client.py fixed32-runtime/phrunner fixed32-cli/php "$RUNNER_TEMP/framework-app" "$RUNNER_TEMP/framework-suite.json" '${{ matrix.framework }}' framework-results/profile --tracing --profile 2>&1 | tee framework-results/profile.log
+          grep -q 'ISEKAI_FRAMEWORK_PHASE_PROFILE ${{ matrix.framework }}' framework-results/profile.log
       - name: Native crash backtrace
         if: always()
         run: |
