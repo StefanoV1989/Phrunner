@@ -1,5 +1,7 @@
 <?php
 final class IsekaiWarmState { public int $value=7; public static int $counter=11; }
+class IsekaiLateStaticParent { public static array $shared=['neutral'=>true]; }
+final class IsekaiLateStaticChild extends IsekaiLateStaticParent { public static int $local=23; }
 function isekai_warm_check(bool $ok,string $message):void {
     if (!$ok) throw new LogicException($message);
 }
@@ -26,6 +28,10 @@ saker_on_request(static function() use($state):void {
     isekai_warm_check($_SERVER['HTTP_X_PROBE']==='h'.$token,'header');
     isekai_warm_check(!headers_sent(),'header state');
     if(isset($_GET['fail']))throw new RuntimeException('intentional request failure');
+    // Neither late static table was materialized in run_once.
+    isekai_warm_check(IsekaiLateStaticChild::$shared===['neutral'=>true]&&IsekaiLateStaticChild::$local===23,'late class statics restored');
+    IsekaiLateStaticChild::$shared=['token'=>$token];
+    IsekaiLateStaticChild::$local=$token;
     $state['object']->value=$token;IsekaiWarmState::$counter=$token;
     ini_set('precision','9');
     header('Content-Type: application/json');

@@ -1842,10 +1842,19 @@ static int pr_object_preflight(size_t *budget){
         }
         if(obj->handlers!=zend_get_std_object_handlers()||
            obj->ce->default_properties_count!=p->slots||
-           zend_object_is_lazy(obj)!=p->lazy){ok=0;continue;}
+           zend_object_is_lazy(obj)!=p->lazy){
+            if(logged++<24)fprintf(stderr,"SAKER_NATIVE_OBJECT_LAYOUT_CHANGED class=%s lazy_before=%d lazy_current=%d\n",ZSTR_VAL(obj->ce->name),(int)p->lazy,(int)zend_object_is_lazy(obj));
+            ok=0;continue;
+        }
         for(uint32_t k=0;k<p->slots;k++){
             zval *raw=OBJ_PROP_NUM(obj,k),*current=pr_global_value(raw);
-            if(p->direct[k]&&(raw!=current||Z_PROP_FLAG_P(raw)!=0)){ok=0;continue;}
+            if(p->direct[k]&&(raw!=current||Z_PROP_FLAG_P(raw)!=0)){
+                zend_property_info *info=obj->ce->properties_info_table?obj->ce->properties_info_table[k]:NULL;
+                const char *declaring=NULL,*property="unknown";size_t property_len=7;
+                if(info)zend_unmangle_property_name_ex(info->name,&declaring,&property,&property_len);
+                if(logged++<24)fprintf(stderr,"SAKER_NATIVE_OBJECT_SLOT_FLAGS class=%s slot=%u property=%.*s indirect=%d flags=%u\n",ZSTR_VAL(obj->ce->name),k,(int)property_len,property?property:"unknown",raw!=current,(unsigned)Z_PROP_FLAG_P(raw));
+                ok=0;continue;
+            }
             if(pr_global_value_same(&p->values[k],current))continue;
             if(!p->direct[k]||raw!=current||Z_PROP_FLAG_P(raw)!=0||
                !pr_plain_restore_value(&p->values[k],0,budget)||
@@ -1862,7 +1871,7 @@ static int pr_object_preflight(size_t *budget){
         // Preserve indirect declared-property entries. Only change
         // dynamic entries in an unshared, non-lazy standard object table.
         bool changed=false;
-        if(p->dynamic_aliased)return 0;
+        if(p->dynamic_aliased){fprintf(stderr,"SAKER_NATIVE_OBJECT_DYNAMIC_ALIAS class=%s\n",ZSTR_VAL(obj->ce->name));return 0;}
         if(obj->properties){
             zend_string *key;zend_ulong index;zval *value;
             ZEND_HASH_FOREACH_KEY_VAL(obj->properties,index,key,value){
@@ -1890,7 +1899,9 @@ static int pr_object_preflight(size_t *budget){
                 if(!pr_plain_restore_value(before,0,budget))return 0;
             }ZEND_HASH_FOREACH_END();
         }
-        if(changed&&(p->lazy||!obj->properties||GC_REFCOUNT(obj->properties)!=1))return 0;
+        if(changed&&(p->lazy||!obj->properties||GC_REFCOUNT(obj->properties)!=1)){
+            fprintf(stderr,"SAKER_NATIVE_OBJECT_DYNAMIC_TABLE class=%s\n",ZSTR_VAL(obj->ce->name));return 0;
+        }
     }
     return ok;
 }
@@ -1981,37 +1992,116 @@ static int pr_static_snapshot(void){
     }ZEND_HASH_FOREACH_END();
     return !EG(exception);
 }
+// A first-use static table has the same owning world and Zend-defined
+// defaults. Restore only direct, non-reference values with safe destruction;
+// inherited entries remain indirect and are restored through their owner.
+// No table reallocation, arbitrary alias traversal, or extension statics.
+static bool pr_late_static_enabled(void){
+#ifdef SAKER_FIXED32
+    return pr_warm_owner!=0;
+#else
+    return false;
+#endif
+}
+static bool pr_static_inherited_slot(zend_class_entry *ce,uint32_t i,zval *raw){
+    if(!pr_late_static_enabled()||Z_TYPE_P(raw)!=IS_INDIRECT||
+       Z_TYPE(ce->default_static_members_table[i])!=IS_INDIRECT)return false;
+    zend_class_entry *owner=ce;
+    // Match Zend's class_init_statics: every inherited slot points to the
+    // same direct slot in an ancestor, which is independently preflighted.
+    for(unsigned depth=0;depth<64;depth++){
+        owner=owner->parent;
+        if(!owner||owner->type!=ZEND_USER_CLASS||!(owner->ce_flags&ZEND_ACC_LINKED)||
+           i>=(uint32_t)owner->default_static_members_count||!CE_STATIC_MEMBERS(owner))return false;
+        zval *slot=&CE_STATIC_MEMBERS(owner)[i];
+        if(Z_TYPE_P(slot)==IS_INDIRECT){
+            if(Z_TYPE(owner->default_static_members_table[i])!=IS_INDIRECT||
+               Z_INDIRECT_P(slot)!=Z_INDIRECT_P(raw))return false;
+            continue;
+        }
+        return slot==Z_INDIRECT_P(raw)&&Z_TYPE_P(slot)!=IS_REFERENCE&&
+               Z_TYPE(owner->default_static_members_table[i])!=IS_INDIRECT;
+    }
+    return false;
+}
+static bool pr_static_default_plain(zval *v,unsigned depth,size_t *budget){
+    if(!*budget||depth>16)return false;
+    --*budget;
+    switch(Z_TYPE_P(v)){
+        case IS_NULL:case IS_FALSE:case IS_TRUE:case IS_LONG:case IS_DOUBLE:case IS_STRING:return true;
+        case IS_ARRAY:{
+            zval *child;
+            ZEND_HASH_FOREACH_VAL(Z_ARRVAL_P(v),child){
+                if(!pr_static_default_plain(child,depth+1,budget))return false;
+            }ZEND_HASH_FOREACH_END();
+            return true;
+        }
+        default:return false;
+    }
+}
 static int pr_static_preflight(size_t *budget){
     if(!persistent_class_statics)return 0;
+    int ok=1;unsigned logged=0;
     zend_class_entry *ce;
     ZEND_HASH_FOREACH_PTR(EG(class_table),ce){
         if(ce->type!=ZEND_USER_CLASS||ce->default_static_members_count<=0||!(ce->ce_flags&ZEND_ACC_LINKED))continue;
         zval *table=CE_STATIC_MEMBERS(ce);
         if(!table)continue;
         pr_boot_static *p=zend_hash_index_find_ptr(persistent_class_statics,(zend_ulong)(uintptr_t)ce);
-        if(!p||p->table!=table||p->count!=(uint32_t)ce->default_static_members_count){
-            fprintf(stderr,"SAKER_NATIVE_STATIC_BASELINE_MISSING class=%s\n",ZSTR_VAL(ce->name));return 0;
+        uint32_t count=ce->default_static_members_count;
+        if((p&&(p->table!=table||p->count!=count))||
+           (!p&&(!pr_late_static_enabled()||!(ce->ce_flags&ZEND_ACC_CONSTANTS_UPDATED)))){
+            if(logged++<40)fprintf(stderr,"SAKER_NATIVE_STATIC_BASELINE_MISSING class=%s\n",ZSTR_VAL(ce->name));
+            ok=0;continue;
         }
-        for(uint32_t i=0;i<p->count;i++){
-            zval *raw=&table[i],*v=pr_global_value(raw);
-            if(p->direct[i]&&raw!=v)return 0;
-            if(pr_global_value_same(&p->values[i],v))continue;
-            if(!p->direct[i]||raw!=v||!pr_plain_restore_value(&p->values[i],0,budget)||
-               !pr_plain_restore_value(raw,0,budget)){
-                fprintf(stderr,"SAKER_NATIVE_STATIC_UNRESTORABLE class=%s\n",ZSTR_VAL(ce->name));
-                return 0;
+        for(uint32_t i=0;i<count;i++){
+            zval *raw=&table[i];
+            if(pr_static_inherited_slot(ce,i,raw)&&(!p||!p->direct[i]))continue;
+            zval *v=pr_global_value(raw);
+            zval *before=p?&p->values[i]:&ce->default_static_members_table[i];
+            bool supported=true;
+            if(p){
+                if(p->direct[i]&&raw!=v)supported=false;
+                else if(!pr_global_value_same(before,v))
+                    supported=p->direct[i]&&raw==v&&
+                        pr_plain_restore_value(before,0,budget)&&pr_plain_restore_value(raw,0,budget);
+            }else{
+                // A new table must contain only direct slots or validated
+                // inherited aliases. Even unchanged unsupported defaults fail.
+                supported=raw==v&&Z_TYPE_P(before)!=IS_INDIRECT&&
+                    (Z_TYPE_P(before)==IS_UNDEF||pr_static_default_plain(before,0,budget))&&
+                    (pr_global_value_same(before,v)||
+                     (Z_TYPE_P(before)!=IS_UNDEF&&pr_plain_restore_value(raw,0,budget)));
             }
+            if(!supported){
+                if(logged++<40)fprintf(stderr,"SAKER_NATIVE_STATIC_UNRESTORABLE class=%s slot=%u late=%d before=%u current=%u\n",ZSTR_VAL(ce->name),i,p?0:1,(unsigned)Z_TYPE_P(before),(unsigned)Z_TYPE_P(v));
+                ok=0;
+            }
+            if(!*budget)return 0;
         }
     }ZEND_HASH_FOREACH_END();
-    return 1;
+    return ok;
 }
 static void pr_static_apply(void){
     pr_boot_static *p;
     ZEND_HASH_FOREACH_PTR(persistent_class_statics,p){
         for(uint32_t i=0;i<p->count;i++){
             zval *raw=&p->table[i];
+            if(pr_static_inherited_slot(p->ce,i,raw))continue;
             if(pr_global_value_same(&p->values[i],pr_global_value(raw)))continue;
             zval_ptr_dtor(raw);ZVAL_COPY(raw,&p->values[i]);
+        }
+    }ZEND_HASH_FOREACH_END();
+    if(!pr_late_static_enabled())return;
+    zend_class_entry *ce;
+    ZEND_HASH_FOREACH_PTR(EG(class_table),ce){
+        if(ce->type!=ZEND_USER_CLASS||ce->default_static_members_count<=0||!(ce->ce_flags&ZEND_ACC_LINKED))continue;
+        zval *table=CE_STATIC_MEMBERS(ce);
+        if(!table||zend_hash_index_exists(persistent_class_statics,(zend_ulong)(uintptr_t)ce))continue;
+        for(uint32_t i=0;i<(uint32_t)ce->default_static_members_count;i++){
+            zval *raw=&table[i],*before=&ce->default_static_members_table[i];
+            if(Z_TYPE_P(raw)==IS_INDIRECT||pr_global_value_same(before,raw))continue;
+            zval_ptr_dtor(raw);ZVAL_COPY(raw,before);
         }
     }ZEND_HASH_FOREACH_END();
 }
