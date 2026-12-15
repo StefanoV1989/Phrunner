@@ -185,3 +185,46 @@ try:
     print('TENSEI_F1_SUMMARY',json.dumps(f1_summary),flush=True)
 finally:
     f1_write(False)
+
+# N2/F1 factorial confirmation: independently measure each factor and interaction.
+# Reuse the exact F1 differential and the full N2 synthetic gates above.
+if 'block256' not in valid:
+    raise SystemExit('N2 block256 not qualified')
+try:
+    f1_write(True)
+    for k in (1,8,32,64,128):
+        for o in (1,4):
+            if not http(f'combined-gate-k{k}-{o}',dict(TENSEI_MAP_COPY='block256',TENSEI_TRACKED_EPOCH=k),True,o):
+                raise SystemExit('combined isolation gate failed')
+    arms=[('control',False,'full'),('n2',False,'block256'),('f1',True,'full'),('both',True,'block256')]
+    blocks=[]
+    # Balanced Latin square, each arm occupies each position twice.
+    for rep in range(8):
+        block={}
+        order=[0,1,3,2]
+        order=[(i+rep%4)%4 for i in order]
+        if rep>=4:order.reverse()
+        for idx in order:
+            name,enabled,copy=arms[idx]
+            f1_write(enabled)
+            label=f'combined-{rep}-{name}'
+            if not http(label,dict(TENSEI_MAP_COPY=copy),order=rep%2,seconds=10):
+                raise SystemExit('combined benchmark failed')
+            block[name]=json.loads((out/label/'samples.json').read_text())
+        blocks.append(block)
+    summary={}
+    for c in (1,64):
+        summary[str(c)]={}
+        for name in ('n2','f1','both'):
+            rows=[]
+            for block in blocks:
+                a=next(x for x in block[name] if x['concurrency']==c)
+                b=next(x for x in block['control'] if x['concurrency']==c)
+                rows.append(dict(rps=a['rps']/b['rps'],cpu=a['cpu_us_per_response']/b['cpu_us_per_response'],p99=a['p99_ms']/b['p99_ms'],absolute_rps=a['rps']))
+            summary[str(c)][name]={key:statistics.median(row[key] for row in rows) for key in rows[0]}
+            summary[str(c)][name]['pairs']=rows
+    (out/'combined-raw.json').write_text(json.dumps(blocks,indent=2))
+    (out/'combined-summary.json').write_text(json.dumps(summary,indent=2))
+    print('TENSEI_COMBINED_SUMMARY',json.dumps(summary),flush=True)
+finally:
+    f1_write(False)
