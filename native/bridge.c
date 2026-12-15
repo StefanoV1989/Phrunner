@@ -903,7 +903,7 @@ typedef enum {
 static __thread int pr_phase_enabled;
 #ifdef SAKER_FIXED32
 // Read once per owning OS thread, never from request-mutated PHP state.
-static __thread bool pr_opt_cache,pr_opt_sync,pr_opt_restore_plan,pr_opt_deferred_cleanup;
+static __thread bool pr_opt_cache,pr_opt_sync,pr_opt_restore_plan,pr_opt_deferred_cleanup,pr_diag_dirty;
 #endif
 static __thread uint64_t pr_phase_ns[PR_PHASE_COUNT],pr_phase_calls[PR_PHASE_COUNT];
 static inline uint64_t pr_phase_begin(void){
@@ -3189,6 +3189,17 @@ static int pr_native_http_prepare(const pr_request *req,pr_context *context,zend
 }
 // Reuse checks after the HTTP/SAPI response has been finalized.
 static void pr_native_http_restore_reuse(int good,volatile int *recycle){
+#ifdef SAKER_FIXED32
+        // Disposable diagnostic branch only. Do not merge into production.
+        // Keep request finalization, resources, sessions and Fiber guards;
+        // intentionally omit all persistent runtime/global/object reuse guards.
+        if(pr_warm_owner&&pr_diag_dirty){
+            EG(error_reporting)=persistent_error_reporting;
+            EG(exit_status)=0;
+            pr_http_clear_last_error();
+            return;
+        }
+#endif
         if(good&&!*recycle&&!pr_phase_call(PR_PHASE_RUNTIME,pr_runtime_restore)){
             fprintf(stderr,"SAKER_NATIVE_RECYCLE stage=runtime-state\n");*recycle=1;
         }else if(good&&!*recycle&&!pr_phase_call(PR_PHASE_GLOBALS,pr_global_matches)){
@@ -3564,6 +3575,13 @@ int pr_fixed32_warm_begin(int id,const pr_request *req,pr_response *res,const ch
         value=getenv("ISEKAI_RESTORE_PLAN");pr_opt_restore_plan=value&&strcmp(value,"1")==0;
         value=getenv("ISEKAI_DEFERRED_CLEANUP");pr_opt_deferred_cleanup=value&&strcmp(value,"1")==0;
         F32_CHECK(!pr_opt_deferred_cleanup||pr_opt_sync,"deferred cleanup requires synchronous dispatch");
+        value=getenv("ISEKAI_DIAGNOSTIC_DIRTY_REUSE");
+        pr_diag_dirty=value&&strcmp(value,"1")==0;
+        if(pr_diag_dirty){
+            const char *ci=getenv("GITHUB_ACTIONS"),*fixture=getenv("SAKER_COMPARE_CALLBACK");
+            F32_CHECK(ci&&strcmp(ci,"true")==0&&fixture&&strcmp(fixture,"1")==0&&pr_opt_sync&&!pr_opt_deferred_cleanup,"unsafe diagnostic requires disposable CI fixture and sync path");
+            fprintf(stderr,"ISEKAI_DIAGNOSTIC_REUSE_GUARDS_DISABLED\n");
+        }
         if(pr_opt_restore_plan)fprintf(stderr,"ISEKAI_RESTORE_PLAN_ENABLED\n");
         if(pr_opt_cache||pr_opt_sync)fprintf(stderr,"ISEKAI_OPTIMIZATION cache=%d sync_only=%d\n",(int)pr_opt_cache,(int)pr_opt_sync);
         profile_initialized=1;

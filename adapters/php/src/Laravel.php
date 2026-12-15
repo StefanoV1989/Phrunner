@@ -54,6 +54,8 @@ final class Laravel
     {
         if ($sandbox) return LaravelSandbox::serve($factory,$reset);
         $nativeWarm = $warm && Http::nativeWarm();
+        // Timing-only synthetic CI ablation, never production behavior.
+        $diagWarmReset = $nativeWarm && getenv('GITHUB_ACTIONS') === 'true' && getenv('ISEKAI_DIAGNOSTIC_DIRTY_REUSE') === '1' && getenv('ISEKAI_DIAGNOSTIC_WARM_RESET') === '1';
         $boot = static function () use ($factory, $warm, $nativeWarm): Application|array {
             $app = $factory();
             Application::setInstance($app);
@@ -147,7 +149,7 @@ final class Laravel
             }
             return $app;
         };
-        return Http::register($boot, static function (Application|array $resident, Request $request) use ($warm, $reset, $nativeWarm): Response {
+        return Http::register($boot, static function (Application|array $resident, Request $request) use ($warm, $reset, $nativeWarm, $diagWarmReset): Response {
             if ($nativeWarm) [$app, $baseline, $applicationBaseline, $requestBaseline, $requestStatics, $baseStatics] = $resident;
             else $app = $resident;
             $kernel = $app->make(Kernel::class);
@@ -174,9 +176,9 @@ final class Laravel
                         (function () { $this->currentRequest = null; $this->current = null; })->call($router);
                     }
                     $app->forgetInstance('route');
-                    $app->instance('request', $nativeWarm ? $baseline['instances']['request'] : LaravelRequest::create('/'));
+                    $app->instance('request', $nativeWarm && !$diagWarmReset ? $baseline['instances']['request'] : LaravelRequest::create('/'));
                     if (class_exists(\Illuminate\Support\Once::class, false)) \Illuminate\Support\Once::flush();
-                    if ($nativeWarm) {
+                    if ($nativeWarm && !$diagWarmReset) {
                         // Restore known Laravel registries after lifecycle and DB
                         // cleanup. Native nested object and global guards remain.
                         (static function (Application $app, array $baseline): void {

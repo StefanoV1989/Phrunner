@@ -73,6 +73,8 @@ final class Symfony
     {
         if ($sandbox) return SymfonySandbox::serve($factory, $reset);
         $nativeWarm = $warm && Http::nativeWarm();
+        // Timing-only synthetic CI ablation, never production behavior.
+        $diagWarmReset = $nativeWarm && getenv('GITHUB_ACTIONS') === 'true' && getenv('ISEKAI_DIAGNOSTIC_DIRTY_REUSE') === '1' && getenv('ISEKAI_DIAGNOSTIC_WARM_RESET') === '1';
         $boot = static function () use ($factory, $nativeWarm): Kernel|array {
             $kernel = $factory();
             if (!$nativeWarm) return $kernel;
@@ -127,7 +129,7 @@ final class Symfony
             })->bindTo(null, ServicesResetter::class)();
             return [$kernel, $container, $baseline, $stack, $reflectors, $dispatcherState];
         };
-        return Http::register($boot, static function (Kernel|array $resident, Request $request) use ($warm, $reset, $nativeWarm): Response {
+        return Http::register($boot, static function (Kernel|array $resident, Request $request) use ($warm, $reset, $nativeWarm, $diagWarmReset): Response {
             if ($nativeWarm) [$kernel, $container, $baseline, $stack, $reflectors, $dispatcherState] = $resident;
             else $kernel = $resident;
             try {
@@ -147,7 +149,7 @@ final class Symfony
                     // the previous main request has left the request stack.
                     if ($warm) $kernel->boot();
                     else $kernel->shutdown();
-                    if ($nativeWarm) {
+                    if ($nativeWarm && !$diagWarmReset) {
                         if ($dispatcherState !== null) {
                             [$dispatcher, $dispatcherBaseline, $restoreDispatcher] = $dispatcherState;
                             $restoreDispatcher($dispatcher, $dispatcherBaseline);

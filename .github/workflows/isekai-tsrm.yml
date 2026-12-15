@@ -1,7 +1,7 @@
 name: Isekai isolated Zend TSRM engine experiment
 on:
   push:
-    branches: [feat/sandbox-snapshot-probe]
+    branches: [experiment/isekai-dirty-ceiling]
     paths:
       - 'experiments/isekai-tsrm/**'
       - 'adapters/php/src/**'
@@ -46,6 +46,14 @@ jobs:
         sdk: ${{ fromJSON(github.event_name == 'push' && contains(github.event.head_commit.message, '[isekai-native-framework-retry]') && '["full-release"]' || '["minimal-debug","full-release"]') }}
     steps:
       - uses: actions/checkout@v4
+      - name: Wait for combined cleaner CI to finish without cancelling it
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh run watch 49509804273 --repo "$GITHUB_REPOSITORY" --interval 15
+          gh run view 49509804273 --repo "$GITHUB_REPOSITORY" --json status,conclusion
+          test "$(gh run view 49509804273 --repo "$GITHUB_REPOSITORY" --json status --jq .status)" = completed
       - name: Install SDK dependencies
         run: |
           # Microsoft packages are unrelated to this Linux build. Keep
@@ -619,7 +627,7 @@ jobs:
           esac
           printf '{"name":"saker/competitive-fixture","require":{"%s":"%s"},"config":{"platform":{"php":"8.5.13"}}}\n' "$package" "$version" > "$RUNNER_TEMP/framework-vendor/composer.json"
           suite_extra=()
-          if [[ "${{ contains(github.event.head_commit.message, '[isekai-optimized]') || contains(github.event.head_commit.message, '[isekai-restore-plan]') || contains(github.event.head_commit.message, '[isekai-warm-pair]') || contains(github.event.head_commit.message, '[isekai-deferred-cleanup]') }}" == true ]]; then
+          if [[ "${{ contains(github.event.head_commit.message, '[isekai-optimized]') || contains(github.event.head_commit.message, '[isekai-restore-plan]') || contains(github.event.head_commit.message, '[isekai-warm-pair]') || contains(github.event.head_commit.message, '[isekai-deferred-cleanup]') || contains(github.event.head_commit.message, '[isekai-dirty-ceiling]') }}" == true ]]; then
             case "$FRAMEWORK" in
               laravel)
                 printf '%s\n' '{"name":"saker/competitive-fixture","require":{"laravel/framework":"13.46.0","laravel/octane":"2.27.0"},"config":{"platform":{"php":"8.5.13"}}}' > "$RUNNER_TEMP/framework-vendor/composer.json"
@@ -731,25 +739,51 @@ jobs:
           (root/'paired-summary.json').write_text(json.dumps(report,indent=2))
           print('ISEKAI_WARM_PAIRED_SUMMARY',json.dumps(report),flush=True)
           PY
-      - name: Matched Warm, Isekai synchronous and deferred owner cleanup
-        if: contains(github.event.head_commit.message, '[isekai-deferred-cleanup]')
+      - name: Same-host dirty-reuse timing ablation (NOT an isolation gate)
+        if: contains(github.event.head_commit.message, '[isekai-dirty-ceiling]')
         shell: bash
         run: |
           set -euo pipefail
           sudo apt-get install -y wrk
+          sha256sum fixed32-runtime/phrunner fixed32-cli/php | tee framework-results/dirty-binary-sha256.txt
+          lscpu | tee framework-results/dirty-cpu.txt
           client=experiments/isekai-tsrm/framework-client.py
           common=(fixed32-runtime/phrunner fixed32-cli/php "$RUNNER_TEMP/framework-app" "$RUNNER_TEMP/framework-suite.json" '${{ matrix.framework }}')
-          for variant in legacy sync deferred; do
+          failed=0
+          for variant in warm-a strict dirty dirty-warm warm-b; do
             args=()
-            if [[ "$variant" == legacy ]]; then
+            if [[ "$variant" == warm-* ]]; then
               args=(--legacy)
             else
               args=(--adaptive --cache --sync --prewarm --direct --restore-plan)
               if [[ '${{ matrix.framework }}' == symfony ]]; then args+=(--neutral --dispatcher); fi
-              if [[ "$variant" == deferred ]]; then args+=(--deferred-cleanup); fi
+              if [[ "$variant" == dirty* ]]; then args+=(--diagnostic-dirty); fi
+              if [[ "$variant" == dirty-warm ]]; then args+=(--diagnostic-warm-reset); fi
             fi
-            timeout 500s python3 -u "$client" "${common[@]}" "framework-results/bench-$variant" --tracing --benchmark --focused "${args[@]}" 2>&1 | tee "framework-results/bench-$variant.log"
+            if timeout 500s python3 -u "$client" "${common[@]}" "framework-results/ablation-$variant" --tracing --benchmark --focused "${args[@]}" 2>&1 | tee "framework-results/ablation-$variant.log"; then
+              echo "ISEKAI_DIRTY_ABLATION_ARM_OK $variant"
+            else
+              echo "ISEKAI_DIRTY_ABLATION_ARM_FAILED $variant"
+              failed=1
+            fi
           done
+          python3 - <<'PY'
+          import json,pathlib,statistics
+          root=pathlib.Path('framework-results')
+          report={}
+          for variant in ('warm-a','strict','dirty','dirty-warm','warm-b'):
+              folder=root/('ablation-'+variant)
+              path=folder/'samples.json'
+              log=(root/('ablation-'+variant+'.log')).read_text()
+              marker='ISEKAI_UNSAFE_DIAGNOSTIC_BENCH_OK' if variant.startswith('dirty') else 'ISEKAI_OPTIMIZED_BENCH_OK'
+              if path.exists() and marker in log:
+                  rows=json.loads(path.read_text())
+                  if len(rows)==4:
+                      report[variant]={str(c):statistics.mean(r['rps'] for r in rows if r['concurrency']==c) for c in (1,64)}
+          (root/'dirty-ceiling-summary.json').write_text(json.dumps(report,indent=2))
+          print('ISEKAI_DIRTY_CEILING_SUMMARY',json.dumps(report),flush=True)
+          PY
+          exit "$failed"
       - name: Diagnostic native Warm (no Fixed32; must pass identity gate before timing)
         if: contains(github.event.head_commit.message, '[isekai-warm-pair]')
         continue-on-error: true

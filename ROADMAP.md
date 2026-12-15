@@ -1546,3 +1546,8 @@ Parity harness correction: single Isekai per owner is intentionally bounded to 4
 ### Deferred owner-local Isekai cleanup experiment
 
 Owner requests early response with clean-slot preference, bounded FIFO dirty queue, oldest dirty reuse on saturation, idle/shutdown drain. First opt-in ISEKAI_DEFERRED_CLEANUP=1 requires synchronous dispatch and full prewarm. Only native runtime/global/object/static/function reuse guards are deferred; HTTP/SAPI/session/resource cleanup and framework adapter restoration remain synchronous. Retain original owner and frame lifetime. No cross-thread Zend migration. Failed reuse retires or fails closed. Compare matched Warm/sync/deferred on same runner/binary four owners C1/C64, exact bodies, identity and JIT, dirty/drain counters. Add deterministic saturation/failure and DB regression before promotion. Bounded adaptive owner/process scaling under CPU/memory budget is a separate experiment.
+
+
+## Disposable dirty-reuse diagnostic branch (do not merge)
+
+User requests a matched ceiling test after combined cleaner #60 completes. Branch from verified #57, wait for #60 without cancellation. Same binary/runner, four owners, CPU affinity, JIT, C1/C64, repeated Warm before/after, strict Isekai, native reuse checks omitted, and native reuse plus adapter extra registry resets omitted. Keep mandatory SAPI finalization, framework terminate, ordinary framework reset, resource/session/fiber checks and exact synthetic body/error-free measurement. No mixed user identities, no real traffic; unsafe timing is not an isolation pass. Invalid or recycled runs do not count. Compare the residual cost of the native SAPI dispatch and scheduler. No deployment or merge.

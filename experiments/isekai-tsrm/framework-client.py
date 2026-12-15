@@ -25,10 +25,14 @@ neutral='--neutral' in sys.argv[7:]
 dispatcher='--dispatcher' in sys.argv[7:]
 restore_plan='--restore-plan' in sys.argv[7:]
 deferred='--deferred-cleanup' in sys.argv[7:]
+diag_dirty='--diagnostic-dirty' in sys.argv[7:]
+diag_warm_reset='--diagnostic-warm-reset' in sys.argv[7:]
+assert not diag_warm_reset or diag_dirty
+assert not diag_dirty or (os.environ.get('GITHUB_ACTIONS')=='true' and tracing and benchmark and sync_only and prewarm and adaptive and not deferred and not legacy and not native_warm)
 assert not deferred or (sync_only and prewarm and benchmark)
 adapter_profile='--adapter-profile' in sys.argv[7:]
 assert not dispatcher or (neutral and framework=='symfony')
-assert not set(sys.argv[7:])-{'--tracing','--profile','--adaptive','--cache','--sync','--benchmark','--prewarm','--legacy','--native-warm','--single','--direct','--neutral','--focused','--dispatcher','--adapter-profile','--restore-plan','--deferred-cleanup'}
+assert not set(sys.argv[7:])-{'--tracing','--profile','--adaptive','--cache','--sync','--benchmark','--prewarm','--legacy','--native-warm','--single','--direct','--neutral','--focused','--dispatcher','--adapter-profile','--restore-plan','--deferred-cleanup','--diagnostic-dirty','--diagnostic-warm-reset'}
 assert not (legacy and native_warm) and not ((legacy or native_warm) and (adaptive or prewarm or sync_only or cache_enabled or single or profile))
 assert not single or (adaptive and prewarm)
 assert not (profile and benchmark) and (not (profile or adaptive or cache_enabled or sync_only or benchmark) or tracing)
@@ -80,6 +84,8 @@ echo json_encode($ids,JSON_THROW_ON_ERROR);$k->shutdown();"""
         if adapter_profile:e['ISEKAI_ADAPTER_PHASE_PROFILE']='1'
         if restore_plan:e['ISEKAI_RESTORE_PLAN']='1'
         if deferred:e['ISEKAI_DEFERRED_CLEANUP']='1'
+        if diag_dirty:e['ISEKAI_DIAGNOSTIC_DIRTY_REUSE']='1'
+        if diag_warm_reset:e['ISEKAI_DIAGNOSTIC_WARM_RESET']='1'
         if mode=='fixed32':
             e['SAKER_EXPERIMENTAL_FIXED32']='1'
             e['SAKER_TRACE_WARM_SHUTDOWN']='1'
@@ -123,31 +129,37 @@ echo json_encode($ids,JSON_THROW_ON_ERROR);$k->shutdown();"""
                     startup_log=log.read_text()
                     assert startup_log.count('ISEKAI_PREWARM_SLOT_READY slot=')==owners*capacity,startup_log[-12000:]
                     assert startup_log.count('ISEKAI_PREWARM_READY owner=')==owners
-                # Alternate distinct users and clean requests, then revisit all
-                # worlds. A 200 obtained by recycling is not persistent reuse.
-                cases=suite['probes']
-                rows=[call(cases[i%len(cases)]) for i in range(96)]
-                boots={r['boot'] for r in rows}
-                autos={r['autoload'] for r in rows}
-                expected=96 if mode=='classic' else 32 if deferred else 1 if mode=='warm' or adaptive else 32
-                valid=(1<=len(boots)==len(autos)<=owners*expected) if benchmark else len(boots)==len(autos)==expected
-                if not valid:
-                    diagnostics=list(dict.fromkeys(line for line in log.read_text().splitlines() if line.startswith('SAKER_NATIVE_')))
-                    print('ISEKAI_FRAMEWORK_DIAGNOSTICS',framework,mode,flush=True)
-                    for line in diagnostics:print(line,flush=True)
-                assert valid,(mode,len(boots),len(autos),log.read_text()[-12000:])
-                if mode!='classic' and not benchmark:
-                    assert {r['boot'] for r in rows[-32:]}==boots
-                if mode=='fixed32':
-                    # Concurrent distinct HTTP identities; normal sync routing.
-                    with concurrent.futures.ThreadPoolExecutor(max_workers=min(16,owners*capacity)) as pool:
-                        more=list(pool.map(call,[cases[i%len(cases)] for i in range(64)]))
-                    if benchmark:
-                        boots.update(r['boot'] for r in more);autos.update(r['autoload'] for r in more)
-                        assert len(boots)==len(autos)<=owners*expected
-                    else:
-                        assert {r['boot'] for r in more}<=boots
-                        assert {r['autoload'] for r in more}<=autos
+                if diag_dirty:
+                    # No mixed identities in this deliberately unsafe process.
+                    # Exact synthetic workload responses are still mandatory.
+                    rows=[];boots=set();autos=set()
+                    print('ISEKAI_UNSAFE_DIAGNOSTIC_TIMING_ONLY',framework,output.name,flush=True)
+                else:
+                    # Alternate distinct users and clean requests, then revisit all
+                    # worlds. A 200 obtained by recycling is not persistent reuse.
+                    cases=suite['probes']
+                    rows=[call(cases[i%len(cases)]) for i in range(96)]
+                    boots={r['boot'] for r in rows}
+                    autos={r['autoload'] for r in rows}
+                    expected=96 if mode=='classic' else 32 if deferred else 1 if mode=='warm' or adaptive else 32
+                    valid=(1<=len(boots)==len(autos)<=owners*expected) if benchmark else len(boots)==len(autos)==expected
+                    if not valid:
+                        diagnostics=list(dict.fromkeys(line for line in log.read_text().splitlines() if line.startswith('SAKER_NATIVE_')))
+                        print('ISEKAI_FRAMEWORK_DIAGNOSTICS',framework,mode,flush=True)
+                        for line in diagnostics:print(line,flush=True)
+                    assert valid,(mode,len(boots),len(autos),log.read_text()[-12000:])
+                    if mode!='classic' and not benchmark:
+                        assert {r['boot'] for r in rows[-32:]}==boots
+                    if mode=='fixed32':
+                        # Concurrent distinct HTTP identities; normal sync routing.
+                        with concurrent.futures.ThreadPoolExecutor(max_workers=min(16,owners*capacity)) as pool:
+                            more=list(pool.map(call,[cases[i%len(cases)] for i in range(64)]))
+                        if benchmark:
+                            boots.update(r['boot'] for r in more);autos.update(r['autoload'] for r in more)
+                            assert len(boots)==len(autos)<=owners*expected
+                        else:
+                            assert {r['boot'] for r in more}<=boots
+                            assert {r['autoload'] for r in more}<=autos
                 if tracing:
                     def endpoint(path):
                         c=http.client.HTTPConnection('127.0.0.1',port,timeout=30)
@@ -161,10 +173,11 @@ echo json_encode($ids,JSON_THROW_ON_ERROR);$k->shutdown();"""
                     assert status['opcache'] and status['jit']['on'] and status['jit']['kind']==5,status
                     for workload in suite['workloads']:
                         assert endpoint(workload['path']).decode()==workload['expected']
-                    observed={call(cases[i%len(cases)])['boot'] for i in range(64)}
-                    if benchmark:
-                        boots.update(observed);assert len(boots)<=owners*expected
-                    else:assert observed<=boots
+                    if not diag_dirty:
+                        observed={call(cases[i%len(cases)])['boot'] for i in range(64)}
+                        if benchmark:
+                            boots.update(observed);assert len(boots)<=owners*expected
+                        else:assert observed<=boots
                     if adapter_profile:
                         import statistics
                         workload=suite['workloads'][0]
@@ -207,7 +220,7 @@ echo json_encode($ids,JSON_THROW_ON_ERROR);$k->shutdown();"""
                                 load(2)
                                 cpu_before=time.monotonic()
                                 row=load(5)
-                                row.update(concurrency=c,repeat=repeat,variant=output.name,adaptive=adaptive,prewarm=prewarm,cache=cache_enabled,sync=sync_only,legacy=legacy,native_warm=native_warm,single=single,direct=direct,neutral=neutral,dispatcher=dispatcher,restore_plan=restore_plan,deferred_cleanup=deferred,wall_s=time.monotonic()-cpu_before)
+                                row.update(concurrency=c,repeat=repeat,variant=output.name,adaptive=adaptive,prewarm=prewarm,cache=cache_enabled,sync=sync_only,legacy=legacy,native_warm=native_warm,single=single,direct=direct,neutral=neutral,dispatcher=dispatcher,restore_plan=restore_plan,deferred_cleanup=deferred,diagnostic_dirty=diag_dirty,diagnostic_warm_reset=diag_warm_reset,wall_s=time.monotonic()-cpu_before)
                                 samples.append(row)
                                 print('ISEKAI_OPTIMIZED_SAMPLE',framework,json.dumps(row),flush=True)
                                 (output/'samples.json').write_text(json.dumps(samples,indent=2))
@@ -223,7 +236,7 @@ echo json_encode($ids,JSON_THROW_ON_ERROR);$k->shutdown();"""
                     print('ISEKAI_FRAMEWORK_TRACING_OK',framework,json.dumps(status),flush=True)
                 if restore_plan:assert 'ISEKAI_RESTORE_PLAN_ENABLED' in log.read_text()
                 assert 'SAKER_NATIVE_RECYCLE' not in log.read_text() if mode=='fixed32' else True
-                print('ISEKAI_FRAMEWORK_GATE_OK',framework,mode,'boots='+str(len(boots)),flush=True)
+                if not diag_dirty:print('ISEKAI_FRAMEWORK_GATE_OK',framework,mode,'boots='+str(len(boots)),flush=True)
                 (output/(mode+'.json')).write_text(json.dumps({'framework':framework,'mode':mode,'boots':len(boots),'rows':rows},indent=2))
             finally:
                 if p.poll() is None:p.send_signal(signal.SIGTERM)
@@ -244,7 +257,10 @@ echo json_encode($ids,JSON_THROW_ON_ERROR);$k->shutdown();"""
                     stats=re.findall(r'ISEKAI_DEFERRED_CLEANUP_DRAINED owner=(\d+) deferred=(\d+) cleaned=(\d+) pressure=(\d+) peak_dirty=(\d+)',content)
                     assert len(stats)==owners and sum(int(s[1]) for s in stats)>0 and all(s[1]==s[2] and int(s[4])<=capacity for s in stats),stats
                     print('ISEKAI_DEFERRED_CLEANUP_STATS',framework,json.dumps(stats),flush=True)
-                print('ISEKAI_OPTIMIZED_BENCH_OK',framework,output.name,flush=True)
+                if diag_dirty:
+                    assert 'ISEKAI_DIAGNOSTIC_REUSE_GUARDS_DISABLED' in content
+                    print('ISEKAI_UNSAFE_DIAGNOSTIC_BENCH_OK',framework,output.name,flush=True)
+                else:print('ISEKAI_OPTIMIZED_BENCH_OK',framework,output.name,flush=True)
             if profile:
                 phases={}
                 for name,calls,ns in re.findall(r'ISEKAI_PHASE_PROFILE phase=(\w+) calls=(\d+) ns=(\d+)',log.read_text()):
