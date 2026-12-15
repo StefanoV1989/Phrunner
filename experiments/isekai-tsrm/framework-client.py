@@ -63,6 +63,10 @@ $app->instance('request',\Illuminate\Http\Request::create('/')); $app->make(\Ill
                 boots={r['boot'] for r in rows}
                 autos={r['autoload'] for r in rows}
                 expected=96 if mode=='classic' else 1 if mode=='warm' else 32
+                if len(boots)!=expected or len(autos)!=expected:
+                    diagnostics=list(dict.fromkeys(line for line in log.read_text().splitlines() if line.startswith('SAKER_NATIVE_')))
+                    print('ISEKAI_FRAMEWORK_DIAGNOSTICS',framework,mode,flush=True)
+                    for line in diagnostics:print(line,flush=True)
                 assert len(boots)==len(autos)==expected,(mode,len(boots),len(autos),log.read_text()[-12000:])
                 if mode!='classic':
                     assert {r['boot'] for r in rows[-32:]}==boots

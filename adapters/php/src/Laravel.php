@@ -97,12 +97,17 @@ final class Laravel
                         'terminatingCallbacks'=>$app->terminatingCallbacks,
                     ];
                 })->bindTo(null, Application::class)($app);
-                return [$app, $baseline, $applicationBaseline];
+                // Rebinding the neutral Request can itself replace its
+                // resolvers with closures. Preserve their actual initial values.
+                $requestBaseline = (static function (LaravelRequest $request): array {
+                    return [$request->userResolver, $request->routeResolver];
+                })->bindTo(null, LaravelRequest::class)($baseline['instances']['request']);
+                return [$app, $baseline, $applicationBaseline, $requestBaseline];
             }
             return $app;
         };
         return Http::register($boot, static function (Application|array $resident, Request $request) use ($warm, $reset, $nativeWarm): Response {
-            if ($nativeWarm) [$app, $baseline, $applicationBaseline] = $resident;
+            if ($nativeWarm) [$app, $baseline, $applicationBaseline, $requestBaseline] = $resident;
             else $app = $resident;
             $kernel = $app->make(Kernel::class);
             $request = LaravelRequest::createFromBase($request);
@@ -139,6 +144,9 @@ final class Laravel
                         (static function (Application $app, array $baseline): void {
                             foreach ($baseline as $name => $value) $app->{$name} = $value;
                         })->bindTo(null, Application::class)($app, $applicationBaseline);
+                        (static function (LaravelRequest $request, array $baseline): void {
+                            [$request->userResolver, $request->routeResolver] = $baseline;
+                        })->bindTo(null, LaravelRequest::class)($baseline['instances']['request'], $requestBaseline);
                     }
                     if (!$warm) $app->flush();
                 } finally {

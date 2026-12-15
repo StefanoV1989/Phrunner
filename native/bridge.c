@@ -1568,7 +1568,7 @@ static int pr_global_matches(void){
 // slots are eligible for the bounded, non-callback restore below.
 #define PR_BOOT_OBJECT_MAX 8192
 #define PR_BOOT_PROPERTY_MAX 65536
-typedef struct {zend_object *obj;uint32_t slots;zval *values;bool *direct;bool lazy;bool dynamic_aliased;HashTable *dynamic;const void *reflection_scope,*reflection_property;bool empty_weakmap;} pr_boot_object;
+typedef struct {zend_object *obj;uint32_t slots;zval *values;bool *direct;bool lazy;bool dynamic_aliased;HashTable *dynamic;const void *reflection_scope,*reflection_property;HashTable *weakmap_entries;} pr_boot_object;
 #ifdef SAKER_FIXED32
 extern bool saker_reflection_property_metadata(zend_object *,const void **,const void **);
 #endif
@@ -1582,22 +1582,26 @@ static bool pr_reflection_metadata_valid(zend_object *obj){
     const void *scope=NULL,*property=NULL;
     return pr_reflection_metadata(obj,&scope,&property);
 }
-// An empty, exact built-in WeakMap carries no application entries.
-// Keep a pinned identity, and reject reuse if even one entry survives.
-// Never invoke a user-defined Countable or clear a nonempty map.
-static bool pr_empty_weakmap(zend_object *obj){
+// Audit only the exact internal WeakMap implementation. Its DEBUG property
+// handler returns a fresh array of [key object, value] pairs without user
+// callbacks. Bound the number of entries; no arbitrary object introspection.
+static bool pr_weakmap_type(zend_object *obj){
 #ifdef SAKER_FIXED32
     if(!pr_warm_owner)return false;
     zend_class_entry *ce=zend_hash_str_find_ptr(EG(class_table),"weakmap",sizeof("weakmap")-1);
-    if(!ce||ce->type!=ZEND_INTERNAL_CLASS||obj->ce!=ce||
-       obj->handlers!=ce->default_object_handlers||!obj->handlers->count_elements||
-       obj->properties||obj->ce->default_properties_count||
-       (GC_FLAGS(obj)&IS_OBJ_WEAKLY_REFERENCED))return false;
-    zend_long count=-1;
-    return obj->handlers->count_elements(obj,&count)==SUCCESS&&count==0;
+    return ce&&ce->type==ZEND_INTERNAL_CLASS&&obj->ce==ce&&
+       obj->handlers==ce->default_object_handlers&&obj->handlers->count_elements&&
+       obj->handlers->get_properties_for&&!obj->properties&&!obj->ce->default_properties_count&&
+       !(GC_FLAGS(obj)&IS_OBJ_WEAKLY_REFERENCED);
 #else
     return false;
 #endif
+}
+static HashTable *pr_weakmap_view(zend_object *obj){
+    if(!pr_weakmap_type(obj))return NULL;
+    zend_long count=-1;
+    if(obj->handlers->count_elements(obj,&count)!=SUCCESS||count<0||count>256)return NULL;
+    return obj->handlers->get_properties_for(obj,ZEND_PROP_PURPOSE_DEBUG);
 }
 #ifdef SAKER_FIXED32
 static __thread struct { pr_boot_object *persistent_objects; } pr_warm_storage_30[PR_WARM_WORLD_COUNT];
@@ -1651,6 +1655,7 @@ static void pr_object_release(void){
         if(p->values)efree(p->values);
         if(p->direct)efree(p->direct);
         if(p->dynamic){zend_hash_destroy(p->dynamic);FREE_HASHTABLE(p->dynamic);}
+        if(p->weakmap_entries)zend_release_properties(p->weakmap_entries);
         OBJ_RELEASE(p->obj);
     }
     if(persistent_objects)efree(persistent_objects);
@@ -1661,7 +1666,7 @@ static int pr_object_snapshot(void){
     uint32_t count=0,properties=0;
     for(uint32_t i=1;i<store->top;i++){
         zend_object *obj=store->object_buckets[i];
-        if(!obj||!IS_OBJ_VALID(obj)||(obj->handlers!=zend_get_std_object_handlers()&&!pr_reflection_metadata_valid(obj)&&!pr_empty_weakmap(obj)))continue;
+        if(!obj||!IS_OBJ_VALID(obj)||(obj->handlers!=zend_get_std_object_handlers()&&!pr_reflection_metadata_valid(obj)&&!pr_weakmap_type(obj)))continue;
         uint32_t slots=obj->ce->default_properties_count;
         uint32_t dynamic=obj->properties?zend_hash_num_elements(obj->properties):0;
         if(++count>PR_BOOT_OBJECT_MAX||slots>PR_BOOT_PROPERTY_MAX-properties)return 0;
@@ -1675,12 +1680,16 @@ static int pr_object_snapshot(void){
     zend_hash_init(persistent_object_ids,count,NULL,NULL,0);
     for(uint32_t i=1;i<store->top;i++){
         zend_object *obj=store->object_buckets[i];
-        if(!obj||!IS_OBJ_VALID(obj)||(obj->handlers!=zend_get_std_object_handlers()&&!pr_reflection_metadata_valid(obj)&&!pr_empty_weakmap(obj)))continue;
+        if(!obj||!IS_OBJ_VALID(obj)||(obj->handlers!=zend_get_std_object_handlers()&&!pr_reflection_metadata_valid(obj)&&!pr_weakmap_type(obj)))continue;
         pr_boot_object *p=&persistent_objects[persistent_objects_count++];
         p->obj=obj;GC_ADDREF(obj);
         zend_hash_index_add_ptr(persistent_object_ids,(zend_ulong)(uintptr_t)obj,obj);
         if(pr_reflection_metadata(obj,&p->reflection_scope,&p->reflection_property))continue;
-        if(pr_empty_weakmap(obj)){p->empty_weakmap=true;continue;}
+        if(pr_weakmap_type(obj)){
+            p->weakmap_entries=pr_weakmap_view(obj);
+            if(!p->weakmap_entries)return 0;
+            continue;
+        }
         p->slots=obj->ce->default_properties_count;
         p->lazy=zend_object_is_lazy(obj);
         if(p->slots){
@@ -1775,28 +1784,68 @@ static int pr_plain_restore_value(zval *v,unsigned depth,size_t *budget){
     zend_object *ancestors[17];
     return pr_plain_restore_walk(v,depth,budget,ancestors,0);
 }
+// Only baseline-tracked keys and values are permitted. Array values must
+// have no reference aliases, and must still be the exact COW array.
+static bool pr_weakmap_value_supported(zval *v,unsigned depth,size_t *budget){
+    if(!v||!*budget||depth>16)return false;
+    --*budget;
+    switch(Z_TYPE_P(v)){
+        case IS_NULL:case IS_FALSE:case IS_TRUE:case IS_LONG:case IS_DOUBLE:case IS_STRING:return true;
+        case IS_OBJECT:return pr_tracked_object(Z_OBJ_P(v));
+        case IS_ARRAY:{
+            zval *child;
+            ZEND_HASH_FOREACH_VAL(Z_ARRVAL_P(v),child){
+                if(!pr_weakmap_value_supported(child,depth+1,budget))return false;
+            }ZEND_HASH_FOREACH_END();
+            return true;
+        }
+        default:return false;
+    }
+}
+static bool pr_weakmap_compare(pr_boot_object *p){
+    HashTable *now=pr_weakmap_view(p->obj),*before=p->weakmap_entries;
+    if(!now)return false;
+    bool ok=zend_hash_num_elements(now)==zend_hash_num_elements(before);
+    size_t budget=4096;
+    for(uint32_t i=0;ok&&i<zend_hash_num_elements(before);i++){
+        zval *a=zend_hash_index_find(before,i),*b=zend_hash_index_find(now,i);
+        if(!a||!b||Z_TYPE_P(a)!=IS_ARRAY||Z_TYPE_P(b)!=IS_ARRAY){ok=false;break;}
+        zval *ak=zend_hash_str_find(Z_ARRVAL_P(a),"key",3),*bk=zend_hash_str_find(Z_ARRVAL_P(b),"key",3);
+        zval *av=zend_hash_str_find(Z_ARRVAL_P(a),"value",5),*bv=zend_hash_str_find(Z_ARRVAL_P(b),"value",5);
+        ok=ak&&bk&&Z_TYPE_P(ak)==IS_OBJECT&&Z_TYPE_P(bk)==IS_OBJECT&&
+           Z_OBJ_P(ak)==Z_OBJ_P(bk)&&pr_tracked_object(Z_OBJ_P(ak))&&av&&bv&&
+           pr_weakmap_value_supported(av,0,&budget)&&pr_weakmap_value_supported(bv,0,&budget)&&
+           pr_global_value_same(av,bv);
+        if(!ok&&ak&&Z_TYPE_P(ak)==IS_OBJECT)
+            fprintf(stderr,"SAKER_NATIVE_WEAKMAP_ENTRY_UNRESTORABLE key_class=%s value_type=%u\n",ZSTR_VAL(Z_OBJCE_P(ak)->name),av?(unsigned)Z_TYPE_P(av):0u);
+    }
+    if(!ok)fprintf(stderr,"SAKER_NATIVE_WEAKMAP_CHANGED before=%u current=%u\n",zend_hash_num_elements(before),zend_hash_num_elements(now));
+    zend_release_properties(now);
+    return ok;
+}
 static int pr_object_preflight(size_t *budget){
     // First preflight every object and property. Do not partly restore
     // an unsupported graph, then run its normal generation shutdown.
+    int ok=1;unsigned logged=0;
     for(uint32_t i=0;i<persistent_objects_count;i++){
         pr_boot_object *p=&persistent_objects[i];zend_object *obj=p->obj;
-        if(p->empty_weakmap){
-            if(!pr_empty_weakmap(obj)){fprintf(stderr,"SAKER_NATIVE_WEAKMAP_NOT_EMPTY\n");return 0;}
+        if(p->weakmap_entries){
+            if(!pr_weakmap_compare(p)){ok=0;}
             continue;
         }
         if(p->reflection_property){
             const void *scope=NULL,*property=NULL;
             if(!pr_reflection_metadata(obj,&scope,&property)||scope!=p->reflection_scope||property!=p->reflection_property){
-                fprintf(stderr,"SAKER_NATIVE_REFLECTION_METADATA_CHANGED\n");return 0;
+                fprintf(stderr,"SAKER_NATIVE_REFLECTION_METADATA_CHANGED\n");ok=0;
             }
             continue;
         }
         if(obj->handlers!=zend_get_std_object_handlers()||
            obj->ce->default_properties_count!=p->slots||
-           zend_object_is_lazy(obj)!=p->lazy)return 0;
+           zend_object_is_lazy(obj)!=p->lazy){ok=0;continue;}
         for(uint32_t k=0;k<p->slots;k++){
             zval *raw=OBJ_PROP_NUM(obj,k),*current=pr_global_value(raw);
-            if(p->direct[k]&&(raw!=current||Z_PROP_FLAG_P(raw)!=0))return 0;
+            if(p->direct[k]&&(raw!=current||Z_PROP_FLAG_P(raw)!=0)){ok=0;continue;}
             if(pr_global_value_same(&p->values[k],current))continue;
             if(!p->direct[k]||raw!=current||Z_PROP_FLAG_P(raw)!=0||
                !pr_plain_restore_value(&p->values[k],0,budget)||
@@ -1805,8 +1854,9 @@ static int pr_object_preflight(size_t *budget){
                 zend_property_info *info=obj->ce->properties_info_table?obj->ce->properties_info_table[k]:NULL;
                 const char *declaring=NULL,*property="unknown";size_t property_len=7;
                 if(info)zend_unmangle_property_name_ex(info->name,&declaring,&property,&property_len);
-                fprintf(stderr,"SAKER_NATIVE_OBJECT_UNRESTORABLE class=%s slot=%u property=%.*s before=%u current=%u\n",ZSTR_VAL(obj->ce->name),k,(int)property_len,property?property:"unknown",(unsigned)Z_TYPE(p->values[k]),(unsigned)Z_TYPE_P(current));
-                return 0;
+                if(logged++<24)fprintf(stderr,"SAKER_NATIVE_OBJECT_UNRESTORABLE class=%s slot=%u property=%.*s before=%u current=%u\n",ZSTR_VAL(obj->ce->name),k,(int)property_len,property?property:"unknown",(unsigned)Z_TYPE(p->values[k]),(unsigned)Z_TYPE_P(current));
+                ok=0;
+                if(!*budget)return 0;
             }
         }
         // Preserve indirect declared-property entries. Only change
@@ -1842,14 +1892,14 @@ static int pr_object_preflight(size_t *budget){
         }
         if(changed&&(p->lazy||!obj->properties||GC_REFCOUNT(obj->properties)!=1))return 0;
     }
-    return 1;
+    return ok;
 }
 static void pr_object_apply(void){
     // All changed direct slots passed the preflight. Pinned bootstrap
     // objects cannot reach zero references during this operation.
     for(uint32_t i=0;i<persistent_objects_count;i++){
         pr_boot_object *p=&persistent_objects[i];
-        if(p->reflection_property||p->empty_weakmap)continue;
+        if(p->reflection_property||p->weakmap_entries)continue;
         for(uint32_t k=0;k<p->slots;k++){
             zval *raw=OBJ_PROP_NUM(p->obj,k);
             if(pr_global_value_same(&p->values[k],pr_global_value(raw)))continue;
@@ -1939,7 +1989,9 @@ static int pr_static_preflight(size_t *budget){
         zval *table=CE_STATIC_MEMBERS(ce);
         if(!table)continue;
         pr_boot_static *p=zend_hash_index_find_ptr(persistent_class_statics,(zend_ulong)(uintptr_t)ce);
-        if(!p||p->table!=table||p->count!=(uint32_t)ce->default_static_members_count)return 0;
+        if(!p||p->table!=table||p->count!=(uint32_t)ce->default_static_members_count){
+            fprintf(stderr,"SAKER_NATIVE_STATIC_BASELINE_MISSING class=%s\n",ZSTR_VAL(ce->name));return 0;
+        }
         for(uint32_t i=0;i<p->count;i++){
             zval *raw=&table[i],*v=pr_global_value(raw);
             if(p->direct[i]&&raw!=v)return 0;
@@ -2130,17 +2182,23 @@ static int pr_function_plan_one(zend_function *fn,HashTable *plan,size_t *budget
 static int pr_function_preflight(HashTable *plan,size_t *budget){
     zend_function *fn;zend_class_entry *ce;
     ZEND_HASH_FOREACH_PTR(EG(function_table),fn){
-        if(!pr_function_plan_one(fn,plan,budget))return 0;
+        if(!pr_function_plan_one(fn,plan,budget)){
+            fprintf(stderr,"SAKER_NATIVE_FUNCTION_UNRESTORABLE name=%s\n",fn->common.function_name?ZSTR_VAL(fn->common.function_name):"unknown");return 0;
+        }
     }ZEND_HASH_FOREACH_END();
     ZEND_HASH_FOREACH_PTR(EG(class_table),ce){
         if(ce->type!=ZEND_USER_CLASS)continue;
         ZEND_HASH_FOREACH_PTR(&ce->function_table,fn){
-            if(!pr_function_plan_one(fn,plan,budget))return 0;
+            if(!pr_function_plan_one(fn,plan,budget)){
+                fprintf(stderr,"SAKER_NATIVE_METHOD_UNRESTORABLE class=%s name=%s\n",ZSTR_VAL(ce->name),fn->common.function_name?ZSTR_VAL(fn->common.function_name):"unknown");return 0;
+            }
         }ZEND_HASH_FOREACH_END();
     }ZEND_HASH_FOREACH_END();
     zend_object *obj;
     ZEND_HASH_FOREACH_PTR(persistent_closures,obj){
-        if(!pr_function_plan_one((zend_function *)zend_get_closure_method_def(obj),plan,budget))return 0;
+        if(!pr_function_plan_one((zend_function *)zend_get_closure_method_def(obj),plan,budget)){
+            fprintf(stderr,"SAKER_NATIVE_CLOSURE_UNRESTORABLE\n");return 0;
+        }
     }ZEND_HASH_FOREACH_END();
     return 1;
 }
@@ -2171,7 +2229,7 @@ static void pr_opaque_bootstrap_check(void){
     for(uint32_t i=1;i<store->top;i++){
         zend_object *obj=store->object_buckets[i];
         if(!obj||!IS_OBJ_VALID(obj))continue;
-        if(pr_tracked_object(obj)&&(obj->ce==zend_ce_closure||pr_reflection_metadata_valid(obj)||pr_empty_weakmap(obj)))continue;
+        if(pr_tracked_object(obj)&&(obj->ce==zend_ce_closure||pr_reflection_metadata_valid(obj)||pr_weakmap_type(obj)))continue;
         if(!pr_plain_object_layout(obj)||!pr_tracked_object(obj)){
             persistent_opaque_bootstrap=true;
             // List distinct blockers in one CI run, not just the first.
@@ -2180,7 +2238,7 @@ static void pr_opaque_bootstrap_check(void){
                 zend_object *previous=store->object_buckets[j];
                 if(previous&&IS_OBJ_VALID(previous)&&previous->ce==obj->ce&&
                    (!pr_tracked_object(previous)||(!pr_plain_object_layout(previous)&&
-                   previous->ce!=zend_ce_closure&&!pr_reflection_metadata_valid(previous)&&!pr_empty_weakmap(previous)))){
+                   previous->ce!=zend_ce_closure&&!pr_reflection_metadata_valid(previous)&&!pr_weakmap_type(previous)))){
                     seen=true;break;
                 }
             }
@@ -2222,7 +2280,7 @@ static int pr_verify_request_objects(void){
         if(!obj||!IS_OBJ_VALID(obj))continue;
         if(!pr_tracked_object(obj))survivor=true;
         if((!pr_plain_object_layout(obj)&&
-            !(pr_tracked_object(obj)&&(obj->ce==zend_ce_closure||pr_reflection_metadata_valid(obj)||pr_empty_weakmap(obj))))||
+            !(pr_tracked_object(obj)&&(obj->ce==zend_ce_closure||pr_reflection_metadata_valid(obj))))||
            obj->ce->destructor||(GC_FLAGS(obj)&IS_OBJ_WEAKLY_REFERENCED))gc_safe=false;
     }
     if(!survivor)return 1;
@@ -2244,17 +2302,23 @@ static int pr_verify_request_objects(void){
     return 1;
 }
 static int pr_boot_state_restore(void){
-    if(persistent_opaque_bootstrap)return 0;
     size_t budget=65536;
     HashTable plan;zend_hash_init(&plan,16,NULL,NULL,0);
-    int ok=pr_object_preflight(&budget)&&pr_static_preflight(&budget)&&
-        pr_function_preflight(&plan,&budget);
+    // All phases are read-only before apply. Report independent failures
+    // even when another phase already requires recycling this world.
+    int objects_ok=pr_object_preflight(&budget);
+    int statics_ok=budget&&!EG(exception)&&pr_static_preflight(&budget);
+    int functions_ok=budget&&!EG(exception)&&pr_function_preflight(&plan,&budget);
+    int ok=!persistent_opaque_bootstrap&&objects_ok&&statics_ok&&functions_ok;
+    if(!ok)fprintf(stderr,"SAKER_NATIVE_PREFLIGHT_SUMMARY opaque=%d objects=%d statics=%d functions=%d\n",(int)persistent_opaque_bootstrap,objects_ok,statics_ok,functions_ok);
     if(ok){
         bool gc_was_enabled=gc_enabled();
         gc_enable(false);
         pr_object_apply();pr_static_apply();pr_function_apply(&plan);
         gc_enable(gc_was_enabled);
         ok=!EG(exception)&&pr_verify_request_objects();
+        for(uint32_t i=0;ok&&i<persistent_objects_count;i++)
+            if(persistent_objects[i].weakmap_entries&&!pr_weakmap_compare(&persistent_objects[i]))ok=0;
     }
     zend_hash_destroy(&plan);
     return ok;
