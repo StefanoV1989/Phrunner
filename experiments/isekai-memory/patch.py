@@ -108,3 +108,40 @@ TSRM_API int isekai_tsrm_restore(int slot,void *image)
 '''+marker)
 p.write_text(s)
 print('ISEKAI_MEMORY_SNAPSHOT_SDK_PATCH_OK')
+
+# GC's roots are allocated with persistent malloc, outside ZendMM. For
+# this limited fixture capture the live prefix and require the buffer
+# address/capacity to remain fixed. Reallocation invalidates the world,
+# so reject it before any heap/TSRM rollback. No production fallback.
+p=root/'Zend/zend_gc.c';s=p.read_text()
+marker='void gc_reset(void)'
+assert s.count(marker)==1
+s=s.replace(marker,r'''
+typedef struct {
+    gc_root_buffer *address;
+    uint32_t capacity;
+    uint32_t count;
+    gc_root_buffer entries[];
+} isekai_gc_image;
+ZEND_API void *isekai_gc_capture(void)
+{
+    if (!GC_G(buf) || GC_G(gc_active) || GC_G(dtor_fiber) ||
+        GC_G(first_unused) > GC_G(buf_size)) return NULL;
+    uint32_t n=GC_G(first_unused);
+    isekai_gc_image *im=malloc(sizeof(*im)+(size_t)n*sizeof(gc_root_buffer));
+    if(!im)return NULL;
+    im->address=GC_G(buf);im->capacity=GC_G(buf_size);im->count=n;
+    memcpy(im->entries,im->address,(size_t)n*sizeof(gc_root_buffer));
+    return im;
+}
+ZEND_API int isekai_gc_restore(void *image)
+{
+    isekai_gc_image *im=image;
+    if(!im||GC_G(buf)!=im->address||GC_G(buf_size)!=im->capacity||
+       GC_G(gc_active)||GC_G(dtor_fiber)||im->count>im->capacity)return 0;
+    memcpy(im->address,im->entries,(size_t)im->count*sizeof(gc_root_buffer));
+    return 1;
+}
+'''+marker)
+p.write_text(s)
+print('TENSEI_EXTERNAL_GC_IMAGE_PATCH_OK')

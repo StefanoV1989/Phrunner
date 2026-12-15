@@ -19,6 +19,7 @@
 #include "sapi/embed/php_embed.h"
 #include "zend_alloc.h"
 #include "zend_exceptions.h"
+#include "zend_ini.h"
 #include "TSRM.h"
 extern int saker_tsrm_probe_create(int);
 extern int saker_tsrm_probe_select(int);
@@ -27,6 +28,8 @@ extern void isekai_mm_arm(const zend_mm_handlers*,void*,size_t);
 extern void *isekai_tsrm_capture(int);
 extern size_t isekai_tsrm_image_size(void*);
 extern int isekai_tsrm_restore(int,void*);
+extern void *isekai_gc_capture(void);
+extern int isekai_gc_restore(void*);
 #define CHECK(x,label) do{if(!(x)){fprintf(stderr,"ISEKAI_MEMORY_FAIL %s line=%d errno=%d\n",label,__LINE__,errno);fflush(stderr);_Exit(1);}}while(0)
 #define ALIGN (2ul*1024*1024)
 #define CAPACITY (64ul*1024*1024)
@@ -36,6 +39,9 @@ typedef struct {
     uint64_t alloc_calls,free_calls;
     int fd;
     void *tsrm_image;
+    void *gc_image;
+    zend_ini_entry *precision_entry;
+    zend_ini_entry precision_image;
     zend_mm_heap *heap;
     zval callable;
     int marker;
@@ -109,14 +115,17 @@ static const char boot[]=
     "||snapshot_counter(false)!==7||$GLOBALS['snapshot_arr']!==['x'=>31,'nested'=>['a','b']]"
     "||$GLOBALS['snapshot_ref']!==31||$_GET!==['neutral'=>true]"
     "||spl_object_id($GLOBALS['snapshot_obj'])!==$GLOBALS['snapshot_id']"
-    "||$GLOBALS['snapshot_gc']->self!==$GLOBALS['snapshot_gc']||$GLOBALS['snapshot_gc']->value!==71"
-    "||ini_get('precision')!=='14'||isset($GLOBALS['snapshot_transient']))throw new Exception('dirty snapshot');"
+    "||isset($GLOBALS['snapshot_transient']))throw new Exception('dirty heap snapshot');"
+    "if($GLOBALS['snapshot_gc']->self!==$GLOBALS['snapshot_gc']||$GLOBALS['snapshot_gc']->value!==71)"
+    "throw new Exception('dirty cyclic object');"
+    "if(ini_get('precision')!=='14')throw new Exception('dirty persistent INI precision');"
     "$GLOBALS['snapshot_gc']->value=$token;"
     "$GLOBALS['snapshot_alias']->value=$token;"
     "$GLOBALS['snapshot_obj']->nested['x']=$token;SnapshotObject::$counter=$token;"
     "$GLOBALS['snapshot_ref']=$token;$GLOBALS['snapshot_arr']['nested'][]=$token;"
     "$_GET=['token'=>$token];if(snapshot_counter(true)!==8)throw new Exception('static mutation');"
-    "if(ini_set('precision','9')===false)throw new Exception('INI mutation');"
+    "if(ini_set('precision','9')===false||ini_get('precision')!=='9')throw new Exception('INI mutation');"
+    "$tmp=new stdClass();$tmp->self=$tmp;unset($tmp);if($large)gc_collect_cycles();"
     "$GLOBALS['snapshot_transient']=$large?str_repeat('x',3*1024*1024):array_fill(0,512,$token);"
     "if($GLOBALS['snapshot_obj']->value!==$token||$GLOBALS['snapshot_arr']['x']!==$token)"
     "throw new Exception('reference mutation');return $token;}";
@@ -133,6 +142,15 @@ static void seal(arena *a,int id){
     }
     CHECK(fcntl(a->fd,F_ADD_SEALS,F_SEAL_WRITE|F_SEAL_GROW|F_SEAL_SHRINK|F_SEAL_SEAL)==0,"seal baseline");
     a->tsrm_image=isekai_tsrm_capture(id);CHECK(a->tsrm_image,"TSRM image");
+    // precision's per-world zend_ini_entry is persistently allocated.
+    // Capture only the fixture-supported setting; other INI callbacks
+    // and persistent pointers are explicitly not covered by this probe.
+    a->precision_entry=zend_hash_str_find_ptr(EG(ini_directives),"precision",sizeof("precision")-1);
+    CHECK(a->precision_entry&&a->precision_entry->modified&&a->precision_entry->value,"precision record");
+    zend_string *v=a->precision_entry->value;
+    CHECK(ZSTR_IS_INTERNED(v)||((uintptr_t)v>=(uintptr_t)a->base&&(uintptr_t)v<(uintptr_t)a->base+a->baseline),"precision value must be interned or owned by snapshot");
+    a->precision_image=*a->precision_entry;
+    a->gc_image=isekai_gc_capture();CHECK(a->gc_image,"external GC image");
     // Replace exactly our own reserved mapping, not any external address.
     void *p=mmap(a->base,CAPACITY,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_FIXED,a->fd,0);
     CHECK(p==a->base,"same-address private image");
@@ -182,6 +200,11 @@ static void run(int id,int token,bool large,uint64_t *dispatch,uint64_t *reset){
     start=ns();
     // Private dirty pages revert to sealed file bytes (including zero tail).
     // No per-object traversal, allocator metadata reconstruction, or fork.
+    // Restore the explicitly supported external regions before discarding
+    // pages. A moved GC allocation is rejected, never resurrected.
+    CHECK(isekai_gc_restore(a->gc_image),"GC buffer moved or active");
+    CHECK(zend_hash_str_find_ptr(EG(ini_directives),"precision",sizeof("precision")-1)==a->precision_entry,"precision entry moved");
+    *a->precision_entry=a->precision_image;
     size_t len=(a->used+4095)&~(size_t)4095;
     CHECK(madvise(a->base,len,MADV_DONTNEED)==0,"discard private pages");
     a->used=a->baseline;
@@ -199,7 +222,7 @@ static void destroy_worlds(int width){
         SG(server_context)=NULL;
         CHECK(saker_tsrm_probe_select(-1),"root for shutdown");
         CHECK(saker_tsrm_probe_destroy(i),"destroy TSRM");
-        free(a->tsrm_image);CHECK(munmap(a->base,CAPACITY)==0,"release arena");close(a->fd);
+        free(a->tsrm_image);free(a->gc_image);CHECK(munmap(a->base,CAPACITY)==0,"release arena");close(a->fd);
     }
 }
 static void *owner_main(void *arg){
