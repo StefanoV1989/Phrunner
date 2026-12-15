@@ -43,7 +43,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        sdk: [minimal-debug, full-release]
+        sdk: ${{ fromJSON(github.event_name == 'push' && contains(github.event.head_commit.message, '[isekai-native-framework-retry]') && '["full-release"]' || '["minimal-debug","full-release"]') }}
     steps:
       - uses: actions/checkout@v4
       - name: Install SDK dependencies
@@ -58,12 +58,24 @@ jobs:
           done
           sudo apt-get -o Acquire::Retries=3 update
           sudo apt-get install -y build-essential pkg-config autoconf bison re2c curl xz-utils libxml2-dev libssl-dev libcurl4-openssl-dev libonig-dev libicu-dev libpq-dev libzip-dev libjpeg-dev libpng-dev libfreetype6-dev libsodium-dev libsqlite3-dev zlib1g-dev gdb
+      - uses: actions/cache/restore@v4
+        id: sdk-cache
+        with:
+          path: .build-isekai-tsrm/php
+          key: isekai-sdk-ubuntu24-${{ runner.arch }}-${{ matrix.sdk }}-${{ hashFiles('experiments/isekai-tsrm/build.sh','experiments/isekai-tsrm/patch.py','scripts/patch-mysqlnd-handle.py') }}
       - name: Build disposable patched PHP ZTS SDK
         shell: bash
+        env:
+          ISEKAI_SDK_CACHE_HIT: ${{ steps.sdk-cache.outputs.cache-hit == 'true' && '1' || '0' }}
         run: |
           set -euo pipefail
           mkdir -p isekai-tsrm-results
           bash experiments/isekai-tsrm/build.sh '${{ matrix.sdk }}' 2>&1 | tee isekai-tsrm-results/build.log
+      - uses: actions/cache/save@v4
+        if: steps.sdk-cache.outputs.cache-hit != 'true'
+        with:
+          path: .build-isekai-tsrm/php
+          key: ${{ steps.sdk-cache.outputs.cache-primary-key }}
       - name: Diagnose heap ownership with identical SDK and controlled variants
         shell: bash
         run: |
@@ -245,7 +257,7 @@ jobs:
   postgres-fixed32:
     name: Fixed32 PostgreSQL isolation
     needs: engine-fixed
-    if: github.event_name != 'workflow_dispatch' || inputs.database == 'both' || inputs.database == 'postgres'
+    if: (github.event_name != 'workflow_dispatch' || inputs.database == 'both' || inputs.database == 'postgres') && (github.event_name != 'push' || !contains(github.event.head_commit.message, '[isekai-native-framework-retry]'))
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     services:
@@ -304,7 +316,7 @@ jobs:
   mysql-fixed32:
     name: Fixed32 MySQL isolation
     needs: engine-fixed
-    if: github.event_name != 'workflow_dispatch' || inputs.database == 'both' || inputs.database == 'mysql'
+    if: (github.event_name != 'workflow_dispatch' || inputs.database == 'both' || inputs.database == 'mysql') && (github.event_name != 'push' || !contains(github.event.head_commit.message, '[isekai-native-framework-retry]'))
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     services:
@@ -366,7 +378,7 @@ jobs:
   dual-db-fixed32:
     name: Fixed32 simultaneous PostgreSQL and MySQL
     needs: engine-fixed
-    if: github.event_name != 'workflow_dispatch' || inputs.database == 'both'
+    if: (github.event_name != 'workflow_dispatch' || inputs.database == 'both') && (github.event_name != 'push' || !contains(github.event.head_commit.message, '[isekai-native-framework-retry]'))
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     services:

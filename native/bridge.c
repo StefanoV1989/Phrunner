@@ -1563,7 +1563,20 @@ static int pr_global_matches(void){
 // slots are eligible for the bounded, non-callback restore below.
 #define PR_BOOT_OBJECT_MAX 8192
 #define PR_BOOT_PROPERTY_MAX 65536
-typedef struct {zend_object *obj;uint32_t slots;zval *values;bool *direct;bool lazy;bool dynamic_aliased;HashTable *dynamic;} pr_boot_object;
+typedef struct {zend_object *obj;uint32_t slots;zval *values;bool *direct;bool lazy;bool dynamic_aliased;HashTable *dynamic;const void *reflection_scope,*reflection_property;} pr_boot_object;
+#ifdef SAKER_FIXED32
+extern bool saker_reflection_property_metadata(zend_object *,const void **,const void **);
+#endif
+static bool pr_reflection_metadata(zend_object *obj,const void **scope,const void **property){
+#ifdef SAKER_FIXED32
+    if(pr_warm_owner)return saker_reflection_property_metadata(obj,scope,property);
+#endif
+    return false;
+}
+static bool pr_reflection_metadata_valid(zend_object *obj){
+    const void *scope=NULL,*property=NULL;
+    return pr_reflection_metadata(obj,&scope,&property);
+}
 #ifdef SAKER_FIXED32
 static __thread struct { pr_boot_object *persistent_objects; } pr_warm_storage_30[PR_WARM_WORLD_COUNT];
 #define persistent_objects (pr_warm_storage_30[pr_warm_owner].persistent_objects)
@@ -1626,7 +1639,7 @@ static int pr_object_snapshot(void){
     uint32_t count=0,properties=0;
     for(uint32_t i=1;i<store->top;i++){
         zend_object *obj=store->object_buckets[i];
-        if(!obj||!IS_OBJ_VALID(obj)||obj->handlers!=zend_get_std_object_handlers())continue;
+        if(!obj||!IS_OBJ_VALID(obj)||(obj->handlers!=zend_get_std_object_handlers()&&!pr_reflection_metadata_valid(obj)))continue;
         uint32_t slots=obj->ce->default_properties_count;
         uint32_t dynamic=obj->properties?zend_hash_num_elements(obj->properties):0;
         if(++count>PR_BOOT_OBJECT_MAX||slots>PR_BOOT_PROPERTY_MAX-properties)return 0;
@@ -1640,10 +1653,11 @@ static int pr_object_snapshot(void){
     zend_hash_init(persistent_object_ids,count,NULL,NULL,0);
     for(uint32_t i=1;i<store->top;i++){
         zend_object *obj=store->object_buckets[i];
-        if(!obj||!IS_OBJ_VALID(obj)||obj->handlers!=zend_get_std_object_handlers())continue;
+        if(!obj||!IS_OBJ_VALID(obj)||(obj->handlers!=zend_get_std_object_handlers()&&!pr_reflection_metadata_valid(obj)))continue;
         pr_boot_object *p=&persistent_objects[persistent_objects_count++];
         p->obj=obj;GC_ADDREF(obj);
         zend_hash_index_add_ptr(persistent_object_ids,(zend_ulong)(uintptr_t)obj,obj);
+        if(pr_reflection_metadata(obj,&p->reflection_scope,&p->reflection_property))continue;
         p->slots=obj->ce->default_properties_count;
         p->lazy=zend_object_is_lazy(obj);
         if(p->slots){
@@ -1743,6 +1757,13 @@ static int pr_object_preflight(size_t *budget){
     // an unsupported graph, then run its normal generation shutdown.
     for(uint32_t i=0;i<persistent_objects_count;i++){
         pr_boot_object *p=&persistent_objects[i];zend_object *obj=p->obj;
+        if(p->reflection_property){
+            const void *scope=NULL,*property=NULL;
+            if(!pr_reflection_metadata(obj,&scope,&property)||scope!=p->reflection_scope||property!=p->reflection_property){
+                fprintf(stderr,"SAKER_NATIVE_REFLECTION_METADATA_CHANGED\n");return 0;
+            }
+            continue;
+        }
         if(obj->handlers!=zend_get_std_object_handlers()||
            obj->ce->default_properties_count!=p->slots||
            zend_object_is_lazy(obj)!=p->lazy)return 0;
@@ -1798,6 +1819,7 @@ static void pr_object_apply(void){
     // objects cannot reach zero references during this operation.
     for(uint32_t i=0;i<persistent_objects_count;i++){
         pr_boot_object *p=&persistent_objects[i];
+        if(p->reflection_property)continue;
         for(uint32_t k=0;k<p->slots;k++){
             zval *raw=OBJ_PROP_NUM(p->obj,k);
             if(pr_global_value_same(&p->values[k],pr_global_value(raw)))continue;
@@ -2119,7 +2141,7 @@ static void pr_opaque_bootstrap_check(void){
     for(uint32_t i=1;i<store->top;i++){
         zend_object *obj=store->object_buckets[i];
         if(!obj||!IS_OBJ_VALID(obj))continue;
-        if(obj->ce==zend_ce_closure&&pr_tracked_object(obj))continue;
+        if(pr_tracked_object(obj)&&(obj->ce==zend_ce_closure||pr_reflection_metadata_valid(obj)))continue;
         if(!pr_plain_object_layout(obj)||!pr_tracked_object(obj)){
             persistent_opaque_bootstrap=true;
             fprintf(stderr,"SAKER_NATIVE_OPAQUE_BOOTSTRAP class=%s\n",ZSTR_VAL(obj->ce->name));
@@ -2161,7 +2183,7 @@ static int pr_verify_request_objects(void){
         if(!obj||!IS_OBJ_VALID(obj))continue;
         if(!pr_tracked_object(obj))survivor=true;
         if((!pr_plain_object_layout(obj)&&
-            !(obj->ce==zend_ce_closure&&pr_tracked_object(obj)))||
+            !(pr_tracked_object(obj)&&(obj->ce==zend_ce_closure||pr_reflection_metadata_valid(obj))))||
            obj->ce->destructor||(GC_FLAGS(obj)&IS_OBJ_WEAKLY_REFERENCED))gc_safe=false;
     }
     if(!survivor)return 1;
@@ -2251,7 +2273,19 @@ static int pr_runtime_restore_ini(void){
 }
 static int pr_runtime_same_handler(zval *a,zval *b){
     if(Z_TYPE_P(a)!=Z_TYPE_P(b))return 0;
-    if(Z_REFCOUNTED_P(a))return Z_COUNTED_P(a)==Z_COUNTED_P(b);
+    if(Z_REFCOUNTED_P(a)&&Z_COUNTED_P(a)==Z_COUNTED_P(b))return 1;
+#ifdef SAKER_FIXED32
+    // PHP may rebuild a callable array while retaining exactly the same
+    // receiver and method. Never compare arbitrary PHP values or invoke code.
+    if(pr_warm_owner&&Z_TYPE_P(a)==IS_ARRAY&&
+       zend_hash_num_elements(Z_ARRVAL_P(a))==2&&zend_hash_num_elements(Z_ARRVAL_P(b))==2){
+        zval *ar=zend_hash_index_find(Z_ARRVAL_P(a),0),*br=zend_hash_index_find(Z_ARRVAL_P(b),0);
+        zval *am=zend_hash_index_find(Z_ARRVAL_P(a),1),*bm=zend_hash_index_find(Z_ARRVAL_P(b),1);
+        return ar&&br&&am&&bm&&Z_TYPE_P(ar)==IS_OBJECT&&Z_TYPE_P(br)==IS_OBJECT&&
+            Z_OBJ_P(ar)==Z_OBJ_P(br)&&Z_TYPE_P(am)==IS_STRING&&Z_TYPE_P(bm)==IS_STRING&&
+            zend_string_equals(Z_STR_P(am),Z_STR_P(bm));
+    }
+#endif
     return Z_TYPE_P(a)==IS_UNDEF||Z_TYPE_P(a)==IS_NULL||Z_TYPE_P(a)==IS_FALSE||Z_TYPE_P(a)==IS_TRUE;
 }
 static int pr_runtime_has_db_objects(void){

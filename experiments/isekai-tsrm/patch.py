@@ -174,3 +174,43 @@ new=old+'''
 assert s.count(old)==1, 'pinned OPcache restart boundary changed'
 p.write_text(s.replace(old,new))
 print('ISEKAI_TSRM_IMMUTABLE_OPCACHE_PATCH_OK')
+
+
+# Expose a read-only metadata audit for the exact built-in ReflectionProperty.
+# A constructor may rebind it, so object identity alone is not sufficient.
+# Never expose opaque internals to PHP or accept dynamic property reflectors.
+p=root/'ext/reflection/php_reflection.c'
+s=p.read_text()
+marker='/* {{{ Constructor. Throws an Exception in case the given property does not exist */'
+assert s.count(marker)==1, 'pinned ReflectionProperty constructor changed'
+code=r'''
+PHPAPI bool saker_reflection_property_metadata(zend_object *obj,
+    const void **scope, const void **property)
+{
+    if (obj->ce != reflection_property_ptr ||
+        obj->handlers != &reflection_object_handlers ||
+        obj->ce->default_properties_count != 2 ||
+        (GC_FLAGS(obj) & IS_OBJ_WEAKLY_REFERENCED)) return false;
+    reflection_object *intern = reflection_object_from_obj(obj);
+    if (!intern->ptr || intern->ref_type != REF_TYPE_PROPERTY ||
+        !intern->ce || !Z_ISUNDEF(intern->obj)) return false;
+    property_reference *ref = intern->ptr;
+    if (!ref->prop || !ref->unmangled_name) return false;
+    zval *name = &obj->properties_table[0], *cls = &obj->properties_table[1];
+    if (Z_TYPE_P(name) != IS_STRING || Z_TYPE_P(cls) != IS_STRING ||
+        !zend_string_equals(Z_STR_P(name), ref->unmangled_name) ||
+        !zend_string_equals(Z_STR_P(cls), ref->prop->ce->name)) return false;
+    if (obj->properties) {
+        zval *v;
+        ZEND_HASH_FOREACH_VAL(obj->properties, v) {
+            if (Z_TYPE_P(v) != IS_INDIRECT ||
+                (Z_INDIRECT_P(v) != name && Z_INDIRECT_P(v) != cls)) return false;
+        } ZEND_HASH_FOREACH_END();
+    }
+    *scope = intern->ce;
+    *property = ref->prop;
+    return true;
+}
+'''
+p.write_text(s.replace(marker,code+'\n'+marker))
+print('ISEKAI_REFLECTION_METADATA_AUDIT_PATCH_OK')

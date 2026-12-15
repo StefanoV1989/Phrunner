@@ -7,6 +7,7 @@ case "$mode" in minimal-debug|full-release) ;; *) exit 2 ;; esac
 mkdir -p "$work"
 cd "$work"
 version=8.5.13
+if [[ "${ISEKAI_SDK_CACHE_HIT:-0}" != 1 ]]; then
 curl -fL --retry 3 "https://www.php.net/distributions/php-$version.tar.xz" -o "php-$version.tar.xz"
 echo "607602acaf0c3061818e9916ec44a058e8b3d43959a83862b9cd3ec7bf5b785f  php-$version.tar.xz" | sha256sum -c -
 tar -xf "php-$version.tar.xz"
@@ -27,6 +28,11 @@ else
 fi
 make -j"$(nproc)"
 make install
+else
+  test -x "$work/php/bin/php-config"
+  test -f "$work/php/lib/libphp.a"
+  echo "ISEKAI_SDK_CACHE_REUSED mode=$mode"
+fi
 pc="$work/php/bin/php-config"
 "$work/php/bin/php" -n -r 'echo PHP_VERSION," ZTS=",PHP_ZTS," DEBUG=",PHP_DEBUG,PHP_EOL; if(!PHP_ZTS || (bool)PHP_DEBUG !== ($argv[1]==="minimal-debug")){fwrite(STDERR,"Unexpected SDK mode\n");exit(1);}' "$mode"
 "$work/php/bin/php" -n -m
