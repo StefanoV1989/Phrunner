@@ -1,0 +1,35 @@
+name: Isekai isolated Zend TSRM engine experiment
+on:
+  push:
+    branches: [feat/sandbox-snapshot-probe]
+    paths:
+      - 'experiments/isekai-tsrm/**'
+      - '.github/workflows/isekai-tsrm.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  engine-pair:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install minimal debug SDK dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config autoconf bison re2c curl xz-utils libxml2-dev
+      - name: Build disposable patched PHP ZTS SDK
+        run: |
+          mkdir -p isekai-tsrm-results
+          bash experiments/isekai-tsrm/build.sh 2>&1 | tee isekai-tsrm-results/build.log
+      - name: Two live Zend requests with independent Fibers on same thread
+        run: |
+          set -o pipefail
+          export USE_ZEND_ALLOC=1
+          timeout 30s .build-isekai-tsrm/isekai-tsrm-probe 1 2>&1 | tee isekai-tsrm-results/pair-smoke.log
+          /usr/bin/time -v timeout 60s .build-isekai-tsrm/isekai-tsrm-probe 64 2>&1 | tee isekai-tsrm-results/pair-recycle.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: isekai-tsrm-results
+          path: isekai-tsrm-results
