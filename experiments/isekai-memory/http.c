@@ -31,6 +31,7 @@ int tensei_http_request(span method,span uri,span body,const http_header *header
     arena *a=&worlds[0];
     CHECK(saker_tsrm_probe_select(0),"HTTP select");
     CHECK(zend_mm_get_heap()==a->heap&&SG(server_context)==&a->marker,"HTTP world identity");
+    if(http_requests<4)fprintf(stderr,"TENSEI_HTTP_DISPATCH_BEGIN seq=%llu map_last=%zu map_size=%zu\n",(unsigned long long)http_requests,CG(map_ptr_last),CG(map_ptr_size));
     uint64_t start=ns();
     zval params[4],retval;
     span_string(&params[0],method);span_string(&params[1],uri);span_string(&params[2],body);
@@ -51,6 +52,7 @@ int tensei_http_request(span method,span uri,span body,const http_header *header
         fprintf(stderr,"TENSEI_HTTP_EXCEPTION class=%s message=%s\n",ZSTR_VAL(ex->ce->name),msg&&Z_TYPE_P(msg)==IS_STRING?Z_STRVAL_P(msg):"unknown");
     }
     CHECK(ok,"HTTP dispatch");
+    if(http_requests<4)fprintf(stderr,"TENSEI_HTTP_DISPATCH_OK seq=%llu\n",(unsigned long long)http_requests);
     zval *status=zend_hash_index_find(Z_ARRVAL(retval),0),*h=zend_hash_index_find(Z_ARRVAL(retval),1),*b=zend_hash_index_find(Z_ARRVAL(retval),2);
     CHECK(status&&Z_TYPE_P(status)==IS_LONG&&Z_LVAL_P(status)>=100&&Z_LVAL_P(status)<=599&&h&&Z_TYPE_P(h)==IS_ARRAY&&b&&Z_TYPE_P(b)==IS_STRING,"response shape");
     CHECK(Z_STRLEN_P(b)<=out->body_cap,"response body bound");
@@ -71,6 +73,7 @@ int tensei_http_request(span method,span uri,span body,const http_header *header
     for(int i=0;i<4;i++)zval_ptr_dtor(&params[i]);
     http_dispatch+=ns()-start;
     start=ns();restore_world(0);http_reset+=ns()-start;++http_requests;
+    if(http_requests<=4)fprintf(stderr,"TENSEI_HTTP_RESTORE_OK seq=%llu\n",(unsigned long long)http_requests-1);
     CHECK(saker_tsrm_probe_select(-1),"HTTP root after reincarnation");
     return 1;
 }

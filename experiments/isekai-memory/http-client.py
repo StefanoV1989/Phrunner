@@ -5,10 +5,13 @@ binary,php,app,suite_path,output=sys.argv[1:]
 binary,php,app=map(lambda x:str(pathlib.Path(x).resolve()),(binary,php,app))
 suite=json.loads(pathlib.Path(suite_path).read_text());out=pathlib.Path(output).resolve();out.mkdir(parents=True,exist_ok=True)
 assert os.environ.get('GITHUB_ACTIONS')=='true'
+diagnostic=os.environ.get('TENSEI_DIAGNOSTIC_NO_ACCEL')=='1'
 cpus=','.join(map(str,sorted(os.sched_getaffinity(0))[:4]));assert len(cpus.split(','))==4
 with tempfile.TemporaryDirectory(prefix='tensei-http-') as td:
     ini=pathlib.Path(td)/'php.ini'
     ini.write_text('max_execution_time=0\nmax_input_time=-1\nopcache.enable=1\nopcache.enable_cli=1\nopcache.validate_timestamps=0\nopcache.file_update_protection=0\nopcache.force_restart_timeout=0\nopcache.protect_memory=0\nopcache.memory_consumption=128\nopcache.jit=tracing\nopcache.jit_buffer_size=128M\nsession.auto_start=0\nvariables_order=GPCS\ndisplay_errors=0\nlog_errors=1\nrealpath_cache_size=0\n')
+    if diagnostic:
+        ini.write_text(ini.read_text().replace('opcache.enable=1','opcache.enable=0').replace('opcache.enable_cli=1','opcache.enable_cli=0').replace('opcache.jit=tracing','opcache.jit=off'))
     env=dict(os.environ,**suite['environment']);env.update(suite['warm_env'])
     env.update(PHP_INI_SCAN_DIR='',USE_ZEND_ALLOC='1',SAKER_EXPERIMENTAL_FIXED32_ACCELERATOR='1',TENSEI_APP=app,TENSEI_BOOTSTRAP=str(pathlib.Path(__file__).with_name('symfony.php').resolve()))
     preflight=r"""require 'vendor/autoload.php';require 'Kernel.php';$k=new FixtureKernel('preflight');$k->boot();$k->getContainer()->get('router')->getMatcher();$k->shutdown();"""
@@ -49,11 +52,14 @@ with tempfile.TemporaryDirectory(prefix='tensei-http-') as td:
             with concurrent.futures.ThreadPoolExecutor(max_workers=16) as pool:
                 jit=list(pool.map(call,[dict(path='/__jit')]*64))
             assert {owner for _,owner in jit}==set(boots),jit
-            assert all(row['opcache'] and row['jit']['on'] and row['jit']['kind']==5 for row,_ in jit),jit
+            if diagnostic:
+                assert all(not row['opcache'] for row,_ in jit),jit
+            else:
+                assert all(row['opcache'] and row['jit']['on'] and row['jit']['kind']==5 for row,_ in jit),jit
             print('TENSEI_HTTP_ISOLATION_OK requests=256 owners=4',flush=True)
             workload=suite['workloads'][0];lua=pathlib.Path(__file__).resolve().parents[2]/'benchmark-preflight/scripts/wrk.lua'
             samples=[]
-            for repeat,levels in enumerate(((1,64),(64,1))):
+            for repeat,levels in enumerate(() if diagnostic else ((1,64),(64,1))):
                 for c in levels:
                     def load(sec):
                         raw=subprocess.check_output(['taskset','-c',cpus,'wrk','-t'+str(min(c,4)),'-c'+str(c),'-d'+str(sec)+'s','--timeout','10s','--latency','-s',str(lua),'http://127.0.0.1:'+str(port)+workload['path'],'--','GET',workload['expected']],text=True,timeout=40)
@@ -76,4 +82,4 @@ with tempfile.TemporaryDirectory(prefix='tensei-http-') as td:
             assert p.returncode==0,p.returncode
     text=log.read_text()
     assert text.count('TENSEI_HTTP_OWNER_DRAINED')==4 and 'TENSEI_HTTP_DRAINED owners=4' in text,text[-12000:]
-    print('TENSEI_HTTP_BENCH_OK',flush=True)
+    print('TENSEI_HTTP_DIAGNOSTIC_OK' if diagnostic else 'TENSEI_HTTP_BENCH_OK',flush=True)

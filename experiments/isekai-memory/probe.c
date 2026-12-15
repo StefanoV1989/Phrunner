@@ -20,6 +20,7 @@
 #include "zend_alloc.h"
 #include "zend_exceptions.h"
 #include "zend_ini.h"
+#include "zend_map_ptr.h"
 #include "TSRM.h"
 extern int saker_tsrm_probe_create(int);
 extern int saker_tsrm_probe_select(int);
@@ -40,6 +41,8 @@ typedef struct {
     int fd;
     void *tsrm_image;
     void *gc_image;
+    void **map_image;
+    size_t map_static_size,map_last;
     zend_ini_entry *precision_entry;
     zend_ini_entry precision_image;
     zend_mm_heap *heap;
@@ -151,6 +154,17 @@ static void seal(arena *a,int id){
     CHECK(ZSTR_IS_INTERNED(v)||((uintptr_t)v>=(uintptr_t)a->base&&(uintptr_t)v<(uintptr_t)a->base+a->baseline),"precision value must be interned or owned by snapshot");
     a->precision_image=*a->precision_entry;
     a->gc_image=isekai_gc_capture();CHECK(a->gc_image,"external GC image");
+    // OPcache runtime cache slots live in a persistent native table, not
+    // the captured arena. Snapshot only initialized entries, not padding.
+    a->map_static_size=zend_map_ptr_static_size;
+    a->map_last=CG(map_ptr_last);
+    size_t entries=a->map_static_size+a->map_last;
+    CHECK(a->map_last<=CG(map_ptr_size)&&entries<=SIZE_MAX/sizeof(void*),"map table bounds");
+    if(entries){
+        CHECK(CG(map_ptr_real_base),"map table exists");
+        a->map_image=malloc(entries*sizeof(void*));CHECK(a->map_image,"map image");
+        memcpy(a->map_image,CG(map_ptr_real_base),entries*sizeof(void*));
+    }
     // Replace exactly our own reserved mapping, not any external address.
     void *p=mmap(a->base,CAPACITY,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_FIXED,a->fd,0);
     CHECK(p==a->base,"same-address private image");
@@ -193,10 +207,24 @@ static void restore_world(int id){
     CHECK(isekai_gc_restore(a->gc_image),"GC buffer moved or active");
     CHECK(zend_hash_str_find_ptr(EG(ini_directives),"precision",sizeof("precision")-1)==a->precision_entry,"precision entry moved");
     *a->precision_entry=a->precision_image;
+    // Never restore stale map allocation metadata after a realloc. Its
+    // current pointer/capacity remain owned by Zend. Static offset layout
+    // cannot change after the snapshot in this experiment.
+    CHECK(zend_map_ptr_static_size==a->map_static_size,"map static layout changed");
+    size_t map_last=CG(map_ptr_last),map_size=CG(map_ptr_size);
+    void *map_real=CG(map_ptr_real_base),*map_base=CG(map_ptr_base);
+    CHECK(map_last>=a->map_last&&map_last<=map_size,"map high water");
+    CHECK(map_real||(!map_last&&!a->map_static_size),"map address");
+    if(a->map_static_size+a->map_last)
+        memcpy(map_real,a->map_image,(a->map_static_size+a->map_last)*sizeof(void*));
+    if(map_last>a->map_last)
+        memset((void**)map_real+a->map_static_size+a->map_last,0,(map_last-a->map_last)*sizeof(void*));
     size_t len=(a->used+4095)&~(size_t)4095;
     CHECK(madvise(a->base,len,MADV_DONTNEED)==0,"discard private pages");
     a->used=a->baseline;
     CHECK(isekai_tsrm_restore(id,a->tsrm_image),"restore TSRM resource bytes");
+    CG(map_ptr_real_base)=map_real;CG(map_ptr_base)=map_base;
+    CG(map_ptr_size)=map_size;CG(map_ptr_last)=map_last;
     CHECK(zend_mm_get_heap()==a->heap&&!strcmp(SG(request_info).request_uri,"/neutral"),"restored heap/SAPI");
 }
 static void run(int id,int token,bool large,uint64_t *dispatch,uint64_t *reset){
@@ -225,7 +253,7 @@ static void destroy_worlds(int width){
         SG(server_context)=NULL;
         CHECK(saker_tsrm_probe_select(-1),"root for shutdown");
         CHECK(saker_tsrm_probe_destroy(i),"destroy TSRM");
-        free(a->tsrm_image);free(a->gc_image);CHECK(munmap(a->base,CAPACITY)==0,"release arena");close(a->fd);
+        free(a->tsrm_image);free(a->gc_image);free(a->map_image);CHECK(munmap(a->base,CAPACITY)==0,"release arena");close(a->fd);
     }
 }
 static void *owner_main(void *arg){
