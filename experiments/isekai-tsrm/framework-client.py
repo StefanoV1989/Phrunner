@@ -26,11 +26,13 @@ dispatcher='--dispatcher' in sys.argv[7:]
 restore_plan='--restore-plan' in sys.argv[7:]
 deferred='--deferred-cleanup' in sys.argv[7:]
 proactive='--proactive-cleaner' in sys.argv[7:]
+immediate='--immediate-cleaner' in sys.argv[7:]
+assert not immediate or proactive
 assert not proactive or deferred
 assert not deferred or (sync_only and prewarm and benchmark)
 adapter_profile='--adapter-profile' in sys.argv[7:]
 assert not dispatcher or (neutral and framework=='symfony')
-assert not set(sys.argv[7:])-{'--tracing','--profile','--adaptive','--cache','--sync','--benchmark','--prewarm','--legacy','--native-warm','--single','--direct','--neutral','--focused','--dispatcher','--adapter-profile','--restore-plan','--deferred-cleanup','--proactive-cleaner'}
+assert not set(sys.argv[7:])-{'--tracing','--profile','--adaptive','--cache','--sync','--benchmark','--prewarm','--legacy','--native-warm','--single','--direct','--neutral','--focused','--dispatcher','--adapter-profile','--restore-plan','--deferred-cleanup','--proactive-cleaner','--immediate-cleaner'}
 assert not (legacy and native_warm) and not ((legacy or native_warm) and (adaptive or prewarm or sync_only or cache_enabled or single or profile))
 assert not single or (adaptive and prewarm)
 assert not (profile and benchmark) and (not (profile or adaptive or cache_enabled or sync_only or benchmark) or tracing)
@@ -83,6 +85,7 @@ echo json_encode($ids,JSON_THROW_ON_ERROR);$k->shutdown();"""
         if restore_plan:e['ISEKAI_RESTORE_PLAN']='1'
         if deferred:e['ISEKAI_DEFERRED_CLEANUP']='1'
         if proactive:e['ISEKAI_PROACTIVE_CLEANER']='1'
+        if immediate:e['ISEKAI_IMMEDIATE_CLEANER']='1'
         if mode=='fixed32':
             e['SAKER_EXPERIMENTAL_FIXED32']='1'
             e['SAKER_TRACE_WARM_SHUTDOWN']='1'
@@ -210,7 +213,7 @@ echo json_encode($ids,JSON_THROW_ON_ERROR);$k->shutdown();"""
                                 load(2)
                                 cpu_before=time.monotonic()
                                 row=load(5)
-                                row.update(concurrency=c,repeat=repeat,variant=output.name,adaptive=adaptive,prewarm=prewarm,cache=cache_enabled,sync=sync_only,legacy=legacy,native_warm=native_warm,single=single,direct=direct,neutral=neutral,dispatcher=dispatcher,restore_plan=restore_plan,deferred_cleanup=deferred,proactive_cleaner=proactive,wall_s=time.monotonic()-cpu_before)
+                                row.update(concurrency=c,repeat=repeat,variant=output.name,adaptive=adaptive,prewarm=prewarm,cache=cache_enabled,sync=sync_only,legacy=legacy,native_warm=native_warm,single=single,direct=direct,neutral=neutral,dispatcher=dispatcher,restore_plan=restore_plan,deferred_cleanup=deferred,proactive_cleaner=proactive,immediate_cleaner=immediate,wall_s=time.monotonic()-cpu_before)
                                 samples.append(row)
                                 print('ISEKAI_OPTIMIZED_SAMPLE',framework,json.dumps(row),flush=True)
                                 (output/'samples.json').write_text(json.dumps(samples,indent=2))
@@ -246,6 +249,7 @@ echo json_encode($ids,JSON_THROW_ON_ERROR);$k->shutdown();"""
                 if deferred:
                     stats=re.findall(r'ISEKAI_DEFERRED_CLEANUP_DRAINED owner=(\d+) deferred=(\d+) cleaned=(\d+) pressure=(\d+) peak_dirty=(\d+)',content)
                     assert len(stats)==owners and sum(int(s[1]) for s in stats)>0 and all(s[1]==s[2] and int(s[4])<=capacity for s in stats),stats
+                    if immediate:assert all(int(s[3])==0 and int(s[4])<=1 for s in stats),stats
                     print('ISEKAI_DEFERRED_CLEANUP_STATS',framework,json.dumps(stats),flush=True)
                 if proactive:
                     phases=re.findall(r'ISEKAI_PROACTIVE_CLEANER_DRAINED owner=(\d+) batches=(\d+) proactive_cleaned=(\d+) overlaps=(\d+)',content)

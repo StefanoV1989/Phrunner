@@ -110,7 +110,9 @@ fn run_deferred_sync(rx:crossbeam_channel::Receiver<Job>,p:&Persistent,owner:usi
     use std::collections::VecDeque;
     let mut dirty:VecDeque<(usize,Box<Frame>)>=VecDeque::with_capacity(capacity);
     let mut occupied=[false;CAP];
+    let immediate=std::env::var("ISEKAI_IMMEDIATE_CLEANER").as_deref()==Ok("1");
     let proactive=std::env::var("ISEKAI_PROACTIVE_CLEANER").as_deref()==Ok("1");
+    assert!(!immediate||proactive,"immediate cleaner requires overlap instrumentation");
     let high=(capacity*3/4).max(1);
     let low=capacity/4;
     let(mut batches,mut proactive_cleaned,mut overlaps)=(0u64,0u64,0u64);
@@ -133,7 +135,15 @@ fn run_deferred_sync(rx:crossbeam_channel::Receiver<Job>,p:&Persistent,owner:usi
         // Start cleaning before every slot is dirty. Other owners continue
         // draining the shared HTTP queue. Bound the batch and reserve clean
         // slots; at hard saturation the original oldest-first fallback stays.
-        if proactive&&dirty.len()>=high&&CLEANER_LEASE.compare_exchange(false,true,Ordering::AcqRel,Ordering::Relaxed).is_ok(){
+        // Immediate policy: response was already copied/published. Do
+        // not wait for another request, threshold, or global batch lease.
+        // Never select a different owner's Zend heap.
+        if immediate{
+            while let Some((id,f))=dirty.pop_front(){
+                batches+=1;overlaps+=u64::from(clean(id,f));occupied[id]=false;
+                cleaned+=1;proactive_cleaned+=1;
+            }
+        }else if proactive&&dirty.len()>=high&&CLEANER_LEASE.compare_exchange(false,true,Ordering::AcqRel,Ordering::Relaxed).is_ok(){
             batches+=1;
             while dirty.len()>low{
                 let(id,f)=dirty.pop_front().unwrap();
@@ -190,6 +200,9 @@ fn run_deferred_sync(rx:crossbeam_channel::Receiver<Job>,p:&Persistent,owner:usi
     while let Some((id,f))=dirty.pop_front(){overlaps+=u64::from(clean(id,f));occupied[id]=false;cleaned+=1;}
     assert!(occupied.iter().all(|x|!*x));
     assert_eq!(admitted,completed+abandoned);assert_eq!(deferred,cleaned);
+    if immediate{
+        assert!(peak<=1&&pressure==0&&proactive_cleaned==deferred,"immediate cleanup invariant");
+    }
     if proactive{
         println!("ISEKAI_PROACTIVE_CLEANER_DRAINED owner={owner} batches={batches} proactive_cleaned={proactive_cleaned} overlaps={overlaps}");
     }
