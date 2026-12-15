@@ -166,6 +166,14 @@ int tensei_http_request(span method,span uri,span body,const http_header *header
     if(!disposable)CHECK(saker_tsrm_probe_select(-1),"HTTP root after reincarnation");
     return 1;
 }
+/* Single stdio call per record, sharing the libc FILE lock with native
+ * diagnostics. Called only while draining, not on the request hot path. */
+void tensei_log_rust_window(uint32_t owner,uint32_t window,const uint64_t *m){
+    fprintf(stderr,"TENSEI_RUST_WINDOW owner=%u thread=%lu window=%u requests=%llu ingress_ns=%llu queue_ns=%llu native_call_ns=%llu response_ns=%llu canceled=%llu\n",
+        (unsigned)owner,(unsigned long)pthread_self(),(unsigned)window,
+        (unsigned long long)m[0],(unsigned long long)m[1],(unsigned long long)m[2],
+        (unsigned long long)m[3],(unsigned long long)m[4],(unsigned long long)m[5]);
+}
 void tensei_owner_end(void){
     for(unsigned i=0;i<64;i++)if(windows[i].requests){window_metrics *v=&windows[i];fprintf(stderr,"TENSEI_NATIVE_WINDOW thread=%lu window=%u requests=%llu dispatch_ns=%llu reset_ns=%llu samples=%llu sampled_cpu_ns=%llu sampled_minflt=%llu sampled_majflt=%llu\n",(unsigned long)pthread_self(),i,(unsigned long long)v->requests,(unsigned long long)v->dispatch_ns,(unsigned long long)v->reset_ns,(unsigned long long)v->samples,(unsigned long long)v->cpu_ns,(unsigned long long)v->minflt,(unsigned long long)v->majflt);}
     fprintf(stderr,"TENSEI_HTTP_OWNER_DRAINED requests=%llu dispatch_mean_us=%.3f reset_mean_us=%.3f\n",(unsigned long long)http_requests,http_requests?(double)http_dispatch/http_requests/1000:0,http_requests?(double)http_reset/http_requests/1000:0);

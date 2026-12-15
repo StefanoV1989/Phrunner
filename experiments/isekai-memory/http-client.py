@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Real Symfony identity gate followed by exact wrk response checks."""
 import concurrent.futures,http.client,json,os,pathlib,re,signal,socket,subprocess,sys,tempfile,time
+from window_metrics import parse_windows
 binary,php,app,suite_path,output=sys.argv[1:]
 binary,php,app=map(lambda x:str(pathlib.Path(x).resolve()),(binary,php,app))
 suite=json.loads(pathlib.Path(suite_path).read_text());out=pathlib.Path(output).resolve();out.mkdir(parents=True,exist_ok=True)
@@ -142,11 +143,8 @@ with tempfile.TemporaryDirectory(prefix='tensei-http-') as td:
         assert text.count('TENSEI_DISPOSABLE_PROFILE')==owners,text[-12000:]
     if mode.startswith('tracked'):
         assert text.count('TENSEI_TRACKED_READY')==owners and text.count('TENSEI_TRACKED_PROFILE')==owners,text[-12000:]
-    native=re.findall(r'^TENSEI_NATIVE_WINDOW ([^\n]+)',text,re.M)
-    rust=re.findall(r'^TENSEI_RUST_WINDOW ([^\n]+)',text,re.M)
-    assert native and rust
-    def parse(rows):return [{k:int(v) for k,v in (x.split('=') for x in line.split())} for line in rows]
-    (out/'windows.json').write_text(json.dumps(dict(native=parse(native),rust=parse(rust)),indent=2))
+    metrics=parse_windows(text,owners)
+    (out/'windows.json').write_text(json.dumps(metrics,indent=2))
     if os.environ.get('TENSEI_TRACKED_EPOCH'):
         assert text.count('TENSEI_EPOCH_PROFILE')==owners and text.count('TENSEI_EPOCH_SELFTEST_OK')==owners,text[-12000:]
     print('TENSEI_WARM_DIAGNOSTIC_OK' if warm_diagnostic else 'TENSEI_HTTP_DIAGNOSTIC_OK' if diagnostic else 'TENSEI_HTTP_GATE_ONLY_OK' if gate_only else 'TENSEI_HTTP_BENCH_OK',flush=True)

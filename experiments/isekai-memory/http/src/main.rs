@@ -18,6 +18,7 @@ extern "C" {
     fn tensei_global_end();
     fn tensei_owner_init()->i32;
     fn tensei_owner_end();
+    fn tensei_log_rust_window(owner:u32,window:u32,metrics:*const u64);
     fn tensei_http_request(method:Span,uri:Span,body:Span,headers:*const Header,n:usize,out:*mut Reply,window:u32)->i32;
 }
 struct Job {method:String,uri:String,headers:HeaderMap,body:Vec<u8>,reply:oneshot::Sender<Response>,_permit:OwnedSemaphorePermit,window:u32,arrived:Instant,enqueued:Instant}
@@ -73,7 +74,9 @@ fn owner(rx:crossbeam_channel::Receiver<Job>,ready:mpsc::Sender<()>,id:usize){
         m[4]+=php_done.elapsed().as_nanos() as u64;
         if job.reply.send(res).is_err(){m[5]+=1;}
     }
-    for (window,m) in windows {eprintln!("TENSEI_RUST_WINDOW owner={} window={} requests={} ingress_ns={} queue_ns={} native_call_ns={} response_ns={} canceled={}",id,window,m[0],m[1],m[2],m[3],m[4],m[5]);}
+    // Use the SAME libc stderr stream as all native owner diagnostics.
+    // Rust's stderr lock alone cannot serialize against C stdio.
+    for (window,m) in windows {unsafe{tensei_log_rust_window(id as u32,window,m.as_ptr())};}
     unsafe{tensei_owner_end()};
 }
 fn main(){

@@ -23,6 +23,7 @@ jobs:
           set -euo pipefail
           python3 -m py_compile experiments/isekai-memory/http-client.py experiments/isekai-memory/epoch-suite.py experiments/isekai-tsrm/framework-client.py tests/symfony_native_lifecycle.py benchmarks/competitive_suite.py
           php -l experiments/isekai-memory/symfony.php
+          python3 experiments/isekai-memory/window_metrics.py
       - name: Install full PHP SDK dependencies
         run: |
           set -euo pipefail
