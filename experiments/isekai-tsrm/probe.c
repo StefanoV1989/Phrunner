@@ -33,6 +33,10 @@ typedef struct {
 enum { CAPACITY=32 };
 static probe slots[CAPACITY];
 static pthread_t owner;
+static int trace, diagnostic_no_output, diagnostic_legacy_order;
+static void phase(const char *step,int slot,int generation){
+    if(trace){fprintf(stderr,"SAKER_TSRM_PHASE step=%s slot=%d generation=%d\n",step,slot,generation);fflush(stderr);}
+}
 static uint64_t clock_ns(clockid_t clock){
     struct timespec t; CHECK(clock_gettime(clock,&t)==0,"clock");
     return (uint64_t)t.tv_sec*1000000000ull+(uint64_t)t.tv_nsec;
@@ -117,26 +121,29 @@ static void begin_fiber(int id,int generation){
     eval_ok("function isekai_counter(){static $n=0;return ++$n;} class IsekaiProbe { public static int $n=0; public int $value=0; }","declare independent symbols");
     snprintf(code,sizeof(code),
         "$GLOBALS['probe']=%d; $_GET=['token'=>%d];"
-        "ob_start();"
+        "%s"
         "$GLOBALS['probe_object']=new IsekaiProbe();"
         "$GLOBALS['probe_object']->value=%d; IsekaiProbe::$n=%d;"
         "ini_set('precision','%d');"
         "$GLOBALS['probe_stream']=fopen('php://temp','w+');"
         "if(!is_resource($GLOBALS['probe_stream']))throw new Exception('stream open');"
         "fwrite($GLOBALS['probe_stream'],'token-%d'); rewind($GLOBALS['probe_stream']);",
-        token,token,token,token,10+id%10,token);
+        token,token,diagnostic_no_output?"":"ob_start();",token,token,10+id%10,token);
+    phase("private-state",id,generation);
     eval_ok(code,"initialize private state");
     snprintf(code,sizeof(code),
         "$GLOBALS['probe_fiber']=new Fiber(static function(){"
         "if(isekai_counter()!==1)throw new Exception('static initial');"
         "$GLOBALS['probe_object']->value++;"
-        "echo 'token-',$GLOBALS['probe'];"
+        "%s"
         "Fiber::suspend($GLOBALS['probe']);"
         "if(isekai_counter()!==2)throw new Exception('static resumed');"
         "return $GLOBALS['probe_object']->value;});"
         "if($GLOBALS['probe_fiber']->start()!==%d)throw new Exception('first suspend');",
-        token);
+        diagnostic_no_output?"":"echo 'token-',$GLOBALS['probe'];",token);
+    phase("fiber-start",id,generation);
     eval_ok(code,"start Fiber");
+    phase("fiber-suspended",id,generation);
     select_slot(-1);
 }
 static void finish_fiber(int id,int generation){
@@ -148,7 +155,7 @@ static void finish_fiber(int id,int generation){
         "||$GLOBALS['probe_object']->value!==%d||ini_get('precision')!=='%d')"
         "throw new Exception('cross-context state');"
         "if(stream_get_contents($GLOBALS['probe_stream'])!=='token-%d')throw new Exception('resource state');"
-        "if(ob_get_contents()!=='token-%d')throw new Exception('output isolation');"
+        "if(%d && ob_get_contents()!=='token-%d')throw new Exception('output isolation');"
         "if(%d){"
         "try{$GLOBALS['probe_fiber']->throw(new RuntimeException('cancel-probe'));throw new LogicException('not cancelled');}"
         "catch(RuntimeException $e){if($e->getMessage()!=='cancel-probe')throw $e;}"
@@ -157,23 +164,34 @@ static void finish_fiber(int id,int generation){
         "$GLOBALS['probe_fiber']->resume();"
         "if(!$GLOBALS['probe_fiber']->isTerminated()||$GLOBALS['probe_fiber']->getReturn()!==%d)"
         "throw new Exception('Fiber result');}"
-        "if(ob_get_clean()!=='token-%d')throw new Exception('output final');"
+        "if(%d && ob_get_clean()!=='token-%d')throw new Exception('output final');"
         "fclose($GLOBALS['probe_stream']); unset($GLOBALS['probe_fiber'],$GLOBALS['probe_stream']);",
-        token,token,token,token+1,10+id%10,token,token,(generation%4==3&&id%4==3),token+1,token);
+        token,token,token,token+1,10+id%10,token,!diagnostic_no_output,token,(generation%4==3&&id%4==3),token+1,!diagnostic_no_output,token);
+    phase("fiber-resume",id,generation);
     eval_ok(code,"resume Fiber");
+    phase("fiber-finished",id,generation);
     select_slot(-1);
 }
 static void end_request(int id,int destroy){
     select_slot(id);verify_owner(id);
+    phase("request-shutdown",id,-1);
     php_request_shutdown(NULL);
+    phase("request-shutdown-complete",id,-1);
     SG(server_context)=NULL;
     select_slot(-1);
-    if(destroy)CHECK(saker_tsrm_probe_destroy(id),"destroy TSRM resources");
+    if(destroy){phase("tsrm-destroy",id,-1);CHECK(saker_tsrm_probe_destroy(id),"destroy TSRM resources");phase("tsrm-destroy-complete",id,-1);}
 }
 int main(int argc,char **argv){
     int rounds=argc>1?atoi(argv[1]):16;
     int width=argc>2?atoi(argv[2]):2;
     int reuse=argc>3&&!strcmp(argv[3],"reuse");
+    trace=getenv("SAKER_TSRM_TRACE")!=NULL;
+    diagnostic_no_output=getenv("SAKER_TSRM_DIAG_NO_OUTPUT")!=NULL;
+    diagnostic_legacy_order=getenv("SAKER_TSRM_DIAG_LEGACY_ORDER")!=NULL;
+    if(diagnostic_no_output||diagnostic_legacy_order){
+        CHECK(rounds==1&&width==2&&!reuse,"diagnostic-only profile");
+        fprintf(stderr,"SAKER_TSRM_DIAGNOSTIC no_output=%d legacy_order=%d\n",diagnostic_no_output,diagnostic_legacy_order);
+    }
     CHECK(rounds>=1&&rounds<=256,"round count");
     CHECK(width>=1&&width<=CAPACITY,"width");
     owner=pthread_self();
@@ -200,8 +218,8 @@ int main(int argc,char **argv){
             long p=pss_kib();if(p>active_pss)active_pss=p;
         }
         // Alternate ascending/descending resumption and shutdown order.
-        for(int i=0;i<width;i++)finish_fiber(g%2?i:width-1-i,g);
-        for(int i=0;i<width;i++)end_request(g%2?width-1-i:i,!reuse);
+        for(int i=0;i<width;i++)finish_fiber(diagnostic_legacy_order?i:(g%2?i:width-1-i),g);
+        for(int i=0;i<width;i++)end_request(diagnostic_legacy_order?width-1-i:(g%2?width-1-i:i),!reuse);
         CHECK(tsrm_get_ls_cache()==root_cache&&zend_mm_get_heap()==root_heap,"root restored");
         eval_ok("if(isset($GLOBALS['probe'])||class_exists('IsekaiProbe',false)||function_exists('isekai_counter'))throw new Exception('root polluted');","root isolation");
         if(g==0||g+1==rounds){
@@ -217,6 +235,7 @@ int main(int argc,char **argv){
     long freed_pss=pss_kib();
     printf("{\"width\":%d,\"mode\":\"%s\",\"rounds\":%d,\"requests\":%d,\"elapsed_ms\":%.3f,\"requests_per_s\":%.3f,\"cpu_ms\":%.3f,\"max_rss_kib\":%ld,\"active_pss_kib\":%ld,\"end_pss_kib\":%ld,\"freed_pss_kib\":%ld}\n",
         width,reuse?"reuse-tsrm":"fresh-tsrm",rounds,rounds*width,ms,rounds*width*1000.0/ms,cpu_ms,usage.ru_maxrss,active_pss,end_pss,freed_pss);
+    phase("root-shutdown",-1,-1);
     php_embed_shutdown();
     printf("SAKER_TSRM_FIXED_GATE_OK width=%d rounds=%d mode=%s\n",width,rounds,reuse?"reuse":"fresh");
     return 0;

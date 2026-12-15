@@ -33,4 +33,9 @@ cc -D_GNU_SOURCE -std=gnu11 -g -O1 $("$pc" --includes) "$root/experiments/isekai
     -o "$work/isekai-tsrm-probe"
 
 test -x "$work/isekai-tsrm-probe"
+# Historical green pair fixture, compiled against the same new SDK.
+cc -D_GNU_SOURCE -std=gnu11 -g -O1 $("$pc" --includes) "$root/experiments/isekai-tsrm/probe-legacy.c" \
+    -L"$work/php/lib" $("$pc" --ldflags) -lphp $("$pc" --libs) -pthread \
+    -o "$work/isekai-tsrm-legacy"
+test -x "$work/isekai-tsrm-legacy"
 echo "SAKER_TSRM_PROBE_BUILD_OK mode=$mode"
