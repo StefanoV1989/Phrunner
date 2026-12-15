@@ -72,6 +72,7 @@ if($framework==='symfony'){
 // No request has executed. Arm the fork boundary before opening the sole
 // IPC listening socket. The kernel/container is never touched by the master again.
 isekai_snapshot_arm();
+isekai_snapshot_fork_floor();
 umask(0077);
 // Match bounded gateway admission; do not rely on PHP's default backlog.
 $context=stream_context_create(['socket'=>['backlog'=>128]]);
@@ -79,11 +80,13 @@ $listener=stream_socket_server('unix://'.$socket,$errno,$error,STREAM_SERVER_BIN
 if($listener===false)throw new RuntimeException('Snapshot listener failed');
 $children=[];$seq=0;$spawned=0;$reaped=0;$failed=0;
 function childOnce($listener,callable $handle,int $master,int $seq): void {
+    $sample=($seq%128)===0;
     $client=stream_socket_accept($listener,-1);
     fclose($listener);
     if($client===false)throw new RuntimeException('Snapshot accept failed');
     stream_set_timeout($client,10);
     try{
+        $t0=$sample?hrtime(true):0;
         $job=receive($client);
         $method=$job['method'];$uri=$job['uri'];$body=$job['body'];
         if(!is_string($method)||!is_string($uri)||!is_string($body)||!str_starts_with($uri,'/'))throw new RuntimeException('Invalid job');
@@ -102,7 +105,9 @@ function childOnce($listener,callable $handle,int $master,int $seq): void {
         $request=Request::create($uri,$method,$form,$cookies,[],$server,$body);
         // Fresh process memory; no container/static/global reset and no
         // request-state scan. Termination still occurs before publication.
+        $t1=$sample?hrtime(true):0;
         $response=$handle($request);
+        $t2=$sample?hrtime(true):0;
         $content=$response->getContent();
         if(!is_string($content))throw new RuntimeException('Streaming unsupported in snapshot fixture');
         $headers=[];
@@ -111,6 +116,10 @@ function childOnce($listener,callable $handle,int $master,int $seq): void {
         $headers[]=['x-isekai-child',(string)isekai_snapshot_pid()];
         $headers[]=['x-isekai-clone',(string)$seq];
         sendFrame($client,['status'=>$response->getStatusCode(),'headers'=>$headers,'body'=>$content]);
+        if($sample){
+            $t3=hrtime(true);
+            file_put_contents('php://stderr',sprintf("ISEKAI_SNAPSHOT_PHASE seq=%d prepare_us=%.3f dispatch_us=%.3f reply_us=%.3f\n",$seq,($t1-$t0)/1000,($t2-$t1)/1000,($t3-$t2)/1000));
+        }
     }finally{fclose($client);}
 }
 try{

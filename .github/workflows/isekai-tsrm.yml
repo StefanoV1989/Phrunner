@@ -771,13 +771,15 @@ jobs:
           if [[ '${{ matrix.framework }}' == symfony ]]; then strict+=(--neutral --dispatcher); fi
           timeout 500s python3 -u "$client" "${common[@]}" framework-results/bench-warm-a --tracing --benchmark --focused --legacy 2>&1 | tee framework-results/bench-warm-a.log
           timeout 500s python3 -u "$client" "${common[@]}" framework-results/bench-strict --tracing --benchmark --focused "${strict[@]}" 2>&1 | tee framework-results/bench-strict.log
-          timeout 500s python3 -u experiments/isekai-snapshot/client.py "$master" "$gateway" fixed32-cli/php "$RUNNER_TEMP/framework-app" "$RUNNER_TEMP/framework-suite.json" '${{ matrix.framework }}' framework-results/bench-snapshot 2>&1 | tee framework-results/bench-snapshot.log
+          for mode in full request raw-diagnostic; do
+            ISEKAI_SNAPSHOT_EXIT_MODE="$mode" timeout 500s python3 -u experiments/isekai-snapshot/client.py "$master" "$gateway" fixed32-cli/php "$RUNNER_TEMP/framework-app" "$RUNNER_TEMP/framework-suite.json" '${{ matrix.framework }}' "framework-results/bench-snapshot-$mode" 2>&1 | tee "framework-results/bench-snapshot-$mode.log"
+          done
           timeout 500s python3 -u "$client" "${common[@]}" framework-results/bench-warm-b --tracing --benchmark --focused --legacy 2>&1 | tee framework-results/bench-warm-b.log
           python3 - <<'PY'
           import json,pathlib,statistics
           root=pathlib.Path('framework-results')
           report={}
-          for variant in ('warm-a','strict','snapshot','warm-b'):
+          for variant in ('warm-a','strict','snapshot-full','snapshot-request','snapshot-raw-diagnostic','warm-b'):
               rows=json.loads((root/('bench-'+variant)/'samples.json').read_text())
               assert len(rows)==4
               report[variant]={str(c):statistics.mean(r['rps'] for r in rows if r['concurrency']==c) for c in (1,64)}

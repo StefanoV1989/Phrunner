@@ -6,6 +6,10 @@ master,gateway,php,app=map(lambda x:str(pathlib.Path(x).resolve()),(master,gatew
 suite=json.loads(pathlib.Path(suite_path).read_text())
 output=pathlib.Path(output).resolve();output.mkdir(parents=True,exist_ok=True)
 assert os.environ.get('GITHUB_ACTIONS')=='true' and framework in ('symfony','laravel')
+exit_mode=os.environ.get('ISEKAI_SNAPSHOT_EXIT_MODE','full')
+assert exit_mode in ('full','request','raw-diagnostic')
+print('ISEKAI_SNAPSHOT_EXIT_MODE',framework,exit_mode,flush=True)
+if exit_mode=='raw-diagnostic':print('ISEKAI_SNAPSHOT_TIMING_ONLY: skips PHP shutdown; not a lifecycle compatibility result',flush=True)
 cpus=','.join(map(str,sorted(os.sched_getaffinity(0))[:4]))
 assert len(cpus.split(','))==4
 with tempfile.TemporaryDirectory(prefix='isekai-cow-') as td:
@@ -72,7 +76,7 @@ with tempfile.TemporaryDirectory(prefix='isekai-cow-') as td:
             assert len(boots)==len(autoloads)==len(masters)==1 and len(clones)==len(observations),(boots,autoloads,masters,len(clones))
             jit=json.loads(request('/__jit')[0])
             assert jit['opcache'] and jit['jit']['on'] and jit['jit']['kind']==5,jit
-            print('ISEKAI_SNAPSHOT_ISOLATION_OK',framework,'requests='+str(len(observations)),'distinct_clones='+str(len(clones)),'master='+next(iter(masters)),flush=True)
+            print('ISEKAI_SNAPSHOT_MEMORY_PROBE_OK' if exit_mode=='raw-diagnostic' else 'ISEKAI_SNAPSHOT_ISOLATION_OK',framework,'requests='+str(len(observations)),'distinct_clones='+str(len(clones)),'master='+next(iter(masters)),flush=True)
             workload=suite['workloads'][0]
             assert request(workload['path'])[0].decode()==workload['expected']
             lua=pathlib.Path(__file__).resolve().parents[2]/'benchmark-preflight/scripts/wrk.lua'
@@ -86,7 +90,7 @@ with tempfile.TemporaryDirectory(prefix='isekai-cow-') as td:
                         assert m and 'Socket errors:' not in raw and 'Non-2xx or 3xx responses:' not in raw,raw
                         n,checked,bad,elapsed,p50,p95,p99=map(int,m.groups())
                         assert n>0 and n==checked and bad==0 and elapsed>0,raw
-                        return dict(rps=n*1e6/elapsed,p95_ms=p95/1000,p99_ms=p99/1000,concurrency=c,repeat=repeat)
+                        return dict(rps=n*1e6/elapsed,p95_ms=p95/1000,p99_ms=p99/1000,concurrency=c,repeat=repeat,exit_mode=exit_mode)
                     load(2);sample=load(5);samples.append(sample)
                     print('ISEKAI_SNAPSHOT_SAMPLE',framework,json.dumps(sample),flush=True)
             (output/'samples.json').write_text(json.dumps(samples,indent=2))
@@ -105,4 +109,14 @@ with tempfile.TemporaryDirectory(prefix='isekai-cow-') as td:
         log=masterlog.read_text()
         m=re.search(r'ISEKAI_SNAPSHOT_DRAINED master=\d+ spawned=(\d+) reaped=(\d+) failed=(\d+)',log)
         assert m and m[1]==m[2] and m[3]=='0',log[-10000:]
-        print('ISEKAI_SNAPSHOT_BENCH_OK',framework,m.groups(),flush=True)
+        lifecycle=re.search(r'ISEKAI_SNAPSHOT_LIFECYCLE mode=(\S+) fork_calls=(\d+) fork_ns=(\d+) reaps=(\d+) child_user_us=(\d+) child_sys_us=(\d+) minor_faults=(\d+) major_faults=(\d+)',log)
+        assert lifecycle and lifecycle[1]==exit_mode and lifecycle[2]==m[1] and lifecycle[4]==m[2],log[-10000:]
+        count=int(lifecycle[2])
+        floor=re.search(r'ISEKAI_SNAPSHOT_FORK_FLOOR count=(\d+) fork_mean_us=([\d.]+) fork_exit_wait_mean_us=([\d.]+)',log)
+        assert floor,log[-10000:]
+        phases=re.findall(r'ISEKAI_SNAPSHOT_PHASE seq=\d+ prepare_us=([\d.]+) dispatch_us=([\d.]+) reply_us=([\d.]+)',log)
+        assert phases,log[-10000:]
+        report=dict(exit_mode=exit_mode,clones=count,fork_mean_us=int(lifecycle[3])/count/1000,child_user_mean_us=int(lifecycle[5])/count,child_sys_mean_us=int(lifecycle[6])/count,minor_faults_mean=int(lifecycle[7])/count,major_faults_mean=int(lifecycle[8])/count,bare_fork_mean_us=float(floor[2]),bare_fork_exit_wait_mean_us=float(floor[3]),sampled_phases=len(phases),phase_median_us={k:statistics.median(float(x[i]) for x in phases) for i,k in enumerate(('prepare','dispatch','reply'))})
+        print('ISEKAI_SNAPSHOT_LIFECYCLE_SUMMARY',framework,json.dumps(report),flush=True)
+        (output/'lifecycle.json').write_text(json.dumps(report,indent=2))
+        print('ISEKAI_SNAPSHOT_BENCH_OK' if exit_mode!='raw-diagnostic' else 'ISEKAI_SNAPSHOT_RAW_TIMING_OK',framework,exit_mode,m.groups(),flush=True)
