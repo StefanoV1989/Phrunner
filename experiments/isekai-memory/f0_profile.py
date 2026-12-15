@@ -32,7 +32,7 @@ def patched(app,out,php):
             ('$this->dispatcher->dispatch($event, KernelEvents::VIEW);',14),
         ]:s=wrap(s,stmt,slot)
         old='if (false === $controller = $this->resolver->getController($request)) {'
-        s=replace(s,old,'$__tensei_t=hrtime(true); try { $controller=$this->resolver->getController($request); } finally { if (\\function_exists('tensei_f0_add')) \\tensei_f0_add(5,hrtime(true)-$__tensei_t); }\n        if (false === $controller) {')
+        s=replace(s,old,"$__tensei_t=hrtime(true); try { $controller=$this->resolver->getController($request); } finally { if (\\function_exists('tensei_f0_add')) \\tensei_f0_add(5,hrtime(true)-$__tensei_t); }\n        if (false === $controller) {")
         files[p]=s
         p=root/'Kernel.php';files[p]=method_wrap(originals[p].decode(),'public function boot(): void',2)
         p=root/'EventListener/RouterListener.php';files[p]=method_wrap(originals[p].decode(),'public function onKernelRequest(RequestEvent $event): void',4)
