@@ -41,6 +41,11 @@ typedef struct {
     void *cache, *heap, *eg, *sg;
 } request;
 static request slots[CAP];
+#ifdef ISEKAI_ROUTER
+static int router_live[CAP],router_created[CAP];
+static uint64_t router_gen[CAP],router_ticket[CAP];
+static void *router_root_cache,*router_root_heap;
+#endif
 static pthread_t owner;
 static void select_slot(int id) {
     CHECK(pthread_equal(owner,pthread_self()),"owner thread");
@@ -165,7 +170,12 @@ static void begin(int id,int create,void *root_cache,void *root_heap) {
     r->cache=tsrm_get_ls_cache(); r->heap=zend_mm_get_heap();
     r->eg=&EG(symbol_table); r->sg=&SG(request_info);
     CHECK(r->cache!=root_cache&&r->heap!=root_heap,"distinct root");
-    for(int j=0;j<id;j++)CHECK(r->cache!=slots[j].cache&&r->heap!=slots[j].heap&&r->eg!=slots[j].eg&&r->sg!=slots[j].sg,"distinct active slots");
+#ifdef ISEKAI_ROUTER
+    for(int j=0;j<CAP;j++)if(j!=id&&router_live[j])
+#else
+    for(int j=0;j<id;j++)
+#endif
+        CHECK(r->cache!=slots[j].cache&&r->heap!=slots[j].heap&&r->eg!=slots[j].eg&&r->sg!=slots[j].sg,"distinct active slots");
     verify(id);
     eval_ok("if(isset($GLOBALS['http_fiber'])||class_exists('HttpIsekaiState',false))throw new Exception('dirty generation');"
             "require getenv('ISEKAI_HTTP_FIXTURE');"
@@ -174,13 +184,14 @@ static void begin(int id,int create,void *root_cache,void *root_heap) {
     CHECK(!r->sent && !r->output_len,"response not committed before readiness");
     select_slot(-1);
 }
-static void finish(int id,int destroy) {
+static void finish_php(int id,int destroy,int abandoned) {
     request *r=&slots[id]; select_slot(id); verify(id);
     if(zend_fiber_switch_blocked()) {
         fprintf(stderr,"ISEKAI_HTTP_GUARD_LEAK slot=%d token=%d\n",id,r->token);
         CHECK(0,"live request guard contaminated");
     }
-    if(r->cancel)eval_ok("$GLOBALS['http_fiber']->throw(new RuntimeException('scheduler cancel'));","cancel HTTP Fiber");
+    if(abandoned)eval_ok("$GLOBALS['http_fiber']->throw(new RuntimeException('scheduler disconnect'));","disconnect HTTP Fiber");
+    else if(r->cancel)eval_ok("$GLOBALS['http_fiber']->throw(new RuntimeException('scheduler cancel'));","cancel HTTP Fiber");
     else eval_ok("$GLOBALS['http_fiber']->resume('ready');","resume HTTP Fiber");
     eval_ok("if(!$GLOBALS['http_fiber']->isTerminated())throw new Exception('not terminated'); unset($GLOBALS['http_fiber']);","HTTP completion");
     CHECK(sapi_send_headers()==SUCCESS,"commit response headers");
@@ -192,6 +203,12 @@ static void finish(int id,int destroy) {
     CHECK(!zend_fiber_switch_blocked(),"root guard unaffected by request shutdown");
     if(destroy)CHECK(saker_tsrm_probe_destroy(id),"destroy slot");
     CHECK(!zend_fiber_switch_blocked(),"root guard unaffected by slot destruction");
+}
+
+#ifndef ISEKAI_ROUTER
+static void finish(int id,int destroy) {
+    finish_php(id,destroy,0);
+    request *r=&slots[id];
     char line[256];
     int n=snprintf(line,sizeof(line),"HTTP/1.1 %d %s\r\nContent-Length: %zu\r\nConnection: close\r\n",
         r->status,r->status==201?"Created":"Conflict",r->output_len);
@@ -333,3 +350,111 @@ int main(int argc,char **argv) {
     printf("ISEKAI_HTTP_GATE_OK width=%d rounds=%d mode=%s completed=%d cancelled=%d\n",width,rounds,reuse?"reuse":"fresh",rounds*width,cancelled);
     return 0;
 }
+
+#else
+/* Router-only direct FFI path: owned C buffers are copied in/out on one
+ * owner thread. No PHP pointer, socket or request lifetime crosses FFI.
+ * This trusted fixture API is not a general-purpose production SAPI yet. */
+typedef struct {
+    int status;
+    size_t headers_len,body_len;
+    char headers[4096],body[2048];
+} router_result;
+static void router_check_root(void) {
+    CHECK(pthread_equal(owner,pthread_self()),"router owner thread");
+    CHECK(tsrm_get_ls_cache()==router_root_cache&&zend_mm_get_heap()==router_root_heap,"router root restored");
+    CHECK(!zend_fiber_switch_blocked(),"router root guard");
+}
+int isekai_router_init(void) {
+    owner=pthread_self();
+    CHECK(getenv("ISEKAI_HTTP_FIXTURE")!=NULL,"router fixture");
+    php_embed_module.php_ini_ignore=1;
+    php_embed_module.ub_write=write_body; php_embed_module.flush=flush_body;
+    php_embed_module.read_post=read_body; php_embed_module.read_cookies=read_cookies;
+    php_embed_module.register_server_variables=server_vars;
+    php_embed_module.send_headers=send_headers;
+    static char arg0[]="isekai-router";
+    static char *argv[]={arg0,NULL};
+    CHECK(php_embed_init(1,argv)==SUCCESS,"router embed startup");
+    router_root_cache=tsrm_get_ls_cache(); router_root_heap=zend_mm_get_heap();
+    CHECK(isekai_ready_init()==1,"router broker init");
+    return 1;
+}
+static void copy_field(char *dst,size_t cap,const char *src) {
+    CHECK(src&&strnlen(src,cap)<cap,"router field limit");
+    memcpy(dst,src,strlen(src)+1);
+}
+int isekai_router_admit(uint32_t id,uint64_t generation,int token,int cancel,
+                        const char *uri,const char *auth,const char *cookie,
+                        const char *body,size_t len,uint64_t delay_ms) {
+    router_check_root();
+    CHECK(id<CAP&&!router_live[id]&&generation>router_gen[id],"router slot admission");
+    CHECK(token>0&&(cancel==0||cancel==1)&&len>0&&len<sizeof(slots[id].body)&&delay_ms>0&&delay_ms<=2000,"router request bounds");
+    request *r=&slots[id]; memset(r,0,sizeof(*r));
+    r->fd=-1; r->timer=-1; r->token=token; r->cancel=cancel;
+    copy_field(r->uri,sizeof(r->uri),uri);
+    CHECK(strchr(uri,'?')!=NULL,"router query");
+    copy_field(r->query,sizeof(r->query),strchr(uri,'?')+1);
+    copy_field(r->auth,sizeof(r->auth),auth);
+    copy_field(r->cookie,sizeof(r->cookie),cookie);
+    memcpy(r->body,body,len); r->body_len=len;
+    begin((int)id,!router_created[id],router_root_cache,router_root_heap);
+    router_created[id]=1; router_live[id]=1; router_gen[id]=generation;
+    r->timer=timerfd_create(CLOCK_MONOTONIC,TFD_CLOEXEC|TFD_NONBLOCK);
+    CHECK(r->timer>=0,"router timer");
+    if(!cancel) {
+        struct itimerspec ts={.it_value={(time_t)(delay_ms/1000),(long)(delay_ms%1000)*1000000L}};
+        CHECK(timerfd_settime(r->timer,0,&ts,NULL)==0,"router readiness timer");
+    }
+    router_ticket[id]=isekai_ready_submit(id,generation,r->timer,cancel?delay_ms:5000);
+    CHECK(router_ticket[id]!=0,"router watch");
+    router_check_root();
+    return 1;
+}
+static void router_release(uint32_t id,int abandoned,router_result *out) {
+    request *r=&slots[id];
+    finish_php((int)id,0,abandoned);
+    if(out) {
+        out->status=r->status; out->headers_len=r->header_len; out->body_len=r->output_len;
+        memcpy(out->headers,r->headers,r->header_len);
+        memcpy(out->body,r->output,r->output_len);
+    }
+    close(r->timer);
+    memset(r,0,sizeof(*r));
+    router_live[id]=0; router_ticket[id]=0;
+    router_check_root();
+}
+int isekai_router_next(uint64_t wait_ms,uint32_t *id,uint64_t *generation,router_result *out) {
+    router_check_root();
+    uint64_t ticket=0; int status=-1;
+    int rc=isekai_ready_take(wait_ms,id,generation,&ticket,&status);
+    if(rc!=1)return rc;
+    CHECK(*id<CAP&&router_live[*id]&&router_gen[*id]==*generation&&router_ticket[*id]==ticket,"router completion identity");
+    request *r=&slots[*id];
+    CHECK(status==(r->cancel?0:1),"router readiness status");
+    if(status==1) {
+        uint64_t ticks=0;
+        CHECK(read(r->timer,&ticks,sizeof(ticks))==sizeof(ticks)&&ticks==1,"router readiness consumed");
+    }
+    router_release(*id,0,out);
+    return 1;
+}
+int isekai_router_abandon(uint32_t id,uint64_t generation) {
+    router_check_root();
+    if(id>=CAP||!router_live[id]||router_gen[id]!=generation)return 0;
+    CHECK(isekai_ready_cancel(id,generation,router_ticket[id])==1,"router cancel and join");
+    router_release(id,1,NULL);
+    return 1;
+}
+int isekai_router_shutdown(void) {
+    router_check_root();
+    CHECK(isekai_ready_pending()==0,"router broker drained");
+    for(int i=0;i<CAP;i++) {
+        CHECK(!router_live[i],"router slot drained");
+        if(router_created[i])CHECK(saker_tsrm_probe_destroy(i),"router destroy slot");
+    }
+    CHECK(isekai_ready_shutdown()==1,"router broker shutdown");
+    php_embed_shutdown();
+    return 1;
+}
+#endif

@@ -30,7 +30,7 @@ function isekai_http_handler(): void {
         http_response_code(201);
         echo 'end:'.$token;
     } catch (RuntimeException $e) {
-        http_check($cancel === 1 && $e->getMessage() === 'scheduler cancel', 'cancel ownership');
+        http_check(($cancel === 1 && $e->getMessage() === 'scheduler cancel') || $e->getMessage() === 'scheduler disconnect', 'cancel ownership');
         $check();
         http_check(HttpIsekaiState::$token === $token && ob_get_contents() === 'start:'.$token.'|', 'cancel private output/static');
         ob_clean();

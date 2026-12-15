@@ -52,4 +52,7 @@ cc -D_GNU_SOURCE -DISEKAI_TOKIO -std=gnu11 -g -O1 $("$pc" --includes) "$root/exp
     "$work/tokio-target/release/libisekai_fixed32_readiness.a" -pthread -ldl -lm -lrt -lutil \
     -o "$work/isekai-http-tokio-probe"
 test -x "$work/isekai-http-tokio-probe"
+# The standalone Axum ingress uses the same patched SDK, not production bridge.
+PHP_CONFIG="$pc" CARGO_TARGET_DIR="$work/tokio-target" cargo build --manifest-path "$root/experiments/isekai-tsrm/router/Cargo.toml" --release
+test -x "$work/tokio-target/release/isekai-router-probe"
 echo "SAKER_TSRM_PROBE_BUILD_OK mode=$mode"

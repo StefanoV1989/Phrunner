@@ -128,6 +128,13 @@ jobs:
               grep -q "ISEKAI_HTTP_CLIENT_OK" "$log"
             done
           done
+      - name: Actual Axum router bounded admission and disconnect gate
+        shell: bash
+        run: |
+          set -euo pipefail
+          export USE_ZEND_ALLOC=1
+          timeout 120s python3 experiments/isekai-tsrm/router-client.py .build-isekai-tsrm/tokio-target/release/isekai-router-probe 2>&1 | tee isekai-tsrm-results/axum-router.log
+          grep -q ISEKAI_AXUM_ROUTER_GATE_OK isekai-tsrm-results/axum-router.log
       - uses: actions/upload-artifact@v4
         if: always()
         with:
