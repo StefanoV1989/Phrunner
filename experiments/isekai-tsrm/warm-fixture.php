@@ -35,7 +35,7 @@ saker_on_request(static function() use($state):void {
     if($delay>0){
         $signals=dirname(__DIR__,2).'/signals';
         ob_start();echo 'private:'.$token;
-        file_put_contents($signals.'/'.$token.'.ready','1');
+        file_put_contents($signals.'/'.$token.'.ready',$state['id']);
         try {
             isekai_warm_check(Fiber::suspend($delay)===true,'first resume');
             isekai_warm_check($state['object']->value===$token&&IsekaiWarmState::$counter===$token,'dirty state private');

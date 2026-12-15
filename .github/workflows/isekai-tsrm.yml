@@ -28,7 +28,11 @@ jobs:
       - uses: actions/checkout@v4
       - name: Install SDK dependencies
         run: |
-          sudo apt-get update
+          # Microsoft packages are unrelated to this Linux build. Keep
+          # signature validation and disable only Microsoft-only source files.
+          for source in /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; do
+            [ -f "$source" ] || continue
+            if grep -q 'packages\.microsoft\.com/' "$source" && ! grep -Eo 'https?://[^ /]+' "$source" | grep -qv 'packages\.microsoft\.com
           sudo apt-get install -y build-essential pkg-config autoconf bison re2c curl xz-utils libxml2-dev libssl-dev libcurl4-openssl-dev libonig-dev libicu-dev libpq-dev libzip-dev libjpeg-dev libpng-dev libfreetype6-dev libsodium-dev libsqlite3-dev zlib1g-dev gdb
       - name: Build disposable patched PHP ZTS SDK
         shell: bash
@@ -168,6 +172,167 @@ jobs:
           set -euo pipefail
           timeout 120s python3 experiments/isekai-tsrm/warm-client.py .build-isekai-tsrm/main-target/release/phrunner 2>&1 | tee isekai-tsrm-results/warm-http.log
           grep -q ISEKAI_WARM_FIXED32_GATE_OK isekai-tsrm-results/warm-http.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: isekai-tsrm-results-${{ matrix.sdk }}
+          path: isekai-tsrm-results
+; then
+              sudo mv "$source" "$source.disabled"
+            fi
+          done
+          sudo apt-get -o Acquire::Retries=3 update
+          sudo apt-get install -y build-essential pkg-config autoconf bison re2c curl xz-utils libxml2-dev libssl-dev libcurl4-openssl-dev libonig-dev libicu-dev libpq-dev libzip-dev libjpeg-dev libpng-dev libfreetype6-dev libsodium-dev libsqlite3-dev zlib1g-dev gdb
+      - name: Build disposable patched PHP ZTS SDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p isekai-tsrm-results
+          bash experiments/isekai-tsrm/build.sh '${{ matrix.sdk }}' 2>&1 | tee isekai-tsrm-results/build.log
+      - name: Diagnose heap ownership with identical SDK and controlled variants
+        shell: bash
+        run: |
+          set -euo pipefail
+          export USE_ZEND_ALLOC=1 SAKER_TSRM_TRACE=1
+          probe=.build-isekai-tsrm/isekai-tsrm-probe
+          legacy=.build-isekai-tsrm/isekai-tsrm-legacy
+          # Diagnostics do not replace the required strict gate.
+          run_case() {
+            local label="$1"; shift
+            set +e
+            timeout 30s "$@" > "isekai-tsrm-results/diag-$label.log" 2>&1
+            local rc=$?
+            set -e
+            cat "isekai-tsrm-results/diag-$label.log"
+            printf 'SAKER_TSRM_DIAG_RESULT label=%s exit=%s\n' "$label" "$rc"
+            if [[ "$rc" != 0 && "$label" == strict ]]; then
+              timeout 60s gdb -q -batch -ex 'set pagination off' -ex run -ex 'thread apply all bt full' --args "$probe" 1 2 fresh > isekai-tsrm-results/diag-backtrace.log 2>&1 || true
+              cat isekai-tsrm-results/diag-backtrace.log
+            fi
+          }
+          run_case legacy "$legacy" 1
+          run_case strict "$probe" 1 2 fresh
+          run_case old-order env SAKER_TSRM_DIAG_LEGACY_ORDER=1 "$probe" 1 2 fresh
+          run_case no-output env SAKER_TSRM_DIAG_NO_OUTPUT=1 "$probe" 1 2 fresh
+          run_case old-order-no-output env SAKER_TSRM_DIAG_LEGACY_ORDER=1 SAKER_TSRM_DIAG_NO_OUTPUT=1 "$probe" 1 2 fresh
+      - name: Fixed 32 distinct Zend request lifecycles and resource reuse
+        run: |
+          set -o pipefail
+          export USE_ZEND_ALLOC=1
+          probe=.build-isekai-tsrm/isekai-tsrm-probe
+          test -x "$probe"
+          timeout 30s "$probe" 1 2 fresh 2>&1 | tee isekai-tsrm-results/pair-smoke.log
+          for width in 1 2 8 32; do
+            for mode in fresh reuse; do
+              timeout 120s "$probe" 64 "$width" "$mode" 2>&1 | tee "isekai-tsrm-results/$width-$mode.log"
+            done
+          done
+      - name: Compiled file and native extension isolation
+        shell: bash
+        run: |
+          set -euo pipefail
+          export USE_ZEND_ALLOC=1
+          export ISEKAI_COMPILED_FIXTURE="$PWD/experiments/isekai-tsrm/compiled-fixture.php"
+          export ISEKAI_SESSION_DIR="$(mktemp -d)"
+          trap 'rm -rf "$ISEKAI_SESSION_DIR"' EXIT
+          export ISEKAI_FULL_EXTENSIONS=0
+          if [[ '${{ matrix.sdk }}' == full-release ]]; then export ISEKAI_FULL_EXTENSIONS=1; fi
+          probe=.build-isekai-tsrm/isekai-tsrm-probe
+          # First reproduce the exact strict width-2 path with phase logging.
+          # If the smoke fails, retain a backtrace for native faults; do not
+          # accept diagnostic success in place of the mandatory full matrix.
+          run_compiled() {
+            local rounds="$1" width="$2" mode="$3" log="$4"
+            local rc=0
+            timeout 120s "$probe" "$rounds" "$width" "$mode" 2>&1 | tee "$log" || rc=$?
+            if (( rc != 0 )); then
+              if (( rc >= 128 && rc != 124 )); then
+                SAKER_TSRM_TRACE=1 timeout 60s gdb -q -batch -ex 'set pagination off' -ex run -ex 'thread apply all bt full' --args "$probe" "$rounds" "$width" "$mode" > "$log.backtrace" 2>&1 || true
+                cat "$log.backtrace"
+              fi
+              return "$rc"
+            fi
+            grep -q "SAKER_TSRM_FIXED_GATE_OK width=$width rounds=$rounds mode=$mode" "$log"
+          }
+          SAKER_TSRM_TRACE=1 run_compiled 1 2 fresh isekai-tsrm-results/compiled-smoke.log
+          for width in 2 32; do
+            for mode in fresh reuse; do
+              run_compiled 64 "$width" "$mode" "isekai-tsrm-results/compiled-$width-$mode.log"
+            done
+          done
+          echo ISEKAI_COMPILED_EXTENSIONS_GATE_OK
+      - name: Fixed32 actual loopback HTTP SAPI and readiness scheduler
+        shell: bash
+        run: |
+          set -euo pipefail
+          export USE_ZEND_ALLOC=1
+          server=.build-isekai-tsrm/isekai-http-probe
+          test -x "$server"
+          for width in 2 32; do
+            for mode in fresh reuse; do
+              timeout 120s python3 experiments/isekai-tsrm/http-client.py "$server" 16 "$width" "$mode" 2>&1 | tee "isekai-tsrm-results/http-$width-$mode.log"
+              grep -q "ISEKAI_HTTP_CLIENT_OK" "isekai-tsrm-results/http-$width-$mode.log"
+            done
+          done
+      - name: Fixed32 Tokio readiness and deadline ownership over real HTTP
+        shell: bash
+        run: |
+          set -euo pipefail
+          export USE_ZEND_ALLOC=1
+          server=.build-isekai-tsrm/isekai-http-tokio-probe
+          test -x "$server"
+          for width in 2 32; do
+            for mode in fresh reuse; do
+              log="isekai-tsrm-results/tokio-http-$width-$mode.log"
+              timeout 120s python3 experiments/isekai-tsrm/http-client.py "$server" 16 "$width" "$mode" 2>&1 | tee "$log"
+              grep -q "ISEKAI_TOKIO_GATE_OK width=$width rounds=16 mode=$mode" "$log"
+              grep -q "ISEKAI_HTTP_CLIENT_OK" "$log"
+            done
+          done
+      - name: Actual Axum router bounded admission and disconnect gate
+        shell: bash
+        run: |
+          set -euo pipefail
+          export USE_ZEND_ALLOC=1
+          for signal in SIGINT SIGTERM; do
+            log="isekai-tsrm-results/axum-router-$signal.log"
+            timeout 120s python3 experiments/isekai-tsrm/router-client.py .build-isekai-tsrm/tokio-target/release/isekai-router-probe "$signal" 2>&1 | tee "$log"
+            grep -q "ISEKAI_AXUM_ROUTER_GATE_OK $signal" "$log"
+          done
+      - name: Build actual main runtime against disposable Fixed32 SDK
+        if: matrix.sdk == 'full-release'
+        shell: bash
+        run: |
+          set -euo pipefail
+          export PHP_CONFIG="$PWD/.build-isekai-tsrm/php/bin/php-config"
+          export CARGO_TARGET_DIR="$PWD/.build-isekai-tsrm/main-target"
+          cargo build --release --bin phrunner --features experimental-fixed32 2>&1 | tee isekai-tsrm-results/main-build.log
+      - name: Main runtime Fixed32 HTTP dispatch gate
+        if: matrix.sdk == 'full-release'
+        shell: bash
+        run: |
+          set -euo pipefail
+          timeout 120s python3 experiments/isekai-tsrm/main-client.py .build-isekai-tsrm/main-target/release/phrunner 2>&1 | tee isekai-tsrm-results/main-http.log
+          grep -q SAKER_FIXED32_MAIN_GATE_OK isekai-tsrm-results/main-http.log
+      - name: Warm Fixed32 resident bootstrap, concurrent Fiber and rotation
+        if: matrix.sdk == 'full-release'
+        shell: bash
+        run: |
+          set -euo pipefail
+          timeout 120s python3 experiments/isekai-tsrm/warm-client.py .build-isekai-tsrm/main-target/release/phrunner 2>&1 | tee isekai-tsrm-results/warm-http.log
+          grep -q ISEKAI_WARM_FIXED32_GATE_OK isekai-tsrm-results/warm-http.log
+      - name: Fixed32 multiple owner threads, warm and classic isolation
+        if: matrix.sdk == 'full-release'
+        shell: bash
+        run: |
+          set -euo pipefail
+          for owners in 2 4; do
+            for mode in classic warm; do
+              log="isekai-tsrm-results/main-multi-$owners-$mode.log"
+              timeout 120s python3 experiments/isekai-tsrm/multi-client.py .build-isekai-tsrm/main-target/release/phrunner "$owners" "$mode" 2>&1 | tee "$log"
+              grep -q "ISEKAI_MULTI_GATE_OK owners=$owners mode=$mode capacity=$((owners*32))" "$log"
+            done
+          done
       - uses: actions/upload-artifact@v4
         if: always()
         with:

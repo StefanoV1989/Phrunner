@@ -84,7 +84,7 @@ impl Frame{
         if let Some(tx)=self.job.reply.take(){let _=tx.send(r);}
     }
 }
-pub fn run(rx:crossbeam_channel::Receiver<Job>,ready:std::sync::mpsc::SyncSender<()>,persistent:Option<Arc<Persistent>>){
+pub fn run(rx:crossbeam_channel::Receiver<Job>,ready:std::sync::mpsc::SyncSender<()>,persistent:Option<Arc<Persistent>>,owner:usize){
     let warm=persistent.is_some();
     assert!(persistent.as_ref().is_none_or(|p|!p.auto));
     // Any unexpected native or Rust failure must not leave live detached
@@ -94,8 +94,8 @@ pub fn run(rx:crossbeam_channel::Receiver<Job>,ready:std::sync::mpsc::SyncSender
     let _guard=FailClosed;
     assert_eq!(unsafe{pr_fixed32_root_init()},1);
     assert_eq!(broker::isekai_ready_init(),1);
-    if warm{println!("ISEKAI_WARM_FIXED32_READY capacity=32 dispatch=concurrent");}
-    else{println!("SAKER_FIXED32_MAIN_READY capacity=32");}
+    if warm{println!("ISEKAI_WARM_FIXED32_READY capacity=32 dispatch=concurrent owner={owner}");}
+    else{println!("SAKER_FIXED32_MAIN_READY capacity=32 owner={owner}");}
     ready.send(()).unwrap();
     let mut slots:[Option<Box<Frame>>;CAP]=std::array::from_fn(|_|None);
     let mut generations=[0u64;CAP];let mut closed=false;let mut next=0usize;
@@ -155,6 +155,6 @@ pub fn run(rx:crossbeam_channel::Receiver<Job>,ready:std::sync::mpsc::SyncSender
     assert_eq!(broker::isekai_ready_pending(),0);assert_eq!(broker::isekai_ready_shutdown(),1);
     unsafe{if warm{pr_fixed32_warm_shutdown()}else{pr_fixed32_root_shutdown()}};
     assert_eq!(admitted,completed+abandoned);
-    if warm{println!("ISEKAI_WARM_FIXED32_DRAINED admitted={admitted} completed={completed} abandoned={abandoned} peak={peak}");}
-    else{println!("SAKER_FIXED32_MAIN_DRAINED admitted={admitted} completed={completed} abandoned={abandoned} peak={peak}");}
+    if warm{println!("ISEKAI_WARM_FIXED32_DRAINED admitted={admitted} completed={completed} abandoned={abandoned} peak={peak} owner={owner}");}
+    else{println!("SAKER_FIXED32_MAIN_DRAINED admitted={admitted} completed={completed} abandoned={abandoned} peak={peak} owner={owner}");}
 }
