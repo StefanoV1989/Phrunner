@@ -113,6 +113,21 @@ jobs:
               grep -q "ISEKAI_HTTP_CLIENT_OK" "isekai-tsrm-results/http-$width-$mode.log"
             done
           done
+      - name: Fixed32 Tokio readiness and deadline ownership over real HTTP
+        shell: bash
+        run: |
+          set -euo pipefail
+          export USE_ZEND_ALLOC=1
+          server=.build-isekai-tsrm/isekai-http-tokio-probe
+          test -x "$server"
+          for width in 2 32; do
+            for mode in fresh reuse; do
+              log="isekai-tsrm-results/tokio-http-$width-$mode.log"
+              timeout 120s python3 experiments/isekai-tsrm/http-client.py "$server" 16 "$width" "$mode" 2>&1 | tee "$log"
+              grep -q "ISEKAI_TOKIO_GATE_OK width=$width rounds=16 mode=$mode" "$log"
+              grep -q "ISEKAI_HTTP_CLIENT_OK" "$log"
+            done
+          done
       - uses: actions/upload-artifact@v4
         if: always()
         with:

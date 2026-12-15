@@ -43,4 +43,13 @@ cc -D_GNU_SOURCE -std=gnu11 -g -O1 $("$pc" --includes) "$root/experiments/isekai
     -L"$work/php/lib" $("$pc" --ldflags) -lphp $("$pc" --libs) -pthread \
     -o "$work/isekai-http-probe"
 test -x "$work/isekai-http-probe"
+# Compile separate Rust/Tokio broker and same C HTTP path with Tokio completion.
+manifest="$root/experiments/isekai-tsrm/tokio/Cargo.toml"
+CARGO_TARGET_DIR="$work/tokio-target" cargo test --manifest-path "$manifest" --release
+CARGO_TARGET_DIR="$work/tokio-target" cargo build --manifest-path "$manifest" --release
+cc -D_GNU_SOURCE -DISEKAI_TOKIO -std=gnu11 -g -O1 $("$pc" --includes) "$root/experiments/isekai-tsrm/http-probe.c" \
+    -L"$work/php/lib" $("$pc" --ldflags) -lphp $("$pc" --libs) \
+    "$work/tokio-target/release/libisekai_fixed32_readiness.a" -pthread -ldl -lm -lrt -lutil \
+    -o "$work/isekai-http-tokio-probe"
+test -x "$work/isekai-http-tokio-probe"
 echo "SAKER_TSRM_PROBE_BUILD_OK mode=$mode"

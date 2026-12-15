@@ -26,6 +26,14 @@ extern int saker_tsrm_probe_select(int);
 extern int saker_tsrm_probe_destroy(int);
 #define CHECK(c, m) do { if (!(c)) { fprintf(stderr,"ISEKAI_HTTP_FAIL %s (line %d)\n",m,__LINE__); fflush(stderr); _Exit(1); } } while (0)
 enum { CAP=32 };
+#ifdef ISEKAI_TOKIO
+extern int isekai_ready_init(void);
+extern uint64_t isekai_ready_submit(uint32_t,uint64_t,int,uint64_t);
+extern int isekai_ready_cancel(uint32_t,uint64_t,uint64_t);
+extern int isekai_ready_take(uint64_t,uint32_t*,uint64_t*,uint64_t*,int*);
+extern int isekai_ready_pending(void);
+extern int isekai_ready_shutdown(void);
+#endif
 typedef struct {
     int fd, timer, token, cancel, status, sent;
     char uri[96], query[96], cookie[96], auth[96], body[256], headers[4096], output[2048];
@@ -213,6 +221,10 @@ int main(int argc,char **argv) {
     CHECK(getsockname(listener,(struct sockaddr *)&addr,&alen)==0,"listen port");
     printf("ISEKAI_HTTP_READY %u\n",(unsigned)ntohs(addr.sin_port)); fflush(stdout);
     int cancelled=0;
+#ifdef ISEKAI_TOKIO
+    CHECK(isekai_ready_init()==1,"Tokio broker init");
+    uint64_t previous[CAP]={0};
+#endif
     for(int g=0;g<rounds;g++) {
         for(int i=0;i<width;i++) {
             struct pollfd p={.fd=listener,.events=POLLIN};
@@ -246,16 +258,57 @@ int main(int argc,char **argv) {
         CHECK(!zend_fiber_switch_blocked(),"balanced guard");
         select_slot(-1);
         struct pollfd ready[CAP];
+#ifdef ISEKAI_TOKIO
+        uint64_t tickets[CAP]={0},generation=(uint64_t)g*2+2;
+        CHECK(isekai_ready_pending()==0,"empty broker before admission");
+#endif
         /* All slots suspended before readiness. Vary order across generations. */
         for(int i=0;i<width;i++) {
             int timer=timerfd_create(CLOCK_MONOTONIC,TFD_CLOEXEC|TFD_NONBLOCK);
             CHECK(timer>=0,"timerfd"); slots[i].timer=timer;
             int order=g%2?i:width-1-i;
             struct itimerspec ts={.it_value={0,(long)(order+1)*100000L}};
+#ifdef ISEKAI_TOKIO
+            /* Cancel an actual pending operation, then reuse the same slot
+             * with a new generation. Stale/foreign completions cannot resume it. */
+            uint64_t abandoned=isekai_ready_submit((uint32_t)i,generation-1,timer,1000);
+            CHECK(abandoned!=0,"submit cancellable watch");
+            CHECK(isekai_ready_cancel((uint32_t)((i+1)%CAP),generation-1,abandoned)==0,"foreign cancel rejected");
+            CHECK(isekai_ready_cancel((uint32_t)i,generation-1,abandoned)==1,"join cancelled watch");
+            CHECK(isekai_ready_cancel((uint32_t)i,generation-1,abandoned)==0,"duplicate cancel rejected");
+            CHECK(isekai_ready_submit((uint32_t)i,generation-1,timer,1000)==0,"stale generation rejected");
+            /* Cancel fixture requests by actual Tokio deadline, normal
+             * requests by readable timerfd. No forced PHP unblock. */
+            if(!slots[i].cancel)CHECK(timerfd_settime(timer,0,&ts,NULL)==0,"arm readiness");
+            tickets[i]=isekai_ready_submit((uint32_t)i,generation,timer,slots[i].cancel?20:2000);
+            CHECK(tickets[i]>previous[i]&&tickets[i]>abandoned,"unique ticket");
+            CHECK(isekai_ready_submit((uint32_t)i,generation+1,timer,1000)==0,"duplicate active slot rejected");
+            CHECK(isekai_ready_cancel((uint32_t)i,generation-1,abandoned)==0,"stale cancel rejected");
+            previous[i]=tickets[i];
+#else
             CHECK(timerfd_settime(timer,0,&ts,NULL)==0,"arm readiness");
             ready[i]=(struct pollfd){.fd=timer,.events=POLLIN};
+#endif
         }
         int pending=width;
+#ifdef ISEKAI_TOKIO
+        CHECK(isekai_ready_pending()==width,"bounded pending width");
+        while(pending) {
+            uint32_t id=0; uint64_t gen=0,ticket=0; int status=-1;
+            CHECK(isekai_ready_take(10000,&id,&gen,&ticket,&status)==1,"Tokio completion deadline");
+            CHECK(id<(uint32_t)width&&tickets[id]!=0&&gen==generation&&ticket==tickets[id],"completion owner generation ticket");
+            CHECK(status==(slots[id].cancel?0:1),"readiness or deadline");
+            if(status==1) {
+                uint64_t ticks=0;
+                CHECK(read(slots[id].timer,&ticks,sizeof(ticks))==sizeof(ticks)&&ticks==1,"consume readiness once");
+            }
+            tickets[id]=0; --pending;
+            cancelled+=slots[id].cancel;
+            finish((int)id,!reuse);
+            CHECK(tsrm_get_ls_cache()==root_cache&&zend_mm_get_heap()==root_heap,"root restored");
+        }
+        CHECK(isekai_ready_pending()==0,"drained broker before recycle");
+#else
         while(pending) {
             CHECK(poll(ready,(nfds_t)width,10000)>0,"readiness deadline");
             for(int i=0;i<width;i++)if(ready[i].revents) {
@@ -268,7 +321,12 @@ int main(int argc,char **argv) {
                 CHECK(tsrm_get_ls_cache()==root_cache&&zend_mm_get_heap()==root_heap,"root restored");
             }
         }
+#endif
     }
+#ifdef ISEKAI_TOKIO
+    CHECK(isekai_ready_shutdown()==1,"Tokio broker shutdown");
+    printf("ISEKAI_TOKIO_GATE_OK width=%d rounds=%d mode=%s\n",width,rounds,reuse?"reuse":"fresh");
+#endif
     if(reuse)for(int i=0;i<width;i++)CHECK(saker_tsrm_probe_destroy(i),"destroy reused slot");
     close(listener);
     php_embed_shutdown();
