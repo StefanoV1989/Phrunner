@@ -149,6 +149,7 @@ int tensei_http_request(span method,span uri,span body,const http_header *header
     struct rusage before,after_dispatch,after_reset;
     if(sample)thread_usage(&before);
     uint64_t start=ns();
+    mm_begin(a);
     zval params[4],retval;
     span_string(&params[0],method);span_string(&params[1],uri);span_string(&params[2],body);
     array_init_size(&params[3],n);
@@ -198,6 +199,7 @@ int tensei_http_request(span method,span uri,span body,const http_header *header
     }ZEND_HASH_FOREACH_END();
     zval_ptr_dtor(&retval);
     for(int i=0;i<4;i++)zval_ptr_dtor(&params[i]);
+    mm_end(a);
     uint64_t dispatch_end=ns();
     http_marshal+=dispatch_end-marshal_start;
     uint64_t dispatch_elapsed=dispatch_end-start;
@@ -289,6 +291,12 @@ void tensei_owner_end(void){
     }
     if(tracked_reset)fprintf(stderr,"TENSEI_SCAN_COST owner=%u ioctls=%llu retries=%llu ioctl_ns=%llu validate_ns=%llu bitmap_ns=%llu wp_ns=%llu clean_scan_ns=%llu\n",owner_rank,(unsigned long long)scan_ioctls,(unsigned long long)scan_retries,(unsigned long long)scan_ioctl_ns,(unsigned long long)scan_validate_ns,(unsigned long long)scan_bitmap_ns,(unsigned long long)scan_wp_ns,(unsigned long long)scan_clean_ns);
     if(native_census||native_copy_mode)for(unsigned i=0;i<4;i++)fprintf(stderr,"TENSEI_NATIVE_CENSUS owner=%u region=%u calls=%llu bytes=%llu diff=%llu lines=%llu pages=%llu hash_diff=%llu header_diff=%llu tail_bytes=%llu high_water=%llu copied=%llu\n",owner_rank,i,(unsigned long long)census_calls[i],(unsigned long long)census_bytes[i],(unsigned long long)census_diff[i],(unsigned long long)census_lines[i],(unsigned long long)census_pages[i],(unsigned long long)census_hash[i],(unsigned long long)census_header[i],(unsigned long long)census_tail[i],(unsigned long long)census_high[i],(unsigned long long)native_written[i]);
+    if(map_census||map_mode)fprintf(stderr,"TENSEI_MAP_PROFILE owner=%u calls=%llu slots=%llu changed=%llu zero_filled=%llu nonzero_changed=%llu tail_slots=%llu tail_nonzero=%llu copied=%llu high=%llu moves=%llu\n",owner_rank,(unsigned long long)map_calls,(unsigned long long)map_slots,(unsigned long long)map_changed,(unsigned long long)map_zero_filled,(unsigned long long)map_nonzero_changed,(unsigned long long)map_tail_slots,(unsigned long long)map_tail_nonzero,(unsigned long long)map_copied,(unsigned long long)map_high,(unsigned long long)map_moves);
+    if(mm_census){
+        arena *a=&worlds[0];
+        for(unsigned i=0;i<32;i++)if(a->mm_alloc[i]||a->mm_free[i])fprintf(stderr,"TENSEI_MM_BIN owner=%u bin=%u alloc=%llu free=%llu bytes=%llu slow=%llu\n",owner_rank,i,(unsigned long long)a->mm_alloc[i],(unsigned long long)a->mm_free[i],(unsigned long long)a->mm_bytes[i],(unsigned long long)a->mm_slow[i]);
+        for(unsigned i=0;i<3;i++)fprintf(stderr,"TENSEI_MM_DENSITY owner=%u region=%u jobs=%llu pages=%llu changed_pages=%llu changed_lines=%llu changed_bytes=%llu alloc_overlap=%llu alloc_only=%llu realloc=%llu outside=%llu\n",owner_rank,i,(unsigned long long)mm_observed,(unsigned long long)density_pages[i],(unsigned long long)density_diff[i],(unsigned long long)density_lines[i],(unsigned long long)density_bytes[i],(unsigned long long)density_alloc_overlap[i],(unsigned long long)density_alloc_only,(unsigned long long)a->mm_realloc,(unsigned long long)a->mm_outside);
+    }
     if(prefix_mask){
         CHECK(prefix_checked>=tracked_checks,"prefix HTTP coverage");
         fprintf(stderr,"TENSEI_PREFIX_PROFILE owner=%u bytes=%llu copied=%llu checks=%llu\n",owner_rank,(unsigned long long)prefix_bytes,(unsigned long long)prefix_copied,(unsigned long long)prefix_checked);

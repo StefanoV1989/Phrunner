@@ -61,6 +61,8 @@ extern int tensei_pcre_quiesce(HashTable*);
 extern void tensei_pcre_restore_cache(const HashTable*);
 extern void *tensei_hash_bind(HashTable*,void*,size_t);
 extern int tensei_hash_unbind(HashTable*,void*,void*,size_t);
+extern void tensei_mm_observe(zend_mm_heap*,void(*)(void*,unsigned,void*,size_t,unsigned),void*);
+
 #define CHECK(x,label) do{if(!(x)){fprintf(stderr,"ISEKAI_MEMORY_FAIL %s line=%d errno=%d\n",label,__LINE__,errno);fflush(stderr);_Exit(1);}}while(0)
 #define ALIGN (2ul*1024*1024)
 #define CAPACITY (64ul*1024*1024)
@@ -86,6 +88,8 @@ typedef struct {
     unsigned epoch_pos;
     uint64_t epoch_generation,restore_seq,verify_seed;
     bool verify_this;
+    unsigned char *mm_touched;
+    uint64_t mm_alloc[32],mm_free[32],mm_bytes[32],mm_slow[32],mm_realloc,mm_outside;
     void *tsrm_image;
     void *gc_image;
     void **map_image;
@@ -101,7 +105,12 @@ static _Thread_local arena worlds[4];
 static _Thread_local bool resident_reset,tracked_reset,tracked_verify;
 static _Thread_local unsigned epoch_k,owner_rank,scan_vec_limit,native_copy_mode;
 static _Thread_local bool native_census,scan_detail;
-static _Thread_local unsigned prefix_mask;
+static _Thread_local unsigned prefix_mask,map_mode;
+static _Thread_local bool map_census,mm_census;
+static _Thread_local uint64_t map_calls,map_slots,map_changed,map_zero_filled,map_nonzero_changed,map_tail_slots,map_tail_nonzero,map_copied,map_high,map_moves;
+static _Thread_local uint64_t density_pages[3],density_lines[3],density_bytes[3],density_diff[3],density_alloc_overlap[3],density_alloc_only,mm_observed;
+static _Thread_local void *last_map_real;
+
 static _Thread_local uint64_t prefix_bytes,prefix_copied,prefix_checked;
 static _Thread_local uint64_t scan_ioctls,scan_retries,scan_ioctl_ns,scan_validate_ns,scan_bitmap_ns,scan_wp_ns,scan_clean_ns;
 static _Thread_local uint64_t census_calls[4],census_bytes[4],census_diff[4],census_lines[4],census_pages[4],census_hash[4],census_header[4],census_tail[4],census_high[4],native_written[4];
@@ -130,6 +139,13 @@ static void epoch_config(void){
         prefix_mask=!strcmp(s,"constants")?4:7;
         CHECK(tracked_reset&&epoch_k&&!native_copy_mode,"prefix requires epoch tracker");
     }
+    s=getenv("TENSEI_MAP_COPY");
+    if(s){CHECK(!strcmp(s,"full")||!strcmp(s,"equal")||!strcmp(s,"block256")||!strcmp(s,"block4096"),"map copy");
+        map_mode=!strcmp(s,"equal")?1:!strcmp(s,"block256")?256:!strcmp(s,"block4096")?4096:0;
+    }
+    map_census=getenv("TENSEI_MAP_CENSUS")&&!strcmp(getenv("TENSEI_MAP_CENSUS"),"1");
+    mm_census=getenv("TENSEI_MM_CENSUS")&&!strcmp(getenv("TENSEI_MM_CENSUS"),"1");
+    CHECK(!mm_census||epoch_k,"allocator census requires tracked epoch");
 }
 static _Thread_local bool block_reset,bulk_reset,light_verify,restore_sample;
 static _Thread_local uint64_t restore_samples,restore_native_ns,restore_memory_ns,restore_context_ns,light_checks;
@@ -514,6 +530,58 @@ static void tracked_restore(arena *a,size_t len){
 /* The kernel scan is cumulative until rearm. Its complete, validated
  * current result is the copy plan; the bitmap proves no page disappeared.
  * Never defer the restore itself. */
+/* Per-request allocator observations are diagnostic, not a write barrier.
+ * No allocation hook during boot/restore/teardown; specialized small-bin
+ * entry points converge on the instrumented allocator. */
+static void mm_note(void *context,unsigned op,void *ptr,size_t bytes,unsigned bin){
+    arena *a=context;unsigned b=bin<30?bin:31;
+    if(op==0||op==2){++a->mm_alloc[b];a->mm_bytes[b]+=bytes;if(op==2)++a->mm_slow[b];}
+    if(op==1)++a->mm_free[b];
+    if(op==3)++a->mm_realloc;
+    if(!ptr||!bytes)return;
+    uintptr_t q=(uintptr_t)ptr,base=(uintptr_t)a->base;
+    if(q<base||q-base>=CAPACITY||bytes>CAPACITY-(q-base)){++a->mm_outside;return;}
+    size_t lo=(q-base)/4096,hi=(q-base+bytes-1)/4096;
+    for(size_t i=lo;i<=hi;i++)a->mm_touched[i]=1;
+}
+static void mm_begin(arena *a){
+    if(!mm_census)return;
+    CHECK(a->mm_touched,"allocator census storage");
+    memset(a->mm_touched,0,CAPACITY/4096);
+    tensei_mm_observe(a->heap,mm_note,a);
+}
+static void mm_end(arena *a){
+    if(mm_census)tensei_mm_observe(NULL,NULL,NULL);
+    (void)a;
+}
+static void map_restore_exact(void *dst,const void *src,size_t entries,size_t tail){
+    void **live=dst;void *const *saved=src;
+    size_t bytes=entries*sizeof(void*);
+    if(map_census){
+        ++map_calls;map_slots+=entries;map_tail_slots+=tail;
+        for(size_t i=0;i<entries;i++)if(live[i]!=saved[i]){
+            ++map_changed;if(!saved[i]&&live[i])++map_zero_filled;else ++map_nonzero_changed;
+        }
+        for(size_t i=0;i<tail;i++)map_tail_nonzero+=live[entries+i]!=NULL;
+        if(last_map_real&&last_map_real!=dst)++map_moves;
+        last_map_real=dst;
+        if(entries+tail>map_high)map_high=entries+tail;
+    }
+    if(bytes){
+        if(!map_mode){native_payload(3,dst,src,bytes,0);map_copied+=bytes;}
+        else{
+            size_t block=map_mode==1?bytes:map_mode;
+            for(size_t off=0;off<bytes;off+=block){
+                size_t n=bytes-off<block?bytes-off:block;
+                if(memcmp((char*)dst+off,(const char*)src+off,n)){
+                    memcpy((char*)dst+off,(const char*)src+off,n);map_copied+=n;
+                }
+            }
+        }
+    }
+    // Never skip clearing the live high-water tail.
+    if(tail)memset(live+entries,0,tail*sizeof(void*));
+}
 static void epoch_restore(arena *a,size_t len){
     len+=a->prefix;
     CHECK(len>=a->tracked_len,"epoch range");
@@ -536,6 +604,29 @@ static void epoch_restore(arena *a,size_t len){
         for(size_t i=0;i<n;i++)for(uintptr_t addr=a->dirty_regions[i].start;addr<a->dirty_regions[i].end;addr+=4096){
             size_t off=addr-(uintptr_t)a->track_base,bytes=a->image_len-off<4096?a->image_len-off:4096;
             if(memcmp(a->track_base+off,a->resident_image+off,bytes))++epoch_final_diff;else ++epoch_final_same;
+        }
+    }
+    if(mm_census){
+        ++mm_observed;
+        // Compare every byte in the already validated cumulative union.
+        // Region 0 native prefix, 1 chunk metadata page, 2 other Zend pages.
+        // Allocator-touch overlap is an attribution hint, not proof of store origin.
+        for(size_t i=0;i<n;i++)for(uintptr_t q=a->dirty_regions[i].start;q<a->dirty_regions[i].end;q+=4096){
+            size_t off=q-(uintptr_t)a->track_base;
+            unsigned kind=q<(uintptr_t)a->base?0:((q-(uintptr_t)a->base)%ALIGN==0?1:2);
+            size_t bytes=off<a->image_len?a->image_len-off:0;if(bytes>4096)bytes=4096;
+            ++density_pages[kind];size_t changes=0;
+            for(size_t j=0;j<bytes;j+=64){
+                size_t stop=bytes-j<64?bytes-j:64;size_t diff=0;
+                for(size_t k=0;k<stop;k++)diff+=a->track_base[off+j+k]!=a->resident_image[off+j+k];
+                density_lines[kind]+=diff!=0;changes+=diff;
+            }
+            density_bytes[kind]+=changes;density_diff[kind]+=changes!=0;
+            if(kind&&a->mm_touched[(q-(uintptr_t)a->base)/4096])++density_alloc_overlap[kind];
+        }
+        for(size_t i=0;i<a->baseline/4096;i++)if(a->mm_touched[i]){
+            size_t page=i+a->prefix/4096;
+            if(!(a->epoch_now[page/64]&(UINT64_C(1)<<(page%64))))++density_alloc_only;
         }
     }
     t=ns();
@@ -643,6 +734,7 @@ static void create_with_boot(int id,const char *bootstrap,const char *function){
     eval_ok(bootstrap,"bootstrap");
     ZVAL_STRING(&a->callable,function);
     seal(a,id);
+    if(mm_census){a->mm_touched=calloc(CAPACITY/4096,1);CHECK(a->mm_touched,"allocator census buffer");}
     if(prefix_mask&&getenv("TENSEI_PREFIX_NEGATIVE")){
         HashTable *ht=EG(zend_constants);
         zend_hash_extend(ht,ht->nTableSize*2,0);
@@ -712,11 +804,8 @@ static void restore_world(int id){
     void *map_real=CG(map_ptr_real_base),*map_base=CG(map_ptr_base);
     CHECK(map_last>=a->map_last&&map_last<=map_size,"map high water");
     CHECK(map_real||(!map_last&&!a->map_static_size),"map address");
-    if(a->map_static_size+a->map_last)
-        native_payload(3,map_real,a->map_image,(a->map_static_size+a->map_last)*sizeof(void*),0);
+    map_restore_exact(map_real,a->map_image,a->map_static_size+a->map_last,map_last-a->map_last);
     if(native_census){if(map_last>census_high[3])census_high[3]=map_last;census_tail[3]+=(map_last-a->map_last)*sizeof(void*);}
-    if(map_last>a->map_last)
-        memset((void**)map_real+a->map_static_size+a->map_last,0,(map_last-a->map_last)*sizeof(void*));
     detail_step(6,&detail,(a->map_static_size+map_last)*sizeof(void*));
     if(restore_sample){restore_native_ns+=ns()-phase;phase=ns();}
     size_t len=(a->used+4095)&~(size_t)4095;
@@ -774,12 +863,14 @@ static void run(int id,int token,bool large,uint64_t *dispatch,uint64_t *reset){
     SG(request_info).request_uri="/dirty";
     zval params[2],retval;ZVAL_LONG(&params[0],token);ZVAL_BOOL(&params[1],large);ZVAL_UNDEF(&retval);
     uint64_t start=ns();volatile int ok=0;
+    mm_begin(a);
     zend_first_try{
         ok=call_user_function(EG(function_table),NULL,&a->callable,&retval,2,params)==SUCCESS&&!EG(exception)&&Z_TYPE(retval)==IS_LONG&&Z_LVAL(retval)==token;
     }zend_catch{ok=0;}zend_end_try();
     if(!ok&&EG(exception))fprintf(stderr,"ISEKAI_MEMORY_EXCEPTION class=%s token=%d\n",ZSTR_VAL(EG(exception)->ce->name),token);
     CHECK(ok,"mutate/verify PHP state");
     zval_ptr_dtor(&retval);
+    mm_end(a);
     *dispatch+=ns()-start;
     start=ns();restore_world(id);*reset+=ns()-start;
     CHECK(saker_tsrm_probe_select(-1),"root after discard");
@@ -795,7 +886,7 @@ static void destroy_worlds(int width){
         SG(server_context)=NULL;
         CHECK(saker_tsrm_probe_select(-1),"root for shutdown");
         CHECK(saker_tsrm_probe_destroy(i),"destroy TSRM");
-        free(a->tsrm_image);free(a->gc_image);free(a->map_image);for(int t=0;t<3;t++)free(a->native_tables[t].data);if(a->resident_image)CHECK(munmap((void*)a->resident_image,a->image_len)==0,"release resident image");CHECK(munmap(a->base-a->reserved_prefix,CAPACITY+a->reserved_prefix)==0,"release arena");close(a->fd);
+        free(a->mm_touched);free(a->tsrm_image);free(a->gc_image);free(a->map_image);for(int t=0;t<3;t++)free(a->native_tables[t].data);if(a->resident_image)CHECK(munmap((void*)a->resident_image,a->image_len)==0,"release resident image");CHECK(munmap(a->base-a->reserved_prefix,CAPACITY+a->reserved_prefix)==0,"release arena");close(a->fd);
     }
 }
 static void *owner_main(void *arg){

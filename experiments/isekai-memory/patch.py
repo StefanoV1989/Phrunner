@@ -313,3 +313,54 @@ assert n==2,'packed grow sites changed'
 s,n=re.subn(r'(?m)^([ \t]*)((?:pefree|efree)\(HT_GET_DATA_ADDR\(ht\)[^;\n]*;)',r'\1tensei_hash_guard(HT_GET_DATA_ADDR(ht));\n\1\2',s)
 assert n==4,'hash destroy sites changed'
 p.write_text(s)
+
+# Z0 small-bin and large-run diagnostic observations. Callback and data
+# are thread-local and outside snapshot storage. No allocation semantics
+# change; all final comparisons/rollback still use the authoritative WP.
+p=root/'Zend/zend_alloc.c';s=p.read_text()
+marker='static zend_always_inline void *zend_mm_alloc_large_ex('
+assert s.count(marker)==1
+s=s.replace(marker,r'''
+#ifdef ZTS
+typedef void (*tensei_mm_observer)(void*,unsigned,void*,size_t,unsigned);
+ZEND_TLS zend_mm_heap *tensei_observed_heap;
+ZEND_TLS tensei_mm_observer tensei_observer;
+ZEND_TLS void *tensei_observer_data;
+ZEND_API void tensei_mm_observe(zend_mm_heap *heap,tensei_mm_observer fn,void *data)
+{
+    tensei_observed_heap=heap;tensei_observer=fn;tensei_observer_data=data;
+}
+static zend_always_inline void tensei_mm_note(zend_mm_heap *heap,unsigned op,void *ptr,size_t bytes,unsigned bin)
+{
+    if(UNEXPECTED(tensei_observer&&heap==tensei_observed_heap))tensei_observer(tensei_observer_data,op,ptr,bytes,bin);
+}
+#else
+#define tensei_mm_note(h,o,p,s,b) ((void)0)
+#endif
+'''+marker)
+# Large allocation uses the same helper, with class 31.
+a=s.index('static zend_always_inline void *zend_mm_alloc_large_ex(')
+b=s.index('static zend_never_inline void *zend_mm_alloc_large(',a)
+part=s[a:b];assert part.count('\treturn ptr;')==1
+part=part.replace('\treturn ptr;','\ttensei_mm_note(heap,0,ptr,(size_t)pages_count*ZEND_MM_PAGE_SIZE,31);\n\treturn ptr;')
+s=s[:a]+part+s[b:]
+old='\tzend_mm_free_pages(heap, chunk, page_num, pages_count);'
+# restrict to the large free helper
+a=s.index('static zend_always_inline void zend_mm_free_large(')
+b=s.index('/**************/',a)
+part=s[a:b];assert part.count(old)==1
+part=part.replace(old,'\ttensei_mm_note(heap,1,(char*)chunk+(size_t)page_num*ZEND_MM_PAGE_SIZE,(size_t)pages_count*ZEND_MM_PAGE_SIZE,31);\n'+old)
+s=s[:a]+part+s[b:]
+old='\t/* return first element */\n\treturn bin;'
+assert s.count(old)==1
+s=s.replace(old,'\t/* return first element */\n\ttensei_mm_note(heap,2,bin,bin_data_size[bin_num],bin_num);\n\treturn bin;')
+old='\t\theap->free_slot[bin_num] = zend_mm_get_next_free_slot(heap, bin_num, p);\n\t\treturn p;'
+assert s.count(old)==1
+s=s.replace(old,old.replace('\t\treturn p;','\t\ttensei_mm_note(heap,0,p,bin_data_size[bin_num],bin_num);\n\t\treturn p;'))
+old='\tp = (zend_mm_free_slot*)ptr;\n\tzend_mm_set_next_free_slot'
+assert s.count(old)==1
+s=s.replace(old,'\ttensei_mm_note(heap,1,ptr,bin_data_size[bin_num],bin_num);\n'+old)
+a=s.index('static zend_always_inline void *zend_mm_realloc_heap(')
+b=s.index('\tpage_offset = ZEND_MM_ALIGNED_OFFSET(ptr, ZEND_MM_CHUNK_SIZE);',a)
+s=s[:b]+'\ttensei_mm_note(heap,3,ptr,0,31);\n'+s[b:]
+p.write_text(s)
