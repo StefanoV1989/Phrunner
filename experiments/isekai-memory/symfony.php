@@ -12,7 +12,13 @@ $container->get('router')->getMatcher();
 $container->get('fixture.unreset');
 $container->get('fixture.state');
 unset($container,$root);
+// Only patched vendor code invokes these hooks, in dedicated F0 runs.
+function tensei_f0_add(int $slot,int $ns):void{
+    if(isset($GLOBALS['tensei_f0'])){$GLOBALS['tensei_f0'][$slot]+=$ns;$GLOBALS['tensei_f0'][$slot+16]++;}
+}
 function tensei_http_dispatch(string $method,string $uri,string $body,array $headers):array{
+    static $f0=null;$f0??=getenv('TENSEI_F0')==='1';
+    if($f0){$GLOBALS['tensei_f0']=array_fill(0,32,0);$f0start=hrtime(true);}
     $server=['SERVER_PROTOCOL'=>'HTTP/1.1','SERVER_NAME'=>'localhost','SERVER_PORT'=>80,'HTTP_HOST'=>'localhost','REMOTE_ADDR'=>'127.0.0.1'];
     $cookies=[];$form=[];
     foreach($headers as [$name,$value]){
@@ -25,7 +31,9 @@ function tensei_http_dispatch(string $method,string $uri,string $body,array $hea
         }
     }
     if($method==='POST'&&str_starts_with($server['CONTENT_TYPE']??'','application/x-www-form-urlencoded'))parse_str($body,$form);
+    if($f0){tensei_f0_add(0,hrtime(true)-$f0start);$f0start=hrtime(true);}
     $request=Request::create($uri,$method,$form,$cookies,[],$server,$body);
+    if($f0)tensei_f0_add(1,hrtime(true)-$f0start);
     $kernel=$GLOBALS['tensei_kernel'];
     static $detail=null;$detail??=getenv('TENSEI_DETAIL')==='1';
     if($detail){
@@ -34,12 +42,22 @@ function tensei_http_dispatch(string $method,string $uri,string $body,array $hea
     }
     $response=$kernel->handle($request);
     if($detail){$handle=hrtime(true)-$t;$t=hrtime(true);}
+    if($f0)$f0start=hrtime(true);
     $kernel->terminate($request,$response);
+    if($f0){tensei_f0_add(12,hrtime(true)-$f0start);$f0start=hrtime(true);}
     if($detail){$terminate=hrtime(true)-$t;$resets=$state->tenseiResetCount-$before;}
     $content=$response->getContent();
     if(!is_string($content))throw new RuntimeException('Streaming unsupported');
     $out=[];
     foreach($response->headers->all() as $name=>$values)foreach($values as $value)$out[]=[$name,$value];
+    if($f0){
+        tensei_f0_add(13,hrtime(true)-$f0start);
+        $metrics=$GLOBALS['tensei_f0'];unset($GLOBALS['tensei_f0']);
+        // Router time is a subset of REQUEST listeners, not additive.
+        $metrics[3]-=$metrics[4];
+        if($metrics[3]<0)throw new RuntimeException('F0 nested timing mismatch');
+        return [$response->getStatusCode(),$out,$content,[$handle,$terminate,$resets],$metrics];
+    }
     return $detail?[$response->getStatusCode(),$out,$content,[$handle,$terminate,$resets]]:[$response->getStatusCode(),$out,$content];
 }
 

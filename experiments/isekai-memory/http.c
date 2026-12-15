@@ -21,6 +21,8 @@ static _Thread_local uint64_t diag_copy_ns,diag_scan_ns;
 static _Thread_local const char *http_mode;
 static _Thread_local uint64_t disposable_boot_ns,disposable_shutdown_ns;
 static _Thread_local uint64_t php_handle_ns,php_terminate_ns,php_resets,php_detail_calls;
+static _Thread_local bool f0_profile;
+static _Thread_local uint64_t f0_ns[16],f0_count[16],f0_jobs;
 typedef struct {uint64_t requests,dispatch_ns,reset_ns,samples,cpu_ns,minflt,majflt;} window_metrics;
 static _Thread_local window_metrics windows[64];
 typedef struct {
@@ -64,6 +66,7 @@ int tensei_global_init(const char *ini){
 void tensei_global_end(void){php_embed_shutdown();}
 int tensei_owner_init(uint32_t owner){
     owner_rank=owner;
+    f0_profile=getenv("TENSEI_F0")&&!strcmp(getenv("TENSEI_F0"),"1");
     phase_enabled=!(getenv("TENSEI_PHASE_TELEMETRY")&&!strcmp(getenv("TENSEI_PHASE_TELEMETRY"),"0"));
     sample_seed=mix64(UINT64_C(0x20261215)^owner);
     (void)ts_resource(0);
@@ -184,6 +187,16 @@ int tensei_http_request(span method,span uri,span body,const http_header *header
         CHECK(a0&&a1&&a2&&Z_TYPE_P(a0)==IS_LONG&&Z_TYPE_P(a1)==IS_LONG&&Z_TYPE_P(a2)==IS_LONG,"PHP detail shape");
         php_handle_ns+=Z_LVAL_P(a0);php_terminate_ns+=Z_LVAL_P(a1);php_resets+=Z_LVAL_P(a2);++php_detail_calls;
     }
+    if(f0_profile){
+        zval *m=zend_hash_index_find(Z_ARRVAL(retval),4);
+        CHECK(m&&Z_TYPE_P(m)==IS_ARRAY&&zend_hash_num_elements(Z_ARRVAL_P(m))==32,"F0 metric array");
+        for(unsigned i=0;i<32;i++){
+            zval *v=zend_hash_index_find(Z_ARRVAL_P(m),i);
+            CHECK(v&&Z_TYPE_P(v)==IS_LONG&&Z_LVAL_P(v)>=0,"F0 metric value");
+            if(i<16)f0_ns[i]+=Z_LVAL_P(v);else f0_count[i-16]+=Z_LVAL_P(v);
+        }
+        ++f0_jobs;
+    }
     out->status=(int)Z_LVAL_P(status);out->body_len=Z_STRLEN_P(b);out->header_len=0;
     memcpy(out->body,Z_STRVAL_P(b),out->body_len);
     zval *pair;
@@ -291,6 +304,11 @@ void tensei_owner_end(void){
     }
     if(tracked_reset)fprintf(stderr,"TENSEI_SCAN_COST owner=%u ioctls=%llu retries=%llu ioctl_ns=%llu validate_ns=%llu bitmap_ns=%llu wp_ns=%llu clean_scan_ns=%llu\n",owner_rank,(unsigned long long)scan_ioctls,(unsigned long long)scan_retries,(unsigned long long)scan_ioctl_ns,(unsigned long long)scan_validate_ns,(unsigned long long)scan_bitmap_ns,(unsigned long long)scan_wp_ns,(unsigned long long)scan_clean_ns);
     if(native_census||native_copy_mode)for(unsigned i=0;i<4;i++)fprintf(stderr,"TENSEI_NATIVE_CENSUS owner=%u region=%u calls=%llu bytes=%llu diff=%llu lines=%llu pages=%llu hash_diff=%llu header_diff=%llu tail_bytes=%llu high_water=%llu copied=%llu\n",owner_rank,i,(unsigned long long)census_calls[i],(unsigned long long)census_bytes[i],(unsigned long long)census_diff[i],(unsigned long long)census_lines[i],(unsigned long long)census_pages[i],(unsigned long long)census_hash[i],(unsigned long long)census_header[i],(unsigned long long)census_tail[i],(unsigned long long)census_high[i],(unsigned long long)native_written[i]);
+    if(f0_profile){
+        CHECK(f0_jobs==http_requests,"F0 coverage");
+        static const char *names[]={"input","request_create","boot","request_other","router","controller_resolver","controller_event","argument_resolver","arguments_event","controller","response_event","finish_request","terminate","marshal","view_event","unused"};
+        for(unsigned i=0;i<16;i++)if(f0_count[i])fprintf(stderr,"TENSEI_F0 owner=%u phase=%s jobs=%llu calls=%llu wall_ns=%llu\n",owner_rank,names[i],(unsigned long long)f0_jobs,(unsigned long long)f0_count[i],(unsigned long long)f0_ns[i]);
+    }
     if(map_census||map_mode)fprintf(stderr,"TENSEI_MAP_PROFILE owner=%u calls=%llu slots=%llu changed=%llu zero_filled=%llu nonzero_changed=%llu tail_slots=%llu tail_nonzero=%llu copied=%llu high=%llu moves=%llu\n",owner_rank,(unsigned long long)map_calls,(unsigned long long)map_slots,(unsigned long long)map_changed,(unsigned long long)map_zero_filled,(unsigned long long)map_nonzero_changed,(unsigned long long)map_tail_slots,(unsigned long long)map_tail_nonzero,(unsigned long long)map_copied,(unsigned long long)map_high,(unsigned long long)map_moves);
     if(mm_census){
         arena *a=&worlds[0];
