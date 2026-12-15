@@ -16,6 +16,7 @@ P.add_argument('--matrix-probes-only',action='store_true',help='validate all sel
 P.add_argument('--matrix-workers',type=int,nargs='+',default=[4,32])
 P.add_argument('--matrix-jits',nargs='+',choices=['disable','tracing','function'],default=['disable','tracing','function'])
 P.add_argument('--matrix-modes',nargs='+',default=None)
+P.add_argument('--fixed32-screen',action='store_true',help='matched real-framework routing screen with retained Fixed32 runtime')
 P.add_argument('--matched-reference-matrix',action='store_true',help='allow explicit classic/official worker references in the JIT matrix')
 P.add_argument('--sandbox-gate',action='store_true',help='focused sandbox isolation and sustained diagnostics')
 P.add_argument('--matrix-endpoints',nargs='+',default=None,help='subset of suite workload names for focused JIT matrix')
@@ -145,7 +146,10 @@ def start(mode,workers,config,jit=None):
         env.update(S['pool'])
         env.update(S.get('pool_variants',{}).get(mode,{}))
     env.update(S.get('mode_variants',{}).get(mode,{}))
-    manifest_mount=laravel_manifest_preflight(mode,env,config) if S.get('sandbox') else []
+    fixed32=mode=='saker-callback-isekai-warm'
+    if fixed32:
+        env.update(SAKER_EXPERIMENTAL_FIXED32='1',SAKER_EXPERIMENTAL_FIXED32_ACCELERATOR='1',USE_ZEND_ALLOC='1')
+    manifest_mount=laravel_manifest_preflight(mode,env,config) if S.get('sandbox') or (args.fixed32_screen and S.get('official_octane')) else []
     base=['docker','run','-d','--name',N,'--network','host','--cpuset-cpus='+CPUS,'--memory=2g','--pids-limit=512',
           '-v',str(APP)+':/app']
     base+=manifest_mount
@@ -164,7 +168,7 @@ def start(mode,workers,config,jit=None):
             ini.write_text((BIN/'php.ini').read_text()+f'\n[opcache]\nopcache.jit={jit}\nopcache.jit_buffer_size={0 if jit=="disable" else 128}M\n')
             ini_path='/etc/saker-benchmark.ini'
             base+=['-v',str(ini)+':'+ini_path+':ro']
-        p.write_text('[server]\nlisten="127.0.0.1:18080"\nphp_threads='+str(workers)+'\nmax_inflight=256\n[application]\nroot="/app"\npublic="'+PUBLIC+'"\n[php]\nini="'+ini_path+'"\nentrypoints=["/index.php"]\npersistent='+str('native' in mode or 'callback' in mode).lower()+'\n')
+        p.write_text('[server]\nlisten="127.0.0.1:18080"\nphp_threads='+str(workers)+'\nmax_inflight='+str(workers*32 if fixed32 else 256)+'\n[application]\nroot="/app"\npublic="'+PUBLIC+'"\n[php]\nini="'+ini_path+'"\nentrypoints=["/index.php"]\npersistent='+str('native' in mode or 'callback' in mode).lower()+'\n')
         base+=['-v',str(BIN)+':/opt/phrunner:ro','-v',str(p)+':/etc/saker.toml:ro','saker-competitive-native','/opt/phrunner/phrunner','--config','/etc/saker.toml']
     elif mode in ('fpm','fpm-adapter','fpm-sandbox'):
         p=config/'fpm.conf';p.write_text('[www]\nlisten=127.0.0.1:19000\npm=static\npm.max_children='+str(workers)+'\npm.max_requests=0\nclear_env=no\ncatch_workers_output=yes\naccess.log=/dev/null\n')
@@ -189,6 +193,9 @@ def stop(label):
     sp.run(['docker','stop','-t','15',N],stdout=sp.DEVNULL,stderr=sp.DEVNULL)
     p=sp.run(['docker','logs',N],capture_output=True,text=True)
     log=p.stdout+p.stderr
+    if args.fixed32_screen:
+        exitcode=sp.run(['docker','inspect','-f','{{.State.ExitCode}}',N],capture_output=True,text=True)
+        log+='\nCOMPETITIVE_EXIT_CODE '+exitcode.stdout.strip()+'\n'
     (OUT/(label+'.log')).write_text(log)
     remove()
     return log
@@ -209,13 +216,18 @@ def mode_probes(mode, *, sequential=False):
 
 def probe(mode):
     seen=[]
-    for case in mode_probes(mode,sequential=True):
+    cases=mode_probes(mode,sequential=True)
+    if mode=='saker-callback-isekai-warm':
+        cases=[cases[i%len(cases)] for i in range(96)]
+    for case in cases:
         seen.append(verify(case))
     check_db()
     a={x.get('autoload') for x in seen}; b={x.get('boot') for x in seen}
     assert None not in a,'missing autoload marker'
     persistent='native' in mode or 'worker' in mode or 'callback' in mode
     reused=len(a)==1 and (('warm' not in mode and 'sandbox' not in mode and mode!='franken-worker-octane') or (None not in b and len(b)==1))
+    if mode=='saker-callback-isekai-warm':
+        reused=None not in b and len(a)==len(b)==32 and {m['boot'] for m in seen[-32:]}==b and {m['autoload'] for m in seen[-32:]}==a
     if mode=='franken-worker-symfony-local' or (S.get('symfony_sandbox') and mode=='saker-callback-sandbox'):
         reused=len(a)==1 and None not in b and len(b)==len(seen)
     state=dict(autoload_generations=len(a),boot_generations=len(b),reuse_validated=persistent and reused,classification=('persistent' if reused else 'recycled-fallback') if persistent else 'classic')
@@ -367,8 +379,11 @@ def callback_jit_matrix(config):
     """Same host, fresh process per sample; no canaries during timed C1 or load."""
     modes=CALLBACK_MODES + ([m+'-pool' for m in CALLBACK_MODES] if S.get('pool') else []) + list(S.get('pool_variants',{})) + list(S.get('mode_variants',{}))
     if args.matched_reference_matrix:
-        assert (S.get('official_octane') or S.get('official_symfony') or S.get('plain_php')) and S.get('pool') and args.matrix_modes, 'explicit DB comparison required'
+        assert (S.get('official_octane') or S.get('official_symfony') or S.get('plain_php')) and (S.get('pool') or args.fixed32_screen) and args.matrix_modes, 'explicit matched comparison required'
         modes += ['saker-classic','saker-classic-pool']
+        if args.fixed32_screen:
+            assert not S.get('pool'),'routing screen only'
+            modes+=['saker-callback-isekai-warm']
         if S.get('official_octane'):modes += ['fpm','franken-classic','franken-worker-octane']
         if S.get('official_symfony'):modes += ['fpm','franken-classic','franken-worker-symfony-warm']
     if args.matrix_modes is not None:
@@ -409,8 +424,11 @@ def callback_jit_matrix(config):
             return len(auto),None
         rotations=[l for l in log.splitlines() if l.startswith('SAKER_PERSISTENT_ROTATE ')]
         assert all(l=='SAKER_PERSISTENT_ROTATE reason=request-limit requests=10000' for l in rotations),rotations
-        assert len(auto)<=workers+len(rotations),(mode,workers,len(auto),len(rotations))
+        capacity=workers*32 if mode=='saker-callback-isekai-warm' else workers
+        assert len(auto)<=capacity+len(rotations),(mode,capacity,len(auto),len(rotations))
         assert 'SAKER_NATIVE_RECYCLE' not in log and 'SAKER_NATIVE_REQUEST_REJECTED' not in log
+        if mode=='saker-callback-isekai-warm':
+            assert 'ISEKAI_WARM_FIXED32_READY' in log and 'ISEKAI_WARM_FIXED32_DRAINED' in log and 'COMPETITIVE_EXIT_CODE 0\n' in log and 'zend_mm_heap corrupted' not in log, 'Fixed32 did not shut down cleanly'
         if S.get('symfony_sandbox') and mode=='saker-callback-sandbox':
             boots=[m.get('boot') for m in markers]
             assert None not in boots and len(set(boots))==len(boots),'sandbox reused a request kernel'
@@ -440,7 +458,11 @@ def callback_jit_matrix(config):
             probes[mode+'-'+jit]=dict(accepted=False,reason=str(e))
             print('SAKER_CALLBACK_JIT_PROBE_REJECTED',mode,jit,repr(e),flush=True)
         finally:
-            stop(label);persist()
+            log=stop(label)
+            if mode=='saker-callback-isekai-warm' and probes.get(mode+'-'+jit,{}).get('accepted'):
+                if ('SAKER_NATIVE_RECYCLE' in log or 'SAKER_NATIVE_REQUEST_REJECTED' in log or 'COMPETITIVE_EXIT_CODE 0\n' not in log):
+                    probes[mode+'-'+jit].update(accepted=False,reason='Fixed32 probe recycled or failed shutdown')
+            persist()
     if args.matrix_fail_fast or args.matrix_probes_only:
         rejected=[key for key,state in probes.items() if not state['accepted']]
         assert not rejected,('required callback probes rejected',rejected)
@@ -542,6 +564,7 @@ def callback_jit_matrix(config):
                 raise AssertionError(('required callback sample failed',failures[-1]))
     report=['# Matched framework JIT and worker-count screening' if args.matched_reference_matrix else '# Callback JIT and worker-count screening','',
         'Same host, fresh server per sample, 3s warmup; verified HTTP JIT status, exact body parity, concurrent isolation before/after. Cgroup memory includes cache. Incomplete configurations excluded.','',
+        'Fixed32 screen: four OS owner threads (up to 128 resident worlds), not four resident PHP workers. Same CPU set and memory cap across arms. Routing only, no DB or Cairo claim.' if args.fixed32_screen else '',
         '| Runtime | Workers | JIT | Endpoint | C | RPS median | p95 ms | p99 ms | CPU % | RAM MiB |',
         '|---|---:|---|---|---:|---:|---:|---:|---:|---:|']
     for mode,w,jit,case,c in combos:
