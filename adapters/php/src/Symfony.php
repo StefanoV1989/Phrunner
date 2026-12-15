@@ -20,7 +20,16 @@ final class Symfony
         $boot = static function () use ($factory, $nativeWarm): Kernel|array {
             $kernel = $factory();
             if (!$nativeWarm) return $kernel;
-            // Register the framework error handler before the native snapshot.
+            // FrameworkBundle::boot() skips ErrorHandler::register() when
+            // SymfonyRuntime is installed, assuming its front controller
+            // already installed the handler. Native SAPI bypasses that front
+            // controller. Match the bundle's ordinary registration before
+            // boot so its configurator builds the neutral logger graph.
+            // Never replace a custom application handler.
+            if (class_exists(\Symfony\Component\Runtime\SymfonyRuntime::class)
+                && get_error_handler() === null) {
+                \Symfony\Component\ErrorHandler\ErrorHandler::register(null, false);
+            }
             $kernel->boot();
             $container = $kernel->getContainer();
             // Force materialization of the metadata class's static table,
