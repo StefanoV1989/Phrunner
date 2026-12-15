@@ -4,6 +4,8 @@ on:
     branches: [experiment/isekai-cow-snapshot]
     paths:
       - 'experiments/isekai-tsrm/**'
+      - 'experiments/isekai-snapshot/**'
+      - 'src/bin/isekai-snapshot-gateway.rs'
       - 'adapters/php/src/**'
       - 'tests/laravel_native_lifecycle.py'
       - 'tests/symfony_native_lifecycle.py'
