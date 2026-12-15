@@ -54,6 +54,9 @@ extern size_t isekai_tsrm_image_size(void*);
 extern int isekai_tsrm_restore(int,void*);
 extern void *isekai_gc_capture(void);
 extern int isekai_gc_restore(void*);
+extern int isekai_gc_verify(void*);
+extern size_t isekai_gc_image_size(void*);
+extern int isekai_tsrm_verify(int,void*);
 extern int tensei_pcre_quiesce(HashTable*);
 extern void tensei_pcre_restore_cache(const HashTable*);
 #define CHECK(x,label) do{if(!(x)){fprintf(stderr,"ISEKAI_MEMORY_FAIL %s line=%d errno=%d\n",label,__LINE__,errno);fflush(stderr);_Exit(1);}}while(0)
@@ -74,6 +77,10 @@ typedef struct {
     int uffd,pagemap;
     struct page_region *dirty_regions;
     size_t dirty_capacity,tracked_len;
+    uint64_t *epoch_seen,*epoch_now;
+    size_t epoch_words;
+    unsigned epoch_pos;
+    uint64_t epoch_generation;
     void *tsrm_image;
     void *gc_image;
     void **map_image;
@@ -87,6 +94,16 @@ typedef struct {
 } arena;
 static _Thread_local arena worlds[4];
 static _Thread_local bool resident_reset,tracked_reset,tracked_verify;
+static _Thread_local unsigned epoch_k;
+static _Thread_local bool epoch_detail;
+static _Thread_local uint64_t epoch_new,epoch_overlap,epoch_final_diff,epoch_final_same,epoch_rearms,epoch_verify_ns,epoch_profiled,epoch_peak,epoch_growth_bytes;
+static _Thread_local uint64_t step_ns[10],step_bytes[10],step_calls[10];
+static void epoch_config(void){
+    const char *s=getenv("TENSEI_TRACKED_EPOCH");
+    if(s){CHECK(!strcmp(s,"1")||!strcmp(s,"8")||!strcmp(s,"32"),"epoch K");epoch_k=(unsigned)atoi(s);}
+    epoch_detail=getenv("TENSEI_DETAIL")&&!strcmp(getenv("TENSEI_DETAIL"),"1");
+    CHECK(!epoch_k||tracked_reset,"epoch requires tracked mode");
+}
 static _Thread_local bool block_reset,bulk_reset,light_verify,restore_sample;
 static _Thread_local uint64_t restore_samples,restore_native_ns,restore_memory_ns,restore_context_ns,light_checks;
 static _Thread_local uint64_t resident_compared,resident_copied;
@@ -227,6 +244,53 @@ static size_t tracked_scan(arena *a){
     }
     return (size_t)n;
 }
+static bool epoch_subset(const uint64_t *before,const uint64_t *after,size_t n){
+    for(size_t i=0;i<n;i++)if(before[i]&~after[i])return false;
+    return true;
+}
+static void epoch_bitmap(arena *a,size_t n){
+    memset(a->epoch_now,0,a->epoch_words*sizeof(uint64_t));
+    for(size_t i=0;i<n;i++){
+        size_t first=(a->dirty_regions[i].start-(uintptr_t)a->base)/4096;
+        size_t last=(a->dirty_regions[i].end-(uintptr_t)a->base)/4096;
+        for(size_t j=first;j<last;j++)a->epoch_now[j/64]|=UINT64_C(1)<<(j%64);
+    }
+    CHECK(epoch_subset(a->epoch_seen,a->epoch_now,a->epoch_words),"epoch lost previously written page");
+}
+static void epoch_clear(arena *a){
+    tracked_arm(a);CHECK(tracked_scan(a)==0,"epoch rearm clean");
+    memset(a->epoch_seen,0,a->epoch_words*sizeof(uint64_t));
+    a->epoch_pos=0;++a->epoch_generation;
+}
+static void epoch_selftest(arena *a){
+    CHECK(a->dirty_capacity>=4,"epoch selftest capacity");
+    // A,A,B,none,A+B,rearm,C,write-then-undo,never-seen last page.
+    const size_t pages[]={0,0,1,SIZE_MAX,0,SIZE_MAX,2,3,a->dirty_capacity-1};
+    const size_t expected[]={1,1,2,2,2,0,1,2,3};
+    for(size_t i=0;i<sizeof(pages)/sizeof(pages[0]);i++){
+        if(i==5){epoch_clear(a);continue;}
+        if(pages[i]!=SIZE_MAX){
+            volatile unsigned char *b=a->base+pages[i]*4096;unsigned char v=*b;*b=v^0x5a;
+            if(i==7)*b=v;
+            if(i==4){volatile unsigned char *q=a->base+4096;*q^=0x55;}
+        }
+        size_t n=tracked_scan(a);epoch_bitmap(a,n);
+        size_t total=0;for(size_t j=0;j<a->epoch_words;j++)total+=__builtin_popcountll(a->epoch_now[j]);
+        CHECK(total==expected[i],"epoch directed write sequence");
+        memcpy(a->epoch_seen,a->epoch_now,a->epoch_words*sizeof(uint64_t));
+        for(size_t j=0;j<n;j++){
+            size_t off=a->dirty_regions[j].start-(uintptr_t)a->base,bytes=a->dirty_regions[j].end-a->dirty_regions[j].start;
+            size_t copy=off<a->baseline?a->baseline-off:0;if(copy>bytes)copy=bytes;
+            if(copy)memcpy(a->base+off,a->resident_image+off,copy);
+            if(copy<bytes)memset(a->base+off+copy,0,bytes-copy);
+        }
+        CHECK(!memcmp(a->base,a->resident_image,a->baseline),"epoch directed full restore");
+    }
+    uint64_t prior=3,missing=1;
+    CHECK(!epoch_subset(&prior,&missing,1),"epoch missing-bit negative test");
+    epoch_clear(a);
+    fprintf(stderr,"TENSEI_EPOCH_SELFTEST_OK K=%u\n",epoch_k);
+}
 static void tracked_setup(arena *a){
     CHECK(sysconf(_SC_PAGESIZE)==4096,"tracked 4K pages");
     a->tracked_len=(a->baseline+4095)&~(size_t)4095;
@@ -253,6 +317,13 @@ static void tracked_setup(arena *a){
     CHECK(tracked_scan(a)==1&&a->dirty_regions[0].start==(uintptr_t)a->base&&
           a->dirty_regions[0].end==(uintptr_t)a->base+4096,"tracked first write detected");
     *p=v;tracked_arm(a);CHECK(tracked_scan(a)==0,"tracked selftest clean");
+    if(epoch_k){
+        a->epoch_words=(a->dirty_capacity+63)/64;
+        a->epoch_seen=calloc(a->epoch_words,sizeof(uint64_t));
+        a->epoch_now=calloc(a->epoch_words,sizeof(uint64_t));
+        CHECK(a->epoch_seen&&a->epoch_now,"epoch bitmap allocation");
+        epoch_selftest(a);
+    }
     fprintf(stderr,"TENSEI_TRACKED_READY pages=%zu verify=%d\n",a->dirty_capacity,(int)tracked_verify);
 }
 static void tracked_restore(arena *a,size_t len){
@@ -282,11 +353,53 @@ static void tracked_restore(arena *a,size_t len){
         ++tracked_checks;
     }
 }
+/* The kernel scan is cumulative until rearm. Its complete, validated
+ * current result is the copy plan; the bitmap proves no page disappeared.
+ * Never defer the restore itself. */
+static void epoch_restore(arena *a,size_t len){
+    CHECK(len>=a->tracked_len,"epoch range");
+    uint64_t t=ns();size_t n=tracked_scan(a);
+    epoch_bitmap(a,n);
+    uint64_t total=0,added=0;
+    for(size_t i=0;i<a->epoch_words;i++){
+        total+=__builtin_popcountll(a->epoch_now[i]);
+        added+=__builtin_popcountll(a->epoch_now[i]&~a->epoch_seen[i]);
+        a->epoch_seen[i]=a->epoch_now[i];
+    }
+    tracked_scan_ns+=ns()-t;++tracked_scans;
+    epoch_new+=added;epoch_overlap+=total-added;if(total>epoch_peak)epoch_peak=total;
+    // Dedicated profiling only: final differences within the cumulative
+    // written union, not an estimate of current-request writes.
+    if(epoch_detail){
+        ++epoch_profiled;
+        for(size_t i=0;i<n;i++)for(uintptr_t addr=a->dirty_regions[i].start;addr<a->dirty_regions[i].end;addr+=4096){
+            size_t off=addr-(uintptr_t)a->base,bytes=a->baseline-off<4096?a->baseline-off:4096;
+            if(memcmp(a->base+off,a->resident_image+off,bytes))++epoch_final_diff;else ++epoch_final_same;
+        }
+    }
+    t=ns();
+    for(size_t i=0;i<n;i++){
+        struct page_region *r=&a->dirty_regions[i];
+        size_t off=r->start-(uintptr_t)a->base,bytes=r->end-r->start;
+        size_t copy=off<a->baseline?a->baseline-off:0;if(copy>bytes)copy=bytes;
+        if(copy)memcpy(a->base+off,a->resident_image+off,copy);
+        if(copy<bytes)memset(a->base+off+copy,0,bytes-copy);
+    }
+    tracked_pages+=total;tracked_ranges+=n;
+    if(len>a->tracked_len){
+        CHECK(madvise(a->base+a->tracked_len,len-a->tracked_len,MADV_DONTNEED)==0,"epoch discard growth");
+        epoch_growth_bytes+=len-a->tracked_len;
+    }
+    tracked_copy_ns+=ns()-t;
+    if(++a->epoch_pos==epoch_k){
+        t=ns();epoch_clear(a);tracked_arm_ns+=ns()-t;++epoch_rearms;
+    }
+}
 static void tracked_release(arena *a){
     if(a->uffd<0)return;
     struct uffdio_range range={.start=(uintptr_t)a->base,.len=a->tracked_len};
     CHECK(ioctl(a->uffd,UFFDIO_UNREGISTER,&range)==0,"tracked unregister");
-    close(a->uffd);close(a->pagemap);free(a->dirty_regions);
+    close(a->uffd);close(a->pagemap);free(a->dirty_regions);free(a->epoch_seen);free(a->epoch_now);
     a->uffd=a->pagemap=-1;
 }
 static void seal(arena *a,int id){
@@ -399,22 +512,26 @@ static void light_restore(arena *a,size_t len){
         ++light_checks;
     }
 }
+static void detail_step(unsigned i,uint64_t *t,size_t bytes){
+    if(!epoch_detail||!restore_sample)return;
+    uint64_t now=ns();step_ns[i]+=now-*t;step_bytes[i]+=bytes;++step_calls[i];*t=now;
+}
 static void restore_world(int id){
     arena *a=&worlds[id];
     CHECK(!EG(current_execute_data)&&!EG(exception),"idle discard");
-    uint64_t phase=restore_sample?ns():0;
+    uint64_t phase=restore_sample?ns():0,detail=phase;
     HashTable pcre_cache;
-    CHECK(tensei_pcre_quiesce(&pcre_cache),"PCRE idle/cache boundary");
+    CHECK(tensei_pcre_quiesce(&pcre_cache),"PCRE idle/cache boundary");detail_step(0,&detail,0);
     // Private dirty pages revert to sealed file bytes (including zero tail).
     // No per-object traversal, allocator metadata reconstruction, or fork.
     // Restore the explicitly supported external regions before discarding
     // pages. A moved GC allocation is rejected, never resurrected.
-    CHECK(isekai_gc_restore(a->gc_image),"GC buffer moved or active");
+    CHECK(isekai_gc_restore(a->gc_image),"GC buffer moved or active");detail_step(1,&detail,epoch_detail?isekai_gc_image_size(a->gc_image):0);
     CHECK(zend_hash_str_find_ptr(EG(ini_directives),"precision",sizeof("precision")-1)==a->precision_entry,"precision entry moved");
-    *a->precision_entry=a->precision_image;
-    table_restore(&a->native_tables[0],CG(class_table));
-    table_restore(&a->native_tables[1],CG(function_table));
-    table_restore(&a->native_tables[2],EG(zend_constants));
+    *a->precision_entry=a->precision_image;detail_step(2,&detail,sizeof(a->precision_image));
+    table_restore(&a->native_tables[0],CG(class_table));detail_step(3,&detail,a->native_tables[0].length);
+    table_restore(&a->native_tables[1],CG(function_table));detail_step(4,&detail,a->native_tables[1].length);
+    table_restore(&a->native_tables[2],EG(zend_constants));detail_step(5,&detail,a->native_tables[2].length);
     // Never restore stale map allocation metadata after a realloc. Its
     // current pointer/capacity remain owned by Zend. Static offset layout
     // cannot change after the snapshot in this experiment.
@@ -427,12 +544,13 @@ static void restore_world(int id){
         memcpy(map_real,a->map_image,(a->map_static_size+a->map_last)*sizeof(void*));
     if(map_last>a->map_last)
         memset((void**)map_real+a->map_static_size+a->map_last,0,(map_last-a->map_last)*sizeof(void*));
+    detail_step(6,&detail,(a->map_static_size+map_last)*sizeof(void*));
     if(restore_sample){restore_native_ns+=ns()-phase;phase=ns();}
     size_t len=(a->used+4095)&~(size_t)4095;
     if(block_reset||bulk_reset){
         light_restore(a,len);
     }else if(a->uffd>=0){
-        tracked_restore(a,len);
+        if(epoch_k)epoch_restore(a,len);else tracked_restore(a,len);
     }else if(a->resident_image){
         // Compare only committed bootstrap pages, copy changed pages, discard
         // post-bootstrap anonymous growth. No pointer/object walks.
@@ -449,14 +567,31 @@ static void restore_world(int id){
         if(a->baseline<baseline_len)memset(a->base+a->baseline,0,baseline_len-a->baseline);
         if(len>baseline_len)CHECK(madvise(a->base+baseline_len,len-baseline_len,MADV_DONTNEED)==0,"discard resident growth");
     }else CHECK(madvise(a->base,len,MADV_DONTNEED)==0,"discard private pages");
+    detail_step(7,&detail,0);
     if(restore_sample){restore_memory_ns+=ns()-phase;phase=ns();}
     a->used=a->baseline;
     CHECK(isekai_tsrm_restore(id,a->tsrm_image),"restore TSRM resource bytes");
+    if(epoch_k&&(tracked_verify||((tracked_scans&1023)==1)))CHECK(isekai_tsrm_verify(id,a->tsrm_image),"epoch TSRM image bytes before live-cache rebind");
     tensei_pcre_restore_cache(&pcre_cache);
     CG(map_ptr_real_base)=map_real;CG(map_ptr_base)=map_base;
     CG(map_ptr_size)=map_size;CG(map_ptr_last)=map_last;
     CHECK(zend_mm_get_heap()==a->heap&&!strcmp(SG(request_info).request_uri,"/neutral"),"restored heap/SAPI");
+    detail_step(8,&detail,epoch_detail?isekai_tsrm_image_size(a->tsrm_image):0);
     if(restore_sample){restore_context_ns+=ns()-phase;++restore_samples;}
+    if(epoch_k&&(tracked_verify||((tracked_scans&1023)==1))){
+        uint64_t t=ns();
+        CHECK(!memcmp(a->base,a->resident_image,a->baseline),"epoch final full-image mismatch");
+        for(size_t i=a->baseline;i<a->tracked_len;i++)CHECK(a->base[i]==0,"epoch final tail mismatch");
+        size_t n=tracked_scan(a);epoch_bitmap(a,n);
+        CHECK(!memcmp(a->epoch_seen,a->epoch_now,a->epoch_words*sizeof(uint64_t)),"epoch unexpected post-restore write");
+        for(int i=0;i<3;i++)CHECK(!memcmp(HT_GET_DATA_ADDR(a->native_tables[i].address),a->native_tables[i].data,a->native_tables[i].length),"epoch native table bytes");
+        CHECK(a->precision_entry->value==a->precision_image.value&&a->precision_entry->modified==a->precision_image.modified,"epoch INI baseline");
+        if(a->map_static_size+a->map_last)CHECK(!memcmp(map_real,a->map_image,(a->map_static_size+a->map_last)*sizeof(void*)),"epoch map baseline");
+        for(size_t i=a->map_last;i<map_last;i++)CHECK(!((void**)map_real)[a->map_static_size+i],"epoch map tail");
+        CHECK(isekai_gc_verify(a->gc_image),"epoch GC baseline");
+        epoch_verify_ns+=ns()-t;++tracked_checks;
+    }
+    detail_step(9,&detail,0);
 }
 static void run(int id,int token,bool large,uint64_t *dispatch,uint64_t *reset){
     arena *a=&worlds[id];
@@ -493,6 +628,7 @@ static void *owner_main(void *arg){
     const char *mode=getenv("TENSEI_RESET_MODE");
     tracked_reset=mode&&(!strcmp(mode,"tracked")||!strcmp(mode,"tracked-verified"));
     tracked_verify=tracked_reset;
+    epoch_config();
     block_reset=mode&&!strcmp(mode,"resident-block");
     bulk_reset=mode&&!strcmp(mode,"resident-bulk");
     light_verify=block_reset||bulk_reset;
@@ -530,6 +666,7 @@ static void *owner_main(void *arg){
         CHECK(tracked_scans==(uint64_t)job->width*job->rounds&&tracked_checks==tracked_scans&&tracked_pages>0,"tracked synthetic coverage");
         fprintf(stderr,"TENSEI_TRACKED_SYNTHETIC_OK scans=%llu checks=%llu pages=%llu ranges=%llu\n",(unsigned long long)tracked_scans,(unsigned long long)tracked_checks,(unsigned long long)tracked_pages,(unsigned long long)tracked_ranges);
     }
+    if(epoch_k)fprintf(stderr,"TENSEI_EPOCH_SYNTHETIC_OK K=%u scans=%llu checks=%llu rearms=%llu peak=%llu\n",epoch_k,(unsigned long long)tracked_scans,(unsigned long long)tracked_checks,(unsigned long long)epoch_rearms,(unsigned long long)epoch_peak);
     if(light_verify){
         CHECK(light_checks==(uint64_t)job->width*job->rounds,"light synthetic coverage");
         fprintf(stderr,"TENSEI_LIGHT_SYNTHETIC_OK checks=%llu\n",(unsigned long long)light_checks);

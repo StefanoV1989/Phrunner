@@ -11,7 +11,22 @@ mode=os.environ.get('TENSEI_RESET_MODE','cow');assert mode in ('cow','resident',
 disposable=mode=='disposable'
 warm_diagnostic=mode=='warm-diagnostic'
 assert not(warm_diagnostic and gate_only)
-cpus=','.join(map(str,sorted(os.sched_getaffinity(0))[:4]));assert len(cpus.split(','))==4
+allowed=sorted(os.sched_getaffinity(0));assert len(allowed)>=4
+owners=int(os.environ.get('TENSEI_OWNERS','4'));assert owners in (1,4)
+cpus=','.join(map(str,allowed[:4]))
+driver_cpus=','.join(map(str,allowed[4:8] if len(allowed)>=8 else allowed[:4]))
+repeats=int(os.environ.get('TENSEI_REPEATS','2'));duration=int(os.environ.get('TENSEI_SECONDS','5'))
+order=int(os.environ.get('TENSEI_ORDER','0'))
+assert repeats>=1 and 5<=duration<=60
+def proc_snapshot(pid):
+    # Window-level process counters, including all owner and gateway threads.
+    s=pathlib.Path(f'/proc/{pid}/stat').read_text().rsplit(')',1)[1].split()
+    mem={}
+    for line in pathlib.Path(f'/proc/{pid}/smaps_rollup').read_text().splitlines():
+        if line.startswith(('Rss:','Pss:')):k,v=line.split(':',1);mem[k+'_kib']=int(v.split()[0])
+    return dict(cpu_ticks=int(s[11])+int(s[12]),minor=int(s[7]),major=int(s[9]),**mem)
+def proc_delta(a,b,n):
+    return dict(cpu_us_per_response=(b['cpu_ticks']-a['cpu_ticks'])*1e6/os.sysconf('SC_CLK_TCK')/n,minor_faults=b['minor']-a['minor'],major_faults=b['major']-a['major'],rss_kib=b['Rss_kib'],pss_kib=b['Pss_kib'])
 with tempfile.TemporaryDirectory(prefix='tensei-http-') as td:
     ini=pathlib.Path(td)/'php.ini'
     ini.write_text('max_execution_time=0\nmax_input_time=-1\nopcache.enable=1\nopcache.enable_cli=1\nopcache.validate_timestamps=0\nopcache.file_update_protection=0\nopcache.force_restart_timeout=0\nopcache.protect_memory=0\nopcache.memory_consumption=128\nopcache.jit=tracing\nopcache.jit_buffer_size=128M\nsession.auto_start=0\nvariables_order=GPCS\ndisplay_errors=0\nlog_errors=1\nrealpath_cache_size=0\n')
@@ -36,7 +51,8 @@ with tempfile.TemporaryDirectory(prefix='tensei-http-') as td:
             c.request(case.get('method','GET'),case['path'],case.get('body'),case.get('headers',{}))
             r=c.getresponse();body=r.read()
             if r.status==504:backtrace_live()
-            assert r.status==200,(case['path'],r.status,body[:400])
+            assert r.status==case.get('status',200),(case['path'],r.status,body[:400])
+            if case.get('status',200)!=200:return None,r.getheader('x-tensei-owner')
             row=json.loads(body)
             for k,v in case.get('expected_json',{}).items():assert k in row and row[k]==v,(case,k,v,row)
             if case['path'].startswith('/probe') and 'identity' in case.get('expected_json',{}):
@@ -44,7 +60,7 @@ with tempfile.TemporaryDirectory(prefix='tensei-http-') as td:
             return row,r.getheader('x-tensei-owner')
         finally:c.close()
     with log.open('w') as l:
-        p=subprocess.Popen(['taskset','-c',cpus,binary,str(port),str(ini),'4'],cwd=app,env=env,stdout=l,stderr=subprocess.STDOUT)
+        p=subprocess.Popen(['taskset','-c',cpus,binary,str(port),str(ini),str(owners)],cwd=app,env=env,stdout=l,stderr=subprocess.STDOUT)
         try:
             until=time.monotonic()+90
             while 'TENSEI_HTTP_READY' not in log.read_text():
@@ -59,16 +75,25 @@ with tempfile.TemporaryDirectory(prefix='tensei-http-') as td:
             for i in range(64):
                 token='tensei-'+str(i) if i%2==0 and not warm_diagnostic else None
                 rows.append(call(dict(path='/__sandbox/'+str(i),headers={'X-Fixture-Identity':token} if token else {},expected_json=dict(previous=None,identity=token,route=str(i),kernel_binding=True))))
+            if not warm_diagnostic:
+                # New route is never executed during prewarm. Mutate an
+                # untagged singleton, then revisit neutral on same single owner.
+                for i in range(16):
+                    method='POST' if i%2==0 else 'GET'
+                    token='epoch-'+str(i) if i%2==0 else None
+                    headers={'X-Fixture-Identity':token,'Content-Type':'application/json'} if token else {}
+                    rows.append(call(dict(path='/__sandbox/epoch/cold?canary=epoch',method=method,body='{"payload":"body"}' if token else None,headers=headers,expected_json=dict(previous=None,identity=token,route='cold',kernel_binding=True,method=method,query='epoch',body='body' if token else None))))
+                call(dict(path='/__sandbox/epoch/cold',method='DELETE',status=405))
             boots={}
             fresh=set();fresh_autos=set()
             for row,owner in rows:
-                assert owner in {'0','1','2','3'} and isinstance(row['boot'],str) and isinstance(row['autoload'],str),(row,owner)
+                assert owner in {str(i) for i in range(owners)} and isinstance(row['boot'],str) and isinstance(row['autoload'],str),(row,owner)
                 key=(row['boot'],row['autoload'])
                 if disposable:
                     assert key[0] not in fresh and key[1] not in fresh_autos,(owner,key)
                     fresh.add(key[0]);fresh_autos.add(key[1]);boots.setdefault(owner,key)
                 else:assert boots.setdefault(owner,key)==key,(owner,boots,key)
-            assert len(boots)==4 and len(set(boots.values()))==4,boots
+            assert len(boots)==owners and len(set(boots.values()))==owners,boots
             with concurrent.futures.ThreadPoolExecutor(max_workers=16) as pool:
                 jit=list(pool.map(call,[dict(path='/__jit')]*64))
             assert {owner for _,owner in jit}==set(boots),jit
@@ -76,18 +101,22 @@ with tempfile.TemporaryDirectory(prefix='tensei-http-') as td:
                 assert all(not row['opcache'] for row,_ in jit),jit
             else:
                 assert all(row['opcache'] and row['jit']['on'] and row['jit']['kind']==5 for row,_ in jit),jit
-            print('TENSEI_WARM_DIAGNOSTIC_NEUTRAL_ONLY' if warm_diagnostic else 'TENSEI_HTTP_ISOLATION_OK requests=256 owners=4',flush=True)
+            print('TENSEI_WARM_DIAGNOSTIC_NEUTRAL_ONLY' if warm_diagnostic else 'TENSEI_HTTP_ISOLATION_OK requests=256 owners='+str(owners),flush=True)
             workload=suite['workloads'][0];lua=pathlib.Path(__file__).resolve().parents[2]/'benchmark-preflight/scripts/wrk.lua'
             samples=[]
-            for repeat,levels in enumerate(() if gate_only else ((1,64),(64,1))):
+            for repeat,levels in enumerate(() if gate_only else tuple((1,64) if (i+order)%2==0 else (64,1) for i in range(repeats))):
                 for c in levels:
-                    def load(sec):
-                        raw=subprocess.check_output(['taskset','-c',cpus,'wrk','-t'+str(min(c,4)),'-c'+str(c),'-d'+str(sec)+'s','--timeout','10s','--latency','-s',str(lua),'http://127.0.0.1:'+str(port)+workload['path'],'--','GET',workload['expected']],text=True,timeout=40)
+                    def load(sec,timed=False):
+                        before=proc_snapshot(p.pid) if timed else None
+                        raw=subprocess.check_output(['taskset','-c',driver_cpus,'wrk','-t'+str(min(c,4)),'-c'+str(c),'-d'+str(sec)+'s','--timeout','10s','--latency','-s',str(lua),'http://127.0.0.1:'+str(port)+workload['path'],'--','GET',workload['expected']],text=True,timeout=sec+35)
+                        if timed:(out/f'wrk-{repeat}-{c}.txt').write_text(raw)
                         m=re.search(r'BENCH_METRIC requests=(\d+) checked=(\d+) bad=(\d+) duration_us=(\d+) p50_us=(\d+) p95_us=(\d+) p99_us=(\d+)',raw)
                         assert m and 'Socket errors:' not in raw and 'Non-2xx or 3xx responses:' not in raw,raw
                         n,checked,bad,elapsed,p50,p95,p99=map(int,m.groups());assert n>0 and n==checked and bad==0 and elapsed>0,raw
-                        return dict(rps=n*1e6/elapsed,p95_ms=p95/1000,p99_ms=p99/1000,concurrency=c,repeat=repeat,mode=mode)
-                    load(2);sample=load(5);samples.append(sample)
+                        row=dict(rps=n*1e6/elapsed,p50_ms=p50/1000,p95_ms=p95/1000,p99_ms=p99/1000,concurrency=c,repeat=repeat,mode=mode,requests=n,duration_us=elapsed,server_cpus=cpus,driver_cpus=driver_cpus)
+                        if timed:row.update(proc_delta(before,proc_snapshot(p.pid),n))
+                        return row
+                    load(3);sample=load(duration,True);samples.append(sample)
                     print('TENSEI_HTTP_SAMPLE',json.dumps(sample),flush=True)
             for i in range(32):
                 row,owner=call(dict(path='/__sandbox/post-load',expected_json=dict(previous=None,identity=None,route='post-load',kernel_binding=True)))
@@ -104,11 +133,13 @@ with tempfile.TemporaryDirectory(prefix='tensei-http-') as td:
             finally:print(log.read_text()[-16000:],flush=True)
             assert p.returncode==0,p.returncode
     text=log.read_text()
-    assert text.count('TENSEI_HTTP_OWNER_DRAINED')==4 and 'TENSEI_HTTP_DRAINED owners=4' in text,text[-12000:]
+    assert text.count('TENSEI_HTTP_OWNER_DRAINED')==owners and f'TENSEI_HTTP_DRAINED owners={owners}' in text,text[-12000:]
     if gate_only and mode in ('resident-block','resident-bulk'):
-        assert text.count('TENSEI_LIGHT_HTTP_OK')==4,text[-12000:]
+        assert text.count('TENSEI_LIGHT_HTTP_OK')==owners,text[-12000:]
     if disposable:
-        assert text.count('TENSEI_DISPOSABLE_PROFILE')==4,text[-12000:]
+        assert text.count('TENSEI_DISPOSABLE_PROFILE')==owners,text[-12000:]
     if mode.startswith('tracked'):
-        assert text.count('TENSEI_TRACKED_READY')==4 and text.count('TENSEI_TRACKED_PROFILE')==4,text[-12000:]
+        assert text.count('TENSEI_TRACKED_READY')==owners and text.count('TENSEI_TRACKED_PROFILE')==owners,text[-12000:]
+    if os.environ.get('TENSEI_TRACKED_EPOCH'):
+        assert text.count('TENSEI_EPOCH_PROFILE')==owners and text.count('TENSEI_EPOCH_SELFTEST_OK')==owners,text[-12000:]
     print('TENSEI_WARM_DIAGNOSTIC_OK' if warm_diagnostic else 'TENSEI_HTTP_DIAGNOSTIC_OK' if diagnostic else 'TENSEI_HTTP_GATE_ONLY_OK' if gate_only else 'TENSEI_HTTP_BENCH_OK',flush=True)

@@ -27,13 +27,20 @@ function tensei_http_dispatch(string $method,string $uri,string $body,array $hea
     if($method==='POST'&&str_starts_with($server['CONTENT_TYPE']??'','application/x-www-form-urlencoded'))parse_str($body,$form);
     $request=Request::create($uri,$method,$form,$cookies,[],$server,$body);
     $kernel=$GLOBALS['tensei_kernel'];
+    $detail=getenv('TENSEI_DETAIL')==='1';
+    if($detail){
+        $state=$kernel->getContainer()->get('fixture.state');
+        $before=$state->tenseiResetCount;$t=hrtime(true);
+    }
     $response=$kernel->handle($request);
+    if($detail){$handle=hrtime(true)-$t;$t=hrtime(true);}
     $kernel->terminate($request,$response);
+    if($detail){$terminate=hrtime(true)-$t;$resets=$state->tenseiResetCount-$before;}
     $content=$response->getContent();
     if(!is_string($content))throw new RuntimeException('Streaming unsupported');
     $out=[];
     foreach($response->headers->all() as $name=>$values)foreach($values as $value)$out[]=[$name,$value];
-    return [$response->getStatusCode(),$out,$content];
+    return $detail?[$response->getStatusCode(),$out,$content,[$handle,$terminate,$resets]]:[$response->getStatusCode(),$out,$content];
 }
 
 if (getenv('TENSEI_RESET_MODE') === 'disposable') return;
@@ -57,6 +64,10 @@ if($status!==200||$row['previous']!==null||$row['identity']!==null||!$row['kerne
 tensei_http_dispatch('GET','/__jit','',[]);
 $k=$GLOBALS['tensei_kernel'];
 $container=$k->getContainer();
+if(getenv('TENSEI_NEUTRAL_BOOT')==='1'){
+    if($container->get('request_stack')->getCurrentRequest()!==null)throw new RuntimeException('pending stack before neutral boot');
+    $k->boot();
+}
 if($container->get('fixture.state')->identity!==null||$container->get('fixture.unreset')->identity!==null||
    $container->get('request_stack')->getCurrentRequest()!==null)
     throw new RuntimeException('non-neutral baseline');

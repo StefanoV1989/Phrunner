@@ -41,7 +41,8 @@ use Symfony\Component\HttpFoundation\JsonResponse;
 use Symfony\Component\HttpFoundation\Cookie;
 final class FixtureState {
     public ?string $identity=null;
-    public function reset():void {$this->identity=null;}
+    public int $tenseiResetCount=0;
+    public function reset():void {$this->identity=null;if(getenv('TENSEI_DETAIL')==='1')++$this->tenseiResetCount;}
 }
 final class FixtureUnresetState {
     public ?string $identity=null;
@@ -99,6 +100,7 @@ final class FixtureKernel extends Kernel {
     private function configureRoutes(RoutingConfigurator $routes):void {
         $routes->add('probe','/probe')->controller([$this,'probe'])->methods(['GET','POST']);
         $routes->add('jit','/__jit')->controller([$this,'jit'])->methods(['GET']);
+        $routes->add('sandbox_epoch','/__sandbox/epoch/{value}')->controller([$this,'epochProbe'])->methods(['GET','POST']);
         $routes->add('sandbox_probe','/__sandbox/{value}')->controller([$this,'sandboxProbe'])->methods(['GET']);
         if (getenv('SAKER_FIXTURE_DB')==='1') {
             foreach (['connect','user','search','crud'] as $operation) {
@@ -174,6 +176,14 @@ final class FixtureKernel extends Kernel {
         if ($operation==='rollback' || $operation==='isolation') {
             $data+=['boot'=>$this->fixtureBoot,'autoload'=>$this->fixtureAutoload];
         }
+        return new JsonResponse($data);
+    }
+    public function epochProbe(Request $request,string $value):JsonResponse {
+        $response=$this->sandboxProbe($request,$value);
+        $data=json_decode($response->getContent(),true,512,JSON_THROW_ON_ERROR);
+        $data['method']=$request->getMethod();
+        $data['query']=$request->query->get('canary');
+        $data['body']=$request->getPayload()->get('payload');
         return new JsonResponse($data);
     }
     public function sandboxProbe(Request $request, string $value):JsonResponse {

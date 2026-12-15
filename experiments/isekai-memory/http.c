@@ -15,6 +15,7 @@ static _Thread_local uint64_t fault_samples,dispatch_minor,dispatch_major,reset_
 static _Thread_local bool warm_diagnostic,disposable;
 static _Thread_local const char *http_mode;
 static _Thread_local uint64_t disposable_boot_ns,disposable_shutdown_ns;
+static _Thread_local uint64_t php_handle_ns,php_terminate_ns,php_resets,php_detail_calls;
 static void disposable_start(zval *callable){
     SG(options)|=SAPI_OPTION_NO_CHDIR;
     SG(server_context)=&worlds[0].marker;
@@ -50,6 +51,7 @@ int tensei_owner_init(void){
     light_verify=(block_reset||bulk_reset)&&getenv("TENSEI_GATE_ONLY")&&!strcmp(getenv("TENSEI_GATE_ONLY"),"1");
     tracked_reset=mode&&(!strcmp(mode,"tracked")||!strcmp(mode,"tracked-verified"));
     tracked_verify=mode&&!strcmp(mode,"tracked-verified");
+    epoch_config();
     resident_reset=tracked_reset||block_reset||bulk_reset||(mode&&!strcmp(mode,"resident"));
     warm_diagnostic=mode&&!strcmp(mode,"warm-diagnostic");
     CHECK(!mode||resident_reset||warm_diagnostic||disposable||!strcmp(mode,"cow"),"reset mode");
@@ -113,6 +115,13 @@ int tensei_http_request(span method,span uri,span body,const http_header *header
     zval *status=zend_hash_index_find(Z_ARRVAL(retval),0),*h=zend_hash_index_find(Z_ARRVAL(retval),1),*b=zend_hash_index_find(Z_ARRVAL(retval),2);
     CHECK(status&&Z_TYPE_P(status)==IS_LONG&&Z_LVAL_P(status)>=100&&Z_LVAL_P(status)<=599&&h&&Z_TYPE_P(h)==IS_ARRAY&&b&&Z_TYPE_P(b)==IS_STRING,"response shape");
     CHECK(Z_STRLEN_P(b)<=out->body_cap,"response body bound");
+    if(epoch_detail){
+        zval *metrics=zend_hash_index_find(Z_ARRVAL(retval),3);
+        CHECK(metrics&&Z_TYPE_P(metrics)==IS_ARRAY,"PHP detail metrics");
+        zval *a0=zend_hash_index_find(Z_ARRVAL_P(metrics),0),*a1=zend_hash_index_find(Z_ARRVAL_P(metrics),1),*a2=zend_hash_index_find(Z_ARRVAL_P(metrics),2);
+        CHECK(a0&&a1&&a2&&Z_TYPE_P(a0)==IS_LONG&&Z_TYPE_P(a1)==IS_LONG&&Z_TYPE_P(a2)==IS_LONG,"PHP detail shape");
+        php_handle_ns+=Z_LVAL_P(a0);php_terminate_ns+=Z_LVAL_P(a1);php_resets+=Z_LVAL_P(a2);++php_detail_calls;
+    }
     out->status=(int)Z_LVAL_P(status);out->body_len=Z_STRLEN_P(b);out->header_len=0;
     memcpy(out->body,Z_STRVAL_P(b),out->body_len);
     zval *pair;
@@ -166,6 +175,13 @@ void tensei_owner_end(void){
             tracked_verify?"tracked-verified":"tracked",(unsigned long long)tracked_scans,(unsigned long long)tracked_checks,
             (double)tracked_pages/tracked_scans,(double)tracked_ranges/tracked_scans,
             (double)tracked_scan_ns/tracked_scans/1000,(double)tracked_copy_ns/tracked_scans/1000,(double)tracked_arm_ns/tracked_scans/1000);
+    }
+    if(epoch_k)fprintf(stderr,"TENSEI_EPOCH_PROFILE K=%u requests=%llu new_pages=%llu overlap_pages=%llu union_peak=%llu rearms=%llu final_diff=%llu final_same=%llu detail_requests=%llu growth_bytes=%llu verification_us=%.3f\n",
+        epoch_k,(unsigned long long)http_requests,(unsigned long long)epoch_new,(unsigned long long)epoch_overlap,(unsigned long long)epoch_peak,(unsigned long long)epoch_rearms,(unsigned long long)epoch_final_diff,(unsigned long long)epoch_final_same,(unsigned long long)epoch_profiled,(unsigned long long)epoch_growth_bytes,tracked_checks?(double)epoch_verify_ns/tracked_checks/1000:0);
+    if(epoch_detail){
+        static const char *names[]={"pcre","gc","ini","class_table","function_table","constants","map_ptr","arena","tsrm","verify"};
+        for(int i=0;i<10;i++)if(step_calls[i])fprintf(stderr,"TENSEI_DETAIL_STEP name=%s samples=%llu total_ns=%llu bytes=%llu\n",names[i],(unsigned long long)step_calls[i],(unsigned long long)step_ns[i],(unsigned long long)step_bytes[i]);
+        fprintf(stderr,"TENSEI_PHP_DETAIL calls=%llu handle_ns=%llu terminate_ns=%llu fixture_resets=%llu\n",(unsigned long long)php_detail_calls,(unsigned long long)php_handle_ns,(unsigned long long)php_terminate_ns,(unsigned long long)php_resets);
     }
     if(restore_samples)fprintf(stderr,"TENSEI_RESTORE_PHASE mode=%s samples=%llu native_us=%.3f memory_us=%.3f context_us=%.3f\n",http_mode,(unsigned long long)restore_samples,(double)restore_native_ns/restore_samples/1000,(double)restore_memory_ns/restore_samples/1000,(double)restore_context_ns/restore_samples/1000);
     if(light_verify){

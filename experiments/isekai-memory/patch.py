@@ -104,6 +104,19 @@ TSRM_API int isekai_tsrm_restore(int slot,void *image)
     }
     return pos==im->total;
 }
+TSRM_API int isekai_tsrm_verify(int slot,void *image)
+{
+    isekai_tsrm_image *im=image;
+    if(!im||slot<0||slot>=SAKER_TSRM_CAPACITY||im->entry!=probe_slots[slot]||
+       tsrm_tls_get()!=im->entry||im->count!=id_count)return 0;
+    size_t pos=0;
+    for(int i=0;i<id_count;i++)if(!resource_types_table[i].done){
+        size_t n=resource_types_table[i].size;
+        if(pos>im->total||n>im->total-pos||memcmp(im->entry->storage[i],im->bytes+pos,n))return 0;
+        pos+=n;
+    }
+    return pos==im->total;
+}
 
 '''+marker)
 p.write_text(s)
@@ -141,6 +154,17 @@ ZEND_API int isekai_gc_restore(void *image)
        GC_G(gc_active)||GC_G(dtor_fiber)||im->count>im->capacity)return 0;
     memcpy(im->address,im->entries,(size_t)im->count*sizeof(gc_root_buffer));
     return 1;
+}
+ZEND_API size_t isekai_gc_image_size(void *image)
+{
+    isekai_gc_image *im=image;return im?(size_t)im->count*sizeof(gc_root_buffer):0;
+}
+ZEND_API int isekai_gc_verify(void *image)
+{
+    isekai_gc_image *im=image;
+    return im&&GC_G(buf)==im->address&&GC_G(buf_size)==im->capacity&&
+        !GC_G(gc_active)&&!GC_G(dtor_fiber)&&im->count<=im->capacity&&
+        !memcmp(im->address,im->entries,(size_t)im->count*sizeof(gc_root_buffer));
 }
 '''+marker)
 p.write_text(s)
