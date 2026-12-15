@@ -24,10 +24,13 @@ fi
 make -j"$(nproc)"
 make install
 pc="$work/php/bin/php-config"
-"$work/php/bin/php" -n -r 'echo PHP_VERSION," ZTS=",PHP_ZTS," DEBUG=",PHP_DEBUG,PHP_EOL; if(!PHP_ZTS || PHP_DEBUG !== (int)($argv[1]==="minimal-debug"))exit(1);' "$mode"
+"$work/php/bin/php" -n -r 'echo PHP_VERSION," ZTS=",PHP_ZTS," DEBUG=",PHP_DEBUG,PHP_EOL; if(!PHP_ZTS || (bool)PHP_DEBUG !== ($argv[1]==="minimal-debug")){fwrite(STDERR,"Unexpected SDK mode\n");exit(1);}' "$mode"
 "$work/php/bin/php" -n -m
 # The installed headers define the ZTS ABI. The patched TSRM symbols exist
 # only in this isolated SDK. Keep the production cache and build untouched.
 cc -D_GNU_SOURCE -std=gnu11 -g -O1 $("$pc" --includes) "$root/experiments/isekai-tsrm/probe.c" \
     -L"$work/php/lib" $("$pc" --ldflags) -lphp $("$pc" --libs) -pthread \
     -o "$work/isekai-tsrm-probe"
+
+test -x "$work/isekai-tsrm-probe"
+echo "SAKER_TSRM_PROBE_BUILD_OK mode=$mode"
