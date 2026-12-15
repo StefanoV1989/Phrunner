@@ -60,7 +60,8 @@ PHP_FUNCTION(isekai_snapshot_arm) {
 }
 PHP_FUNCTION(isekai_snapshot_fork) {
     ZEND_PARSE_PARAMETERS_NONE();
-    if(!fork_ready||getpid()!=original_master||stopping){
+    if(stopping&&getpid()==original_master)RETURN_LONG(-1);
+    if(!fork_ready||getpid()!=original_master){
         zend_throw_error(NULL,"Fork outside snapshot master");RETURN_THROWS();
     }
     pid_t p=fork();

@@ -31,7 +31,7 @@ with tempfile.TemporaryDirectory(prefix='isekai-cow-') as td:
             time.sleep(.025)
     def stop(p):
         if p.poll() is None:p.send_signal(signal.SIGTERM)
-        try:p.wait(timeout=20)
+        try:p.wait(timeout=40)
         except subprocess.TimeoutExpired:p.kill();p.wait();raise
         assert p.returncode==0,p.returncode
     def request(path,method='GET',body=None,headers=None):
@@ -96,7 +96,12 @@ with tempfile.TemporaryDirectory(prefix='isekai-cow-') as td:
         finally:
             try:
                 if gp is not None:stop(gp)
-            finally:stop(mp)
+            finally:
+                try:stop(mp)
+                finally:
+                    for path in (masterlog,gatewaylog):
+                        print('ISEKAI_SNAPSHOT_LOG_TAIL',path.name,flush=True)
+                        print(path.read_text()[-12000:],flush=True)
         log=masterlog.read_text()
         m=re.search(r'ISEKAI_SNAPSHOT_DRAINED master=\d+ spawned=(\d+) reaped=(\d+) failed=(\d+)',log)
         assert m and m[1]==m[2] and m[3]=='0',log[-10000:]

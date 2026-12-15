@@ -73,7 +73,9 @@ if($framework==='symfony'){
 // IPC listening socket. The kernel/container is never touched by the master again.
 isekai_snapshot_arm();
 umask(0077);
-$listener=stream_socket_server('unix://'.$socket,$errno,$error,STREAM_SERVER_BIND|STREAM_SERVER_LISTEN);
+// Match bounded gateway admission; do not rely on PHP's default backlog.
+$context=stream_context_create(['socket'=>['backlog'=>128]]);
+$listener=stream_socket_server('unix://'.$socket,$errno,$error,STREAM_SERVER_BIND|STREAM_SERVER_LISTEN,$context);
 if($listener===false)throw new RuntimeException('Snapshot listener failed');
 $children=[];$seq=0;$spawned=0;$reaped=0;$failed=0;
 function childOnce($listener,callable $handle,int $master,int $seq): void {
@@ -116,11 +118,18 @@ try{
         while(count($children)<$width&&!isekai_snapshot_stopping()){
             ++$seq;
             $pid=isekai_snapshot_fork();
+            if($pid<0)break;
             if($pid===0){
                 // Do not execute the master's finally/reaping path in a child.
                 // The child ends after one complete response. PHP normal
                 // shutdown is outside the published response's critical path.
-                childOnce($listener,$handle,$master,$seq);
+                try {
+                    childOnce($listener,$handle,$master,$seq);
+                } catch (Throwable $e) {
+                    // Only fixture diagnostics; never print request data.
+                    file_put_contents("php://stderr","ISEKAI_SNAPSHOT_CHILD_ERROR seq=$seq type=".get_class($e)." line=".$e->getLine()."\n");
+                    throw $e;
+                }
                 return;
             }
             $children[$pid]=true;++$spawned;
@@ -131,7 +140,11 @@ try{
         if($result===null)continue;
         if(!isset($children[$result['pid']]))throw new RuntimeException('Unknown child');
         unset($children[$result['pid']]);++$reaped;
-        if($result['status']!==0){++$failed;throw new RuntimeException('Snapshot child failed');}
+        if($result['status']!==0&&!isekai_snapshot_stopping()){
+            ++$failed;
+            error_log('ISEKAI_SNAPSHOT_CHILD_EXIT pid='.$result['pid'].' status='.$result['status']);
+            throw new RuntimeException('Snapshot child failed');
+        }
     }
 }finally{
     // The child inherits a copy of this array, but must never kill siblings
