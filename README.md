@@ -1,24 +1,42 @@
 <div align="center">
-  <img src="branding/isekai-mark.svg" width="112" height="112" alt="Isekai Server grimoire logo">
+  <img src="branding/tensekai-mark.svg" width="168" height="168" alt="Tensekai Server — three isolated execution layers and orbital streams">
 
-  <h1>Isekai Server</h1>
-  <strong>Built for everything. Optimized for PHP.</strong>
+  <h1>TENSEKAI SERVER</h1>
+  <p><strong>転世界</strong></p>
+  <p><strong>Another World. Another Level of Performance.</strong></p>
+  <p>Reincarnate · Isolate · Execute</p>
 
-  Universal by design. Faster by nature.
+  [![License: MIT](https://img.shields.io/badge/License-MIT-D4A017?style=flat-square)](LICENSE)
+  [![Rust](https://img.shields.io/badge/Server-Rust-0F1113?style=flat-square)](https://www.rust-lang.org/)
+  [![PHP](https://img.shields.io/badge/Runtime-PHP%20%2F%20Zend-2FB7A7?style=flat-square)](https://www.php.net/)
+  [![Status](https://img.shields.io/badge/Status-Pre--release-D4A017?style=flat-square)](docs/STATUS.md)
 
-  [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-  [Preview builds](https://github.com/StefanoV1989/Phrunner/releases) · [Builds and tests](https://github.com/StefanoV1989/Phrunner/actions) · [Roadmap](ROADMAP.md)
+  [Preview builds](https://github.com/StefanoV1989/Phrunner/releases) · [Builds and tests](https://github.com/StefanoV1989/Phrunner/actions) · [Roadmap](ROADMAP.md) · [Brand assets](branding/TENSEKAI.md)
 </div>
 
-> **Status: active development / pre-release.** Isekai Server is the current project name. No stable production release has been published. Earlier development snapshots, internal identifiers and benchmark artifacts belong to this same project, not to a predecessor product. Packaging and command names are transitional; examples retain actual executable, API and configuration identifiers until the release migration. Independent security review and production acceptance remain outstanding.
+> **Status: active development / pre-release.** Tensekai Server is the project’s new public identity. The repository slug, historical artifacts, executable names and configuration identifiers remain unchanged during the migration. No stable production release has been published. Earlier development snapshots, internal identifiers and benchmark artifacts belong to this same project, not to a predecessor product. Packaging and command names are transitional; examples retain actual executable, API and configuration identifiers until the release migration. Independent security review and production acceptance remain outstanding.
 
-## About Isekai Server
+## About Tensekai Server
 
-Isekai Server is a general-purpose web server and reverse proxy written in Rust, designed for applications of any technology stack, with optional native PHP execution through the embedded Zend Engine. PHP runs in Zend, not as translated Rust code. Classic request mode preserves the PHP request lifecycle without PHP-FPM; an explicit persistent application adapter is experimental.
+Tensekai Server is a general-purpose web server and reverse proxy written in Rust, designed for applications of any technology stack, with optional native PHP execution through the embedded Zend Engine. PHP runs in Zend, not as translated Rust code. Classic request mode preserves the PHP request lifecycle without PHP-FPM; an explicit persistent application adapter is experimental.
 
 This default branch is an earlier development snapshot. Newer managed master/satellite hosting, native database pooling, TLS/ACME, reverse proxy, load balancing and protected download work is tracked on the [active development branch](https://github.com/StefanoV1989/Phrunner/tree/feat/static-http-semantics) and its [implementation manual](https://github.com/StefanoV1989/Phrunner/tree/feat/static-http-semantics/docs/manual). Features described there are not automatically included in default-branch preview binaries.
 
 Development is AI-assisted under project-owner supervision. Published test and benchmark results are tied to the exact measured source revision; they do not establish production readiness or universal performance superiority.
+
+## The Tensekai concept
+
+**Tensekai (転世界)** is a coined Japanese-inspired name combining the idea of transition (転) with world (世界). The project's developing runtime architecture uses a vocabulary inspired by parallel worlds:
+
+| Concept | Role in the architecture |
+|---|---|
+| **Tensei** (転生) | Reincarnation and renewal of execution state. |
+| **Sekai** (世界) | A PHP fiber together with its execution context. |
+| **Isekai** (異世界) | A runtime unit grouping execution worlds. |
+| **Kami** (神) | The supervisor that orchestrates runtime units. |
+| **Madosho** (魔導書) | The configuration concept, named after a grimoire. |
+
+These names describe the evolving architecture, not a promise that every component is available in the default-branch preview. The classic PHP lifecycle and the experimental persistent runtime remain distinct. Consult the documentation and revision-specific tests before deploying.
 
 ## Quick start
 
@@ -52,7 +70,7 @@ entrypoints = ["/index.php"]
 
 ## Development workflow and hot deployment
 
-Isekai Server is not PHP-FPM internally: it embeds the PHP/Zend runtime in Rust instead of forwarding FastCGI requests. Classic mode deliberately preserves the familiar full-request PHP lifecycle. Each PHP request starts and shuts down independently; the next request sees newly deployed PHP source when OPcache timestamp revalidation is enabled (the supplied php.ini uses `opcache.validate_timestamps=1` and `opcache.revalidate_freq=0`). Use atomic file replacement or an atomic deployment procedure. Immutable OPcache settings require a restart/cache invalidation. Native resources, extensions and process-wide state still require normal operational monitoring.
+Tensekai Server is not PHP-FPM internally: it embeds the PHP/Zend runtime in Rust instead of forwarding FastCGI requests. Classic mode deliberately preserves the familiar full-request PHP lifecycle. Each PHP request starts and shuts down independently; the next request sees newly deployed PHP source when OPcache timestamp revalidation is enabled (the supplied php.ini uses `opcache.validate_timestamps=1` and `opcache.revalidate_freq=0`). Use atomic file replacement or an atomic deployment procedure. Immutable OPcache settings require a restart/cache invalidation. Native resources, extensions and process-wide state still require normal operational monitoring.
 
 Persistent mode is explicitly different. Put only stable worker initialization (Composer autoload, framework boot and immutable configuration) in `phrunner_run_once`. Put request construction, authentication, middleware, routing, controllers, models, response generation **and the necessary per-request cleanup** inside `phrunner_on_request`. Framework-specific cleanup belongs in a `finally` block after dispatch, including rollback/disconnection of outstanding database leases and clearing mutable request-scoped state. Returning a response does not automatically reset arbitrary application globals, singletons or static properties. No second entrypoint or changes to framework vendor code are required for the documented synthetic Laravel example. The compatibility helper runs the same callbacks once per request on ordinary PHP/FPM.
 
@@ -90,17 +108,19 @@ phrunner_on_request(static function (array $request) use ($app): array {
 });
 ```
 
-The same index runs under normal PHP/FPM using the portable fallback. In Isekai Server persistent mode the native functions are available before Composer: `phrunner_run_once` executes during worker bootstrap and returns its result; `phrunner_on_request` registers one callback for subsequent requests. In classic mode and FPM both callbacks run on each request. No second entrypoint. The callback receives method, uri, query, cookie, body and server; returns an explicit status, headers and body tuple. A bare include of an arbitrary router is not automatically safe. Use application-specific request cleanup. The worker recycles after 10,000 callbacks, invalid result or generation replacement; restart the process after code/ini/vendor deployment. No native SAPI sessions, uploads, php://input, arbitrary output/exit or streaming in this mode. See [contract](docs/PERSISTENT-CALLBACK-EXPERIMENT.md).
+The same index runs under normal PHP/FPM using the portable fallback. In Tensekai Server persistent mode the native functions are available before Composer: `phrunner_run_once` executes during worker bootstrap and returns its result; `phrunner_on_request` registers one callback for subsequent requests. In classic mode and FPM both callbacks run on each request. No second entrypoint. The callback receives method, uri, query, cookie, body and server; returns an explicit status, headers and body tuple. A bare include of an arbitrary router is not automatically safe. Use application-specific request cleanup. The worker recycles after 10,000 callbacks, invalid result or generation replacement; restart the process after code/ini/vendor deployment. No native SAPI sessions, uploads, php://input, arbitrary output/exit or streaming in this mode. See [contract](docs/PERSISTENT-CALLBACK-EXPERIMENT.md).
 
 ### Laravel example
 
 [Single-index Laravel example](examples/laravel/index.php) uses the standard Laravel HTTP kernel with the compatibility helper. It is for the stateless synthetic benchmark only, not a generic production adapter. The original measured [historical adapter](benchmark-preflight/php/phrunner.php) and workflow remain available for reproducibility. The numbers below were measured using the previous separate-bootstrap adapter, not the new native registration API; no speedup from that API is claimed yet.
 
-## Verified benchmark — Laravel 12.75.0
+## Historical verified benchmark — Laravel 12.75.0
+
+The following measurements predate the Tensekai rebrand and the newer Isekai runtime experiments. They are retained for reproducibility, not presented as current release performance.
 
 [Successful public run 47456557442](https://github.com/StefanoV1989/Phrunner/actions/runs/47456557442), 4 shared logical CPUs, C25, 5,000 fixture routes, median of two opposite-order rounds. Same ordinary Laravel app and dependency lock for all PHP arms. Tracing JIT enabled and checked via HTTP, immutable OPcache, no response cache. Exact response/body and DB checks passed. Rust uses a separate implementation of the synthetic workload, not identical framework internals. Results are not capacity or security guarantees.
 
-| Endpoint | FPM | FrankenPHP classic | Isekai Server classic | Isekai Server persistent | Laravel Rust | Persistent / FPM |
+| Endpoint | FPM | FrankenPHP classic | Tensekai Server classic | Tensekai Server persistent | Laravel Rust | Persistent / FPM |
 |---|---:|---:|---:|---:|---:|---:|
 | Ping | 2,269 | 2,140 | 2,696 | 12,101 | 95,788 | 5.33x |
 | Route | 2,243 | 2,138 | 2,632 | 11,158 | 98,226 | 4.97x |
@@ -109,7 +129,7 @@ The same index runs under normal PHP/FPM using the portable fallback. In Isekai 
 | Search | 738 | 634 | 792 | 1,362 | 7,359 | 1.84x |
 | CRUD | 967 | 891 | 1,082 | 1,909 | 2,798 | 1.97x |
 
-Ping memory (raw container cgroup usage): FPM 55.7 MiB, FrankenPHP 73.8, Isekai Server classic 58.3, Isekai Server persistent 140.4, Rust 35.7. Persistent mode is faster but retains application memory. PHP cannot be expected to match native Rust merely because the server is written in Rust.
+Ping memory (raw container cgroup usage): FPM 55.7 MiB, FrankenPHP 73.8, Tensekai Server classic 58.3, Tensekai Server persistent 140.4, Rust 35.7. Persistent mode is faster but retains application memory. PHP cannot be expected to match native Rust merely because the server is written in Rust.
 
 ## Optional native TLS (v0.2 candidate)
 
