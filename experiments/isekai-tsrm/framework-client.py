@@ -45,7 +45,7 @@ $app->instance('request',\Illuminate\Http\Request::create('/')); $app->make(\Ill
         for f in cache.iterdir():f.chmod(0o444)
         assert (cache/'packages.php').is_file() and (cache/'services.php').is_file()
     else:
-        code=r"""require 'vendor/autoload.php';require 'Kernel.php';$kernel=new FixtureKernel('preflight');$kernel->boot();$kernel->shutdown();"""
+        code=r"""require 'vendor/autoload.php';require 'Kernel.php';$kernel=new FixtureKernel('preflight');$kernel->boot();$kernel->getContainer()->get('router')->getMatcher();$kernel->shutdown();"""
         subprocess.run([php,'-c',str(ini),'-r',code],cwd=app,env=env,check=True,timeout=60)
     for mode in (('warm',) if legacy or native_warm else ('fixed32',) if tracing else ('classic','warm','fixed32')):
         e=dict(env)

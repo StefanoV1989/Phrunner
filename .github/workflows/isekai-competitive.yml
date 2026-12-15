@@ -161,6 +161,9 @@ jobs:
             variants=(single)
             if [[ "$FRAMEWORK" == symfony ]]; then variants+=(sync neutral); fi
           fi
+          if [[ "${{ contains(github.event.head_commit.message, '[isekai-router-cache-retry]') }}" == true ]]; then
+            variants=(single legacy sync neutral)
+          fi
           failed=0
           for variant in "${variants[@]}"; do
             if [[ "$variant" == neutral && "$FRAMEWORK" != symfony ]]; then continue; fi
