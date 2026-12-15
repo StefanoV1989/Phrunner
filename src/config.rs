@@ -29,10 +29,24 @@ struct Tls { certificate:PathBuf, private_key:PathBuf, #[serde(default)] reject_
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Application { root:PathBuf, #[serde(default="default_public")] public:PathBuf }
+fn default_isekai_count()->usize{32}
+#[derive(Clone,Copy,Debug,Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IsekaiConfig{
+    #[serde(default="default_isekai_count")]
+    pub count:usize,
+    #[serde(default)]
+    pub prewarm:Option<usize>,
+    #[serde(default="default_true")]
+    pub adaptive:bool,
+}
+impl IsekaiConfig{
+    pub fn prewarm_count(self)->usize{self.prewarm.unwrap_or(self.count)}
+}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Php { #[serde(default)] extensions:Vec<String>, #[serde(default)] required_extensions:Vec<String>, #[serde(default,rename="runtime_id")] _runtime_id:Option<String>, #[serde(default)] locked_ini:Vec<String>, #[serde(default="default_ini")] ini:PathBuf, #[serde(default)] entrypoints:Option<Vec<String>>, #[serde(default="default_true")] forward_authorization:bool, #[serde(default)] persistent_bootstrap:Option<PathBuf>, #[serde(default)] persistent:bool, #[serde(default)] persistent_auto:bool, #[serde(default="crate::persistent_watch::default_excludes")] persistent_watch_exclude:Vec<PathBuf> }
-impl Default for Php { fn default()->Self { Self { extensions:Vec::new(),required_extensions:Vec::new(),_runtime_id:None,locked_ini:Vec::new(),ini:default_ini(),entrypoints:None,forward_authorization:true,persistent_bootstrap:None,persistent:false,persistent_auto:false,persistent_watch_exclude:crate::persistent_watch::default_excludes() } } }
+struct Php { #[serde(default)] isekai:Option<IsekaiConfig>, #[serde(default)] extensions:Vec<String>, #[serde(default)] required_extensions:Vec<String>, #[serde(default,rename="runtime_id")] _runtime_id:Option<String>, #[serde(default)] locked_ini:Vec<String>, #[serde(default="default_ini")] ini:PathBuf, #[serde(default)] entrypoints:Option<Vec<String>>, #[serde(default="default_true")] forward_authorization:bool, #[serde(default)] persistent_bootstrap:Option<PathBuf>, #[serde(default)] persistent:bool, #[serde(default)] persistent_auto:bool, #[serde(default="crate::persistent_watch::default_excludes")] persistent_watch_exclude:Vec<PathBuf> }
+impl Default for Php { fn default()->Self { Self { isekai:None,extensions:Vec::new(),required_extensions:Vec::new(),_runtime_id:None,locked_ini:Vec::new(),ini:default_ini(),entrypoints:None,forward_authorization:true,persistent_bootstrap:None,persistent:false,persistent_auto:false,persistent_watch_exclude:crate::persistent_watch::default_excludes() } } }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct FileConfig {
@@ -61,6 +75,7 @@ pub struct Config {
     pub persistent_bootstrap:Option<PathBuf>,
     pub persistent:bool,
     pub persistent_auto:bool,
+    pub isekai:Option<IsekaiConfig>,
     pub persistent_watch_exclude:Vec<PathBuf>,
     pub tls:Option<(PathBuf,PathBuf)>,
     pub reject_expired:bool,
@@ -99,7 +114,18 @@ fn finish(base:&Path, raw:FileConfig, public_tls:bool,public_http:bool,pending_t
         return Err("nonzero loopback listener or explicitly managed public handoff required".into());
     }
     if !(1..=128).contains(&threads) {return Err("PHP threads must be 1..128".into());}
-    let inflight=raw.server.max_inflight.unwrap_or_else(||128.max(threads*4));
+    if let Some(settings)=raw.php.isekai{
+        if !(1..=32).contains(&settings.count)||settings.prewarm_count()>settings.count{
+            return Err("php.isekai.count must be 1..32; prewarm must be 0..count".into());
+        }
+        if !raw.php.persistent||raw.php.persistent_auto||raw.php.persistent_bootstrap.is_some()||threads>4{
+            return Err("php.isekai requires native php.persistent and 1..4 PHP owner threads".into());
+        }
+    }
+    let inflight=raw.server.max_inflight.unwrap_or_else(||raw.php.isekai.map_or(128.max(threads*4),|v|threads*v.count));
+    if raw.php.isekai.is_some_and(|v|inflight!=threads*v.count){
+        return Err("server.max_inflight must equal php_threads * php.isekai.count".into());
+    }
     if inflight<threads || inflight>4096 {return Err("in-flight PHP requests must be >= PHP threads and <=4096".into());}
     let root=std::fs::canonicalize(base.join(raw.application.root))?;
     if !root.is_dir() {return Err("application root must be a directory".into());}
@@ -175,7 +201,7 @@ fn finish(base:&Path, raw:FileConfig, public_tls:bool,public_http:bool,pending_t
     let proxy=raw.proxy.map(|c|c.compile(base,&root,listen)).transpose()?;
     let private_delivery=raw.private_delivery.map(|c|c.compile(&root,&public)).transpose()?;
     if bandwidth.is_some()&&proxy.as_ref().is_some_and(|p|p.has_websocket()){return Err("WebSocket routes cannot use HTTP response bandwidth policy".into())}
-    Ok(Config{listen,threads,inflight,root,public,entrypoints:scripts,ini,locked_ini:raw.php.locked_ini,required_extensions:raw.php.required_extensions,extensions:raw.php.extensions,forward_authorization:raw.php.forward_authorization,persistent_bootstrap:raw.php.persistent_bootstrap,persistent:raw.php.persistent,persistent_auto:raw.php.persistent_auto,persistent_watch_exclude:raw.php.persistent_watch_exclude,tls,reject_expired,static_policy:raw.static_policy,hosts,access,connections,requests,basic_auth,response,hotlink,bandwidth,http2_max_streams,http3,logging,proxy,private_delivery})
+    Ok(Config{listen,threads,inflight,root,public,entrypoints:scripts,ini,locked_ini:raw.php.locked_ini,required_extensions:raw.php.required_extensions,extensions:raw.php.extensions,forward_authorization:raw.php.forward_authorization,persistent_bootstrap:raw.php.persistent_bootstrap,persistent:raw.php.persistent,persistent_auto:raw.php.persistent_auto,isekai:raw.php.isekai,persistent_watch_exclude:raw.php.persistent_watch_exclude,tls,reject_expired,static_policy:raw.static_policy,hosts,access,connections,requests,basic_auth,response,hotlink,bandwidth,http2_max_streams,http3,logging,proxy,private_delivery})
 }
 pub fn load(args:&[String])->Result<Config> {load_mode(args,false,false,false)}
 pub fn load_mode(args:&[String],public_tls:bool,public_http:bool,pending_tls:bool)->Result<Config> {

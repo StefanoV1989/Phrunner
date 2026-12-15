@@ -6,6 +6,7 @@ use std::os::fd::{AsRawFd,FromRawFd,OwnedFd};
 const CAP:usize=32;
 extern "C"{
     fn pr_fixed32_compatible(warm:i32,accelerator:i32)->i32;
+    fn pr_fixed32_warm_prewarm(id:i32,path:*const c_char,generation:u64)->i32;
     fn pr_fixed32_warm_begin(id:i32,req:*const NativeRequest,res:*mut NativeResponse,path:*const c_char,generation:u64)->i32;
     fn pr_fixed32_warm_resume(id:i32,cancel:i32)->i32;
     fn pr_fixed32_warm_end(id:i32)->i32;
@@ -84,9 +85,12 @@ impl Frame{
         if let Some(tx)=self.job.reply.take(){let _=tx.send(r);}
     }
 }
-pub fn run(rx:crossbeam_channel::Receiver<Job>,ready:std::sync::mpsc::SyncSender<()>,persistent:Option<Arc<Persistent>>,owner:usize,accelerator:bool){
+pub fn run(rx:crossbeam_channel::Receiver<Job>,ready:std::sync::mpsc::SyncSender<()>,persistent:Option<Arc<Persistent>>,owner:usize,accelerator:bool,settings:Option<config::IsekaiConfig>){
     let warm=persistent.is_some();
-    let adaptive=warm&&std::env::var("SAKER_ISEKAI_ADAPTIVE").as_deref()==Ok("1");
+    let capacity=settings.map_or(CAP,|v|v.count);
+    let prewarm=settings.map_or(0,|v|v.prewarm_count());
+    let adaptive=warm&&settings.map_or_else(||std::env::var("SAKER_ISEKAI_ADAPTIVE").as_deref()==Ok("1"),|v|v.adaptive);
+    assert!((1..=CAP).contains(&capacity)&&prewarm<=capacity&&(!settings.is_some()||warm));
     assert!(persistent.as_ref().is_none_or(|p|!p.auto));
     // Any unexpected native or Rust failure must not leave live detached
     // request state in a running process. The caller also checks worker join.
@@ -95,15 +99,25 @@ pub fn run(rx:crossbeam_channel::Receiver<Job>,ready:std::sync::mpsc::SyncSender
     let _guard=FailClosed;
     assert_eq!(unsafe{pr_fixed32_root_init()},1);
     assert_eq!(broker::isekai_ready_init(),1);
-    if warm{println!("ISEKAI_WARM_FIXED32_READY capacity=32 dispatch=concurrent owner={owner}");}
+    if prewarm>0{
+        let p=persistent.as_ref().expect("Isekai prewarm requires native Warm");
+        let generation=p.generation().expect("Isekai generation unavailable before startup");
+        assert!(!accelerator||generation==1,"immutable Isekai generation changed during startup");
+        for id in 0..prewarm{
+            assert_eq!(unsafe{pr_fixed32_warm_prewarm(id as i32,p.bootstrap.as_ptr(),generation)},1,"Isekai prewarm failed");
+        }
+        assert_eq!(p.generation().ok(),Some(generation),"deployment changed during Isekai prewarm");
+        println!("ISEKAI_PREWARM_READY owner={owner} isekai={prewarm} capacity={capacity}");
+    }
+    if warm{println!("ISEKAI_WARM_FIXED32_READY capacity={capacity} dispatch=concurrent owner={owner}");}
     else{println!("SAKER_FIXED32_MAIN_READY capacity=32 owner={owner}");}
     ready.send(()).unwrap();
     let mut slots:[Option<Box<Frame>>;CAP]=std::array::from_fn(|_|None);
     let mut generations=[0u64;CAP];let mut closed=false;let mut next=0usize;
-    if adaptive{println!("ISEKAI_ADAPTIVE_READY owner={owner} max_worlds={CAP}");}
+    if adaptive{println!("ISEKAI_ADAPTIVE_READY owner={owner} max_isekai={capacity}");}
     let(mut admitted,mut completed,mut abandoned,mut peak)=(0u64,0u64,0u64,0usize);
     loop{
-        for id in 0..CAP{
+        for id in 0..capacity{
             if slots[id].as_ref().is_some_and(|f|f.closed()){
                 let mut f=slots[id].take().unwrap();
                 assert_eq!(broker::isekai_ready_cancel(id as u32,f.generation,f.ticket),1);
@@ -117,9 +131,9 @@ pub fn run(rx:crossbeam_channel::Receiver<Job>,ready:std::sync::mpsc::SyncSender
             // Prefer lowest already-hot world. New worlds are opened only
             // while previous worlds have suspended; still bound admission
             // so a continuous stream of synchronous jobs cannot starve I/O.
-            if adaptive&&quantum>=CAP&&slots.iter().any(Option::is_some){break}
+            if adaptive&&quantum>=capacity&&slots.iter().any(Option::is_some){break}
             let start=if adaptive{0}else{next};
-            let Some(id)=(0..CAP).map(|i|(i+start)%CAP).find(|&i|slots[i].is_none()) else{break};
+            let Some(id)=(0..capacity).map(|i|(i+start)%capacity).find(|&i|slots[i].is_none()) else{break};
             let active=slots.iter().any(Option::is_some);
             let job=if active{match rx.try_recv(){Ok(j)=>Some(j),Err(crossbeam_channel::TryRecvError::Empty)=>None,Err(crossbeam_channel::TryRecvError::Disconnected)=>{closed=true;None}}}
             else{match rx.recv(){Ok(j)=>Some(j),Err(_)=>{closed=true;None}}};
@@ -138,7 +152,7 @@ pub fn run(rx:crossbeam_channel::Receiver<Job>,ready:std::sync::mpsc::SyncSender
                     }
                 }
             }else{0};
-            if warm&&!adaptive{next=(id+1)%CAP;}
+            if warm&&!adaptive{next=(id+1)%capacity;}
             quantum+=1;
             let mut f=Frame::new(job);admitted+=1;
             let wait=unsafe{if let Some(p)=persistent.as_ref(){
@@ -151,7 +165,7 @@ pub fn run(rx:crossbeam_channel::Receiver<Job>,ready:std::sync::mpsc::SyncSender
         let(mut id,mut generation,mut ticket,mut status)=(0,0,0,-1);
         match unsafe{broker::isekai_ready_take(2,&mut id,&mut generation,&mut ticket,&mut status)}{
             0=>{},1=>{
-                let id=id as usize;assert!(id<CAP);
+                let id=id as usize;assert!(id<capacity);
                 let mut f=slots[id].take().expect("completion without live slot");
                 assert_eq!((generation,ticket),(f.generation,f.ticket));
                 let fd=f.timer.take().unwrap();

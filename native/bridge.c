@@ -3074,19 +3074,23 @@ bootstrap_done:;
 }
 // New native path: regular SAPI variables and I/O, no framework adapter.
 // The Zend application context stays alive on successful logical requests.
+static int pr_native_http_bootstrap_idle(void){
+    if(persistent_http_idle)return 1;
+    // Seal the exact neutral bootstrap baseline, with no real or fake HTTP
+    // handler invocation. Also used by Isekai prewarm before readiness.
+    php_output_discard_all();
+    php_output_deactivate();
+    if(pr_http_unsupported_state()||pr_session_dirty()||SG(rfc1867_uploaded_files)||EG(exception))return 0;
+    pr_http_clear_globals();
+    if(pr_http_unsupported_state()||pr_session_dirty()||EG(exception))return 0;
+    pr_http_end_sapi();
+    if(!pr_global_snapshot()||!pr_object_snapshot()||!pr_static_snapshot()||!pr_function_snapshot())return 0;
+    pr_opaque_bootstrap_check();
+    return 1;
+}
 static int pr_native_http_prepare(const pr_request *req,pr_context *context,zend_long *resource_floor,const char *volatile *stage){
         zend_set_timeout(persistent_timeout,0);
-        if(!persistent_http_idle){
-            // First logical request: discard all bootstrap HTTP state.
-            php_output_discard_all();
-            php_output_deactivate();
-            if(pr_http_unsupported_state()||pr_session_dirty()||SG(rfc1867_uploaded_files)||EG(exception))return 0;
-            pr_http_clear_globals();
-            if(pr_http_unsupported_state()||pr_session_dirty()||EG(exception))return 0;
-            pr_http_end_sapi();
-            if(!pr_global_snapshot()||!pr_object_snapshot()||!pr_static_snapshot()||!pr_function_snapshot())return 0;
-            pr_opaque_bootstrap_check();
-        }
+        if(!pr_native_http_bootstrap_idle())return 0;
         *resource_floor=EG(regular_list).nNextFreeElement;
         // Standard multipart POST is parsed by PHP's RFC1867 handler via
         // sapi_activate/php_hash_environment. No parallel custom parser.
@@ -3397,6 +3401,27 @@ static void pr_fixed32_warm_root(void){
     pr_diagnostic_response=NULL;pr_diagnostic_mode=0;
     pr_warm_owner=0;
     pr_fixed32_restore_root();
+}
+int pr_fixed32_warm_prewarm(int id,const char *path,uint64_t generation){
+    pr_fixed32_warm_select(id);
+    pr_fixed32_slot *s=&pr_fixed32_slots[id];
+    F32_CHECK(!s->live&&!persistent_started&&Z_ISUNDEF(s->warm_fiber),"Isekai prewarm fresh slot");
+    volatile int ok=0;
+    zend_first_try {
+        ok=persistent_boot(path,generation)&&persistent_native_http&&
+           pr_native_http_bootstrap_idle()&&!persistent_opaque_bootstrap&&!pr_has_retained_fiber()&&!EG(exception);
+        zend_unset_timeout();
+        if(!ok){
+            if(EG(exception))zend_clear_exception();
+            pr_persistent_shutdown();
+        }else{
+            F32_CHECK(persistent_count==0&&persistent_http_idle&&!SG(server_context)&&
+                      !EG(current_execute_data)&&!EG(active_fiber)&&!zend_fiber_switch_blocked(),"Isekai prewarm neutral boundary");
+            fprintf(stderr,"ISEKAI_PREWARM_SLOT_READY slot=%d generation=%llu\n",id,(unsigned long long)generation);
+        }
+    } zend_catch { F32_CHECK(0,"Isekai prewarm bailout"); } zend_end_try();
+    pr_fixed32_warm_root();
+    return ok;
 }
 static void pr_fixed32_warm_finish_selected(pr_fixed32_slot *s,int success,const char *initial_stage){
     pr_response *res=s->context.response;

@@ -869,7 +869,7 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
     if args.iter().any(|x|x=="--help"||x=="-h"){
         println!("Usage: phrunner serve --config PATH (virtual hosts)\n       phrunner check-sites --config PATH\n       phrunner --config PATH\n       phrunner [application directory] [port] [PHP threads] [max in-flight PHP requests]\nDefault: applications/demo 8080 available CPU threads, max(128, threads*4) in-flight");return Ok(())
     }
-    let config::Config{listen:local,threads,inflight,root,public,entrypoints,ini,locked_ini,required_extensions,extensions,forward_authorization,persistent_bootstrap,persistent: inline_persistent,persistent_auto,persistent_watch_exclude,tls,reject_expired,static_policy,hosts,access,connections,requests,basic_auth,response,hotlink,bandwidth,http2_max_streams,http3,logging,proxy,private_delivery}=config::load_mode(&args[1..],public_tls,public_http,pending_tls)?;
+    let config::Config{listen:local,threads,inflight,root,public,entrypoints,ini,locked_ini,required_extensions,extensions,forward_authorization,persistent_bootstrap,persistent: inline_persistent,persistent_auto,isekai,persistent_watch_exclude,tls,reject_expired,static_policy,hosts,access,connections,requests,basic_auth,response,hotlink,bandwidth,http2_max_streams,http3,logging,proxy,private_delivery}=config::load_mode(&args[1..],public_tls,public_http,pending_tls)?;
     if handoff_sock.is_some()&&(http3.is_some()!=quic_relay.is_some()){return Err("HTTP/3 managed configuration and inherited relay must agree".into())}
     if handoff_sock.is_some()&&hosts.is_empty(){return Err("experimental handoff requires explicit site hosts".into())}
     let handoff_hosts=hosts.clone();
@@ -928,6 +928,10 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
     let experimental_fixed32=match std::env::var_os("SAKER_EXPERIMENTAL_FIXED32"){
         None=>false,Some(v) if v=="1"=>true,Some(_)=>return Err("invalid Fixed32 opt-in".into())
     };
+    if isekai.is_some()&&!experimental_fixed32{
+        return Err("php.isekai currently requires SAKER_EXPERIMENTAL_FIXED32=1 in the experimental build".into())
+    }
+    let isekai_count=isekai.map_or(32,|v|v.count);
     let fixed32_accelerator=match std::env::var_os("SAKER_EXPERIMENTAL_FIXED32_ACCELERATOR"){
         None=>false,Some(v) if v=="1"=>true,Some(_)=>return Err("invalid Fixed32 accelerator opt-in".into())
     };
@@ -967,10 +971,10 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
     }
     if experimental_fixed32 {
         if !cfg!(feature="experimental-fixed32"){return Err("Fixed32 requires an explicitly patched experimental build".into())}
-        if !php_enabled||!(1..=4).contains(&threads)||inflight!=threads*32||!local.ip().is_loopback()||handoff_sock.is_some()||tls.is_some()||(persistent.is_some()&&!inline_persistent)||!managed.is_empty()||proxy.is_some()||private_delivery.is_some()
+        if !php_enabled||!(1..=4).contains(&threads)||inflight!=threads*isekai_count||!local.ip().is_loopback()||handoff_sock.is_some()||tls.is_some()||(persistent.is_some()&&!inline_persistent)||!managed.is_empty()||proxy.is_some()||private_delivery.is_some()
             ||std::env::var_os("SAKER_EXPERIMENTAL_ISEKAI_IO").is_some()||std::env::var_os("PHRUNNER_SAPI_PROFILE").is_some()
             ||std::env::vars_os().any(|(k,_)|k.to_str().is_some_and(|k|k.starts_with("SAKER_MYSQL_HANDLE_")||(k.starts_with("PHRUNNER_NATIVE_MYSQL")&&!(fixed32_mysql&&matches!(k,"PHRUNNER_NATIVE_MYSQL_SYNC_RESET"|"PHRUNNER_NATIVE_MYSQL_POLL_READ")))||(k.starts_with("PHRUNNER_PG_POOL")&&!(fixed32_pg&&(fixed32_pg_indexed||matches!(k,"PHRUNNER_PG_POOL_DSN"|"PHRUNNER_PG_POOL_SIZE"))))||(k.starts_with("PHRUNNER_MYSQL_POOL")&&!fixed32_mysql)||(k.starts_with("PHRUNNER_DB_POOL")&&!((fixed32_mysql||fixed32_pg_indexed)&&k=="PHRUNNER_DB_POOL_MAX_TOTAL"))||k=="PHRUNNER_EXPERIMENTAL_MYSQL_PROXY")) {
-            return Err("Fixed32 gate requires trusted loopback PHP, 1..4 owner threads, exactly 32 in-flight per owner, no auto/legacy persistent mode, managed extensions, proxy, private delivery, unapproved native DB or legacy I/O".into())
+            return Err("Fixed32 gate requires trusted loopback PHP, 1..4 owner threads, in-flight limit equal to Isekai count per owner, no auto/legacy persistent mode, managed extensions, proxy, private delivery, unapproved native DB or legacy I/O".into())
         }
     }
     if fixed32_pg{libpq_pool::enable_fixed32_fail_fast();}
@@ -1075,7 +1079,7 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
         workers.push(std::thread::Builder::new().name(format!("php-{i}")).spawn(move||{
             #[cfg(feature="experimental-fixed32")]
             if experimental_fixed32 {
-                fixed32::run(rx,fixed_ready_tx,persistent,i,fixed32_accelerator);
+                fixed32::run(rx,fixed_ready_tx,persistent,i,fixed32_accelerator,isekai);
                 return
             }
             unsafe{pr_thread_init()};

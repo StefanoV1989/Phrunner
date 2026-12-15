@@ -14,6 +14,9 @@ import time
 
 binary=str(Path(sys.argv[1]).resolve())
 adaptive='--adaptive' in sys.argv[2:]
+prewarm='--prewarm' in sys.argv[2:]
+capacity=4 if '--small' in sys.argv[2:] else 32
+assert not prewarm or adaptive
 fixture=Path(__file__).with_name("warm-fixture.php").read_text()
 with tempfile.TemporaryDirectory() as td:
     root=Path(td);app=root/"app";(app/"public").mkdir(parents=True);(root/"boots").mkdir();(root/"signals").mkdir()
@@ -23,7 +26,11 @@ with tempfile.TemporaryDirectory() as td:
     with socket.socket() as sock:
         sock.bind(("127.0.0.1",0));port=sock.getsockname()[1]
     cfg=root/"server.toml"
-    cfg.write_text(f'[server]\nlisten="127.0.0.1:{port}"\nphp_threads=1\nmax_inflight=32\n[application]\nroot="app"\n[php]\nini="php.ini"\npersistent=true\n')
+    cfg.write_text(f'[server]\nlisten="127.0.0.1:{port}"\nphp_threads=1\nmax_inflight={capacity}\n[application]\nroot="app"\n[php]\nini="php.ini"\npersistent=true\n')
+    if prewarm:
+        # Empty section exercises all default values: count=32, prewarm=count,
+        # adaptive=true. A smaller explicit count verifies admission.
+        cfg.write_text(cfg.read_text()+'[php.isekai]\n'+('count=4\n' if capacity==4 else ''))
     env=dict(os.environ,SAKER_EXPERIMENTAL_FIXED32="1",USE_ZEND_ALLOC="1")
     if adaptive:env["SAKER_ISEKAI_ADAPTIVE"]="1"
     subprocess.run([binary,"--check-config",str(cfg)],env=env,check=True,timeout=15)
@@ -53,31 +60,35 @@ with tempfile.TemporaryDirectory() as td:
                 assert p.poll() is None and time.monotonic()<deadline,log.read_text()
                 time.sleep(.02)
             if adaptive:
+                startup=files()
+                if prewarm:assert len(startup)==capacity and f"ISEKAI_PREWARM_READY owner=0 isekai={capacity} capacity={capacity}" in log.read_text()
+                else:assert not startup
                 first=wave(100);original=first[0]["boot"]
-                assert set(ids(first))=={original} and files()=={original}
+                assert set(ids(first))=={original} and files()==(startup if prewarm else {original})
                 assert set(ids(wave(200)))=={original}
-                # Activate 32 independent worlds only under actual suspension.
-                with concurrent.futures.ThreadPoolExecutor(max_workers=32) as pool:
-                    futures=[pool.submit(call,2000+i,delay=1800) for i in range(32)]
+                # All configured Isekai can suspend independently.
+                with concurrent.futures.ThreadPoolExecutor(max_workers=capacity) as pool:
+                    futures=[pool.submit(call,2000+i,delay=1800) for i in range(capacity)]
                     deadline=time.monotonic()+1.5
-                    while not all((root/"signals"/f"{2000+i}.ready").exists() for i in range(32)):
+                    while not all((root/"signals"/f"{2000+i}.ready").exists() for i in range(capacity)):
                         assert p.poll() is None and time.monotonic()<deadline,log.read_text()
                         time.sleep(.005)
-                    assert not any((root/"signals"/f"{2000+i}.done").exists() for i in range(32))
+                    assert not any((root/"signals"/f"{2000+i}.done").exists() for i in range(capacity))
                     call(2999,expected=503)
                     concurrent_ids={f.result()["boot"] for f in futures}
-                assert len(concurrent_ids)==32 and original in concurrent_ids and files()==concurrent_ids
+                assert len(concurrent_ids)==capacity and original in concurrent_ids and files()==concurrent_ids
+                if prewarm:assert concurrent_ids==startup
                 assert set(ids(wave(300)))=={original}
                 call(500,True,500)
                 recovered=wave(600)
                 assert len(set(ids(recovered)))==1 and recovered[0]["boot"]!=original
-                assert len(files())==33
+                assert len(files())==capacity+1
                 p.send_signal(signal.SIGTERM)
                 assert p.wait(timeout=15)==0,log.read_text()
                 result=log.read_text()
-                assert "ISEKAI_ADAPTIVE_READY" in result and "ISEKAI_WARM_FIXED32_DRAINED" in result and "peak=32" in result
+                assert "ISEKAI_ADAPTIVE_READY" in result and "ISEKAI_WARM_FIXED32_DRAINED" in result and f"peak={capacity}" in result
                 assert result.count("SAKER_NATIVE_REQUEST_REJECTED")==1 and "SAKER_NATIVE_RECYCLE" not in result
-                print("ISEKAI_ADAPTIVE_GATE_OK hot=1 concurrent=32 isolated_failure=1")
+                print(f"ISEKAI_ADAPTIVE_GATE_OK hot=1 concurrent={capacity} prewarm={len(startup)} isolated_failure=1")
                 sys.exit(0)
             first=wave(100);original=ids(first)
             assert len(set(original))==32 and files()==set(original),original

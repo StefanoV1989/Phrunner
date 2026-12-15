@@ -11,10 +11,12 @@ assert framework in ('laravel','symfony')
 tracing='--tracing' in sys.argv[7:]
 profile='--profile' in sys.argv[7:]
 adaptive='--adaptive' in sys.argv[7:]
+prewarm='--prewarm' in sys.argv[7:]
+assert not prewarm or adaptive
 cache_enabled='--cache' in sys.argv[7:]
 sync_only='--sync' in sys.argv[7:]
 benchmark='--benchmark' in sys.argv[7:]
-assert not set(sys.argv[7:])-{'--tracing','--profile','--adaptive','--cache','--sync','--benchmark'}
+assert not set(sys.argv[7:])-{'--tracing','--profile','--adaptive','--cache','--sync','--benchmark','--prewarm'}
 assert not (profile and benchmark) and (not (profile or adaptive or cache_enabled or sync_only or benchmark) or tracing)
 with tempfile.TemporaryDirectory(prefix='isekai-real-framework-') as td:
     root=pathlib.Path(td)
@@ -53,6 +55,7 @@ $app->instance('request',\Illuminate\Http\Request::create('/')); $app->make(\Ill
         cfg=root/(mode+'.toml')
         owners=4 if benchmark else 1
         cfg.write_text(f'[server]\nlisten="127.0.0.1:{port}"\nphp_threads={owners}\nmax_inflight={owners*32}\n[application]\nroot={json.dumps(str(app))}\n[php]\nini={json.dumps(str(ini))}\npersistent={str(mode!="classic").lower()}\n')
+        if prewarm:cfg.write_text(cfg.read_text()+'[php.isekai]\n')
         log=output/(mode+'.log')
         with log.open('w+') as out:
             cpus=','.join(map(str,sorted(os.sched_getaffinity(0))[:4]))
@@ -76,6 +79,10 @@ $app->instance('request',\Illuminate\Http\Request::create('/')); $app->make(\Ill
                     assert p.poll() is None,log.read_text()
                     assert time.monotonic()<deadline,log.read_text()
                     time.sleep(.05)
+                if prewarm:
+                    startup_log=log.read_text()
+                    assert startup_log.count('ISEKAI_PREWARM_SLOT_READY slot=')==owners*32,startup_log[-12000:]
+                    assert startup_log.count('ISEKAI_PREWARM_READY owner=')==owners
                 # Alternate distinct users and clean requests, then revisit all
                 # worlds. A 200 obtained by recycling is not persistent reuse.
                 cases=suite['probes']
@@ -138,7 +145,7 @@ $app->instance('request',\Illuminate\Http\Request::create('/')); $app->make(\Ill
                                 load(2)
                                 cpu_before=time.monotonic()
                                 row=load(5)
-                                row.update(concurrency=c,repeat=repeat,adaptive=adaptive,cache=cache_enabled,sync=sync_only,wall_s=time.monotonic()-cpu_before)
+                                row.update(concurrency=c,repeat=repeat,adaptive=adaptive,prewarm=prewarm,cache=cache_enabled,sync=sync_only,wall_s=time.monotonic()-cpu_before)
                                 samples.append(row)
                                 print('ISEKAI_OPTIMIZED_SAMPLE',framework,json.dumps(row),flush=True)
                                 (output/'samples.json').write_text(json.dumps(samples,indent=2))

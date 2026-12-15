@@ -254,6 +254,16 @@ jobs:
           set -euo pipefail
           timeout 120s python3 experiments/isekai-tsrm/warm-client.py .build-isekai-tsrm/main-target/release/phrunner --adaptive 2>&1 | tee isekai-tsrm-results/adaptive.log
           grep -q ISEKAI_ADAPTIVE_GATE_OK isekai-tsrm-results/adaptive.log
+      - name: Isekai configured startup prewarm default 32 and custom 4
+        if: matrix.sdk == 'full-release' && contains(github.event.head_commit.message, '[isekai-prewarm]')
+        run: |
+          set -euo pipefail
+          for variant in default small; do
+            args=()
+            if [[ "$variant" == small ]]; then args=(--small); fi
+            timeout 120s python3 experiments/isekai-tsrm/warm-client.py .build-isekai-tsrm/main-target/release/phrunner --adaptive --prewarm "${args[@]}" 2>&1 | tee "isekai-tsrm-results/prewarm-$variant.log"
+            grep -q ISEKAI_ADAPTIVE_GATE_OK "isekai-tsrm-results/prewarm-$variant.log"
+          done
       - name: Fixed32 multiple owner threads, warm and classic isolation
         if: matrix.sdk == 'full-release' && !(github.event_name == 'push' && contains(github.event.head_commit.message, '[isekai-native-framework-retry]'))
         shell: bash
@@ -644,21 +654,27 @@ jobs:
         run: |
           set -euo pipefail
           sudo apt-get install -y wrk
-          for variant in baseline adaptive cached sync; do
+          variants=(baseline adaptive cached sync)
+          if [[ "${{ contains(github.event.head_commit.message, '[isekai-prewarm]') }}" == true ]]; then variants=(cached prewarm sync sync-prewarm); fi
+          for variant in "${variants[@]}"; do
             args=()
             case "$variant" in
               adaptive) args=(--adaptive) ;;
               cached) args=(--adaptive --cache) ;;
+              prewarm) args=(--adaptive --cache --prewarm) ;;
               sync) args=(--adaptive --cache --sync) ;;
+              sync-prewarm) args=(--adaptive --cache --sync --prewarm) ;;
             esac
             timeout 500s python3 -u experiments/isekai-tsrm/framework-client.py fixed32-runtime/phrunner fixed32-cli/php "$RUNNER_TEMP/framework-app" "$RUNNER_TEMP/framework-suite.json" '${{ matrix.framework }}' "framework-results/profile-$variant" --tracing --profile "${args[@]}" 2>&1 | tee "framework-results/profile-$variant.log"
           done
-          for variant in baseline adaptive cached sync; do
+          for variant in "${variants[@]}"; do
             args=()
             case "$variant" in
               adaptive) args=(--adaptive) ;;
               cached) args=(--adaptive --cache) ;;
+              prewarm) args=(--adaptive --cache --prewarm) ;;
               sync) args=(--adaptive --cache --sync) ;;
+              sync-prewarm) args=(--adaptive --cache --sync --prewarm) ;;
             esac
             timeout 500s python3 -u experiments/isekai-tsrm/framework-client.py fixed32-runtime/phrunner fixed32-cli/php "$RUNNER_TEMP/framework-app" "$RUNNER_TEMP/framework-suite.json" '${{ matrix.framework }}' "framework-results/bench-$variant" --tracing --benchmark "${args[@]}" 2>&1 | tee "framework-results/bench-$variant.log"
           done
