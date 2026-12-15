@@ -10,6 +10,8 @@
 #include <fcntl.h>
 #include <unistd.h>
 #include <time.h>
+#include <pthread.h>
+#include <stdatomic.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
 #include "php.h"
@@ -38,7 +40,17 @@ typedef struct {
     zval callable;
     int marker;
 } arena;
-static arena worlds[4];
+static _Thread_local arena worlds[4];
+typedef struct {
+    int id,width,rounds;
+    uint64_t dispatch,reset,elapsed;
+} owner_job;
+static pthread_barrier_t ready,finished;
+static atomic_int active,peak;
+static void barrier(pthread_barrier_t *b){
+    int rc=pthread_barrier_wait(b);
+    CHECK(rc==0||rc==PTHREAD_BARRIER_SERIAL_THREAD,"owner barrier");
+}
 static uint64_t ns(void){
     struct timespec t;CHECK(clock_gettime(CLOCK_MONOTONIC,&t)==0,"clock");
     return (uint64_t)t.tv_sec*1000000000ull+t.tv_nsec;
@@ -88,6 +100,8 @@ static const char boot[]=
     "$GLOBALS['snapshot_arr']=['x'=>31,'nested'=>['a','b']];"
     "$GLOBALS['snapshot_ref']=&$GLOBALS['snapshot_arr']['x'];"
     "$GLOBALS['snapshot_id']=spl_object_id($GLOBALS['snapshot_obj']);"
+    "$GLOBALS['snapshot_gc']=new stdClass();$GLOBALS['snapshot_gc']->self=$GLOBALS['snapshot_gc'];"
+    "$GLOBALS['snapshot_gc']->value=71;"
     "$_GET=['neutral'=>true]; snapshot_counter(false);"
     "function snapshot_request(int $token,bool $large):int{"
     "if($GLOBALS['snapshot_obj']->value!==17||$GLOBALS['snapshot_obj']->nested!==['x'=>23]"
@@ -95,11 +109,14 @@ static const char boot[]=
     "||snapshot_counter(false)!==7||$GLOBALS['snapshot_arr']!==['x'=>31,'nested'=>['a','b']]"
     "||$GLOBALS['snapshot_ref']!==31||$_GET!==['neutral'=>true]"
     "||spl_object_id($GLOBALS['snapshot_obj'])!==$GLOBALS['snapshot_id']"
-    "||isset($GLOBALS['snapshot_transient']))throw new Exception('dirty snapshot');"
+    "||$GLOBALS['snapshot_gc']->self!==$GLOBALS['snapshot_gc']||$GLOBALS['snapshot_gc']->value!==71"
+    "||ini_get('precision')!=='14'||isset($GLOBALS['snapshot_transient']))throw new Exception('dirty snapshot');"
+    "$GLOBALS['snapshot_gc']->value=$token;"
     "$GLOBALS['snapshot_alias']->value=$token;"
     "$GLOBALS['snapshot_obj']->nested['x']=$token;SnapshotObject::$counter=$token;"
     "$GLOBALS['snapshot_ref']=$token;$GLOBALS['snapshot_arr']['nested'][]=$token;"
     "$_GET=['token'=>$token];if(snapshot_counter(true)!==8)throw new Exception('static mutation');"
+    "if(ini_set('precision','9')===false)throw new Exception('INI mutation');"
     "$GLOBALS['snapshot_transient']=$large?str_repeat('x',3*1024*1024):array_fill(0,512,$token);"
     "if($GLOBALS['snapshot_obj']->value!==$token||$GLOBALS['snapshot_arr']['x']!==$token)"
     "throw new Exception('reference mutation');return $token;}";
@@ -141,6 +158,7 @@ static void create(int id){
     // Exercise memory-limit updates on the custom heap with assertions
     // enabled as well as in release; the limit must remain functional.
     eval_ok("if(ini_set('memory_limit','32M')===false||ini_get('memory_limit')!=='32M')throw new Exception('memory limit');","custom heap memory limit");
+    eval_ok("if(ini_set('precision','14')===false)throw new Exception('precision');","neutral precision");
     eval_ok(boot,"bootstrap");
     ZVAL_STRING(&a->callable,"snapshot_request");
     seal(a,id);
@@ -172,22 +190,7 @@ static void run(int id,int token,bool large,uint64_t *dispatch,uint64_t *reset){
     CHECK(zend_mm_get_heap()==a->heap&&!strcmp(SG(request_info).request_uri,"/neutral"),"restored heap/SAPI");
     CHECK(saker_tsrm_probe_select(-1),"root after discard");
 }
-int main(int argc,char **argv){
-    int width=argc>1?atoi(argv[1]):2,rounds=argc>2?atoi(argv[2]):512;
-    CHECK(width>=1&&width<=4&&rounds>=1&&rounds<=100000,"bounds");
-    CHECK(sysconf(_SC_PAGESIZE)==4096,"4k page size");
-    php_embed_module.php_ini_ignore=1;
-    CHECK(php_embed_init(1,argv)==SUCCESS,"embed startup");
-    void *root=tsrm_get_ls_cache(),*heap=zend_mm_get_heap();
-    for(int i=0;i<width;i++)create(i);
-    uint64_t dispatch=0,reset=0,start=ns();
-    for(int g=0;g<rounds;g++)for(int j=0;j<width;j++){
-        int i=g%2?width-1-j:j;
-        run(i,1+g*width+i,g%32==0,&dispatch,&reset);
-        CHECK(tsrm_get_ls_cache()==root&&zend_mm_get_heap()==heap,"root untouched");
-    }
-    uint64_t elapsed=ns()-start;
-    eval_ok("if(isset($GLOBALS['snapshot_obj'])||class_exists('SnapshotObject',false))throw new Exception('root polluted');","root check");
+static void destroy_worlds(int width){
     for(int i=width-1;i>=0;i--){
         arena *a=&worlds[i];
         CHECK(saker_tsrm_probe_select(i),"select for shutdown");
@@ -197,10 +200,76 @@ int main(int argc,char **argv){
         CHECK(saker_tsrm_probe_select(-1),"root for shutdown");
         CHECK(saker_tsrm_probe_destroy(i),"destroy TSRM");
         free(a->tsrm_image);CHECK(munmap(a->base,CAPACITY)==0,"release arena");close(a->fd);
-        fprintf(stderr,"ISEKAI_MEMORY_ARENA_STATS world=%d peak_bytes=%zu allocations=%llu frees=%llu\n",i,a->peak,(unsigned long long)a->alloc_calls,(unsigned long long)a->free_calls);
     }
+}
+static void *owner_main(void *arg){
+    owner_job *job=arg;
+    (void)ts_resource(0);
+    SG(options)|=SAPI_OPTION_NO_CHDIR;
+    CHECK(php_request_startup()==SUCCESS,"owner root startup");
+    void *root=tsrm_get_ls_cache(),*heap=zend_mm_get_heap();
+    for(int i=0;i<job->width;i++)create(i);
+    // Reject a foreign address/image even when this owner selects a local slot.
+    if(job->width>1){
+        CHECK(saker_tsrm_probe_select(0),"wrong image probe");
+        CHECK(!isekai_tsrm_restore(0,worlds[1].tsrm_image),"wrong world image rejected");
+        CHECK(saker_tsrm_probe_select(-1),"root after wrong image");
+    }
+    barrier(&ready);
+    int n=atomic_fetch_add(&active,1)+1;
+    int old=atomic_load(&peak);
+    while(n>old&&!atomic_compare_exchange_weak(&peak,&old,n)){}
+    // All owner threads must enter the live measurement region before any
+    // begins dispatch; each owns its TSRM slots and never migrates a world.
+    barrier(&ready);
+    uint64_t start=ns();
+    for(int g=0;g<job->rounds;g++)for(int j=0;j<job->width;j++){
+        int i=g%2?job->width-1-j:j;
+        run(i,1+job->id*1000000+g*job->width+i,g%32==0,&job->dispatch,&job->reset);
+        CHECK(tsrm_get_ls_cache()==root&&zend_mm_get_heap()==heap,"owner root untouched");
+    }
+    job->elapsed=ns()-start;
+    atomic_fetch_sub(&active,1);
+    barrier(&finished);
+    eval_ok("if(isset($GLOBALS['snapshot_obj'])||class_exists('SnapshotObject',false))throw new Exception('owner root polluted');","owner root check");
+    destroy_worlds(job->width);
+    php_request_shutdown(NULL);
+    SG(server_context)=NULL;
+    ts_free_thread();
+    fprintf(stderr,"ISEKAI_MEMORY_OWNER_OK owner=%d worlds=%d requests=%d dispatch_mean_us=%.3f reset_mean_us=%.3f\n",
+        job->id,job->width,job->width*job->rounds,(double)job->dispatch/(job->width*job->rounds)/1000,(double)job->reset/(job->width*job->rounds)/1000);
+    return NULL;
+}
+int main(int argc,char **argv){
+    int width=argc>1?atoi(argv[1]):2,rounds=argc>2?atoi(argv[2]):512,owners=argc>3?atoi(argv[3]):1;
+    CHECK(width>=1&&width<=4&&rounds>=1&&rounds<=100000&&owners>=1&&owners<=4,"bounds");
+    CHECK(sysconf(_SC_PAGESIZE)==4096,"4k page size");
+    php_embed_module.php_ini_ignore=1;
+    CHECK(php_embed_init(1,argv)==SUCCESS,"embed startup");
+    void *root=tsrm_get_ls_cache(),*heap=zend_mm_get_heap();
+    CHECK(pthread_barrier_init(&ready,NULL,(unsigned)owners+1)==0,"ready barrier");
+    CHECK(pthread_barrier_init(&finished,NULL,(unsigned)owners+1)==0,"finished barrier");
+    owner_job jobs[4]={0};pthread_t threads[4];
+    for(int i=0;i<owners;i++){
+        jobs[i]=(owner_job){.id=i,.width=width,.rounds=rounds};
+        CHECK(pthread_create(&threads[i],NULL,owner_main,&jobs[i])==0,"owner create");
+    }
+    barrier(&ready);barrier(&ready);
+    uint64_t start=ns();
+    barrier(&finished);
+    uint64_t elapsed=ns()-start;
+    CHECK(atomic_load(&peak)==owners&&atomic_load(&active)==0,"all owners entered and drained");
+    uint64_t dispatch=0,reset=0;
+    for(int i=0;i<owners;i++){
+        CHECK(pthread_join(threads[i],NULL)==0,"owner join");
+        dispatch+=jobs[i].dispatch;reset+=jobs[i].reset;
+    }
+    CHECK(pthread_barrier_destroy(&ready)==0&&pthread_barrier_destroy(&finished)==0,"barrier destroy");
+    CHECK(tsrm_get_ls_cache()==root&&zend_mm_get_heap()==heap,"main root untouched");
+    eval_ok("if(isset($GLOBALS['snapshot_obj'])||class_exists('SnapshotObject',false))throw new Exception('root polluted');","main root check");
     php_embed_shutdown();
-    int n=width*rounds;
-    printf("ISEKAI_MEMORY_GATE_OK worlds=%d requests=%d dispatch_mean_us=%.3f reset_mean_us=%.3f synthetic_ops_per_s=%.3f\n",width,n,(double)dispatch/n/1000,(double)reset/n/1000,n*1e9/elapsed);
+    int total=width*rounds*owners;
+    printf("ISEKAI_MEMORY_GATE_OK worlds=%d owners=%d requests=%d peak_owners=%d dispatch_mean_us=%.3f reset_mean_us=%.3f synthetic_ops_per_s=%.3f\n",
+        width,owners,total,atomic_load(&peak),(double)dispatch/total/1000,(double)reset/total/1000,total*1e9/elapsed);
     return 0;
 }

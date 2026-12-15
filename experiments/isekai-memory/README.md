@@ -9,3 +9,6 @@ CI #2: Release passed 1/2/4 worlds (7,168 total synthetic requests), discard ~7.
 
 
 CI #3 Debug passes custom heap startup and neutral capture but fails stock custom chunk allocator assertion on first growth. PHP 8.5.13 incorrectly compares masked low address bits to the full pointer. Replace with the same alignment invariant used by zend_mm_chunk_alloc_int, allowing NULL on allocation failure; independently assert alignment in the arena allocator in both build modes. Debug stays enabled. Tensekai is the chosen project name, Tensei the snapshot/reincarnation engine, Isekai an execution context, Kami the supervisor, Summon request dispatch, Madousho.toml planned configuration filename. Branding rename deferred until architecture is validated.
+
+
+CI #4 debug/release green. Release 7.91–8.08 us reset; 16.8–17.0k synthetic operations/s on a single owner. Next gate moves the entire arena/TSRM lifecycle to independent pthread owners, with 1/2/4 concurrent owners and 1/4 worlds each, 4096 repetitions per world, unique tokens, synchronized start/drain, rejection of a foreign-world TSRM image, cyclic object and mutable INI canaries, normal shutdown. These remain synthetic, no HTTP or framework; arbitrary native/persistent state coverage is not established. Same virtual addresses are per-world, not a portable shared snapshot.
