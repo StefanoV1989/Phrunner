@@ -21,15 +21,7 @@ driver_cpus=','.join(map(str,allowed[4:8] if len(allowed)>=8 else allowed[:4]))
 repeats=int(os.environ.get('TENSEI_REPEATS','2'));duration=int(os.environ.get('TENSEI_SECONDS','5'))
 order=int(os.environ.get('TENSEI_ORDER','0'))
 assert 1<=repeats<=7 and 5<=duration<=60
-def proc_snapshot(pid):
-    # Window-level process counters, including all owner and gateway threads.
-    s=pathlib.Path(f'/proc/{pid}/stat').read_text().rsplit(')',1)[1].split()
-    mem={}
-    for line in pathlib.Path(f'/proc/{pid}/smaps_rollup').read_text().splitlines():
-        if line.startswith(('Rss:','Pss:')):k,v=line.split(':',1);mem[k+'_kib']=int(v.split()[0])
-    return dict(cpu_ticks=int(s[11])+int(s[12]),minor=int(s[7]),major=int(s[9]),**mem)
-def proc_delta(a,b,n):
-    return dict(cpu_us_per_response=(b['cpu_ticks']-a['cpu_ticks'])*1e6/os.sysconf('SC_CLK_TCK')/n,minor_faults=b['minor']-a['minor'],major_faults=b['major']-a['major'],rss_kib=b['Rss_kib'],pss_kib=b['Pss_kib'])
+from service_metrics import snapshot as proc_snapshot,delta as proc_delta
 with tempfile.TemporaryDirectory(prefix='tensei-http-') as td:
     ini=pathlib.Path(td)/'php.ini'
     ini.write_text('max_execution_time=0\nmax_input_time=-1\nopcache.enable=1\nopcache.enable_cli=1\nopcache.validate_timestamps=0\nopcache.file_update_protection=0\nopcache.force_restart_timeout=0\nopcache.protect_memory=0\nopcache.memory_consumption=128\nopcache.jit=tracing\nopcache.jit_buffer_size=128M\nsession.auto_start=0\nvariables_order=GPCS\ndisplay_errors=0\nlog_errors=1\nrealpath_cache_size=0\n')

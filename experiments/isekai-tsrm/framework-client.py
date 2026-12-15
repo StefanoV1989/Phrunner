@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Actual Laravel/Symfony stateless HTTP adapter gate. Never benchmark a recycled world."""
 import concurrent.futures,http.client,json,os,pathlib,re,signal,socket,subprocess,sys,tempfile,time
+sys.path.insert(0,str(pathlib.Path(__file__).resolve().parents[1]/'isekai-memory'))
+from service_metrics import snapshot as proc_snapshot,delta as proc_delta
 binary=str(pathlib.Path(sys.argv[1]).resolve())
 php=str(pathlib.Path(sys.argv[2]).resolve())
 app=pathlib.Path(sys.argv[3]).resolve()
@@ -198,7 +200,8 @@ echo json_encode($ids,JSON_THROW_ON_ERROR);$k->shutdown();"""
                         assert 1<=repeats<=7 and 5<=seconds<=60
                         for repeat,concurrencies in enumerate(tuple(levels if (r+order)%2==0 else tuple(reversed(levels)) for r in range(repeats))):
                             for c in concurrencies:
-                                def load(seconds):
+                                def load(seconds,timed=False):
+                                    before=proc_snapshot(p.pid) if timed else None
                                     allowed=sorted(os.sched_getaffinity(0))
                                     driver_cpus=','.join(map(str,allowed[4:8])) if os.environ.get('TENSEI_PAIRED')=='1' and len(allowed)>=8 else cpus
                                     cmd=['taskset','-c',driver_cpus,'wrk','-t'+str(min(c,4)),'-c'+str(c),'-d'+str(seconds)+'s','--timeout','10s','--latency','-s',str(lua),'http://127.0.0.1:'+str(port)+workload['path'],'--',workload.get('method','GET'),workload['expected']]
@@ -208,10 +211,12 @@ echo json_encode($ids,JSON_THROW_ON_ERROR);$k->shutdown();"""
                                     n,checked,bad,elapsed,p50,p95,p99=map(int,m.groups())
                                     assert n>0 and checked==n and bad==0 and elapsed>0,raw
                                     (output/f'wrk-{repeat}-{c}-{seconds}.txt').write_text(raw)
-                                    return {'rps':n*1e6/elapsed,'p50_ms':p50/1000,'p95_ms':p95/1000,'p99_ms':p99/1000,'requests':n,'duration_us':elapsed}
-                                load(2)
+                                    row={'rps':n*1e6/elapsed,'p50_ms':p50/1000,'p95_ms':p95/1000,'p99_ms':p99/1000,'requests':n,'duration_us':elapsed}
+                                    if timed:row.update(proc_delta(before,proc_snapshot(p.pid),n))
+                                    return row
+                                load(3)
                                 cpu_before=time.monotonic()
-                                row=load(seconds)
+                                row=load(seconds,True)
                                 row.update(concurrency=c,repeat=repeat,variant=output.name,adaptive=adaptive,prewarm=prewarm,cache=cache_enabled,sync=sync_only,legacy=legacy,native_warm=native_warm,single=single,direct=direct,neutral=neutral,dispatcher=dispatcher,restore_plan=restore_plan,deferred_cleanup=deferred,wall_s=time.monotonic()-cpu_before)
                                 samples.append(row)
                                 print('ISEKAI_OPTIMIZED_SAMPLE',framework,json.dumps(row),flush=True)
