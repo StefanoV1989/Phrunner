@@ -77,10 +77,26 @@ jobs:
           export ISEKAI_FULL_EXTENSIONS=0
           if [[ '${{ matrix.sdk }}' == full-release ]]; then export ISEKAI_FULL_EXTENSIONS=1; fi
           probe=.build-isekai-tsrm/isekai-tsrm-probe
+          # First reproduce the exact strict width-2 path with phase logging.
+          # If the smoke fails, retain a backtrace for native faults; do not
+          # accept diagnostic success in place of the mandatory full matrix.
+          run_compiled() {
+            local rounds="$1" width="$2" mode="$3" log="$4"
+            local rc=0
+            timeout 120s "$probe" "$rounds" "$width" "$mode" 2>&1 | tee "$log" || rc=$?
+            if (( rc != 0 )); then
+              if (( rc >= 128 && rc != 124 )); then
+                SAKER_TSRM_TRACE=1 timeout 60s gdb -q -batch -ex 'set pagination off' -ex run -ex 'thread apply all bt full' --args "$probe" "$rounds" "$width" "$mode" > "$log.backtrace" 2>&1 || true
+                cat "$log.backtrace"
+              fi
+              return "$rc"
+            fi
+            grep -q "SAKER_TSRM_FIXED_GATE_OK width=$width rounds=$rounds mode=$mode" "$log"
+          }
+          SAKER_TSRM_TRACE=1 run_compiled 1 2 fresh isekai-tsrm-results/compiled-smoke.log
           for width in 2 32; do
             for mode in fresh reuse; do
-              timeout 120s "$probe" 64 "$width" "$mode" 2>&1 | tee "isekai-tsrm-results/compiled-$width-$mode.log"
-              grep -q "SAKER_TSRM_FIXED_GATE_OK width=$width rounds=64 mode=$mode" "isekai-tsrm-results/compiled-$width-$mode.log"
+              run_compiled 64 "$width" "$mode" "isekai-tsrm-results/compiled-$width-$mode.log"
             done
           done
           echo ISEKAI_COMPILED_EXTENSIONS_GATE_OK

@@ -14,12 +14,23 @@ function isekai_compiled_begin(int $token): void {
     isekai_compiled_check(IsekaiCompiledFixture::$token === 0 && isekai_compiled_counter() === 1, 'compiled initial state');
     IsekaiCompiledFixture::$token = $token;
     isekai_compiled_check(session_status() === PHP_SESSION_NONE && session_id() === '', 'dirty session state');
-    ini_set('session.use_cookies', '0');
-    ini_set('session.use_strict_mode', '0');
-    session_cache_limiter('');
-    session_save_path(getenv('ISEKAI_SESSION_DIR'));
-    session_id('isekai-' . $token);
-    isekai_compiled_check(session_start(), 'session start');
+    // Do not discard session warnings (the embed SAPI suppresses display_errors).
+    isekai_compiled_check(!headers_sent(), 'session headers already sent before startup');
+    set_error_handler(static function (int $level, string $message): bool {
+        throw new RuntimeException('session setup warning: ' . $message);
+    }, E_WARNING | E_NOTICE);
+    try {
+        $path = getenv('ISEKAI_SESSION_DIR');
+        isekai_compiled_check(is_string($path) && is_dir($path) && is_writable($path), 'session directory');
+        isekai_compiled_check(ini_set('session.use_cookies', '0') !== false && ini_get('session.use_cookies') === '0', 'session use_cookies configuration');
+        isekai_compiled_check(ini_set('session.use_strict_mode', '0') !== false && ini_get('session.use_strict_mode') === '0', 'session strict_mode configuration');
+        isekai_compiled_check(session_cache_limiter('') !== false && session_cache_limiter() === '', 'session cache limiter configuration');
+        isekai_compiled_check(session_save_path($path) !== false && session_save_path() === $path, 'session save path configuration');
+        isekai_compiled_check(session_id('isekai-' . $token) !== false && session_id() === 'isekai-' . $token, 'session ID configuration');
+        isekai_compiled_check(session_start(), 'session start');
+    } finally {
+        restore_error_handler();
+    }
     isekai_compiled_check($_SESSION === [], 'dirty session contents');
     $_SESSION['token'] = $token;
     if (getenv('ISEKAI_FULL_EXTENSIONS') === '1') {

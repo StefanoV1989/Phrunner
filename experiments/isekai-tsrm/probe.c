@@ -93,8 +93,17 @@ static void start_request(int id,int generation,int create){
     SG(request_info).argv=NULL;
     CHECK(php_request_startup()==SUCCESS,"request startup");
     p->heap=zend_mm_get_heap();
-    SG(headers_sent)=1;
-    SG(request_info).no_headers=1;
+    /* The original embed-only matrix deliberately suppresses headers.
+     * The compiled/session gate must use normal unsent request headers:
+     * ext/session rejects INI changes and session_start with headers_sent.
+     * Keep the historical baseline identical, and never reset these flags
+     * after application execution has started. Embed discards wire headers. */
+    if(getenv("ISEKAI_COMPILED_FIXTURE")) {
+        CHECK(!SG(headers_sent)&&!SG(request_info).no_headers,"compiled SAPI startup headers");
+    } else {
+        SG(headers_sent)=1;
+        SG(request_info).no_headers=1;
+    }
     CHECK(p->cache&&p->heap,"cache and allocator");
     CHECK(SG(server_context)==&p->marker,"SAPI owner on startup");
     select_slot(-1);
