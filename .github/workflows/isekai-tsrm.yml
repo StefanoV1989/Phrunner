@@ -138,6 +138,21 @@ jobs:
             timeout 120s python3 experiments/isekai-tsrm/router-client.py .build-isekai-tsrm/tokio-target/release/isekai-router-probe "$signal" 2>&1 | tee "$log"
             grep -q "ISEKAI_AXUM_ROUTER_GATE_OK $signal" "$log"
           done
+      - name: Build actual main runtime against disposable Fixed32 SDK
+        if: matrix.sdk == 'full-release'
+        shell: bash
+        run: |
+          set -euo pipefail
+          export PHP_CONFIG="$PWD/.build-isekai-tsrm/php/bin/php-config"
+          export CARGO_TARGET_DIR="$PWD/.build-isekai-tsrm/main-target"
+          cargo build --release --bin phrunner --features experimental-fixed32 2>&1 | tee isekai-tsrm-results/main-build.log
+      - name: Main runtime Fixed32 HTTP dispatch gate
+        if: matrix.sdk == 'full-release'
+        shell: bash
+        run: |
+          set -euo pipefail
+          timeout 120s python3 experiments/isekai-tsrm/main-client.py .build-isekai-tsrm/main-target/release/phrunner 2>&1 | tee isekai-tsrm-results/main-http.log
+          grep -q SAKER_FIXED32_MAIN_GATE_OK isekai-tsrm-results/main-http.log
       - uses: actions/upload-artifact@v4
         if: always()
         with:

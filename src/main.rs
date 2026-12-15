@@ -41,6 +41,8 @@ mod sakerfile_live;
 mod streaming;
 mod ini_portable;
 mod isekai_io;
+#[cfg(feature="experimental-fixed32")]
+mod fixed32;
 use axum::{body::{Body, Bytes, to_bytes}, extract::{Request, State, ConnectInfo}, http::{header, HeaderName, HeaderValue, Method, Response, StatusCode}, Router};
 use std::{collections::HashMap, ffi::{CString, c_char, c_int}, net::SocketAddr, path::{Path, PathBuf}, sync::{Arc,atomic::{AtomicU64,Ordering}}, time::{Duration,Instant}};
 use tokio::sync::{oneshot, Semaphore, OwnedSemaphorePermit};
@@ -923,6 +925,17 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
     if extensions.iter().any(|n|!selected.contains(n.as_str()))||(!managed.is_empty()&&(handoff_sock.is_none()||extensions.is_empty())){return Err("managed extensions require approved master selection".into())}
     let extra_ini=CString::new(extra_ini)?;
     let php_enabled=ini.is_some();
+    let experimental_fixed32=match std::env::var_os("SAKER_EXPERIMENTAL_FIXED32"){
+        None=>false,Some(v) if v=="1"=>true,Some(_)=>return Err("invalid Fixed32 opt-in".into())
+    };
+    if experimental_fixed32 {
+        if !cfg!(feature="experimental-fixed32"){return Err("Fixed32 requires an explicitly patched experimental build".into())}
+        if !php_enabled||threads!=1||inflight!=32||!local.ip().is_loopback()||handoff_sock.is_some()||tls.is_some()||persistent.is_some()||!managed.is_empty()||proxy.is_some()||private_delivery.is_some()
+            ||std::env::var_os("SAKER_EXPERIMENTAL_ISEKAI_IO").is_some()||std::env::var_os("PHRUNNER_SAPI_PROFILE").is_some()
+            ||std::env::vars_os().any(|(k,_)|k.to_str().is_some_and(|k|k.starts_with("SAKER_MYSQL_HANDLE_")||k.starts_with("PHRUNNER_NATIVE_MYSQL")||k.starts_with("PHRUNNER_PG_POOL")||k.starts_with("PHRUNNER_MYSQL_POOL")||k.starts_with("PHRUNNER_DB_POOL")||k=="PHRUNNER_EXPERIMENTAL_MYSQL_PROXY")) {
+            return Err("Fixed32 gate requires trusted loopback PHP, one thread, 32 in-flight, no persistent/managed extensions/proxy/private delivery/native DB or legacy I/O".into())
+        }
+    }
     if php_enabled{phrunner::db_profiles::validate()?;}
     if php_enabled && unsafe{pr_pg_pool_init()}==0{return Err("invalid experimental PostgreSQL pool configuration".into())}
     let threads=if php_enabled{threads}else{0};
@@ -1004,6 +1017,11 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
             return Err("invalid PHP locked_ini policy".into())
         }
     }
+    #[cfg(feature="experimental-fixed32")]
+    if experimental_fixed32 && !fixed32::compatible() {
+        unsafe{pr_shutdown()};phrunner::mysql_wire::stop_native();libpq_pool::shutdown();
+        return Err("Fixed32 requires disabled OPcache and PHP execution/input timers".into())
+    }
     let (tx,rx)=crossbeam_channel::bounded::<Job>(inflight);
     let admission=Arc::new(Semaphore::new(inflight));
     let profile=std::env::var("PHRUNNER_SAPI_PROFILE").as_deref()==Ok("1");
@@ -1013,7 +1031,11 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
     let experimental_db=if experimental_io{let _entered=rt.enter();isekai_io::DbPools::from_env()?}else{None};
     for i in 0..threads{
         let rx=rx.clone();let runtime=rt.handle().clone();let persistent=persistent.clone();let experimental_db=experimental_db.clone();
+        #[cfg(feature="experimental-fixed32")]
+        let (fixed_ready_tx,fixed_ready_rx)=std::sync::mpsc::sync_channel::<()>(1);
         workers.push(std::thread::Builder::new().name(format!("php-{i}")).spawn(move||{
+            #[cfg(feature="experimental-fixed32")]
+            if experimental_fixed32 {fixed32::run(rx,fixed_ready_tx);return}
             unsafe{pr_thread_init()};
             let mut stats=sapi_profile::Profile::default();
             let mut scratch=MarshalScratch::default();
@@ -1033,12 +1055,14 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
             unsafe{if persistent.is_some(){pr_persistent_shutdown();}pr_thread_shutdown()};
             if profile{stats.report(i,requests);}
         })?);
+        #[cfg(feature="experimental-fixed32")]
+        if experimental_fixed32 {fixed_ready_rx.recv()?;}
     }
     drop(rx);
     let (logging,log_writer,metrics_endpoint)=match logging{Some(settings)=>{let (log,writer,endpoint)=telemetry::start(settings)?;(Some(log),writer,endpoint)},None=>(None,None,None)};
     if private_delivery.as_ref().is_some_and(|p|p.ghosts_enabled()){if let Some(log)=&logging{ghost_delivery::install_audit(log.clone());}}
     let shutdown_log=logging.clone();
-    let app=Arc::new(App{persistent_php:persistent.is_some()||persistent_auto,cache,rules:rules.snapshot.clone(),tx:tx.clone(),admission,public_fd,public,static_policy:Arc::new(static_policy),access,requests,basic_auth,response,hotlink,bandwidth,logging,proxy,private_delivery,scripts,default_script,forward_authorization,local,profile,tls:tls.is_some(),hosts});
+    let app=Arc::new(App{persistent_php:persistent.is_some()||persistent_auto||experimental_fixed32,cache,rules:rules.snapshot.clone(),tx:tx.clone(),admission,public_fd,public,static_policy:Arc::new(static_policy),access,requests,basic_auth,response,hotlink,bandwidth,logging,proxy,private_delivery,scripts,default_script,forward_authorization,local,profile,tls:tls.is_some(),hosts});
     let result=rt.block_on(async move{
         if let Some(proxy)=&app.proxy{proxy.start_reaper();}
         if let (Some(endpoint),Some(log))=(metrics_endpoint,app.logging.as_ref()){
@@ -1141,7 +1165,7 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
         serve_worker!(listener,Router::new().fallback(handle).with_state(app),SocketAddr,|p|p)
     });
     drop(rules);drop(rt);drop(tx);
-    for w in workers { let _=w.join(); }
+    for w in workers { if w.join().is_err()&&experimental_fixed32{std::process::abort();} }
     drop(persistent_watcher);
     if let Some(log)=shutdown_log{log.runtime("worker_stopped",None);drop(log);}
     if let Some(writer)=log_writer{let _=writer.join();}

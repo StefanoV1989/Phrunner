@@ -14,6 +14,9 @@ fn main() {
     let cfg = PathBuf::from(env::var("PHP_CONFIG").expect("set PHP_CONFIG to the ZTS embed php-config"));
     let mut builder = cc::Build::new();
     builder.file("native/bridge.c").file("native/mysqlnd_bridge.c").file("native/mysqlnd_handle_pool.c").file("native/libpq_probe.c").define("_GNU_SOURCE",None).debug(true).flag("-std=gnu11").flag("-Werror=implicit-function-declaration");
+    if env::var_os("CARGO_FEATURE_EXPERIMENTAL_FIXED32").is_some() {
+        builder.define("SAKER_FIXED32",None);
+    }
     for flag in config(&cfg, "--includes").split_whitespace() {
         if let Some(dir) = flag.strip_prefix("-I") { builder.include(dir); }
         else { builder.flag(flag); }

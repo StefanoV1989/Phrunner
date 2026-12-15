@@ -954,6 +954,147 @@ void pr_free(pr_response *res) {
     memset(res,0,sizeof(*res));
 }
 
+#ifdef SAKER_FIXED32
+/* Experimental opt-in only, built against the separately patched ZTS SDK.
+ * The Rust owner retains stable pr_request/pr_response buffers until teardown.
+ * Classic/persistent functions are unchanged. Explicit Fiber::suspend(ms)
+ * is the only scheduling contract in this stage, not transparent async PHP.
+ */
+extern int saker_tsrm_probe_create(int);
+extern int saker_tsrm_probe_select(int);
+extern int saker_tsrm_probe_destroy(int);
+enum { PR_FIXED32_CAP=32 };
+typedef struct {
+    pr_context context;
+    int created,live;
+} pr_fixed32_slot;
+static __thread pr_fixed32_slot pr_fixed32_slots[PR_FIXED32_CAP];
+static __thread void *pr_fixed32_root_cache,*pr_fixed32_root_heap;
+#define F32_CHECK(c,m) do{if(!(c)){fprintf(stderr,"SAKER_FIXED32_FAIL %s\n",m);fflush(stderr);abort();}}while(0)
+int pr_fixed32_compatible(void){
+    return !pr_inline_mode&&!pr_isekai_enabled&&!INI_BOOL("opcache.enable")&&
+           INI_INT("max_execution_time")==0&&INI_INT("max_input_time")<=0;
+}
+static void pr_fixed32_root_check(void){
+    F32_CHECK(tsrm_get_ls_cache()==pr_fixed32_root_cache&&zend_mm_get_heap()==pr_fixed32_root_heap,"root ownership");
+    F32_CHECK(!zend_fiber_switch_blocked(),"root Fiber guard");
+}
+int pr_fixed32_root_init(void){
+    pr_thread_init();
+    sapi_initialize_empty_request();
+    SG(options)|=SAPI_OPTION_NO_CHDIR;
+    F32_CHECK(php_request_startup()==SUCCESS,"root startup");
+    pr_fixed32_root_cache=tsrm_get_ls_cache();pr_fixed32_root_heap=zend_mm_get_heap();
+    pr_fixed32_root_check();
+    return 1;
+}
+static void pr_fixed32_select(int id){
+    F32_CHECK(id>=0&&id<PR_FIXED32_CAP&&pr_fixed32_slots[id].live,"live slot");
+    F32_CHECK(saker_tsrm_probe_select(id),"select slot");
+    pr_context *context=&pr_fixed32_slots[id].context;
+    F32_CHECK(SG(server_context)==context&&tsrm_get_ls_cache()!=pr_fixed32_root_cache&&zend_mm_get_heap()!=pr_fixed32_root_heap,"slot ownership");
+    pr_diagnostic_mode=context->request->diagnostic_mode;
+    pr_diagnostic_response=pr_diagnostic_mode?context->response:NULL;
+}
+static void pr_fixed32_restore_root(void){
+    pr_diagnostic_response=NULL;pr_diagnostic_mode=0;
+    F32_CHECK(saker_tsrm_probe_select(-1),"select root");
+    pr_fixed32_root_check();
+}
+/* Return 0 for completed/failed script, or a bounded positive suspension.
+ * A bailout cannot safely resume another request: fail closed. */
+static int pr_fixed32_eval(pr_response *res,const char *expr,int cancel){
+    volatile int ok=0;
+    zval result;ZVAL_UNDEF(&result);
+    F32_CHECK(!zend_fiber_switch_blocked(),"live Fiber guard");
+    zend_first_try {
+        ok=zend_eval_string((char *)expr,&result,"Saker Fixed32 owner")==SUCCESS&&!EG(exception);
+    } zend_catch {
+        F32_CHECK(0,"Zend bailout in experimental slot");
+    } zend_end_try();
+    if(!ok){
+        if(EG(exception))zend_clear_exception();
+        if(!Z_ISUNDEF(result))zval_ptr_dtor(&result);
+        res->execution_failed=1;
+        if(res->status<400)res->status=500;
+        return 0;
+    }
+    F32_CHECK(Z_TYPE(result)==IS_LONG&&Z_LVAL(result)>=0&&Z_LVAL(result)<=2000,"invalid explicit Fiber delay");
+    int wait=(int)Z_LVAL(result);zval_ptr_dtor(&result);
+    F32_CHECK(!cancel||wait==0,"cancelled request yielded again");
+    return wait;
+}
+int pr_fixed32_begin(int id,const pr_request *req,pr_response *res){
+    pr_fixed32_root_check();
+    F32_CHECK(id>=0&&id<PR_FIXED32_CAP&&!pr_fixed32_slots[id].live,"admission");
+    pr_fixed32_slot *slot=&pr_fixed32_slots[id];
+    if(!slot->created){F32_CHECK(saker_tsrm_probe_create(id),"create slot");slot->created=1;}
+    F32_CHECK(saker_tsrm_probe_select(id),"select new slot");
+    memset(res,0,sizeof(*res));res->status=200;
+    slot->context=(pr_context){req,res,0,0,0};slot->live=1;
+    sapi_initialize_empty_request();
+    SG(server_context)=&slot->context;SG(options)|=SAPI_OPTION_NO_CHDIR;
+    SG(request_info).request_method=req->method;SG(request_info).request_uri=(char *)req->uri;
+    SG(request_info).query_string=(char *)req->query;SG(request_info).path_translated=(char *)req->script;
+    SG(request_info).content_type=req->content_type;SG(request_info).content_length=(zend_long)req->body_len;
+    SG(request_info).argc=0;SG(request_info).argv=NULL;SG(sapi_headers).http_response_code=200;
+    pr_diagnostic_mode=req->diagnostic_mode;pr_diagnostic_response=pr_diagnostic_mode?res:NULL;
+    zend_first_try {
+        if(req->authorization&&req->authorization[0])php_handle_auth_data(req->authorization);
+        F32_CHECK(php_request_startup()==SUCCESS,"slot startup");
+        F32_CHECK(pr_apply_ini_locks()==0,"slot INI locks");
+    } zend_catch { F32_CHECK(0,"slot startup bailout"); } zend_end_try();
+    SG(request_info).proto_num=req->proto_num;
+    F32_CHECK(!SG(headers_sent)&&!SG(request_info).no_headers,"normal SAPI headers");
+    F32_CHECK(tsrm_get_ls_cache()!=pr_fixed32_root_cache&&zend_mm_get_heap()!=pr_fixed32_root_heap,"distinct slot");
+    /* For this gate require the approved script inside the owning Fiber.
+     * Top-level script scope differs from php_execute_script; production
+     * compatibility and transparent I/O hooks require later gates. */
+    int wait=pr_fixed32_eval(res,
+        "(static function(){"
+        "if(isset($GLOBALS['__saker_fixed32_fiber']))throw new LogicException('dirty slot');"
+        "$f=new Fiber(static function(){require $_SERVER['SCRIPT_FILENAME'];});"
+        "$GLOBALS['__saker_fixed32_fiber']=$f;$v=$f->start();"
+        "return $f->isTerminated()?0:(is_int($v)&&$v>0?$v:-1);})()",0);
+    pr_fixed32_restore_root();return wait;
+}
+int pr_fixed32_resume(int id,int cancel){
+    pr_fixed32_root_check();pr_fixed32_select(id);
+    pr_response *res=pr_fixed32_slots[id].context.response;
+    int wait=pr_fixed32_eval(res,cancel?
+        "(static function(){$f=$GLOBALS['__saker_fixed32_fiber'];$v=$f->throw(new RuntimeException('Isekai request cancelled'));return $f->isTerminated()?0:-1;})()":
+        "(static function(){$f=$GLOBALS['__saker_fixed32_fiber'];$v=$f->resume(true);return $f->isTerminated()?0:(is_int($v)&&$v>0?$v:-1);})()",cancel);
+    pr_fixed32_restore_root();return wait;
+}
+int pr_fixed32_end(int id){
+    pr_fixed32_root_check();pr_fixed32_select(id);
+    pr_fixed32_slot *slot=&pr_fixed32_slots[id];pr_response *res=slot->context.response;
+    zend_first_try {
+        php_request_shutdown(NULL);
+    } zend_catch { F32_CHECK(0,"slot shutdown bailout"); } zend_end_try();
+    F32_CHECK(zend_fiber_switch_blocked(),"slot shutdown guard");
+    SG(server_context)=NULL;
+    SG(request_info).request_method=NULL;SG(request_info).request_uri=NULL;
+    SG(request_info).query_string=NULL;SG(request_info).path_translated=NULL;
+    SG(request_info).content_type=NULL;SG(request_info).cookie_data=NULL;
+    if(res->execution_failed&&res->status<400)res->status=500;
+    slot->live=0;memset(&slot->context,0,sizeof(slot->context));
+    pr_fixed32_restore_root();
+    return res->failed?-1:0;
+}
+void pr_fixed32_root_shutdown(void){
+    pr_fixed32_root_check();
+    for(int i=0;i<PR_FIXED32_CAP;i++){
+        F32_CHECK(!pr_fixed32_slots[i].live,"undrained slot");
+        if(pr_fixed32_slots[i].created)F32_CHECK(saker_tsrm_probe_destroy(i),"destroy slot");
+    }
+    pr_fixed32_root_check();
+    php_request_shutdown(NULL);
+    pr_thread_shutdown();
+}
+#endif
+
+
 /* Experimental application callback: one Zend request per worker generation.
  * Not a general SAPI request. All request data and response bytes cross an
  * explicit value boundary; no PHP request-allocated zval outlives shutdown.

@@ -12,6 +12,10 @@ echo "607602acaf0c3061818e9916ec44a058e8b3d43959a83862b9cd3ec7bf5b785f  php-$ver
 tar -xf "php-$version.tar.xz"
 cd "php-$version"
 python3 "$root/experiments/isekai-tsrm/patch.py" "$PWD"
+# The main runtime gate uses its standard mysqlnd hook patch as well.
+if [[ "$mode" == full-release ]]; then
+  python3 "$root/scripts/patch-mysqlnd-handle.py" "$PWD"
+fi
 common=(--prefix="$work/php" --enable-zts --enable-embed=static --disable-cgi --without-pear)
 if [[ "$mode" == minimal-debug ]]; then
   ./configure "${common[@]}" --disable-all --enable-debug --enable-session

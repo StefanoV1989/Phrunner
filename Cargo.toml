@@ -5,7 +5,12 @@ edition = "2021"
 license = "MIT"
 build = "build.rs"
 
+[features]
+# Deliberately requires a separately patched PHP SDK, never enabled by default.
+experimental-fixed32 = ["dep:isekai-fixed32-readiness"]
+
 [dependencies]
+isekai-fixed32-readiness = { path = "experiments/isekai-tsrm/tokio", optional = true }
 quinn-proto = { version = "=0.11.19", default-features = false, features = ["rustls-aws-lc-rs"] }
 aws-lc-rs = "1"
 regex = "1"

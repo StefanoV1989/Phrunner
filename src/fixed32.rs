@@ -1,0 +1,138 @@
+//! Actual main-router Job -> independent Zend slot gate, not a default runtime.
+//! One owner OS thread; copied SAPI response; explicit timer suspension only.
+use super::*;
+use isekai_fixed32_readiness as broker;
+use std::os::fd::{AsRawFd,FromRawFd,OwnedFd};
+const CAP:usize=32;
+extern "C"{
+    fn pr_fixed32_compatible()->i32;
+    fn pr_fixed32_root_init()->i32;
+    fn pr_fixed32_begin(id:i32,req:*const NativeRequest,res:*mut NativeResponse)->i32;
+    fn pr_fixed32_resume(id:i32,cancel:i32)->i32;
+    fn pr_fixed32_end(id:i32)->i32;
+    fn pr_fixed32_root_shutdown();
+}
+pub fn compatible()->bool{unsafe{pr_fixed32_compatible()!=0}}
+struct Frame {
+    job:Job,
+    // Buffers and all pointed-to fields remain allocated until native end.
+    scratch:MarshalScratch,
+    request:NativeRequest,
+    response:NativeResponse,
+    timer:Option<OwnedFd>,
+    ticket:u64,
+    generation:u64,
+}
+impl Frame{
+    fn new(job:Job)->Box<Self>{
+        let mut f=Box::new(Self{job,scratch:MarshalScratch::default(),
+            request:NativeRequest{method:std::ptr::null(),uri:std::ptr::null(),query:std::ptr::null(),script:std::ptr::null(),
+            content_type:std::ptr::null(),cookie:std::ptr::null(),authorization:std::ptr::null(),body:std::ptr::null(),body_len:0,
+            vars:std::ptr::null(),vars_len:0,profile:0,proto_num:0,stream:std::ptr::null_mut(),diagnostic_mode:0},
+            response:NativeResponse::default(),timer:None,ticket:0,generation:0});
+        let j=&f.job;let scratch=&mut f.scratch;
+        let fields=[&j.method,&j.uri,&j.query,&j.content_type,&j.cookie,&j.authorization];
+        let size=fields.iter().map(|s|s.len()+1).sum::<usize>()+j.vars.iter().map(|(k,v)|k.len()+v.len()+2).sum::<usize>();
+        scratch.bytes.reserve(size);scratch.vars.reserve(j.vars.len());
+        let [method,uri,query,content_type,cookie,authorization]=fields.map(|s|push_c(&mut scratch.bytes,s));
+        for(k,v) in &j.vars{scratch.vars.push(Var{name:push_c(&mut scratch.bytes,k),value:push_c(&mut scratch.bytes,v)});}
+        f.request=NativeRequest{method,uri,query,script:j.script.native.as_ptr(),content_type,cookie,authorization,
+            body:j.body.as_ptr(),body_len:j.body.len(),vars:scratch.vars.as_ptr(),vars_len:scratch.vars.len(),
+            profile:0,proto_num:j.proto_num,stream:std::ptr::null_mut(),diagnostic_mode:j.telemetry.as_ref().map_or(0,|(log,_)|log.diagnostic_mode())};
+        f
+    }
+    fn closed(&self)->bool{self.job.reply.as_ref().is_none_or(|r|r.is_closed())}
+    fn arm(&mut self,id:usize,generations:&mut [u64;CAP],wait:i32){
+        assert!((1..=2000).contains(&wait)&&self.timer.is_none());
+        generations[id]=generations[id].checked_add(1).expect("operation generation exhausted");
+        self.generation=generations[id];
+        let fd=unsafe{libc::timerfd_create(libc::CLOCK_MONOTONIC,libc::TFD_CLOEXEC|libc::TFD_NONBLOCK)};
+        assert!(fd>=0);
+        let fd=unsafe{OwnedFd::from_raw_fd(fd)};
+        let ts=libc::itimerspec{it_interval:libc::timespec{tv_sec:0,tv_nsec:0},
+            it_value:libc::timespec{tv_sec:(wait/1000) as _,tv_nsec:((wait%1000)*1_000_000) as _}};
+        assert_eq!(unsafe{libc::timerfd_settime(fd.as_raw_fd(),0,&ts,std::ptr::null_mut())},0);
+        self.ticket=broker::isekai_ready_submit(id as u32,self.generation,fd.as_raw_fd(),5000);
+        assert_ne!(self.ticket,0);self.timer=Some(fd);
+    }
+    fn complete(mut self:Box<Self>,id:usize,abandoned:bool){
+        assert!(self.timer.is_none());
+        let rc=unsafe{pr_fixed32_end(id as i32)};
+        let out=&mut self.response;
+        let status=StatusCode::from_u16(out.status as u16).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+        let body=copy_bytes(out.body,out.body_len);let headers=copy_bytes(out.headers,out.headers_len);
+        if let Some((log,request_id))=&self.job.telemetry{
+            if out.diagnostic_count!=0{log.php_diagnostics(request_id,out.diagnostic_count);}
+            if out.execution_failed!=0||rc!=0{log.runtime("php_execution_failed",Some(request_id));}
+        }
+        unsafe{pr_free(out)};
+        self.scratch.bytes.fill(0);self.scratch.vars.clear();
+        if abandoned{return}
+        let body_len=body.len();
+        let mut r=if rc!=0{plain(StatusCode::INTERNAL_SERVER_ERROR,"PHP response exceeded limit")}
+            else{response_headers(status,&headers,admitted_body(body,self.job._admission.clone()))};
+        if rc==0&&self.job.method=="HEAD"&&!status.is_informational()&&status!=StatusCode::NO_CONTENT&&status!=StatusCode::NOT_MODIFIED{
+            r.headers_mut().insert(header::CONTENT_LENGTH,HeaderValue::from_str(&body_len.to_string()).unwrap());
+        }
+        if let Some(tx)=self.job.reply.take(){let _=tx.send(r);}
+    }
+}
+pub fn run(rx:crossbeam_channel::Receiver<Job>,ready:std::sync::mpsc::SyncSender<()>){
+    // Any unexpected native or Rust failure must not leave live detached
+    // request state in a running process. The caller also checks worker join.
+    struct FailClosed;
+    impl Drop for FailClosed{fn drop(&mut self){if std::thread::panicking(){std::process::abort()}}}
+    let _guard=FailClosed;
+    assert_eq!(unsafe{pr_fixed32_root_init()},1);
+    assert_eq!(broker::isekai_ready_init(),1);
+    println!("SAKER_FIXED32_MAIN_READY capacity=32");
+    ready.send(()).unwrap();
+    let mut slots:[Option<Box<Frame>>;CAP]=std::array::from_fn(|_|None);
+    let mut generations=[0u64;CAP];let mut closed=false;
+    let(mut admitted,mut completed,mut abandoned,mut peak)=(0u64,0u64,0u64,0usize);
+    loop{
+        for id in 0..CAP{
+            if slots[id].as_ref().is_some_and(|f|f.closed()){
+                let mut f=slots[id].take().unwrap();
+                assert_eq!(broker::isekai_ready_cancel(id as u32,f.generation,f.ticket),1);
+                f.timer.take();
+                assert_eq!(unsafe{pr_fixed32_resume(id as i32,1)},0);
+                f.complete(id,true);abandoned+=1;
+            }
+        }
+        while !closed{
+            let Some(id)=slots.iter().position(Option::is_none) else{break};
+            let active=slots.iter().any(Option::is_some);
+            let job=if active{match rx.try_recv(){Ok(j)=>Some(j),Err(crossbeam_channel::TryRecvError::Empty)=>None,Err(crossbeam_channel::TryRecvError::Disconnected)=>{closed=true;None}}}
+            else{match rx.recv(){Ok(j)=>Some(j),Err(_)=>{closed=true;None}}};
+            let Some(job)=job else{break};
+            if job.reply.as_ref().is_none_or(|r|r.is_closed()){continue}
+            let mut f=Frame::new(job);admitted+=1;
+            let wait=unsafe{pr_fixed32_begin(id as i32,&f.request,&mut f.response)};
+            if wait==0{f.complete(id,false);completed+=1}
+            else{f.arm(id,&mut generations,wait);slots[id]=Some(f);peak=peak.max(slots.iter().filter(|x|x.is_some()).count());}
+        }
+        if slots.iter().all(Option::is_none){if closed{break}continue}
+        let(mut id,mut generation,mut ticket,mut status)=(0,0,0,-1);
+        match unsafe{broker::isekai_ready_take(2,&mut id,&mut generation,&mut ticket,&mut status)}{
+            0=>{},1=>{
+                let id=id as usize;assert!(id<CAP);
+                let mut f=slots[id].take().expect("completion without live slot");
+                assert_eq!((generation,ticket),(f.generation,f.ticket));
+                let fd=f.timer.take().unwrap();
+                assert_eq!(status,1,"unexpected readiness failure");
+                let mut ticks=0u64;
+                assert_eq!(unsafe{libc::read(fd.as_raw_fd(),(&mut ticks as *mut u64).cast(),8)},8);
+                assert_eq!(ticks,1);drop(fd);
+                let cancel=f.closed();
+                let wait=unsafe{pr_fixed32_resume(id as i32,i32::from(cancel))};
+                if wait==0{f.complete(id,cancel);if cancel{abandoned+=1}else{completed+=1}}
+                else{assert!(!cancel);f.arm(id,&mut generations,wait);slots[id]=Some(f);}
+            },_=>panic!("invalid broker result")
+        }
+    }
+    assert_eq!(broker::isekai_ready_pending(),0);assert_eq!(broker::isekai_ready_shutdown(),1);
+    unsafe{pr_fixed32_root_shutdown()};
+    assert_eq!(admitted,completed+abandoned);
+    println!("SAKER_FIXED32_MAIN_DRAINED admitted={admitted} completed={completed} abandoned={abandoned} peak={peak}");
+}
