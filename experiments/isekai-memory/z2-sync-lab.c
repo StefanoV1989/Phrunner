@@ -48,7 +48,7 @@ int main(void){
  struct uffdio_api api={.api=UFFD_API,.features=UFFD_FEATURE_PAGEFAULT_FLAG_WP};C(ioctl(fd,UFFDIO_API,&api)==0);C(api.features&UFFD_FEATURE_PAGEFAULT_FLAG_WP);
  struct uffdio_register reg={.range={.start=(uintptr_t)base,.len=N*P},.mode=UFFDIO_REGISTER_MODE_WP};C(ioctl(fd,UFFDIO_REGISTER,&reg)==0);
  pthread_t t;C(!pthread_create(&t,NULL,handler,NULL));
- for(unsigned verify=0;verify<=1;verify++) for(unsigned k=8;k<=128;k*=2){
+ for(unsigned verify=0;verify<=1;verify++) for(unsigned k=8;k<=1024;k*=2){
   protect((uintptr_t)base,N*P,1);for(unsigned i=0;i<N/64;i++)atomic_store(&bits[i],0);
   struct timespec a,b,c,d;clock_gettime(CLOCK_PROCESS_CPUTIME_ID,&c);clock_gettime(CLOCK_MONOTONIC,&a);
   for(unsigned job=0;job<4*k;job++){
