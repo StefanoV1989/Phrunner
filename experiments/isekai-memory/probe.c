@@ -109,7 +109,7 @@ static _Thread_local bool resident_reset,tracked_reset,tracked_verify;
 static _Thread_local unsigned epoch_k,owner_rank,scan_vec_limit,native_copy_mode;
 static _Thread_local bool native_census,scan_detail;
 static _Thread_local unsigned prefix_mask,map_mode;
-static _Thread_local bool map_census,mm_census,mm_split;
+static _Thread_local bool map_census,mm_census,mm_split,mm_exact;
 static _Thread_local uint64_t map_calls,map_slots,map_changed,map_zero_filled,map_nonzero_changed,map_tail_slots,map_tail_nonzero,map_copied,map_high,map_moves;
 static _Thread_local uint64_t density_pages[3],density_lines[3],density_bytes[3],density_diff[3],density_alloc_overlap[3],density_alloc_only,mm_observed;
 static _Thread_local void *last_map_real;
@@ -147,6 +147,7 @@ static void epoch_config(void){
         map_mode=!strcmp(s,"equal")?1:!strcmp(s,"block256")?256:!strcmp(s,"block4096")?4096:0;
     }
     map_census=getenv("TENSEI_MAP_CENSUS")&&!strcmp(getenv("TENSEI_MAP_CENSUS"),"1");
+    mm_exact=getenv("TENSEI_MM_EXACT")&&!strcmp(getenv("TENSEI_MM_EXACT"),"1");
     mm_split=getenv("TENSEI_MM_SPLIT")&&!strcmp(getenv("TENSEI_MM_SPLIT"),"1");
     mm_census=mm_split||(getenv("TENSEI_MM_CENSUS")&&!strcmp(getenv("TENSEI_MM_CENSUS"),"1"));
     CHECK(!mm_census||epoch_k,"allocator census requires tracked epoch");
@@ -643,7 +644,14 @@ static void epoch_restore(arena *a,size_t len){
         struct page_region *r=&a->dirty_regions[i];
         size_t off=r->start-(uintptr_t)a->track_base,bytes=r->end-r->start;
         size_t copy=off<a->image_len?a->image_len-off:0;if(copy>bytes)copy=bytes;
-        if(copy)memcpy(a->track_base+off,a->resident_image+off,copy);
+        if(copy){
+            if(!mm_exact)memcpy(a->track_base+off,a->resident_image+off,copy);
+            else for(size_t j=0;j<copy;j+=4096){
+                size_t z=copy-j<4096?copy-j:4096;
+                if(memcmp(a->track_base+off+j,a->resident_image+off+j,z))
+                    memcpy(a->track_base+off+j,a->resident_image+off+j,z);
+            }
+        }
         if(copy<bytes)memset(a->track_base+off+copy,0,bytes-copy);
         if(off<a->prefix){size_t n=a->prefix-off;prefix_copied+=n<bytes?n:bytes;}
     }
