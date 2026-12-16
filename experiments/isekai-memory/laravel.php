@@ -30,13 +30,20 @@ function tensei_http_dispatch(string $method,string $uri,string $body,array $hea
     if($method==='POST'&&str_starts_with($server['CONTENT_TYPE']??'','application/x-www-form-urlencoded'))parse_str($body,$form);
     $request=Request::create($uri,$method,$form,$cookies,[],$server,$body);
     $kernel=$GLOBALS['tensei_laravel_kernel'];
+    static $detail=null;
+    $detail??=getenv('TENSEI_DETAIL')==='1';
+    if($detail)$t=hrtime(true);
     $response=$kernel->handle($request);
+    if($detail){$handle=hrtime(true)-$t;$t=hrtime(true);}
     $kernel->terminate($request,$response);
+    if($detail)$terminate=hrtime(true)-$t;
     $content=$response->getContent();
     if(!is_string($content))throw new RuntimeException('Streaming unsupported');
     $out=[];
     foreach($response->headers->all() as $name=>$values)foreach($values as $value)$out[]=[$name,$value];
-    return [$response->getStatusCode(),$out,$content];
+    // Fourth field is the existing C profiling contract. Laravel does not
+    // call the Symfony fixture reset hook; report zero, not a fabricated count.
+    return $detail?[$response->getStatusCode(),$out,$content,[$handle,$terminate,0]]:[$response->getStatusCode(),$out,$content];
 }
 if(getenv('TENSEI_RESET_MODE')==='disposable')return;
 for($i=0;$i<64;$i++){
