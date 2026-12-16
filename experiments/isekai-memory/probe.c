@@ -61,6 +61,8 @@ extern int tensei_pcre_quiesce(HashTable*);
 extern void tensei_pcre_restore_cache(const HashTable*);
 extern void *tensei_hash_bind(HashTable*,void*,size_t);
 extern int tensei_hash_unbind(HashTable*,void*,void*,size_t);
+extern int tensei_mm_split_begin(zend_mm_heap*,void*,size_t,const unsigned char*);
+extern int tensei_mm_split_end(zend_mm_heap*);
 extern int tensei_mm_seal_pages(zend_mm_heap*,void*,size_t,unsigned char*);
 extern void tensei_mm_observe(zend_mm_heap*,void(*)(void*,unsigned,void*,size_t,unsigned),void*);
 
@@ -107,7 +109,7 @@ static _Thread_local bool resident_reset,tracked_reset,tracked_verify;
 static _Thread_local unsigned epoch_k,owner_rank,scan_vec_limit,native_copy_mode;
 static _Thread_local bool native_census,scan_detail;
 static _Thread_local unsigned prefix_mask,map_mode;
-static _Thread_local bool map_census,mm_census;
+static _Thread_local bool map_census,mm_census,mm_split;
 static _Thread_local uint64_t map_calls,map_slots,map_changed,map_zero_filled,map_nonzero_changed,map_tail_slots,map_tail_nonzero,map_copied,map_high,map_moves;
 static _Thread_local uint64_t density_pages[3],density_lines[3],density_bytes[3],density_diff[3],density_alloc_overlap[3],density_alloc_only,mm_observed;
 static _Thread_local void *last_map_real;
@@ -145,7 +147,8 @@ static void epoch_config(void){
         map_mode=!strcmp(s,"equal")?1:!strcmp(s,"block256")?256:!strcmp(s,"block4096")?4096:0;
     }
     map_census=getenv("TENSEI_MAP_CENSUS")&&!strcmp(getenv("TENSEI_MAP_CENSUS"),"1");
-    mm_census=getenv("TENSEI_MM_CENSUS")&&!strcmp(getenv("TENSEI_MM_CENSUS"),"1");
+    mm_split=getenv("TENSEI_MM_SPLIT")&&!strcmp(getenv("TENSEI_MM_SPLIT"),"1");
+    mm_census=mm_split||(getenv("TENSEI_MM_CENSUS")&&!strcmp(getenv("TENSEI_MM_CENSUS"),"1"));
     CHECK(!mm_census||epoch_k,"allocator census requires tracked epoch");
 }
 static _Thread_local bool block_reset,bulk_reset,light_verify,restore_sample;
@@ -550,8 +553,10 @@ static void mm_begin(arena *a){
     CHECK(a->mm_touched,"allocator census storage");
     memset(a->mm_touched,0,CAPACITY/4096);
     tensei_mm_observe(a->heap,mm_note,a);
+    if(mm_split)CHECK(tensei_mm_split_begin(a->heap,a->base,CAPACITY,a->mm_sealed),"Z1b split begin");
 }
 static void mm_end(arena *a){
+    if(mm_split)CHECK(tensei_mm_split_end(a->heap),"Z1b split end");
     if(mm_census)tensei_mm_observe(NULL,NULL,NULL);
     (void)a;
 }
