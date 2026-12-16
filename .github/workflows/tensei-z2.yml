@@ -33,6 +33,11 @@ jobs:
           git worktree add --detach "$RUNNER_TEMP/b0-src" f4d6023800468479be2c1005336fbf03e64f367c
           git worktree add --detach "$RUNNER_TEMP/b1-src" 6ffb903d179b17e05dee202c687b27c94d718709
           mkdir -p "$workspace/z2-build" "$workspace/z2-results"
+          cargo generate-lockfile --manifest-path "$RUNNER_TEMP/b0-src/experiments/isekai-memory/http/Cargo.toml"
+          cp "$RUNNER_TEMP/b0-src/experiments/isekai-memory/http/Cargo.lock" "$RUNNER_TEMP/b1-src/experiments/isekai-memory/http/Cargo.lock"
+          cp "$RUNNER_TEMP/b0-src/experiments/isekai-memory/http/Cargo.lock" "$workspace/z2-results/Cargo.lock"
+          sha256sum "$workspace/z2-results/Cargo.lock"
+
           for arm in b0 b1; do
             src="$RUNNER_TEMP/$arm-src"
             root="$workspace/z2-build/$arm"
