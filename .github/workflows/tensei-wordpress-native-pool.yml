@@ -379,3 +379,5 @@ jobs:
 # Verify post-install cookie issuance in stock PHP and resident PHP before native gates.
 
 # Native mysqli handshake diagnostic before resident seal.
+
+# mysqli allocator-only compatibility with native lease boundary checks.
