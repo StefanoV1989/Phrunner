@@ -79,6 +79,18 @@ with tempfile.TemporaryDirectory(prefix='tensei-http-') as td:
                     headers={'X-Fixture-Identity':token,'Content-Type':'application/json'} if token else {}
                     rows.append(call(dict(path='/__sandbox/epoch/cold?canary=epoch',method=method,body='{"payload":"body"}' if token else None,headers=headers,expected_json=dict(previous=None,identity=token,route='cold',kernel_binding=True,method=method,query='epoch',body='body' if token else None))))
                 call(dict(path='/__sandbox/epoch/cold',method='DELETE',status=405))
+            if gate_only and os.environ.get('TENSEI_Z2_LONG_GATE')=='1':
+                k=int(os.environ['TENSEI_TRACKED_EPOCH'])
+                counts={str(i):0 for i in range(owners)}
+                for _,owner in rows:counts[owner]+=1
+                for batch in range(12*owners+8):
+                    if min(counts.values())>=3*k+2:break
+                    with concurrent.futures.ThreadPoolExecutor(max_workers=16) as pool:
+                        extra=list(pool.map(call,[cases[i%len(cases)] for i in range(max(64,2*k))]))
+                    rows+=extra
+                    for _,owner in extra:counts[owner]+=1
+                assert min(counts.values())>=3*k+2,counts
+                print('TENSEI_Z2_OWNER_COVERAGE',json.dumps(counts),flush=True)
             boots={}
             fresh=set();fresh_autos=set()
             for row,owner in rows:
@@ -155,6 +167,11 @@ with tempfile.TemporaryDirectory(prefix='tensei-http-') as td:
     if mode.startswith('tracked'):
         assert text.count('TENSEI_TRACKED_READY')==owners and text.count('TENSEI_TRACKED_PROFILE')==owners,text[-12000:]
     metrics=parse_windows(text,owners)
+    if gate_only and os.environ.get('TENSEI_Z2_LONG_GATE')=='1':
+        for owner in range(owners):
+            records=[line for line in text.splitlines() if 'TENSEI_PHASE ' in line and f'owner={owner} ' in line]
+            assert sum(int(re.search(r'\brearmed=(\d+)',line).group(1)) for line in records)>=3, (owner,records)
+
     if os.environ.get('TENSEI_TRACKED_EPOCH') and os.environ.get('TENSEI_PHASE_TELEMETRY')!='0':assert metrics['phase'],'missing phase telemetry'
     for row in samples:
         w=row['window'];q=metrics['ingress'][w]
