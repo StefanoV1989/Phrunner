@@ -15,8 +15,27 @@ jobs:
   reference:
     runs-on: ubuntu-24.04
     timeout-minutes: 240
+    env:
+      COMPOSER_CACHE_DIR: ${{ runner.temp }}/z27-composer-cache
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/cache/restore@v4
+        id: cargo-downloads
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: tensei-cargo-downloads-v1-${{ runner.os }}-${{ runner.arch }}-${{ github.sha }}
+          restore-keys: |
+            tensei-cargo-downloads-v1-${{ runner.os }}-${{ runner.arch }}-
+      - uses: actions/cache/restore@v4
+        id: composer-downloads
+        with:
+          path: ${{ runner.temp }}/z27-composer-cache
+          key: tensei-composer-downloads-v1-${{ runner.os }}-${{ github.sha }}
+          restore-keys: |
+            tensei-composer-downloads-v1-${{ runner.os }}-
       - name: Validate driver
         run: python3 -m py_compile experiments/isekai-memory/z2-suite.py experiments/isekai-memory/z27-lto.py
       - name: Install full PHP SDK dependencies
@@ -291,6 +310,19 @@ jobs:
           ulimit -c 0
           { uname -a; lscpu; cc --version; rustc -Vv; sha256sum z2-results/composer.lock; } > z2-results/host.txt
           Z27_ARMS=rustlto,phppgo,combined python3 -u experiments/isekai-memory/z27-lto.py z2-build "$RUNNER_TEMP/framework-app" "$RUNNER_TEMP/framework-suite.json" z2-results
+      - uses: actions/cache/save@v4
+        if: always() && steps.cargo-downloads.outputs.cache-hit != 'true'
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: ${{ steps.cargo-downloads.outputs.cache-primary-key }}
+      - uses: actions/cache/save@v4
+        if: always() && steps.composer-downloads.outputs.cache-hit != 'true'
+        with:
+          path: ${{ runner.temp }}/z27-composer-cache
+          key: ${{ steps.composer-downloads.outputs.cache-primary-key }}
       - uses: actions/upload-artifact@v4
         if: always()
         with:
