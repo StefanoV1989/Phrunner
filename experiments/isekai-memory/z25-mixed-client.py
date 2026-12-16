@@ -168,7 +168,7 @@ with tempfile.TemporaryDirectory(prefix='tensei-http-') as td:
         assert text.count('TENSEI_DISPOSABLE_PROFILE')==owners,text[-12000:]
     if mode.startswith('tracked'):
         assert text.count('TENSEI_TRACKED_READY')==owners and text.count('TENSEI_TRACKED_PROFILE')==owners,text[-12000:]
-    metrics=parse_windows(text,owners)
+    metrics=parse_windows(text,owners,adaptive=os.environ.get('TENSEI_Z25_ADAPTIVE')=='1')
     if gate_only and os.environ.get('TENSEI_Z2_LONG_GATE')=='1':
         for owner in range(owners):
             records=[line for line in text.splitlines() if 'TENSEI_PHASE ' in line and f'owner={owner} ' in line]
