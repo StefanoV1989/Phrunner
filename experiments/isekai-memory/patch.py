@@ -396,3 +396,44 @@ ZEND_API int tensei_mm_seal_pages(zend_mm_heap *heap, void *base, size_t capacit
 #endif
 '''
 p.write_text(s)
+
+# Z1b.1: experimental small-bin separation. Full snapshot restore remains
+# authoritative. Quarantine frees of seal-allocated small slots until rollback.
+p=root/'Zend/zend_alloc.c';s=p.read_text()
+marker='static zend_always_inline void zend_mm_free_small('
+assert s.count(marker)==1
+s=s.replace(marker,r'''
+#ifdef ZTS
+ZEND_TLS zend_mm_heap *tensei_split_heap;
+ZEND_TLS uintptr_t tensei_split_base;
+ZEND_TLS size_t tensei_split_capacity;
+ZEND_TLS const unsigned char *tensei_split_classes;
+ZEND_API int tensei_mm_split_begin(zend_mm_heap *heap,void *base,size_t capacity,const unsigned char *classes)
+{
+    if(!heap||!base||!classes||tensei_split_heap||capacity<ZEND_MM_CHUNK_SIZE)return 0;
+    tensei_split_heap=heap;tensei_split_base=(uintptr_t)base;
+    tensei_split_capacity=capacity;tensei_split_classes=classes;
+    memset(heap->free_slot,0,sizeof(heap->free_slot));
+    return 1;
+}
+ZEND_API int tensei_mm_split_end(zend_mm_heap *heap)
+{
+    if(heap!=tensei_split_heap)return 0;
+    tensei_split_heap=NULL;tensei_split_classes=NULL;
+    return 1;
+}
+static zend_always_inline int tensei_split_quarantine(zend_mm_heap *heap,void *ptr)
+{
+    uintptr_t q=(uintptr_t)ptr;
+    return UNEXPECTED(heap==tensei_split_heap&&q>=tensei_split_base&&
+        q-tensei_split_base<tensei_split_capacity&&
+        tensei_split_classes[(q-tensei_split_base)/ZEND_MM_PAGE_SIZE]==3);
+}
+#else
+#define tensei_split_quarantine(h,p) 0
+#endif
+'''+marker)
+old='\ttensei_mm_note(heap,1,ptr,bin_data_size[bin_num],bin_num);\n\tp = (zend_mm_free_slot*)ptr;'
+assert s.count(old)==1
+s=s.replace(old,old.replace('\n\tp =','\n\tif (tensei_split_quarantine(heap,ptr)) return;\n\tp ='))
+p.write_text(s)
