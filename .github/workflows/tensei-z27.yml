@@ -24,6 +24,17 @@ jobs:
           set -euo pipefail
           sudo apt-get -o Acquire::Retries=3 update
           sudo apt-get install -y build-essential pkg-config autoconf bison re2c curl xz-utils libxml2-dev libssl-dev libcurl4-openssl-dev libonig-dev libicu-dev libpq-dev libzip-dev libjpeg-dev libpng-dev libfreetype6-dev libsodium-dev libsqlite3-dev zlib1g-dev wrk gdb
+      - name: Fingerprint PHP SDK
+        id: sdk-key
+        run: |
+          set -euo pipefail
+          fingerprint=$({ gcc --version; ld --version; dpkg-query -W -f='${Package}=${Version}\n' | LC_ALL=C sort; sha256sum .github/workflows/tensei-z27.yml; printf '%s\n' "$GITHUB_WORKSPACE"; } | sha256sum | cut -d' ' -f1)
+          echo "fingerprint=$fingerprint" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache/restore@v4
+        id: php-sdk
+        with:
+          path: z2-build/b2/php
+          key: tensei-z27-php-8.5.13-b2-${{ runner.os }}-${{ runner.arch }}-${{ steps.sdk-key.outputs.fingerprint }}
       - name: Build independent reference SDKs and gateways
         run: |
           set -euo pipefail
@@ -69,7 +80,8 @@ jobs:
             root="$workspace/z2-build/$arm"
             mkdir -p "$root"
             cd "$root"
-            if [[ "$arm" == b2 || "$arm" == phplto ]]; then
+            if [[ "$arm" == b2 ]]; then
+            if [[ ! -x "$root/php/bin/php-config" || ! -x "$root/php/bin/php" ]]; then
             curl -fL --retry 3 https://www.php.net/distributions/php-8.5.13.tar.xz -o php.tar.xz
             echo '607602acaf0c3061818e9916ec44a058e8b3d43959a83862b9cd3ec7bf5b785f  php.tar.xz' | sha256sum -c -
             tar -xf php.tar.xz
@@ -83,6 +95,8 @@ jobs:
             fi
             make -j"$(nproc)"
             make install
+            fi
+            "$root/php/bin/php" -n -r 'if (PHP_VERSION !== "8.5.13" || !PHP_ZTS) exit(1);'
             else
               sdk=b2; if [[ "$arm" == bothlto ]]; then sdk=phplto; fi
               ln -s "$workspace/z2-build/$sdk/php" "$root/php"
@@ -92,6 +106,11 @@ jobs:
             PHP_CONFIG="$root/php/bin/php-config" CARGO_TARGET_DIR="$root/target" cargo build --locked --manifest-path "$src/experiments/isekai-memory/http/Cargo.toml" --release
             { git -C "$src" rev-parse HEAD; "$root/php/bin/php-config" --configure-options; sha256sum "$root/php/bin/php" "$root/target/release/tensei-http-probe"; } > "$workspace/z2-results/$arm-provenance.txt"
           done
+      - uses: actions/cache/save@v4
+        if: steps.php-sdk.outputs.cache-hit != 'true'
+        with:
+          path: z2-build/b2/php
+          key: ${{ steps.php-sdk.outputs.cache-primary-key }}
       - uses: actions/download-artifact@v4
         with:
           name: fixed32-runtime
