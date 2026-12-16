@@ -186,11 +186,16 @@ jobs:
           profile="$RUNNER_TEMP/z27-php-profile"
           cd "$root/php-8.5.13"
           make clean
-          CFLAGS="-O2 -fprofile-use=$profile -fprofile-correction" LDFLAGS="" ./configure --prefix="$root/php" --enable-zts --enable-embed=static --disable-cgi --without-pear --with-openssl --with-curl --with-zlib --enable-mbstring --enable-bcmath --enable-intl --with-mysqli=mysqlnd --with-pdo-mysql=mysqlnd --with-pdo-pgsql --with-pgsql --with-zip --enable-gd --with-jpeg --with-freetype --with-sodium --enable-exif --enable-sockets
-          make -j"$(nproc)" 2>&1 | tee "$workspace/z2-results/php-pgo-build.log"
+          trap 'cp -f config.log "$workspace/z2-results/php-pgo-config.log" || true' ERR
+          CFLAGS="-O2" LDFLAGS="" ./configure --prefix="$root/php" --enable-zts --enable-embed=static --disable-cgi --without-pear --with-openssl --with-curl --with-zlib --enable-mbstring --enable-bcmath --enable-intl --with-mysqli=mysqlnd --with-pdo-mysql=mysqlnd --with-pdo-pgsql --with-pgsql --with-zip --enable-gd --with-jpeg --with-freetype --with-sodium --enable-exif --enable-sockets
+          # Configure probes are unprofiled; apply PGO only to real compilation units.
+          test -n "$(find "$profile" -name '*.gcda' -type f -size +0c -print -quit)"
+          make -j"$(nproc)" CFLAGS="-O2 -fprofile-use=$profile -fprofile-correction" CFLAGS_CLEAN="-O2 -fprofile-use=$profile -fprofile-correction" 2>&1 | tee "$workspace/z2-results/php-pgo-build.log"
           make install
           "$root/php/bin/php" -n -r 'if (PHP_VERSION !== "8.5.13" || !PHP_ZTS) exit(1);'
           if grep -E 'Zend/(zend_execute|zend_alloc)\\.c:.*profile.*not found' "$workspace/z2-results/php-pgo-build.log"; then exit 1; fi
+          cp config.log "$workspace/z2-results/php-pgo-config.log"
+          trap - ERR
           cd "$workspace"
           mkdir -p z2-build/phppgo
           ln -s "$root/php" z2-build/phppgo/php
