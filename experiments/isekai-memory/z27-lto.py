@@ -28,7 +28,12 @@ def run(label,arm,extra):
     return json.loads((dest/'samples.json').read_text()) if not extra.get('TENSEI_GATE_ONLY') else None
 try:
     vendor(True)
+    if os.environ.get('Z27_TRAIN_ONLY')=='1':
+        for o in (1,4):
+            run(f'pgo-train-{o}','rusttrain',dict(TENSEI_GATE_ONLY=1,TENSEI_Z2_LONG_GATE=1,TENSEI_RESET_MODE='tracked-verified',TENSEI_TRACKED_EPOCH=128,TENSEI_OWNERS=o,TENSEI_MAP_COPY='block256'))
+        sys.exit(0)
     names=os.environ.get('Z27_ARMS','b2,rustlto').split(',')
+    reference=names[0]
     for arm in names:
         for k in (1,128):
             for o in (1,4):
@@ -45,9 +50,9 @@ try:
     for arm in names:
         report[arm]={}
         for c in (1,64):
-            pairs=[(next(x for x in b[arm] if x['concurrency']==c),next(x for x in b['b2'] if x['concurrency']==c)) for b in raw]
+            pairs=[(next(x for x in b[arm] if x['concurrency']==c),next(x for x in b[reference] if x['concurrency']==c)) for b in raw]
             report[arm][str(c)]={m:dict(absolute=statistics.median(a[m] for a,b in pairs),ratio=statistics.median(a[m]/b[m] for a,b in pairs)) for m in ('rps','cpu_us_per_response','p99_ms')}
-    print('TENSEI_Z27_LTO',json.dumps(report),flush=True)
+    print('TENSEI_Z27_RESULT',json.dumps(report),flush=True)
     (out/'lto-summary.json').write_text(json.dumps(report,indent=2))
 finally:
     vendor(False)
