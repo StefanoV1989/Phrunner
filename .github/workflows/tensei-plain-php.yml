@@ -341,7 +341,15 @@ jobs:
           python3 -m py_compile experiments/isekai-memory/plain-php-client.py
           z2-build/combined/php/bin/php -n -l adapters/runtime/src/Runtime.php
           z2-build/combined/php/bin/php -n -l experiments/isekai-memory/plain-php.php
+          # Runner-local network settings: avoid ephemeral-port exhaustion during sustained fresh DB connections.
+          if [[ "$PLAIN_DB" == mysql ]]; then
+            sysctl net.ipv4.ip_local_port_range net.ipv4.tcp_tw_reuse | tee z2-results/network-before.txt
+            sudo sysctl -w net.ipv4.ip_local_port_range="10240 65535"
+            sudo sysctl -w net.ipv4.tcp_tw_reuse=2
+            sysctl net.ipv4.ip_local_port_range net.ipv4.tcp_tw_reuse | tee z2-results/network-active.txt
+          fi
           python3 -u experiments/isekai-memory/plain-php-db.py "$PLAIN_DB" z2-results
+          if [[ "$PLAIN_DB" == mysql ]]; then ss -ltnp | grep "127.0.0.1:13306" ; fi
           { uname -a; lscpu; cc --version; rustc -Vv; } > z2-results/host.txt
       - name: Verify plain PHP runtime and measure same-host API workloads
         env:
