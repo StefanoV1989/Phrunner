@@ -437,3 +437,27 @@ old='\ttensei_mm_note(heap,1,ptr,bin_data_size[bin_num],bin_num);\n\tp = (zend_m
 assert s.count(old)==1
 s=s.replace(old,old.replace('\n\tp =','\n\tif (tensei_split_quarantine(heap,ptr)) return;\n\tp ='))
 p.write_text(s)
+
+# Z1b.2: quarantine seal-owned large runs, including realloc shrink/grow.
+# Keep full rollback; do not change huge allocation semantics.
+p=root/'Zend/zend_alloc.c';s=p.read_text()
+a=s.index('#ifdef ZTS\nZEND_TLS zend_mm_heap *tensei_split_heap;')
+b=s.index('static zend_always_inline void zend_mm_free_small(',a)
+block=s[a:b];s=s[:a]+s[b:]
+marker='static zend_always_inline void zend_mm_free_large('
+assert s.count(marker)==1
+s=s.replace(marker,block+marker)
+a=s.index(marker);b=s.index('/**************/',a)
+part=s[a:b]
+old='\tzend_mm_free_pages(heap, chunk, page_num, pages_count);'
+assert part.count(old)==1
+part=part.replace(old,'\tif (tensei_split_quarantine(heap,(char*)chunk+(size_t)page_num*ZEND_MM_PAGE_SIZE)) return;\n'+old)
+s=s[:a]+part+s[b:]
+a=s.index('static zend_always_inline void *zend_mm_realloc_heap(')
+b=s.index('/*********************/',a)
+part=s[a:b]
+old='if (size > ZEND_MM_MAX_SMALL_SIZE && size <= ZEND_MM_MAX_LARGE_SIZE) {'
+assert part.count(old)==1
+part=part.replace(old,'if (!tensei_split_quarantine(heap,ptr) && size > ZEND_MM_MAX_SMALL_SIZE && size <= ZEND_MM_MAX_LARGE_SIZE) {')
+s=s[:a]+part+s[b:]
+p.write_text(s)
