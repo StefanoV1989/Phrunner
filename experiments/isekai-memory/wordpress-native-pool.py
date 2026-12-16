@@ -13,7 +13,7 @@ here=pathlib.Path(__file__).resolve().parent
 allowed=sorted(os.sched_getaffinity(0));assert len(allowed)>=4
 cpus=','.join(map(str,allowed[:4]));client=','.join(map(str,allowed[4:8] or allowed[:4]))
 ini=out/'php.ini'
-ini.write_text('memory_limit=128M\nmax_execution_time=0\nmax_input_time=-1\nopcache.enable=1\nopcache.enable_cli=1\nopcache.validate_timestamps=0\nopcache.file_update_protection=0\nopcache.memory_consumption=128\nopcache.jit=tracing\nopcache.jit_buffer_size=128M\nsession.auto_start=0\nvariables_order=GPCS\ndisplay_errors=0\nlog_errors=1\nrealpath_cache_size=0\n')
+ini.write_text('memory_limit=128M\nmax_execution_time=0\nmax_input_time=-1\nopcache.enable=1\nopcache.enable_cli=1\nopcache.validate_timestamps=0\nopcache.file_update_protection=0\nopcache.memory_consumption=128\nopcache.jit=tracing\nopcache.jit_buffer_size=128M\nsession.auto_start=0\nvariables_order=GPCS\ndisplay_errors=0\nlog_errors=1\nrealpath_cache_size=0\nmysqli.allow_persistent=0\n')
 env={k:v for k,v in os.environ.items() if not k.startswith('TENSEI_')}
 env.update(PHP_INI_SCAN_DIR='',USE_ZEND_ALLOC='1',SAKER_EXPERIMENTAL_FIXED32_ACCELERATOR='1',TENSEI_APP=str(app),TENSEI_BOOTSTRAP=str(here/'wordpress.php'),TENSEI_NATIVE_PREFIX='all',TENSEI_SCAN_VEC='128',TENSEI_MAP_COPY='block256',TENSEI_MM_SPLIT='0',TENSEI_MM_EXACT='0',TENSEI_MM_CENSUS='0')
 # Distinguish fixture/lifecycle authentication failure from native restoration.
@@ -34,7 +34,7 @@ def run(label,mode,owners,k,timed=False,order=0,native=False):
     for key in list(e):
         if key.startswith('PHRUNNER_NATIVE_') or key.startswith('PHRUNNER_PROXY_') or key.startswith('PHRUNNER_DB_'):e.pop(key)
     if native:
-        e.update(PHRUNNER_NATIVE_MYSQL='1',PHRUNNER_NATIVE_BATCH_RESET='1',PHRUNNER_NATIVE_PHYSICAL='1',PHRUNNER_NATIVE_MYSQL_POLL_READ='1',PHRUNNER_PROXY_SCOPED_DEFAULT_SCHEMA='1',PHRUNNER_PROXY_UPSTREAM='127.0.0.1:13306',PHRUNNER_PROXY_USER='wordpress',PHRUNNER_PROXY_DB='wordpress',PHRUNNER_PROXY_PASSWORD='tensekai-ci-fixture-only',PHRUNNER_PROXY_UPSTREAM_PASSWORD='tensekai-ci-fixture-only',PHRUNNER_PROXY_MAX='8',TENSEI_BOOTSTRAP=str(here/'wordpress-native-pool-bootstrap.php'))
+        e.update(PHRUNNER_NATIVE_MYSQL='1',PHRUNNER_NATIVE_CI_MYSQLI_ALLOCATOR='1',PHRUNNER_NATIVE_BATCH_RESET='1',PHRUNNER_NATIVE_PHYSICAL='1',PHRUNNER_NATIVE_MYSQL_POLL_READ='1',PHRUNNER_PROXY_SCOPED_DEFAULT_SCHEMA='1',PHRUNNER_PROXY_UPSTREAM='127.0.0.1:13306',PHRUNNER_PROXY_USER='wordpress',PHRUNNER_PROXY_DB='wordpress',PHRUNNER_PROXY_PASSWORD='tensekai-ci-fixture-only',PHRUNNER_PROXY_UPSTREAM_PASSWORD='tensekai-ci-fixture-only',PHRUNNER_PROXY_MAX='8',TENSEI_BOOTSTRAP=str(here/'wordpress-native-pool-bootstrap.php'))
     if mode.startswith('tracked'):
         e['TENSEI_TRACKED_EPOCH']=str(k)
     else:
