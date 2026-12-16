@@ -185,17 +185,28 @@ jobs:
           root="$workspace/z2-build/phptrain"
           profile="$RUNNER_TEMP/z27-php-profile"
           cd "$root/php-8.5.13"
+          # Preserve the original configure results and every non-PGO compiler flag.
+          cp Makefile "$workspace/z2-results/php-pgo-training.Makefile"
+          cp config.log "$workspace/z2-results/php-pgo-config.log"
           make clean
-          trap 'cp -f config.log "$workspace/z2-results/php-pgo-config.log" || true' ERR
-          CFLAGS="-O2" LDFLAGS="" ./configure --prefix="$root/php" --enable-zts --enable-embed=static --disable-cgi --without-pear --with-openssl --with-curl --with-zlib --enable-mbstring --enable-bcmath --enable-intl --with-mysqli=mysqlnd --with-pdo-mysql=mysqlnd --with-pdo-pgsql --with-pgsql --with-zip --enable-gd --with-jpeg --with-freetype --with-sodium --enable-exif --enable-sockets
-          # Configure probes are unprofiled; apply PGO only to real compilation units.
           test -n "$(find "$profile" -name '*.gcda' -type f -size +0c -print -quit)"
-          make -j"$(nproc)" CFLAGS="-O2 -fprofile-use=$profile -fprofile-correction" CFLAGS_CLEAN="-O2 -fprofile-use=$profile -fprofile-correction" 2>&1 | tee "$workspace/z2-results/php-pgo-build.log"
+          python3 - "$profile" <<'PY'
+          import pathlib,sys
+          p=pathlib.Path('Makefile')
+          s=p.read_text()
+          old='-fprofile-generate='+sys.argv[1]
+          assert old in s, 'instrumentation flags absent from original Makefile'
+          s=s.replace(old,'-fprofile-use='+sys.argv[1]+' -fprofile-correction')
+          s=s.replace('-fprofile-update=atomic','')
+          assert '-fprofile-generate' not in s
+          p.write_text(s)
+          PY
+          cp Makefile "$workspace/z2-results/php-pgo-use.Makefile"
+          make -j"$(nproc)" 2>&1 | tee "$workspace/z2-results/php-pgo-build.log"
           make install
           "$root/php/bin/php" -n -r 'if (PHP_VERSION !== "8.5.13" || !PHP_ZTS) exit(1);'
           if grep -E 'Zend/(zend_execute|zend_alloc)\\.c:.*profile.*not found' "$workspace/z2-results/php-pgo-build.log"; then exit 1; fi
           cp config.log "$workspace/z2-results/php-pgo-config.log"
-          trap - ERR
           cd "$workspace"
           mkdir -p z2-build/phppgo
           ln -s "$root/php" z2-build/phppgo/php
