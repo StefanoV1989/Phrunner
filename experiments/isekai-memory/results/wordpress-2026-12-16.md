@@ -208,3 +208,48 @@ Early lifecycle [49813386775](https://github.com/StefanoV1989/Phrunner/actions/r
 ## REST and early lifecycle follow-up
 
 [REST 49816242355](https://github.com/StefanoV1989/Phrunner/actions/runs/49816242355) green: exact stock JSON/status/security headers for anonymous posts list/single, context=edit denied (401), invalid per_page (400), absent route (404), all five gates including fresh and K1/K128 1/4 owners. Unsupported authenticated/write routes refused; no general REST certification. [Wire pool 49816421270](https://github.com/StefanoV1989/Phrunner/actions/runs/49816421270) failed before fixture/benchmark because root Cargo.lock absent. Generate once, archive and build locked in corrected run; no pool speed or isolation conclusion. [Early 49815678423](https://github.com/StefanoV1989/Phrunner/actions/runs/49815678423) and [OPcache-off 49816591739](https://github.com/StefanoV1989/Phrunner/actions/runs/49816591739): fresh control exact response and 37 shutdown audit writes passed in tracing/no-JIT/no-OPcache arms, tracked failed with URI corruption, SIGSEGV, and zend_mm_heap corrupted respectively. Early snapshot remains disallowed. Separate full private-page COW discard versus tracked diagnostic with native crash stack trace, no core files retained/uploaded. No change to qualified experimental late frontend path.
+
+## Wire pool decision and early allocator investigation
+
+[49912111488](https://github.com/StefanoV1989/Phrunner/actions/runs/49912111488) green: null-schema mysqli authentication scoped to configured DB, negative credential/schema tests and eight direct/proxy correctness gates, eight paired arms. Four physical connections, 46,625 reuses, 46,629 acknowledged resets, zero discards. Wire proxy C64 paired RPS ratio .5304, CPU ratio 2.6211; **reject for this workload**, keep direct connection. Scoped default-schema variant not promoted to production. Native in-process mysqlnd remains a separate unqualified candidate.
+
+[49912234874](https://github.com/StefanoV1989/Phrunner/actions/runs/49912234874) both early arms fail with matched 128 MiB limit. Real Zend heap usage restored to 2 MiB. COW stack: zend_mm_panic -> _emalloc -> zend_long_to_str -> zif_error_reporting. Tracked stack: zend_verify_ref_assignable_zval -> zend_assign_to_typed_ref. PHP 8.5.13 zend_copy_ini_directives uses persistent allocation for per-thread records, and error_reporting mutates entry pointers to request-allocated strings. Original probe restores only precision. New experimental scalar allowlist INI-record inventory/restoration candidate, rejects unsupported changes and does not replay arbitrary extension callbacks. Cause and fix not yet validated. Late frontend/REST green candidates unchanged.
+
+```json
+{
+  "1": {
+    "rps": {
+      "proxy": 206.16267011204752,
+      "direct": 369.89919971992833,
+      "ratio": 0.5573511688116322
+    },
+    "cpu_us_per_response": {
+      "proxy": 5220.716246607795,
+      "direct": 1537.8139508049103,
+      "ratio": 3.39545281717116
+    },
+    "p99_ms": {
+      "proxy": 5.746,
+      "direct": 3.248,
+      "ratio": 1.8087550590257189
+    }
+  },
+  "64": {
+    "rps": {
+      "proxy": 485.9306362219454,
+      "direct": 916.5163355748214,
+      "ratio": 0.5304295927243741
+    },
+    "cpu_us_per_response": {
+      "proxy": 4731.9900662775435,
+      "direct": 1805.3396294247777,
+      "ratio": 2.621106304052212
+    },
+    "p99_ms": {
+      "proxy": 140.87599999999998,
+      "direct": 81.00200000000001,
+      "ratio": 1.7648927551129323
+    }
+  }
+}
+```
