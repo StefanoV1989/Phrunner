@@ -364,3 +364,35 @@ a=s.index('static zend_always_inline void *zend_mm_realloc_heap(')
 b=s.index('\tpage_offset = ZEND_MM_ALIGNED_OFFSET(ptr, ZEND_MM_CHUNK_SIZE);',a)
 s=s[:b]+'\ttensei_mm_note(heap,3,ptr,0,31);\n'+s[b:]
 p.write_text(s)
+
+# Z1a: seal-time page ownership census. Free-map classification only;
+# never changes allocator behavior or permits skipping rollback.
+p=root/'Zend/zend_alloc.c';s=p.read_text()
+s+=r'''
+#ifdef ZTS
+ZEND_API int tensei_mm_seal_pages(zend_mm_heap *heap, void *base, size_t capacity, unsigned char *classes)
+{
+    if(!heap||!heap->main_chunk||!base||!classes||capacity%ZEND_MM_CHUNK_SIZE)return 0;
+    memset(classes,0,capacity/ZEND_MM_PAGE_SIZE);
+    zend_mm_chunk *c=heap->main_chunk;
+    size_t seen=0;
+    do {
+        uintptr_t q=(uintptr_t)c,b=(uintptr_t)base;
+        if(q<b||q-b>capacity-ZEND_MM_CHUNK_SIZE||(q-b)%ZEND_MM_CHUNK_SIZE||c->heap!=heap||++seen>capacity/ZEND_MM_CHUNK_SIZE)return 0;
+        size_t off=(q-b)/ZEND_MM_PAGE_SIZE;
+        unsigned free_count=0;
+        for(unsigned i=0;i<ZEND_MM_PAGES;i++){
+            if(classes[off+i])return 0;
+            int used=zend_mm_bitset_is_set(c->free_map,i);
+            if(!used)++free_count;
+            classes[off+i]=i<ZEND_MM_FIRST_PAGE?1:!used?2:3;
+        }
+        if(free_count!=c->free_pages)return 0;
+        c=c->next;
+        if(!c)return 0;
+    }while(c!=heap->main_chunk);
+    return 1;
+}
+#endif
+'''
+p.write_text(s)
