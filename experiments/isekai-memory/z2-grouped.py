@@ -30,15 +30,15 @@ try:
     vendor(True)
     for k in (1,8,32,64,128):
         for o in (1,2,4):
-            run(f'long-{k}-{o}','b2',dict(TENSEI_GATE_ONLY=1,TENSEI_Z2_LONG_GATE=1,TENSEI_RESET_MODE='tracked-verified',TENSEI_TRACKED_EPOCH=k,TENSEI_OWNERS=o,TENSEI_MAP_COPY='block256'))
-    names=['control','no-phase','prime','both']
+            run(f'long-{k}-{o}','b2',dict(TENSEI_GATE_ONLY=1,TENSEI_Z2_LONG_GATE=1,TENSEI_RESET_MODE='tracked-verified',TENSEI_TRACKED_EPOCH=k,TENSEI_OWNERS=o,TENSEI_MAP_COPY='block256',TENSEI_Z2_WORD_RANGES=1))
+    names=['control','words','words-full','words-k32','words-k64','words-k8']
     raw=[]
     for rep in range(8):
-        order=names[rep%4:]+names[:rep%4]
+        order=names[rep%len(names):]+names[:rep%len(names)]
         if rep>=4:order.reverse()
         block={}
         for name in order:
-            block[name]=run(f'opt-{rep}-{name}','b2',dict(TENSEI_ORDER=rep%2,TENSEI_MAP_COPY='block256',TENSEI_PHASE_TELEMETRY=int(name not in ('no-phase','both')),TENSEI_Z2_PRIME=int(name in ('prime','both'))))
+            block[name]=run(f'opt-{rep}-{name}','b2',dict(TENSEI_ORDER=rep%2,TENSEI_MAP_COPY='block256',TENSEI_Z2_WORD_RANGES=int(name!='control'),TENSEI_SCAN_VEC='full' if name=='words-full' else '128',TENSEI_TRACKED_EPOCH={'words-k32':32,'words-k64':64,'words-k8':8}.get(name,128)))
         raw.append(block)
         (out/'opt-raw.json').write_text(json.dumps(raw,indent=2))
     report={}
