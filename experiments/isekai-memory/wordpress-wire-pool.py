@@ -134,7 +134,7 @@ config=app/'wp-config.php'
 original=config.read_text()
 assert original.count("127.0.0.1:13306")==1 and original.count("tensekai-ci-fixture-only")==1
 proxied=original.replace("127.0.0.1:13306","127.0.0.1:13307").replace("tensekai-ci-fixture-only","tensekai-ci-proxy-only")
-proxy_env=dict(os.environ,PHRUNNER_EXPERIMENTAL_MYSQL_PROXY='1',PHRUNNER_PROXY_LISTEN='127.0.0.1:13307',PHRUNNER_PROXY_UPSTREAM='127.0.0.1:13306',PHRUNNER_PROXY_USER='wordpress',PHRUNNER_PROXY_DB='wordpress',PHRUNNER_PROXY_PASSWORD='tensekai-ci-proxy-only',PHRUNNER_PROXY_UPSTREAM_PASSWORD='tensekai-ci-fixture-only',PHRUNNER_PROXY_MAX='4')
+proxy_env=dict(os.environ,PHRUNNER_EXPERIMENTAL_MYSQL_PROXY='1',PHRUNNER_PROXY_SCOPED_DEFAULT_SCHEMA='1',PHRUNNER_PROXY_LISTEN='127.0.0.1:13307',PHRUNNER_PROXY_UPSTREAM='127.0.0.1:13306',PHRUNNER_PROXY_USER='wordpress',PHRUNNER_PROXY_DB='wordpress',PHRUNNER_PROXY_PASSWORD='tensekai-ci-proxy-only',PHRUNNER_PROXY_UPSTREAM_PASSWORD='tensekai-ci-fixture-only',PHRUNNER_PROXY_MAX='4')
 log=out/'proxy.log'
 raw=[]
 with log.open('w') as h:
@@ -144,6 +144,20 @@ with log.open('w') as h:
         while 'MYSQL_PROXY_READY' not in log.read_text():
             assert proxy.poll() is None and time.monotonic()<until,log.read_text()[-4000:]
             time.sleep(.1)
+        # Verify actual mysqli's no-database handshake, then explicit schema
+        # selection; wrong password and explicit foreign schema must fail.
+        preflight="""mysqli_report(MYSQLI_REPORT_OFF);
+        foreach([['tensekai-ci-proxy-only',null,true],['invalid-password',null,false],['tensekai-ci-proxy-only','foreign_schema',false]] as [$password,$db,$ok]){
+            $m=mysqli_init();
+            $connected=@mysqli_real_connect($m,'127.0.0.1','wordpress',$password,$db,13307);
+            if($connected!==$ok)throw new RuntimeException('Unexpected scoped proxy handshake result');
+            if($ok){
+                if(!$m->select_db('wordpress')||$m->query('SELECT DATABASE()')->fetch_row()[0]!=='wordpress')throw new RuntimeException('Scoped schema selection failed');
+                $m->close();
+            }
+        }
+        echo 'WP_MYSQL_SCOPED_AUTH_OK';"""
+        sp.run([str(php),'-n','-r',preflight],check=True,timeout=30)
         # No live connection at seal; identical WP_Query and auth canaries.
         # Each arm starts a new world with its own immutable DB endpoint.
         for arm in ('direct','proxy'):
