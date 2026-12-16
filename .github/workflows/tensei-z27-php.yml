@@ -141,7 +141,7 @@ jobs:
           cp "$RUNNER_TEMP/framework-vendor/composer.lock" z2-results/
           python3 tests/symfony_native_lifecycle.py --vendor "$RUNNER_TEMP/framework-vendor/vendor" --export-app "$RUNNER_TEMP/framework-app" --output z2-results/fixture
           python3 benchmarks/competitive_suite.py symfony "$RUNNER_TEMP/framework-suite.json"
-      - name: Build GCC instrumented PHP and train using isolated requests
+      - name: Build GCC instrumented PHP and train in independent single-owner processes
         run: |
           set -euo pipefail
           workspace="$PWD"
@@ -202,10 +202,12 @@ jobs:
           p.write_text(s)
           PY
           cp Makefile "$workspace/z2-results/php-pgo-use.Makefile"
+          # Fail early on the Zend units before compiling the entire SDK.
+          make -j2 Zend/zend_alloc.lo Zend/zend_execute.lo 2>&1 | tee "$workspace/z2-results/php-pgo-preflight.log"
           make -j"$(nproc)" 2>&1 | tee "$workspace/z2-results/php-pgo-build.log"
           make install
           "$root/php/bin/php" -n -r 'if (PHP_VERSION !== "8.5.13" || !PHP_ZTS) exit(1);'
-          if grep -E 'Zend/(zend_execute|zend_alloc)\\.c:.*profile.*not found' "$workspace/z2-results/php-pgo-build.log"; then exit 1; fi
+          if grep -E 'Zend/(zend_execute|zend_alloc)\\.c:.*profile.*not found' "$workspace/z2-results/php-pgo-build.log" "$workspace/z2-results/php-pgo-preflight.log"; then exit 1; fi
           cp config.log "$workspace/z2-results/php-pgo-config.log"
           cd "$workspace"
           mkdir -p z2-build/phppgo
