@@ -22,7 +22,8 @@ replace(p,'    if(!profile)\n        return original_conn->connect_handshake(con
         fprintf(stderr,"MYSQL_NATIVE_DIAG unmatched_endpoint\\n");
         return original_conn->connect_handshake(conn,scheme,username,password,database,flags);
     }
-    fprintf(stderr,"MYSQL_NATIVE_DIAG profile_selected schema_empty=%d\\n",database->l==0);''')
+    static _Thread_local unsigned diag_count;
+    if(diag_count<8){++diag_count;fprintf(stderr,"MYSQL_NATIVE_DIAG profile_selected schema_empty=%d\\n",database->l==0);}''')
 replace(p,'        SET_CLIENT_ERROR(conn->error_info,CR_CONNECTION_ERROR,UNKNOWN_SQLSTATE,"Unsupported native MySQL handshake options");','''        fprintf(stderr,"MYSQL_NATIVE_DIAG unsupported_options persistent=%d charset=%u flags_unsupported=%u\\n",conn->persistent,charset?charset->nr:0,flags & ~allowed);
         SET_CLIENT_ERROR(conn->error_info,CR_CONNECTION_ERROR,UNKNOWN_SQLSTATE,"Unsupported native MySQL handshake options");''')
 replace(p,'    if(!h){\n        if(err==1045)', '''    if(!h){
