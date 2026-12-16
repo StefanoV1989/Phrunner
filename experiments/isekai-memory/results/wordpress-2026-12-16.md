@@ -253,3 +253,7 @@ Early lifecycle [49813386775](https://github.com/StefanoV1989/Phrunner/actions/r
   }
 }
 ```
+
+## Early INI restoration correctness
+
+[49915539699](https://github.com/StefanoV1989/Phrunner/actions/runs/49915539699) both green, OPcache disabled, matched 128 MiB PHP limit. Tracked-verified K1/K128 one/four owners plus disposable passed 2,533 exact frontend and shutdown SQL audit writes; COW one/four owners plus disposable passed 207. Eight gates total including independent disposable controls. Logs confirm error_reporting external INI record restoration and exact 2 MiB heap baseline. The previous reproducible crashes disappeared with the generic allowlisted INI inventory patch. No general proof of arbitrary INI callbacks, destructor/RSHUTDOWN, plugins, or production safety. Early timing not measured; full WP bootstrap per request is retained. Requalify OPcache on with tracing JIT and without JIT before performance screening. Wire proxy remains rejected for this workload.
