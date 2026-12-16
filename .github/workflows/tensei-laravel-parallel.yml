@@ -1,4 +1,4 @@
-name: Tensekai Laravel parallel acceptance and optimization
+name: Tensekai Laravel final configuration
 on:
   push:
     branches: [experiment/tensei-z2]
@@ -13,12 +13,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   screening:
-    name: Laravel (${{ matrix.screen }})
-    strategy:
-      fail-fast: false
-      max-parallel: 5
-      matrix:
-        screen: [container, pipeline, routing, neutral-services, competitors]
+    name: Laravel final configuration
     runs-on: ubuntu-24.04
     timeout-minutes: 240
     steps:
@@ -344,66 +339,20 @@ jobs:
           cp "$RUNNER_TEMP/laravel-vendor/composer.lock" z2-results/laravel-composer.lock
           python3 tests/laravel_native_lifecycle.py --vendor "$RUNNER_TEMP/laravel-vendor/vendor" --export-app "$RUNNER_TEMP/laravel-app" --output z2-results/laravel-fixture
           python3 benchmarks/competitive_suite.py laravel "$RUNNER_TEMP/laravel-suite.json"
-      - name: Validate parallel drivers
-        run: |
-          python3 -m py_compile experiments/isekai-memory/laravel-parallel-screen.py experiments/isekai-memory/laravel-competitor-screen.py experiments/isekai-memory/laravel-reference-client.py
-          z2-build/combined/php/bin/php -n -l experiments/isekai-memory/laravel-screen-differential.php
-      - name: Independent paired optimization
-        if: matrix.screen != 'competitors'
-        env:
-          LARAVEL_SCREEN: ${{ matrix.screen }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: tensei-laravel-neutral-services
+          path: previous-neutral
+          github-token: ${{ github.token }}
+          run-id: 49786996151
+      - name: Recover neutral service results and select final configuration
         run: |
           set -euo pipefail
           ulimit -c 0
+          python3 -m py_compile experiments/isekai-memory/laravel-final-config.py
+          z2-build/combined/php/bin/php -n -l experiments/isekai-memory/laravel.php
           { uname -a; lscpu; cc --version; rustc -Vv; sha256sum z2-results/laravel-composer.lock; } > z2-results/host.txt
-          python3 -u experiments/isekai-memory/laravel-parallel-screen.py z2-build "$RUNNER_TEMP/laravel-app" "$RUNNER_TEMP/laravel-suite.json" "z2-results/$LARAVEL_SCREEN"
-      - name: Prepare official competitor fixtures
-        if: matrix.screen == 'competitors'
-        env:
-          PHP_INI_SCAN_DIR: ''
-        run: |
-          set -euo pipefail
-          for engine in franken cairo; do
-            dir="$RUNNER_TEMP/$engine-vendor"
-            mkdir -p "$dir"
-            cp "$RUNNER_TEMP/laravel-vendor/composer.json" "$RUNNER_TEMP/laravel-vendor/composer.lock" "$dir/"
-            package=laravel/octane
-            if [[ "$engine" == cairo ]]; then package=cairophp/laravel; fi
-            fixed32-cli/php -n "$(command -v composer)" --working-dir="$dir" require "$package:*" --no-update --no-interaction
-            fixed32-cli/php -n "$(command -v composer)" --working-dir="$dir" update "$package" --no-dev --no-interaction --no-scripts --prefer-dist
-            fixed32-cli/php -n "$(command -v composer)" --working-dir="$dir" check-platform-reqs --no-dev
-            cp "$dir/composer.lock" "z2-results/$engine-composer.lock"
-            python3 - "$engine" <<'PY'
-          import json,pathlib,sys
-          def load(p):
-              return {v['name']:(v['version'],v.get('source',{}).get('reference'),v.get('dist',{}).get('reference')) for v in json.loads(pathlib.Path(p).read_text())['packages']}
-          old=load('z2-results/laravel-composer.lock')
-          new=load('z2-results/'+sys.argv[1]+'-composer.lock')
-          assert all(new.get(k)==v for k,v in old.items()),'competitor changed existing Laravel dependency'
-          print('REFERENCE_PACKAGES',sys.argv[1],{k:v for k,v in new.items() if k not in old})
-          PY
-            python3 tests/laravel_native_lifecycle.py --vendor "$dir/vendor" --export-app "$RUNNER_TEMP/$engine-app" --output "z2-results/$engine-fixture"
-          done
-          cp "$RUNNER_TEMP/cairo-app/vendor/cairophp/laravel/stubs/server.php" "$RUNNER_TEMP/cairo-app/server.php"
-          cp "$RUNNER_TEMP/cairo-app/vendor/cairophp/laravel/config/cairo.php" "$RUNNER_TEMP/cairo-app/config/cairo.php"
-          sed -i "s/'max_requests' => 500/'max_requests' => 0/" "$RUNNER_TEMP/cairo-app/config/cairo.php"
-          grep -q "'max_requests' => 0" "$RUNNER_TEMP/cairo-app/config/cairo.php"
-          curl -fSL --retry 3 https://github.com/cairophp/cairo/releases/download/v0.16.1/cairo-php8.5-linux-amd64 -o "$RUNNER_TEMP/cairo"
-          echo "cb60549005fbb5d329b3357c217d48772352d86fc40ee5b262012a218c87a269  $RUNNER_TEMP/cairo" | sha256sum -c -
-          chmod +x "$RUNNER_TEMP/cairo"
-          "$RUNNER_TEMP/cairo" version | tee z2-results/cairo-version.txt
-          "$RUNNER_TEMP/cairo" php -v | tee z2-results/cairo-php.txt
-          docker build -f benchmark-preflight/docker/franken.Dockerfile -t saker-competitive-franken benchmark-preflight
-          docker image inspect saker-competitive-franken --format '{{.Id}} {{json .RepoDigests}}' > z2-results/franken-image.txt
-          docker run --rm --entrypoint frankenphp saker-competitive-franken version | tee z2-results/franken-version.txt
-          docker run --rm --entrypoint php saker-competitive-franken -v | tee z2-results/franken-php.txt
-      - name: Paired official competitor screening
-        if: matrix.screen == 'competitors'
-        run: |
-          set -euo pipefail
-          ulimit -c 0
-          { uname -a; lscpu; cc --version; rustc -Vv; sha256sum z2-results/*composer.lock; } > z2-results/host.txt
-          FRANKEN_APP="$RUNNER_TEMP/franken-app" CAIRO_APP="$RUNNER_TEMP/cairo-app" CAIRO_BINARY="$RUNNER_TEMP/cairo" python3 -u experiments/isekai-memory/laravel-competitor-screen.py z2-build "$RUNNER_TEMP/laravel-app" "$RUNNER_TEMP/laravel-suite.json" z2-results/competitors
+          LARAVEL_PREVIOUS_NEUTRAL="$PWD/previous-neutral" python3 -u experiments/isekai-memory/laravel-final-config.py z2-build "$RUNNER_TEMP/laravel-app" "$RUNNER_TEMP/laravel-suite.json" z2-results/laravel-final
       - uses: actions/cache/save@v4
         if: always() && steps.cargo-downloads.outputs.cache-hit != 'true'
         with:
@@ -420,5 +369,5 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: tensei-laravel-${{ matrix.screen }}
+          name: tensei-laravel-final-config
           path: z2-results
