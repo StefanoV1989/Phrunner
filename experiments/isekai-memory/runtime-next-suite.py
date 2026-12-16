@@ -40,7 +40,7 @@ if os.environ.get('TENSEI_FULL_REGRESSION')!='1':
             if not http(f'z1b-http-k{k}-{o}',dict(extra,TENSEI_TRACKED_EPOCH=k),True,o):raise SystemExit('Z1b HTTP gate failed')
     for o in (1,4):
         for split in (0,1):
-            if not http(f'z1b-census-{o}-{split}',dict(TENSEI_MM_SPLIT=split,TENSEI_MM_CENSUS=1),owners=o,seconds=3):raise SystemExit('Z1b census failed')
+            if not http(f'z1b-census-{o}-{split}',dict(TENSEI_MM_SPLIT=split,TENSEI_MM_CENSUS=1),owners=o,seconds=5):raise SystemExit('Z1b census failed')
     print('TENSEI_Z1B_GATES_OK',flush=True)
     sys.exit(0)
 # Retain full-byte per-request gate, every K. Compare on same patched SDK.
