@@ -4,13 +4,14 @@ driver=sys.argv[1];out=pathlib.Path(sys.argv[2]);assert driver in ('mysql','pgsq
 name='tensekai-plain-db'
 if driver=='mysql':
     image='mysql:8.4'
-    args=['-e','MYSQL_ROOT_PASSWORD=tensekai-root-ci-only','-e','MYSQL_DATABASE=tensekai','-e','MYSQL_USER=tensekai','-e','MYSQL_PASSWORD=tensekai-ci-only','-p','127.0.0.1:13306:3306']
+    args=['-e','MYSQL_ROOT_PASSWORD=tensekai-root-ci-only','-e','MYSQL_DATABASE=tensekai','-e','MYSQL_USER=tensekai','-e','MYSQL_PASSWORD=tensekai-ci-only','--network','host']
     sql=['docker','exec','-i',name,'mysql','-utensekai','-ptensekai-ci-only','tensekai','-N']
 else:
     image='postgres:17'
     args=['-e','POSTGRES_DB=tensekai','-e','POSTGRES_USER=tensekai','-e','POSTGRES_PASSWORD=tensekai-ci-only','-p','127.0.0.1:15432:5432']
     sql=['docker','exec','-i',name,'psql','-v','ON_ERROR_STOP=1','-U','tensekai','-d','tensekai','-At']
-sp.run(['docker','run','-d','--name',name]+args+[image],check=True)
+server_args=['--port=13306','--bind-address=127.0.0.1','--mysqlx=OFF'] if driver=='mysql' else []
+sp.run(['docker','run','-d','--name',name]+args+[image]+server_args,check=True)
 until=time.monotonic()+180
 while True:
     p=sp.run(sql,input='SELECT 1;\n',text=True,capture_output=True)
