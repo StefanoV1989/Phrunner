@@ -61,7 +61,13 @@ int tensei_global_init(const char *ini){
     CHECK(getenv("GITHUB_ACTIONS")&&!strcmp(getenv("GITHUB_ACTIONS"),"true"),"CI only");
     php_embed_module.php_ini_ignore_cwd=1;
     php_embed_module.php_ini_path_override=(char*)ini;
-    return php_embed_init(1,embed_argv)==SUCCESS;
+    if(php_embed_init(1,embed_argv)!=SUCCESS)return 0;
+    if(getenv("TENSEI_Z2_PRIME")&&!strcmp(getenv("TENSEI_Z2_PRIME"),"1")){
+        /* Compile only, never execute application bootstrap in the root. */
+        eval_ok("foreach (['vendor/symfony/http-foundation/Request.php','vendor/symfony/http-foundation/Response.php','vendor/symfony/http-kernel/HttpKernel.php','vendor/symfony/http-kernel/Controller/ArgumentResolver.php','vendor/symfony/http-kernel/EventListener/RouterListener.php'] as $p) { if (!opcache_compile_file(getenv('TENSEI_APP').'/'.$p)) throw new Exception('prime failed'); } unset($p);","Z2 root compile prime");
+        fprintf(stderr,"TENSEI_Z2_PRIME_OK\\n");
+    }
+    return 1;
 }
 void tensei_global_end(void){php_embed_shutdown();}
 int tensei_owner_init(uint32_t owner){
