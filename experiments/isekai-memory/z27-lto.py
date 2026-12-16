@@ -29,8 +29,12 @@ def run(label,arm,extra):
 try:
     vendor(True)
     if os.environ.get('Z27_TRAIN_ONLY')=='1':
-        for o in (1,4):
-            run(f'pgo-train-{o}',os.environ.get('Z27_TRAIN_ARM','rusttrain'),dict(TENSEI_GATE_ONLY=1,TENSEI_Z2_LONG_GATE=1,TENSEI_RESET_MODE='tracked-verified',TENSEI_TRACKED_EPOCH=128,TENSEI_OWNERS=o,TENSEI_MAP_COPY='block256'))
+        train_arm=os.environ.get('Z27_TRAIN_ARM','rusttrain')
+        # GCC instrumentation training is deliberately single-owner, in fresh processes.
+        # The optimized candidate still runs every multi-owner correctness gate below.
+        owners=(1,1,1,1) if train_arm=='phptrain' else (1,4)
+        for index,o in enumerate(owners):
+            run(f'pgo-train-{index}-{o}',train_arm,dict(TENSEI_GATE_ONLY=1,TENSEI_Z2_LONG_GATE=1,TENSEI_RESET_MODE='tracked-verified',TENSEI_TRACKED_EPOCH=128,TENSEI_OWNERS=o,TENSEI_MAP_COPY='block256'))
         sys.exit(0)
     names=os.environ.get('Z27_ARMS','b2,rustlto').split(',')
     reference=names[0]
