@@ -149,8 +149,8 @@ static void epoch_config(void){
     map_census=getenv("TENSEI_MAP_CENSUS")&&!strcmp(getenv("TENSEI_MAP_CENSUS"),"1");
     mm_exact=getenv("TENSEI_MM_EXACT")&&!strcmp(getenv("TENSEI_MM_EXACT"),"1");
     mm_split=getenv("TENSEI_MM_SPLIT")&&!strcmp(getenv("TENSEI_MM_SPLIT"),"1");
-    mm_census=mm_split||(getenv("TENSEI_MM_CENSUS")&&!strcmp(getenv("TENSEI_MM_CENSUS"),"1"));
-    CHECK(!mm_census||epoch_k,"allocator census requires tracked epoch");
+    mm_census=getenv("TENSEI_MM_CENSUS")&&!strcmp(getenv("TENSEI_MM_CENSUS"),"1");
+    CHECK(!(mm_census||mm_split)||epoch_k,"allocator census requires tracked epoch");
 }
 static _Thread_local bool block_reset,bulk_reset,light_verify,restore_sample;
 static _Thread_local uint64_t restore_samples,restore_native_ns,restore_memory_ns,restore_context_ns,light_checks;
@@ -550,10 +550,11 @@ static void mm_note(void *context,unsigned op,void *ptr,size_t bytes,unsigned bi
     for(size_t i=lo;i<=hi;i++)a->mm_touched[i]=1;
 }
 static void mm_begin(arena *a){
-    if(!mm_census)return;
-    CHECK(a->mm_touched,"allocator census storage");
-    memset(a->mm_touched,0,CAPACITY/4096);
-    tensei_mm_observe(a->heap,mm_note,a);
+    if(mm_census){
+        CHECK(a->mm_touched,"allocator census storage");
+        memset(a->mm_touched,0,CAPACITY/4096);
+        tensei_mm_observe(a->heap,mm_note,a);
+    }
     if(mm_split)CHECK(tensei_mm_split_begin(a->heap,a->base,CAPACITY,a->mm_sealed),"Z1b split begin");
 }
 static void mm_end(arena *a){
@@ -751,7 +752,7 @@ static void create_with_boot(int id,const char *bootstrap,const char *function){
     eval_ok(bootstrap,"bootstrap");
     ZVAL_STRING(&a->callable,function);
     seal(a,id);
-    if(mm_census){a->mm_touched=calloc(CAPACITY/4096,1);a->mm_sealed=calloc(CAPACITY/4096,1);CHECK(a->mm_touched&&a->mm_sealed,"allocator census buffer");CHECK(tensei_mm_seal_pages(a->heap,a->base,CAPACITY,a->mm_sealed),"Z1 seal classifier");size_t counts[4]={0};for(size_t i=0;i<a->baseline/4096;i++)++counts[a->mm_sealed[i]];fprintf(stderr,"TENSEI_Z1_SEAL unknown=%zu metadata=%zu free=%zu allocated=%zu\n",counts[0],counts[1],counts[2],counts[3]);}
+    if(mm_census||mm_split){a->mm_touched=calloc(CAPACITY/4096,1);a->mm_sealed=calloc(CAPACITY/4096,1);CHECK(a->mm_touched&&a->mm_sealed,"allocator census buffer");CHECK(tensei_mm_seal_pages(a->heap,a->base,CAPACITY,a->mm_sealed),"Z1 seal classifier");size_t counts[4]={0};for(size_t i=0;i<a->baseline/4096;i++)++counts[a->mm_sealed[i]];fprintf(stderr,"TENSEI_Z1_SEAL unknown=%zu metadata=%zu free=%zu allocated=%zu\n",counts[0],counts[1],counts[2],counts[3]);}
     if(prefix_mask&&getenv("TENSEI_PREFIX_NEGATIVE")){
         HashTable *ht=EG(zend_constants);
         zend_hash_extend(ht,ht->nTableSize*2,0);
