@@ -2,6 +2,10 @@
 
 Status: experimental, not production ready. Updated 2026-12-16. This is the durable handoff for future chats. Read this file, README, git log and latest Actions results before changing code. Do not restart the design or assume pending features are implemented.
 
+## Owner naming decision (2026-12-16)
+
+The server is **TENSEKAI** (Tensekai in prose). The two user-facing modes are **Classic Mode** and **ISEKAI Mode** (configuration identifiers proposed: `classic` and `isekai`). ISEKAI replaces the previous public-facing name "Isolated Mode". Tensei remains the internal snapshot/reincarnation engine. Historical benchmark artifacts, experimental branches, environment flags and existing internal identifiers are retained for reproducibility; do not interpret them as a third mode. Apply the public-facing naming in subsequent docs, benchmarks and coordinated release migration. No runtime behavior, defaults or CLI identifiers changed by this decision.
+
 ## Owner-approved Tensekai release roadmap (2026-12-16)
 
 This section supersedes conflicting older framework ordering, benchmark publication and adapter-versioning decisions below. Project release name: Tensekai Server; Tensei is the experimental snapshot engine. Historical names and executable identifiers remain until coordinated migration. Planning only: no production defaults or implementation status changed.
