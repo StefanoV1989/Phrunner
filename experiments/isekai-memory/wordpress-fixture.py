@@ -31,7 +31,7 @@ define('SECURE_AUTH_SALT','ci-only-secure-auth-salt');
 define('LOGGED_IN_SALT','ci-only-logged-in-salt');
 define('NONCE_SALT','ci-only-nonce-salt');
 $table_prefix='wp_';
-define('ABSPATH',__DIR__.'/');
+if (!defined('ABSPATH')) define('ABSPATH',__DIR__.'/');
 require_once ABSPATH.'wp-settings.php';
 """)
 name='tensekai-wp-ci-db'
@@ -61,10 +61,6 @@ for($i=0;$i<3;$i++){
 }
 global $wpdb;
 if($wpdb->query('CREATE TABLE tensekai_wp_probe (token VARCHAR(80) PRIMARY KEY) ENGINE=InnoDB')===false)throw new RuntimeException('Probe table failed');
-$admin=get_user_by('login','fixtureadmin')->ID;
-$rows=[];
-foreach([$admin,$user] as $uid)$rows[]=['id'=>$uid,'cookie'=>LOGGED_IN_COOKIE.'='.rawurlencode(wp_generate_auth_cookie($uid,time()+3600,'logged_in'))];
-file_put_contents($argv[2],json_encode($rows,JSON_THROW_ON_ERROR));
 echo 'WP_SEED_OK';
 """)
 # Cookie file is outside the uploaded artifact and never printed.
@@ -73,6 +69,51 @@ try:
     res=sp.run([str(php),'-n',str(seed),str(root),str(cookie)],check=True,capture_output=True,text=True,timeout=90)
     assert 'WP_SEED_OK' in res.stdout,res.stderr
 finally:seed.unlink(missing_ok=True)
-cookie.chmod(0o600)
+# WP_INSTALLING can initialize cookie/salt/options before the installed site
+# exists. Generate credentials in a new normal WordPress bootstrap instead.
+issue=root.parent/'issue-wp-cookies.php'
+issue.write_text("""<?php
+$_SERVER['HTTP_HOST']='127.0.0.1:18080';
+$_SERVER['REQUEST_URI']='/';
+$_SERVER['REQUEST_METHOD']='GET';
+require $argv[1].'/wp-load.php';
+$rows=[];
+foreach(['fixtureadmin','fixture_reader'] as $login){
+    $user=get_user_by('login',$login);
+    if(!$user)throw new RuntimeException('Fixture user missing');
+    $uid=(int)$user->ID;
+    $value=wp_generate_auth_cookie($uid,time()+3600,'logged_in');
+    if(wp_validate_auth_cookie($value,'logged_in')!==$uid)throw new RuntimeException('Cookie issuance failed');
+    $rows[]=['id'=>$uid,'cookie'=>LOGGED_IN_COOKIE.'='.rawurlencode($value)];
+}
+file_put_contents($argv[2],json_encode($rows,JSON_THROW_ON_ERROR));
+""")
+verify=root.parent/'verify-wp-cookies.php'
+verify.write_text("""<?php
+$_SERVER['HTTP_HOST']='127.0.0.1:18080';
+$_SERVER['REQUEST_URI']='/';
+$_SERVER['REQUEST_METHOD']='GET';
+$rows=json_decode(file_get_contents($argv[2]),true,512,JSON_THROW_ON_ERROR);
+$i=(int)$argv[3];
+$_COOKIE=[];
+if($i>=0){
+    [$name,$value]=explode('=',$rows[$i]['cookie'],2);
+    $_COOKIE[$name]=rawurldecode($value);
+}
+require $argv[1].'/wp-load.php';
+$id=get_current_user_id();
+$edit=current_user_can('edit_posts');
+if($id!==($i<0?0:$rows[$i]['id'])||$edit!==($i===0))throw new RuntimeException('Stock WordPress authentication preflight failed: index='.$i.' uid='.$id);
+echo 'WP_CLASSIC_AUTH_OK '.$i;
+""")
+try:
+    sp.run([str(php),'-n',str(issue),str(root),str(cookie)],check=True,timeout=90)
+    cookie.chmod(0o600)
+    for i in (0,1,-1):
+        sp.run([str(php),'-n',str(verify),str(root),str(cookie),str(i)],check=True,timeout=90)
+finally:
+    issue.unlink(missing_ok=True)
+    verify.unlink(missing_ok=True)
+print('TENSEKAI_WP_STOCK_AUTH_OK',flush=True)
 (out/'db-version.txt').write_text(sp.check_output(['docker','exec',name,'mysql','-N','-uroot','-ptensekai-ci-root-only','-e','SELECT VERSION(),@@innodb_flush_log_at_trx_commit,@@sync_binlog'],text=True))
 print('TENSEKAI_WP_FIXTURE_READY',flush=True)
