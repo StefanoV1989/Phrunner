@@ -21,7 +21,9 @@ def audit():
 def run(label,mode,owners,k,timed=False,order=0):
     dest=out/label;dest.mkdir(exist_ok=True)
     e=dict(env,TENSEI_RESET_MODE=mode,TENSEI_GATE_ONLY='0' if timed else '1')
-    if mode.startswith('tracked'):e.update(TENSEI_TRACKED_EPOCH=str(k),TENSEI_NATIVE_PREFIX='all')
+    # Early boot admits many new declarations. Use the independently
+    # validated native-table copy path, not the fixed-address prefix fast path.
+    if mode.startswith('tracked'):e.update(TENSEI_TRACKED_EPOCH=str(k),TENSEI_NATIVE_COPY='block256')
     with socket.socket() as s:s.bind(('127.0.0.1',0));port=s.getsockname()[1]
     def request(path,method='GET',headers=None,body=None):
         conn=http.client.HTTPConnection('127.0.0.1',port,timeout=25)
