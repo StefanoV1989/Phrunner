@@ -88,7 +88,8 @@ jobs:
               sdk=b2; if [[ "$arm" == bothlto ]]; then sdk=phplto; fi
               ln -s "$workspace/z2-build/$sdk/php" "$root/php"
             fi
-            if [[ "$arm" == phplto || "$arm" == bothlto ]]; then export RUSTFLAGS="-C link-arg=-flto=auto"; else unset RUSTFLAGS; fi
+            export CFLAGS="-O2 -fno-lto"
+            if [[ "$arm" == phplto || "$arm" == bothlto ]]; then export RUSTFLAGS="-C linker=gcc -C link-arg=-fuse-ld=bfd -C link-arg=-flto=auto"; else unset RUSTFLAGS; fi
             PHP_CONFIG="$root/php/bin/php-config" CARGO_TARGET_DIR="$root/target" cargo build --locked --manifest-path "$src/experiments/isekai-memory/http/Cargo.toml" --release
             { git -C "$src" rev-parse HEAD; "$root/php/bin/php-config" --configure-options; sha256sum "$root/php/bin/php" "$root/target/release/tensei-http-probe"; } > "$workspace/z2-results/$arm-provenance.txt"
           done
