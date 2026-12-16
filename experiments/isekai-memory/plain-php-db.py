@@ -9,7 +9,7 @@ if driver=='mysql':
 else:
     image='postgres:17'
     args=['-e','POSTGRES_DB=tensekai','-e','POSTGRES_USER=tensekai','-e','POSTGRES_PASSWORD=tensekai-ci-only','--network','host']
-    sql=['docker','exec','-i',name,'psql','-v','ON_ERROR_STOP=1','-U','tensekai','-d','tensekai','-At']
+    sql=['docker','exec','-i','-e','PGPASSWORD=tensekai-ci-only',name,'psql','-h','127.0.0.1','-p','15432','-v','ON_ERROR_STOP=1','-U','tensekai','-d','tensekai','-At']
 server_args=['--port=13306','--bind-address=127.0.0.1','--mysqlx=OFF'] if driver=='mysql' else ['-p','15432','-c','listen_addresses=127.0.0.1']
 sp.run(['docker','run','-d','--name',name]+args+[image]+server_args,check=True)
 until=time.monotonic()+180
