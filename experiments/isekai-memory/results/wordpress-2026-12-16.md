@@ -42,3 +42,46 @@ C64 paired 5.645x throughput, CPU ratio .09686, p99 ratio .19017. No claim of co
   }
 }
 ```
+
+## Native frontend experiment
+
+[CI 49809676884](https://github.com/StefanoV1989/Phrunner/actions/runs/49809676884), source be136297ec07d62bae1d023ed99ff75dfc99527a. Stock theme fixture homepage/search/empty search/post/404 status, Content-Type, Location and body exact against real PHP HTTP reference; unsupported method, REST, cookie, auth and nonce refused, not replayed. K1/K128 tracked-verified owners 1/4, disposable control and 16 timed C1/C64 measurements passed. Generic bounded SAPI capture, original template-loader, MySQL, no response cache. PHP-only negative control [49807465732](https://github.com/StefanoV1989/Phrunner/actions/runs/49807465732) proves request-sensitive init plugin is NOT equivalent with late neutral bootstrap. Shutdown, exit/bailout, destructors, arbitrary plugins and production Classic routing still unqualified. C64 3.853x paired against disposable diagnostic, not competitor or production Classic.
+
+```json
+{
+  "1": {
+    "rps": {
+      "isekai": 394.50144149620417,
+      "fresh": 92.74979852263785,
+      "ratio": 4.2655468863526735
+    },
+    "cpu_us_per_response": {
+      "isekai": 1611.5651777620858,
+      "fresh": 9262.495354886658,
+      "ratio": 0.17360394856544104
+    },
+    "p99_ms": {
+      "isekai": 2.7815000000000003,
+      "fresh": 11.446000000000002,
+      "ratio": 0.24443518537369313
+    }
+  },
+  "64": {
+    "rps": {
+      "isekai": 958.1849057214529,
+      "fresh": 248.80434858801647,
+      "ratio": 3.853363456855836
+    },
+    "cpu_us_per_response": {
+      "isekai": 2031.4758725132513,
+      "fresh": 12387.83688663337,
+      "ratio": 0.16393127388470305
+    },
+    "p99_ms": {
+      "isekai": 72.0255,
+      "fresh": 268.2285,
+      "ratio": 0.2696514973133606
+    }
+  }
+}
+```
