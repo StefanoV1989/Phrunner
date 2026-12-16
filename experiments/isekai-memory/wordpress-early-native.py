@@ -116,7 +116,14 @@ def run(label,mode,owners,k,timed=False,order=0):
                 assert sum(x['rearmed'] for x in metrics['phase'] if x['owner']==owner)>=3
     (dest/'samples.json').write_text(json.dumps(samples,indent=2))
     return samples
+reset_mode=os.environ.get('WP_EARLY_RESET','tracked-verified')
+assert reset_mode in ('tracked-verified','cow')
 run('gate-fresh','disposable',1,0)
-for k in (1,128):
-    for owners in (1,4):run(f'gate-k{k}-{owners}','tracked-verified',owners,k)
-print('TENSEKAI_WP_EARLY_LIFECYCLE_OK',json.dumps(audit()),flush=True)
+if reset_mode=='cow':
+    # Independent full private-page discard control; never certify the
+    # tracked implementation based on this arm.
+    for owners in (1,4):run(f'gate-cow-{owners}','cow',owners,0)
+else:
+    for k in (1,128):
+        for owners in (1,4):run(f'gate-k{k}-{owners}','tracked-verified',owners,k)
+print('TENSEKAI_WP_EARLY_LIFECYCLE_OK',reset_mode,json.dumps(audit()),flush=True)
