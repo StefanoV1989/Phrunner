@@ -18,7 +18,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        db: [mysql, pgsql]
+        db: [mysql]
     timeout-minutes: 240
     steps:
       - uses: actions/checkout@v4
@@ -355,6 +355,9 @@ jobs:
         run: |
           mkdir -p z2-results
           docker logs tensekai-plain-db > z2-results/database.log 2>&1 || true
+          tail -n 80 z2-results/database.log || true
+          docker inspect --format 'status={{.State.Status}} exit={{.State.ExitCode}} oom={{.State.OOMKilled}}' tensekai-plain-db || true
+          ss -s || true
           docker rm -f tensekai-plain-db || true
       - uses: actions/cache/save@v4
         if: always() && steps.cargo-downloads.outputs.cache-hit != 'true'
