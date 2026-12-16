@@ -4,6 +4,9 @@ on:
     branches: [experiment/tensei-z2]
     paths:
       - '.github/workflows/tensei-plain-php-pg-pool.yml'
+      - 'experiments/isekai-memory/plain-php-pg-pool.py'
+      - 'experiments/isekai-memory/plain-php-db.py'
+      - 'experiments/isekai-memory/native-pg-gateway-patch.py'
   workflow_dispatch:
 permissions:
   contents: read
@@ -353,6 +356,7 @@ jobs:
             sudo sysctl -w net.ipv4.tcp_tw_reuse=2
             sysctl net.ipv4.ip_local_port_range net.ipv4.tcp_tw_reuse | tee z2-results/network-active.txt
           fi
+          python3 -m py_compile experiments/isekai-memory/plain-php-db.py
           python3 -u experiments/isekai-memory/plain-php-db.py "$PLAIN_DB" z2-results
           if [[ "$PLAIN_DB" == mysql ]]; then ss -ltnp | grep "127.0.0.1:13306" ; fi
           { uname -a; lscpu; cc --version; rustc -Vv; } > z2-results/host.txt
