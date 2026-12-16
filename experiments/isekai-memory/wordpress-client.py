@@ -19,7 +19,12 @@ env.update(PHP_INI_SCAN_DIR='',USE_ZEND_ALLOC='1',SAKER_EXPERIMENTAL_FIXED32_ACC
 sp.run([str(php),'-c',str(ini),'-r',"require getenv('TENSEI_BOOTSTRAP');"],cwd=app,env=env,check=True,timeout=90)
 def run(label,mode,owners,k,timed=False,order=0):
     dest=out/label;dest.mkdir(exist_ok=True)
-    e=dict(env,TENSEI_RESET_MODE=mode,TENSEI_TRACKED_EPOCH=str(k),TENSEI_GATE_ONLY='0' if timed else '1')
+    e=dict(env,TENSEI_RESET_MODE=mode,TENSEI_GATE_ONLY='0' if timed else '1')
+    if mode.startswith('tracked'):
+        e['TENSEI_TRACKED_EPOCH']=str(k)
+    else:
+        # Prefix/epoch tracking are not valid in fresh disposable mode.
+        e.pop('TENSEI_NATIVE_PREFIX',None)
     with socket.socket() as s:s.bind(('127.0.0.1',0));port=s.getsockname()[1]
     log=dest/'server.log'
     def call(path,cookie=None):
