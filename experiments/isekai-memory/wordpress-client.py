@@ -16,7 +16,18 @@ ini=out/'php.ini'
 ini.write_text('memory_limit=128M\nmax_execution_time=0\nmax_input_time=-1\nopcache.enable=1\nopcache.enable_cli=1\nopcache.validate_timestamps=0\nopcache.file_update_protection=0\nopcache.memory_consumption=128\nopcache.jit=tracing\nopcache.jit_buffer_size=128M\nsession.auto_start=0\nvariables_order=GPCS\ndisplay_errors=0\nlog_errors=1\nrealpath_cache_size=0\n')
 env={k:v for k,v in os.environ.items() if not k.startswith('TENSEI_')}
 env.update(PHP_INI_SCAN_DIR='',USE_ZEND_ALLOC='1',SAKER_EXPERIMENTAL_FIXED32_ACCELERATOR='1',TENSEI_APP=str(app),TENSEI_BOOTSTRAP=str(here/'wordpress.php'),TENSEI_NATIVE_PREFIX='all',TENSEI_SCAN_VEC='128',TENSEI_MAP_COPY='block256',TENSEI_MM_SPLIT='0',TENSEI_MM_EXACT='0',TENSEI_MM_CENSUS='0')
-sp.run([str(php),'-c',str(ini),'-r',"require getenv('TENSEI_BOOTSTRAP');"],cwd=app,env=env,check=True,timeout=90)
+# Distinguish fixture/lifecycle authentication failure from native restoration.
+# Each test starts an independent PHP CLI process; no cookie on the command line.
+preflight="""require getenv('TENSEI_BOOTSTRAP');
+$rows=json_decode(file_get_contents(dirname(getenv('TENSEI_APP')).'/wp-fixture-cookies.json'),true,512,JSON_THROW_ON_ERROR);
+$i=(int)getenv('WP_FIXTURE_IDENTITY');
+$headers=$i<0?[]:[['Cookie',$rows[$i]['cookie']]];
+[$status,$h,$body]=tensei_http_dispatch('GET','/__sandbox/canary','',$headers);
+$r=json_decode($body,true,512,JSON_THROW_ON_ERROR);
+if($status!==200||$r['user']!==($i<0?0:$rows[$i]['id'])||$r['edit']!==($i===0))throw new RuntimeException('Resident lifecycle PHP-only authentication failed: index='.$i.' uid='.$r['user']);
+echo 'WP_RESIDENT_PHP_AUTH_OK '.$i."\\n";"""
+for identity in (0,1,-1):
+    sp.run([str(php),'-c',str(ini),'-r',preflight],cwd=app,env=dict(env,WP_FIXTURE_IDENTITY=str(identity)),check=True,timeout=90)
 def run(label,mode,owners,k,timed=False,order=0):
     dest=out/label;dest.mkdir(exist_ok=True)
     e=dict(env,TENSEI_RESET_MODE=mode,TENSEI_GATE_ONLY='0' if timed else '1')
