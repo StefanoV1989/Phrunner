@@ -35,6 +35,19 @@ final class PlainFixture {
             }
             return self::json(200,$r);
         }
+        if($path==='/__sandbox/db-isolation'&&$method==='GET'&&getenv('PLAIN_DB')==='mysql'){
+            $db=self::db();
+            $previous=$db->query('SELECT @tensekai_plain_marker')->fetchColumn();
+            $temp=false;
+            try{$db->query('SELECT value FROM tensekai_plain_temp')->fetchColumn();$temp=true;}
+            catch(PDOException $e){if($e->getCode()!=='42S02')throw $e;}
+            if(isset($q['dirty'])){
+                $db->exec("SET @tensekai_plain_marker='dirty'");
+                $db->exec('CREATE TEMPORARY TABLE tensekai_plain_temp(value INTEGER)');
+                $db->exec('INSERT INTO tensekai_plain_temp VALUES (123)');
+            }
+            return self::json(200,['previous'=>$previous,'temporary_table'=>$temp]);
+        }
         if(!in_array($path,['/__sandbox/user','/__sandbox/search','/__sandbox/crud','/__sandbox/count'],true))return self::json(404,['error'=>'not found']);
         if($method!==($path==='/__sandbox/crud'?'POST':'GET'))return self::json(405,['error'=>'method']);
         $db=self::db();
