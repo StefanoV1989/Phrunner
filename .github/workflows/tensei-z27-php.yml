@@ -287,6 +287,7 @@ jobs:
           src="$RUNNER_TEMP/b2-src"
           "$workspace/z2-build/phptrain/php/bin/php" -n -r 'if (PHP_VERSION !== "8.5.13" || !PHP_ZTS) exit(1);'
           python3 "$workspace/experiments/isekai-memory/z25-adaptive-patch.py" "$src/experiments/isekai-memory/probe.c"
+          grep -q TENSEI_Z25_ADAPTIVE "$src/experiments/isekai-memory/http.c"
           for arm in rusttrain; do
             root="$workspace/z2-build/$arm"
             mkdir -p "$root"
