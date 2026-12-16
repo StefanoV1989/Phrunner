@@ -37,7 +37,9 @@ jobs:
           restore-keys: |
             tensei-composer-downloads-v1-${{ runner.os }}-
       - name: Validate driver
-        run: python3 -m py_compile experiments/isekai-memory/z2-suite.py experiments/isekai-memory/z27-lto.py experiments/isekai-memory/z27-holdout.py experiments/isekai-memory/z27-holdout-client.py experiments/isekai-memory/z25-adaptive-patch.py experiments/isekai-memory/z25-adaptive.py experiments/isekai-memory/z25-mixed-client.py
+        run: |
+          python3 -m py_compile experiments/isekai-memory/z2-suite.py experiments/isekai-memory/z27-lto.py experiments/isekai-memory/z27-holdout.py experiments/isekai-memory/z27-holdout-client.py experiments/isekai-memory/z25-adaptive-patch.py experiments/isekai-memory/z25-adaptive.py experiments/isekai-memory/z25-mixed-client.py experiments/isekai-memory/window_metrics.py
+          python3 experiments/isekai-memory/window_metrics.py
       - name: Install full PHP SDK dependencies
         run: |
           set -euo pipefail
