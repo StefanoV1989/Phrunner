@@ -27,34 +27,27 @@ def run(label,arm,extra):
     print('TENSEI_Z2_OK',label,flush=True)
     return json.loads((dest/'samples.json').read_text()) if not extra.get('TENSEI_GATE_ONLY') else None
 try:
-    for arm in ('b0','b1','b2'):
-        for k in (1,8,32,64,128):
-            for o in (1,2,4):
-                run(f'gate-{arm}-{k}-{o}',arm,dict(TENSEI_GATE_ONLY=1,TENSEI_RESET_MODE='tracked-verified',TENSEI_TRACKED_EPOCH=k,TENSEI_OWNERS=o))
+    vendor(True)
+    for k in (1,8,32,64,128):
+        for o in (1,2,4):
+            run(f'long-{k}-{o}','b2',dict(TENSEI_GATE_ONLY=1,TENSEI_Z2_LONG_GATE=1,TENSEI_RESET_MODE='tracked-verified',TENSEI_TRACKED_EPOCH=k,TENSEI_OWNERS=o,TENSEI_MAP_COPY='block256'))
+    names=['control','no-phase','prime','both']
     raw=[]
-    names=['B0','AA','B1','B2','B0F','B2F','Split']
-    for rep in range(6):
-        order=names[rep%len(names):]+names[:rep%len(names)]
-        if rep%2:order.reverse()
+    for rep in range(8):
+        order=names[rep%4:]+names[:rep%4]
+        if rep>=4:order.reverse()
         block={}
         for name in order:
-            patched=name.endswith('F');vendor(patched)
-            arm={'B0':'b0','AA':'b0','B1':'b1','B2':'b2','B0F':'b0','B2F':'b2','Split':'b1'}[name]
-            block[name]=run(f'pair-{rep}-{name}',arm,dict(TENSEI_ORDER=rep%2,TENSEI_MAP_COPY='block256' if patched else 'full',TENSEI_MM_SPLIT=int(name=='Split')))
+            block[name]=run(f'opt-{rep}-{name}','b2',dict(TENSEI_ORDER=rep%2,TENSEI_MAP_COPY='block256',TENSEI_PHASE_TELEMETRY=int(name not in ('no-phase','both')),TENSEI_Z2_PRIME=int(name in ('prime','both'))))
         raw.append(block)
-        (out/'grouped-raw.json').write_text(json.dumps(raw,indent=2))
+        (out/'opt-raw.json').write_text(json.dumps(raw,indent=2))
     report={}
     for name in names:
-        ref='B0F' if name=='B2F' else 'B0'
         report[name]={}
         for c in (1,64):
-            pairs=[(next(x for x in b[name] if x['concurrency']==c),next(x for x in b[ref] if x['concurrency']==c)) for b in raw]
+            pairs=[(next(x for x in b[name] if x['concurrency']==c),next(x for x in b['control'] if x['concurrency']==c)) for b in raw]
             report[name][str(c)]={m:dict(absolute=statistics.median(a[m] for a,b in pairs),ratio=statistics.median(a[m]/b[m] for a,b in pairs)) for m in ('rps','cpu_us_per_response','p99_ms')}
-    (out/'grouped-summary.json').write_text(json.dumps(report,indent=2))
-    print('TENSEI_Z2_GROUPED',json.dumps(report),flush=True)
-    vendor(False)
-    for k in (1,32,128):
-        for o in (1,4):
-            run(f'cost-{k}-{o}','b1',dict(TENSEI_TRACKED_EPOCH=k,TENSEI_OWNERS=o,TENSEI_DETAIL=1,TENSEI_SCAN_DETAIL=1,TENSEI_MAP_CENSUS=1,TENSEI_MM_CENSUS=1,TENSEI_SECONDS=5))
+    print('TENSEI_Z2_OPT',json.dumps(report),flush=True)
+    (out/'opt-summary.json').write_text(json.dumps(report,indent=2))
 finally:
     vendor(False)
