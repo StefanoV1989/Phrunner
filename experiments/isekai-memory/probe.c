@@ -125,10 +125,11 @@ static bool block_pick(uint64_t seq,uint64_t seed,unsigned bits){
     uint64_t mask=(UINT64_C(1)<<bits)-1;
     return (seq&mask)==(mix64(seed^(seq>>bits))&mask);
 }
-static _Thread_local bool epoch_detail;
+static _Thread_local bool epoch_detail, epoch_word_ranges;
 static _Thread_local uint64_t epoch_new,epoch_overlap,epoch_final_diff,epoch_final_same,epoch_rearms,epoch_verify_ns,epoch_profiled,epoch_peak,epoch_growth_bytes;
 static _Thread_local uint64_t step_ns[10],step_bytes[10],step_calls[10];
 static void epoch_config(void){
+    epoch_word_ranges=getenv("TENSEI_Z2_WORD_RANGES")&&!strcmp(getenv("TENSEI_Z2_WORD_RANGES"),"1");
     const char *s=getenv("TENSEI_TRACKED_EPOCH");
     if(s){CHECK(!strcmp(s,"1")||!strcmp(s,"8")||!strcmp(s,"32")||!strcmp(s,"64")||!strcmp(s,"128"),"epoch K");epoch_k=(unsigned)atoi(s);}
     epoch_detail=getenv("TENSEI_DETAIL")&&!strcmp(getenv("TENSEI_DETAIL"),"1");
@@ -398,7 +399,18 @@ static void epoch_bitmap(arena *a,size_t n){
     for(size_t i=0;i<n;i++){
         size_t first=(a->dirty_regions[i].start-(uintptr_t)a->track_base)/4096;
         size_t last=(a->dirty_regions[i].end-(uintptr_t)a->track_base)/4096;
-        for(size_t j=first;j<last;j++)a->epoch_now[j/64]|=UINT64_C(1)<<(j%64);
+        if(!epoch_word_ranges){
+            for(size_t j=first;j<last;j++)a->epoch_now[j/64]|=UINT64_C(1)<<(j%64);
+        }else{
+            CHECK(first<last&&last<=a->dirty_capacity,"epoch word range bounds");
+            while(first<last){
+                size_t count=64-first%64;
+                if(count>last-first)count=last-first;
+                uint64_t mask=count==64?UINT64_MAX:((UINT64_C(1)<<count)-1)<<(first%64);
+                a->epoch_now[first/64]|=mask;
+                first+=count;
+            }
+        }
     }
     CHECK(epoch_subset(a->epoch_seen,a->epoch_now,a->epoch_words),"epoch lost previously written page");
 }
