@@ -15,10 +15,10 @@ jobs:
   reference:
     runs-on: ubuntu-24.04
     timeout-minutes: 240
-    env:
-      COMPOSER_CACHE_DIR: ${{ runner.temp }}/z27-composer-cache
     steps:
       - uses: actions/checkout@v4
+      - name: Set Composer cache directory
+        run: echo "COMPOSER_CACHE_DIR=$RUNNER_TEMP/z27-composer-cache" >> "$GITHUB_ENV"
       - uses: actions/cache/restore@v4
         id: cargo-downloads
         with:
