@@ -377,3 +377,5 @@ jobs:
 # Fresh control uses only disposable-compatible flags (no tracked epoch/prefix).
 
 # Verify post-install cookie issuance in stock PHP and resident PHP before native gates.
+
+# Native mysqli handshake diagnostic before resident seal.
