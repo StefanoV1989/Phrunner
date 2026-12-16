@@ -1,10 +1,31 @@
-# PHrunner — roadmap and architectural decisions
+# Tensekai — roadmap and architectural decisions
 
 Status: experimental, not production ready. Updated 2026-12-16. This is the durable handoff for future chats. Read this file, README, git log and latest Actions results before changing code. Do not restart the design or assume pending features are implemented.
 
 ## Owner naming decision (2026-12-16)
 
 The server is **TENSEKAI** (Tensekai in prose). The two user-facing modes are **Classic Mode** and **ISEKAI Mode** (configuration identifiers proposed: `classic` and `isekai`). ISEKAI replaces the previous public-facing name "Isolated Mode". Tensei remains the internal snapshot/reincarnation engine. Historical benchmark artifacts, experimental branches, environment flags and existing internal identifiers are retained for reproducibility; do not interpret them as a third mode. Apply the public-facing naming in subsequent docs, benchmarks and coordinated release migration. No runtime behavior, defaults or CLI identifiers changed by this decision.
+
+## Mandatory public API migration and repository cleanup (owner decision, 2026-12-16)
+
+This section supersedes every earlier public executable, command, callback and branding proposal in this historical roadmap. The product is **TENSEKAI**, with **Classic Mode** and **ISEKAI Mode**. Tensei is the internal snapshot engine.
+
+### Unified public naming
+
+- The single public executable and command prefix is `tensekai`. Migrate every supported CLI command and subcommand (server, site/satellite management, process manager, PHP runtime management, native services, diagnostics, install/update/uninstall, etc.) to this executable. No public `phrunner`, `saker`, `sakerphp`, `sakerserver` or `saker-master` executable or command examples in the release. Do not ship legacy aliases by default. Preserve command behavior and security boundaries; review command-name collisions, installer ownership and upgrade/uninstall safety.
+- Public PHP lifecycle callbacks: `phrunner_run_once(...)` becomes `tensekai_once(...)`; `phrunner_on_request(...)` becomes `tensekai_request(...)`. Keep their validated signatures, return/exception semantics, lifecycle guarantees and isolation behavior; do not equate a rename with a change in execution semantics. Audit every declaration, native registration, stub, PHP adapter, example, test, and documentation reference, including other legacy branded APIs. Unrelated established `server_*` PHP APIs are not implicitly renamed by this decision. Do not expose old callbacks as the normal public API.
+- Coordinate naming across Rust crates/binaries, PHP extension registration and SDK/stubs, build/packaging/install scripts, Docker images and entrypoints, service units, CLI help/completions, configuration examples, environment variables, logs, HTTP server identity, branding assets, adapter metadata, benchmark labels, website and README. Choose and document consistent final configuration/namespace identifiers during migration; do not invent incompatible changes to the runtime contract. Preserve standard protocols and compatibility behavior. Repository/organization relocation is a separate decision; do not rename or move the GitHub repository as part of this planning commit.
+
+### Dedicated pre-release repository cleanup gate
+
+After the ISEKAI framework/runtime work and Classic optimization are complete, and **before final security hardening, regression gates and the comprehensive release benchmark**, perform a coordinated repository-wide cleanup and naming migration on a dedicated branch. Deliver a clean, maintainable release tree rather than the current experimental development tree.
+
+1. Inventory production code, fixtures, patches, workflows, experiments, generated outputs, old branding assets, obsolete compatibility shims, duplicate implementations and documentation. Identify accepted versus rejected experiments using recorded evidence; retain only validated production paths in the release runtime. Consolidate duplicated code, remove truly unused code/dependencies/flags and stale generated files, format and lint, simplify organization, and document any remaining non-obvious safety invariants. Do not remove checks merely for aesthetics or performance.
+2. Preserve reproducibility: archive historical experimental implementations and CI evidence in immutable commits/tags or an explicitly separated research area. Keep the original immutable benchmark/regression baseline and the Symfony/Laravel result reports. Do not rewrite Git history or delete historical evidence; do not blindly replace legacy names inside historical reports, third-party sources or external references.
+3. Apply the unified CLI and callback migration, update every active consumer, build target, release artifact and test. Verify fresh installation, command discovery/help, startup/shutdown, managed services, upgrade/rollback/uninstall, adapters and both runtime modes. Search the active release tree for remaining legacy public identifiers and require an explicit reason for any retained internal or historical occurrence.
+4. Run clean builds, formatting/lint/static checks, dependency/license/secret scans, complete functional and isolation regression tests, then the separate security-hardening and final benchmark gates on the exact release candidate. No cleanup-driven semantic changes or silent fallback/replay; split risky refactors from pure renames and retain rollback checkpoints.
+
+This is a mandatory roadmap deliverable, not an assertion that migration or cleanup has already been implemented. Current experiment branches, CI identifiers and old executable names remain operational until the coordinated migration; do not disrupt the running Laravel final-configuration CI.
 
 ## Owner-approved Tensekai release roadmap (2026-12-16)
 
