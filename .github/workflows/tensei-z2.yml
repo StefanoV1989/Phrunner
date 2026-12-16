@@ -60,7 +60,8 @@ jobs:
           ''')
           """)
           PY
-          for arm in b0 b1 b2; do
+          cp "$workspace/experiments/isekai-memory/http.c" "$RUNNER_TEMP/b2-src/experiments/isekai-memory/http.c"
+          for arm in b2; do
             src="$RUNNER_TEMP/$arm-src"
             root="$workspace/z2-build/$arm"
             mkdir -p "$root"
