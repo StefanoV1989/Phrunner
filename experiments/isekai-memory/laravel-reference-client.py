@@ -43,7 +43,7 @@ def start(workers):
     ini.write_text('opcache.enable=1\nopcache.enable_cli=1\nopcache.validate_timestamps=0\nopcache.file_update_protection=0\nopcache.memory_consumption=128\nopcache.jit=tracing\nopcache.jit_buffer_size=128M\nmax_execution_time=0\nmax_input_time=-1\nrealpath_cache_size=0\nvariables_order=GPCS\nmemory_limit=128M\n')
     env=dict(suite['environment'])
     if engine=='cairo':
-        env.update(CAIRO_HOST='127.0.0.1',CAIRO_PORT=str(port),CAIRO_THREADS=str(workers),CAIRO_IN_FLIGHT='8',CAIRO_POOL='off',CAIRO_WARM='/probe?bench=1',CAIRO_PHP_INI=str(ini))
+        env.update(SAKER_COMPARE_CAIRO='1',CAIRO_HOST='127.0.0.1',CAIRO_PORT=str(port),CAIRO_THREADS=str(workers),CAIRO_IN_FLIGHT='8',CAIRO_POOL='off',CAIRO_WARM='/probe?bench=1',CAIRO_PHP_INI=str(ini))
         logfile=(out/f'cairo-{workers}.log').open('w')
         process=sp.Popen(['taskset','-c',cpus,os.environ['CAIRO_BINARY'],'serve',str(app/'server.php'),'--threads',str(workers),'--php-ini',str(ini)],cwd=app,env=dict(os.environ,**env),stdout=logfile,stderr=sp.STDOUT)
     else:
