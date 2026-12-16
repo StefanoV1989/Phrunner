@@ -31,17 +31,36 @@ def http(label,extra=None,gate=False,owners=4,order=0,seconds=5,diag=False):
     if gate:env['TENSEI_GATE_ONLY']=1
     env.update(extra or {})
     return run(label,['python3','-u',str(here/'http-client.py'),binary,php,app,suite,str(out/label)],env)
-# Focused Z1b checkpoint; the full historical suite remains below.
+# Z1c screen: exact equality only, no skipped unequal bytes.
 if os.environ.get('TENSEI_FULL_REGRESSION')!='1':
+    arms={'control':{},'exact':dict(TENSEI_MM_EXACT=1),'split':dict(TENSEI_MM_SPLIT=1),'both':dict(TENSEI_MM_SPLIT=1,TENSEI_MM_EXACT=1)}
     for k in (1,8,32,64,128):
         for o in (1,4):
-            extra=dict(TENSEI_MM_SPLIT=1,TENSEI_MM_CENSUS=1)
-            if not syn(f'z1b-syn-k{k}-{o}',k,'full',o,o,extra):raise SystemExit('Z1b synthetic gate failed')
-            if not http(f'z1b-http-k{k}-{o}',dict(extra,TENSEI_TRACKED_EPOCH=k),True,o):raise SystemExit('Z1b HTTP gate failed')
-    for o in (1,4):
-        for split in (0,1):
-            if not http(f'z1b-census-{o}-{split}',dict(TENSEI_MM_SPLIT=split,TENSEI_MM_CENSUS=1),owners=o,seconds=5):raise SystemExit('Z1b census failed')
-    print('TENSEI_Z1B_GATES_OK',flush=True)
+            for arm in ('exact','both'):
+                extra=arms[arm]
+                if not syn(f'z1c-syn-{arm}-{k}-{o}',k,'full',o,o,extra):raise SystemExit('Z1c synthetic gate failed')
+                if not http(f'z1c-http-{arm}-{k}-{o}',dict(extra,TENSEI_TRACKED_EPOCH=k),True,o):raise SystemExit('Z1c HTTP gate failed')
+    raw=[]
+    names=list(arms)
+    for rep in range(8):
+        order=[0,1,3,2]
+        order=[(i+rep)%4 for i in order]
+        if rep>=4:order.reverse()
+        block={}
+        for i in order:
+            arm=names[i];label=f'z1c-{rep}-{arm}'
+            if not http(label,arms[arm],order=rep%2,seconds=10):raise SystemExit('Z1c benchmark failed')
+            block[arm]=json.loads((out/label/'samples.json').read_text())
+        raw.append(block)
+    report={}
+    for arm in names[1:]:
+        report[arm]={}
+        for c in (1,64):
+            pairs=[(next(x for x in b[arm] if x['concurrency']==c),next(x for x in b['control'] if x['concurrency']==c)) for b in raw]
+            report[arm][str(c)]={m:statistics.median(a[m]/b[m] for a,b in pairs) for m in ('rps','cpu_us_per_response','p99_ms')}
+    (out/'z1c-raw.json').write_text(json.dumps(raw,indent=2))
+    (out/'z1c-summary.json').write_text(json.dumps(report,indent=2))
+    print('TENSEI_Z1C_SUMMARY',json.dumps(report),flush=True)
     sys.exit(0)
 # Retain full-byte per-request gate, every K. Compare on same patched SDK.
 valid=[]
