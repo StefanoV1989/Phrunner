@@ -31,6 +31,18 @@ def http(label,extra=None,gate=False,owners=4,order=0,seconds=5,diag=False):
     if gate:env['TENSEI_GATE_ONLY']=1
     env.update(extra or {})
     return run(label,['python3','-u',str(here/'http-client.py'),binary,php,app,suite,str(out/label)],env)
+# Focused Z1b checkpoint; the full historical suite remains below.
+if os.environ.get('TENSEI_FULL_REGRESSION')!='1':
+    for k in (1,8,32,64,128):
+        for o in (1,4):
+            extra=dict(TENSEI_MM_SPLIT=1,TENSEI_MM_CENSUS=1)
+            if not syn(f'z1b-syn-k{k}-{o}',k,'full',o,o,extra):raise SystemExit('Z1b synthetic gate failed')
+            if not http(f'z1b-http-k{k}-{o}',dict(extra,TENSEI_TRACKED_EPOCH=k),True,o):raise SystemExit('Z1b HTTP gate failed')
+    for o in (1,4):
+        for split in (0,1):
+            if not http(f'z1b-census-{o}-{split}',dict(TENSEI_MM_SPLIT=split,TENSEI_MM_CENSUS=1),owners=o,seconds=3):raise SystemExit('Z1b census failed')
+    print('TENSEI_Z1B_GATES_OK',flush=True)
+    sys.exit(0)
 # Retain full-byte per-request gate, every K. Compare on same patched SDK.
 valid=[]
 for mode in ('full','equal','block256','block4096'):
