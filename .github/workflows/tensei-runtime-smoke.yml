@@ -1,0 +1,22 @@
+name: Tensekai PHP facade smoke
+on:
+  push:
+    branches: [experiment/tensei-z2]
+    paths:
+      - 'adapters/runtime/**'
+      - '.github/workflows/tensei-runtime-smoke.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  portable:
+    name: Portable PHP split and combined API
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check PHP and run facade smoke
+        run: |
+          set -euo pipefail
+          php -v
+          php -n -l adapters/runtime/src/Runtime.php
+          php -n adapters/runtime/tests/smoke.php
