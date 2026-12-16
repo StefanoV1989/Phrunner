@@ -14,6 +14,7 @@
 #include <fcntl.h>
 #include <linux/userfaultfd.h>
 #include <time.h>
+#include <sys/resource.h>
 #define P 4096
 #define N 512
 #define C(x) do{if(!(x)){perror(#x);_Exit(1);}}while(0)
@@ -47,17 +48,17 @@ int main(void){
  struct uffdio_api api={.api=UFFD_API,.features=UFFD_FEATURE_PAGEFAULT_FLAG_WP};C(ioctl(fd,UFFDIO_API,&api)==0);C(api.features&UFFD_FEATURE_PAGEFAULT_FLAG_WP);
  struct uffdio_register reg={.range={.start=(uintptr_t)base,.len=N*P},.mode=UFFDIO_REGISTER_MODE_WP};C(ioctl(fd,UFFDIO_REGISTER,&reg)==0);
  pthread_t t;C(!pthread_create(&t,NULL,handler,NULL));
- for(unsigned k=1;k<=128;k*=2){
+ for(unsigned verify=0;verify<=1;verify++) for(unsigned k=8;k<=128;k*=2){
   protect((uintptr_t)base,N*P,1);for(unsigned i=0;i<N/64;i++)atomic_store(&bits[i],0);
-  struct timespec a,b;clock_gettime(CLOCK_MONOTONIC,&a);
+  struct timespec a,b,c,d;clock_gettime(CLOCK_PROCESS_CPUTIME_ID,&c);clock_gettime(CLOCK_MONOTONIC,&a);
   for(unsigned job=0;job<4*k;job++){
    for(unsigned j=0;j<48;j++){unsigned p=(j*7+job%13)%N;volatile unsigned char *v=base+p*P;*v^=0x5a;C(atomic_load_explicit(&bits[p/64],memory_order_acquire)&(UINT64_C(1)<<(p%64)));}
    for(unsigned i=0;i<N;i++)if(atomic_load_explicit(&bits[i/64],memory_order_acquire)&(UINT64_C(1)<<(i%64)))memcpy(base+i*P,image+i*P,P);
-   C(!memcmp(base,image,N*P));
+   if(verify)C(!memcmp(base,image,N*P));
    if((job+1)%k==0){protect((uintptr_t)base,N*P,1);for(unsigned i=0;i<N/64;i++)atomic_store(&bits[i],0);}
   }
-  clock_gettime(CLOCK_MONOTONIC,&b);
-  printf("Z2_SYNC_LAB K=%u jobs=%u wall_us_per_job=%.3f\n",k,4*k,((b.tv_sec-a.tv_sec)*1e6+(b.tv_nsec-a.tv_nsec)/1e3)/(4*k));
+  clock_gettime(CLOCK_MONOTONIC,&b);clock_gettime(CLOCK_PROCESS_CPUTIME_ID,&d);C(!memcmp(base,image,N*P));
+  printf("Z2_SYNC_COST verify=%u K=%u jobs=%u wall_us=%.3f cpu_us=%.3f\n",verify,k,4*k,((b.tv_sec-a.tv_sec)*1e6+(b.tv_nsec-a.tv_nsec)/1e3)/(4*k),((d.tv_sec-c.tv_sec)*1e6+(d.tv_nsec-c.tv_nsec)/1e3)/(4*k));
  }
  atomic_store(&stop,1);C(!pthread_join(t,NULL));close(fd);munmap(base,N*P);free(image);
 }
