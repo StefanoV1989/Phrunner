@@ -111,7 +111,10 @@ $app=$builder
             }
             return response()->json($data);
         });
-    })->create();
+    })
+    // Register the standard Laravel exception handler, including 404/405 responses.
+    ->withExceptions()
+    ->create();
 if (getenv('SAKER_COMPARE_OCTANE')==='1') {
     $app->instance('fixture.boot',bin2hex(random_bytes(8)));
     $app->instance('fixture.autoload',SAKER_FIXTURE_OCTANE_AUTOLOAD);
