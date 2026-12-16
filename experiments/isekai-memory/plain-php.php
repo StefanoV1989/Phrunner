@@ -11,10 +11,10 @@ final class PlainFixture {
     private static function db(): PDO {
         $dsn=match(getenv('PLAIN_DB')){
             'mysql'=>'mysql:host=127.0.0.1;port=13306;dbname=tensekai;charset=utf8mb4',
-            'pgsql'=>'pgsql:host=127.0.0.1;port=15432;dbname=tensekai',
+            'pgsql'=>'pgsql:host=127.0.0.1;port=15432;dbname=tensekai;sslmode=disable;client_encoding=UTF8',
             default=>throw new RuntimeException('DB driver')
         };
-        return new PDO($dsn,'tensekai','tensekai-ci-only',[PDO::ATTR_ERRMODE=>PDO::ERRMODE_EXCEPTION,PDO::ATTR_EMULATE_PREPARES=>false,PDO::ATTR_STRINGIFY_FETCHES=>false]);
+        return new PDO($dsn,'tensekai','tensekai-ci-only',[PDO::ATTR_ERRMODE=>PDO::ERRMODE_EXCEPTION,PDO::ATTR_EMULATE_PREPARES=>false,PDO::ATTR_STRINGIFY_FETCHES=>false,PDO::ATTR_TIMEOUT=>3]);
     }
     private static function json(int $status,array $data):array{
         return [$status,[['Content-Type','application/json']],json_encode($data,JSON_THROW_ON_ERROR|JSON_UNESCAPED_SLASHES)];
@@ -34,6 +34,17 @@ final class PlainFixture {
                 $app->previous=self::$marker=$local=$GLOBALS['plain_marker']=$q['dirty'];ini_set('precision','9');
             }
             return self::json(200,$r);
+        }
+        if($path==='/__sandbox/db-isolation'&&$method==='GET'&&getenv('PLAIN_DB')==='pgsql'){
+            $db=self::db();
+            $previous=$db->query("SELECT NULLIF(current_setting('tensekai.marker',true),'')")->fetchColumn();
+            $temp=$db->query("SELECT to_regclass('pg_temp.tensekai_plain_temp') IS NOT NULL")->fetchColumn();
+            if(isset($q['dirty'])){
+                $db->exec("SET tensekai.marker='dirty'");
+                $db->exec('CREATE TEMPORARY TABLE tensekai_plain_temp(value INTEGER)');
+                $db->exec('INSERT INTO tensekai_plain_temp VALUES (123)');
+            }
+            return self::json(200,['previous'=>$previous,'temporary_table'=>(bool)$temp]);
         }
         if($path==='/__sandbox/db-isolation'&&$method==='GET'&&getenv('PLAIN_DB')==='mysql'){
             $db=self::db();
