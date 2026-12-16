@@ -69,9 +69,32 @@ def serve(label,resident,paths):
             except sp.TimeoutExpired:p.kill();p.wait();raise
     (out/(label+'.json')).write_text(json.dumps(result,indent=2))
     return result
+if os.environ.get('TENSEKAI_WP_EARLY_GATE')=='1':
+    mu=app/'wp-content/mu-plugins';mu.mkdir(exist_ok=True)
+    (mu/'tensekai-ci-early.php').write_text("""<?php
+add_action('init',static function(){
+    $GLOBALS['tensekai_init_request']=(string)$_SERVER['REQUEST_URI'];
+    register_shutdown_function(static function(){
+        if(!did_action('wp'))return;
+        global $wpdb;
+        if($wpdb->query($wpdb->prepare('INSERT INTO tensekai_wp_shutdown (uri) VALUES (%s)',$_SERVER['REQUEST_URI']))!==1)
+            throw new RuntimeException('Shutdown audit insert failed');
+        echo '<!-- php-shutdown -->';
+    });
+});
+add_action('shutdown',static function(){
+    if(did_action('wp'))echo '<!-- wp-shutdown -->';
+},20);
+""")
+    sp.run(['docker','exec','tensekai-wp-ci-db','mysql','-h127.0.0.1','-P13306','-uwordpress','-ptensekai-ci-fixture-only','wordpress','-e','CREATE TABLE tensekai_wp_shutdown (id BIGINT AUTO_INCREMENT PRIMARY KEY, uri VARCHAR(1024) NOT NULL) ENGINE=InnoDB'],check=True)
 stock=serve('stock',False,cases+fallback)
 if os.environ.get('TENSEKAI_WP_STOCK_ONLY')=='1':
     (out/'native-reference.json').write_text(json.dumps({uri:stock[uri] for uri in cases},indent=2))
+    if os.environ.get('TENSEKAI_WP_EARLY_GATE')=='1':
+        for uri in cases:
+            assert '<!-- wp-shutdown -->' in stock[uri]['body'] and '<!-- php-shutdown -->' in stock[uri]['body']
+            assert '<div id="init">'+uri.replace('&','&amp;')+'</div>' in stock[uri]['body'],uri
+        sp.run(['docker','exec','tensekai-wp-ci-db','mysql','-h127.0.0.1','-P13306','-uwordpress','-ptensekai-ci-fixture-only','wordpress','-e','TRUNCATE TABLE tensekai_wp_shutdown'],check=True)
     print('TENSEKAI_WP_NATIVE_REFERENCE_READY',flush=True)
     raise SystemExit(0)
 late=serve('neutral-late',True,cases+fallback)
