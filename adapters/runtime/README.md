@@ -14,3 +14,25 @@ require __DIR__.'/vendor/autoload.php';
 ```
 
 Buffered status/header/body subset only; no streaming, upload, arbitrary RSHUTDOWN or security guarantees implied. The experimental HTTP snapshot gateway exercises boot()/dispatch() directly; qualification of run() with the production native registration ABI is a distinct integration gate. All business logic stays outside the runtime. No PHP framework dependency.
+
+### Separate bootstrap and request files
+
+```php
+// bootstrap.php
+use Tensekai\Runtime;
+$app = Runtime::runOnce(static fn() => new Application());
+
+```
+
+```php
+// index.php
+use Tensekai\Runtime;
+require __DIR__.'/bootstrap.php';
+Runtime::request(
+    static fn($method,$uri,$body,$headers) =>
+        $app->handle($method,$uri,$body,$headers)
+);
+
+```
+
+Both operations select the same trusted deployment mode. Keep that mode consistent between files; register a single request handler per entrypoint. Explicit ISEKAI requires the native registration context and fails closed when unavailable; no request is retried in Classic. `run()` is the convenience composition of the two operations. Run `php adapters/runtime/tests/smoke.php` for portable Classic parity and unavailable-native rejection. Native split registration still requires the production integration gate.
