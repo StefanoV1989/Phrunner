@@ -257,3 +257,46 @@ Early lifecycle [49813386775](https://github.com/StefanoV1989/Phrunner/actions/r
 ## Early INI restoration correctness
 
 [49915539699](https://github.com/StefanoV1989/Phrunner/actions/runs/49915539699) both green, OPcache disabled, matched 128 MiB PHP limit. Tracked-verified K1/K128 one/four owners plus disposable passed 2,533 exact frontend and shutdown SQL audit writes; COW one/four owners plus disposable passed 207. Eight gates total including independent disposable controls. Logs confirm error_reporting external INI record restoration and exact 2 MiB heap baseline. The previous reproducible crashes disappeared with the generic allowlisted INI inventory patch. No general proof of arbitrary INI callbacks, destructor/RSHUTDOWN, plugins, or production safety. Early timing not measured; full WP bootstrap per request is retained. Requalify OPcache on with tracing JIT and without JIT before performance screening. Wire proxy remains rejected for this workload.
+
+## Early snapshot JIT qualification and performance decision (2026-12-17)
+
+[49917688876](https://github.com/StefanoV1989/Phrunner/actions/runs/49917688876) both green with OPcache enabled, tracing JIT and JIT off. Each arm passed five gates and 2,533 exact shutdown audit rows, including disposable control. [49919108630](https://github.com/StefanoV1989/Phrunner/actions/runs/49919108630) green: same JIT-tracing binary, four balanced fresh/early pairs, fixed-count exact HTML and SQL shutdown audits, four owners, C1/C64, no error samples. Paired early/fresh RPS ratios 0.8713/0.9968, CPU ratios 1.0331/1.0452, p99 ratios 1.6858/1.2715. Early retains dynamic application bootstrap and is not a performance win in this workload. Do not promote as default accelerator; retain the generic INI correctness fix for independent common-engine regression, preserve the qualified restricted late-snapshot candidate, Classic for unqualified workloads. No cross-run direct comparison to the earlier late frontend benchmark (different lifecycle, audit workload and client). Full PHP lifecycle, plugin/admin qualification and native DBPool remain outstanding. 
+
+```json
+{
+  "1": {
+    "rps": {
+      "early": 34.92667614964438,
+      "fresh": 39.73980046250212,
+      "ratio": 0.8713054012969432
+    },
+    "cpu_us_per_response": {
+      "early": 17680.6640625,
+      "fresh": 17114.2578125,
+      "ratio": 1.0330934305447563
+    },
+    "p99_ms": {
+      "early": 183.03759000000002,
+      "fresh": 140.455507,
+      "ratio": 1.685837243771565
+    }
+  },
+  "64": {
+    "rps": {
+      "early": 131.77723501961844,
+      "fresh": 136.1467357167812,
+      "ratio": 0.9967651641336173
+    },
+    "cpu_us_per_response": {
+      "early": 21147.4609375,
+      "fresh": 20322.265625,
+      "ratio": 1.045249900078644
+    },
+    "p99_ms": {
+      "early": 990.210348,
+      "fresh": 874.6889665,
+      "ratio": 1.2714657496850088
+    }
+  }
+}
+```
