@@ -141,7 +141,21 @@ jobs:
           cp "$RUNNER_TEMP/framework-vendor/composer.lock" z2-results/
           python3 tests/symfony_native_lifecycle.py --vendor "$RUNNER_TEMP/framework-vendor/vendor" --export-app "$RUNNER_TEMP/framework-app" --output z2-results/fixture
           python3 benchmarks/competitive_suite.py symfony "$RUNNER_TEMP/framework-suite.json"
+      - name: Fingerprint training inputs
+        id: train-key
+        run: |
+          set -euo pipefail
+          fingerprint=$({ printf '%s\n' "${{ steps.sdk-key.outputs.fingerprint }}" "$RUNNER_TEMP"; rustc -Vv; sha256sum z2-results/composer.lock z2-results/Cargo.lock experiments/isekai-memory/z27-lto.py experiments/isekai-memory/http-client.py experiments/isekai-memory/http.c experiments/isekai-memory/probe.c experiments/isekai-memory/runtime-next-suite.py; sed -n '/^      - name: Build GCC instrumented PHP/,/^      - uses: actions\/cache\/save@v4/p' .github/workflows/tensei-z27-php.yml; } | sha256sum | cut -d' ' -f1)
+          echo "fingerprint=$fingerprint" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache/restore@v4
+        id: php-training
+        with:
+          path: |
+            z2-build/phptrain/php-8.5.13
+            ${{ runner.temp }}/z27-php-profile
+          key: tensei-php-training-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.train-key.outputs.fingerprint }}
       - name: Build GCC instrumented PHP and train in independent single-owner processes
+        if: steps.php-training.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
           workspace="$PWD"
@@ -177,6 +191,17 @@ jobs:
           test -s z2-results/php-pgo-files.txt
           grep -E 'Zend.*zend_execute.*gcda' z2-results/php-pgo-files.txt
           grep -E 'Zend.*zend_alloc.*gcda' z2-results/php-pgo-files.txt
+          # Remove compiled objects before caching; preserve external .gcda and configure outputs.
+          cd "$root/php-8.5.13"
+          make clean
+          test -n "$(find "$profile" -name '*.gcda' -type f -size +0c -print -quit)"
+      - uses: actions/cache/save@v4
+        if: steps.php-training.outputs.cache-hit != 'true'
+        with:
+          path: |
+            z2-build/phptrain/php-8.5.13
+            ${{ runner.temp }}/z27-php-profile
+          key: ${{ steps.php-training.outputs.cache-primary-key }}
       - name: Rebuild PHP from the same paths using collected profiles
         run: |
           set -euo pipefail
@@ -191,14 +216,17 @@ jobs:
           make clean
           test -n "$(find "$profile" -name '*.gcda' -type f -size +0c -print -quit)"
           python3 - "$profile" <<'PY'
-          import pathlib,sys
+          import pathlib,re,sys
           p=pathlib.Path('Makefile')
           s=p.read_text()
-          old='-fprofile-generate='+sys.argv[1]
-          assert old in s, 'instrumentation flags absent from original Makefile'
-          s=s.replace(old,'-fprofile-use='+sys.argv[1]+' -fprofile-correction')
+          flag='-fprofile-use='+sys.argv[1]+' -fprofile-correction'
+          pattern=r'-fprofile-generate(?:='+re.escape(sys.argv[1])+r')?(?![=\\w-])'
+          s,n=re.subn(pattern,lambda _:flag,s)
+          assert n>0, 'instrumentation flags absent from original Makefile'
           s=s.replace('-fprofile-update=atomic','')
-          assert '-fprofile-generate' not in s
+          leftovers=[line for line in s.splitlines() if '-fprofile-generate' in line]
+          assert not leftovers, repr(leftovers)
+          print('Replaced',n,'PGO instrumentation flags')
           p.write_text(s)
           PY
           cp Makefile "$workspace/z2-results/php-pgo-use.Makefile"
