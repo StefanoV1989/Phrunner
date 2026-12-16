@@ -29,6 +29,23 @@ replace(p,'        SET_CLIENT_ERROR(conn->error_info,CR_CONNECTION_ERROR,UNKNOWN
 replace(p,'    if(!h){\n        if(err==1045)', '''    if(!h){
         fprintf(stderr,"MYSQL_NATIVE_DIAG lease_error=%d\\n",err);
         if(err==1045)''')
+# mysqli_init() allocates mysqlnd with persistent allocator even for
+# noncached connections. Permit that allocator only in this CI variant
+# with mysqli's persistent connection cache explicitly disabled.
+replace(p,'    if(conn->persistent || !charset || charset->nr!=45 ||','''    bool scoped_allocator=getenv("PHRUNNER_NATIVE_CI_MYSQLI_ALLOCATOR") &&
+        !strcmp(getenv("PHRUNNER_NATIVE_CI_MYSQLI_ALLOCATOR"),"1") &&
+        zend_ini_long("mysqli.allow_persistent",sizeof("mysqli.allow_persistent")-1,0)==0;
+    if((conn->persistent && !scoped_allocator) || !charset || charset->nr!=45 ||''')
+replace(p,'static int installed;','''static int installed;
+static _Thread_local unsigned active_leases;
+unsigned pr_mysqlnd_ci_active_leases(void){return active_leases;}''')
+replace(p,'    pr_mysql_native_close(h);return 0;','''    if(!active_leases)abort();
+    --active_leases;
+    pr_mysql_native_close(h);return 0;''')
+replace(p,'    return s;\n}\nstatic php_stream *native_open','''    ++active_leases;
+    return s;
+}
+static php_stream *native_open''')
 p=root/'Cargo.toml'
 replace(p,'"time", "sync", "signal"','"time", "sync", "signal", "io-util", "macros"')
 replace(p,'[build-dependencies]','''sha2 = "0.10"
@@ -47,3 +64,10 @@ replace(p,'    unsafe{tensei_global_end()};println!','    unsafe{tensei_global_e
 p=probe/'http.c'
 replace(p,'static char *embed_argv[]','extern void pr_mysqlnd_install(void);\nstatic char *embed_argv[]')
 replace(p,'    if(php_embed_init(1,embed_argv)!=SUCCESS)return 0;','    if(php_embed_init(1,embed_argv)!=SUCCESS)return 0;\n    pr_mysqlnd_install();')
+
+p=probe/'probe.c'
+replace(p,'static void seal(arena *a,int id){','''extern unsigned pr_mysqlnd_ci_active_leases(void);
+static void seal(arena *a,int id){
+    CHECK(pr_mysqlnd_ci_active_leases()==0,"no native lease at seal");''')
+replace(p,'static void restore_world(int id){','''static void restore_world(int id){
+    CHECK(pr_mysqlnd_ci_active_leases()==0,"no native lease at rollback");''')
