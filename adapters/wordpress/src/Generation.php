@@ -9,6 +9,7 @@ final class Generation
     {
         $root=realpath($root);
         if($root===false || !is_file($root.'/wp-load.php') || !is_file($root.'/wp-config.php'))throw new \RuntimeException('Expected explicit WordPress root/config');
+        if(is_link($root.'/wp-content'))throw new \RuntimeException('Symlinked content root');
         $files=[];
         $add=static function(string $p)use(&$files,$root):void{
             if(is_link($p)||!is_file($p)||!is_readable($p))throw new \RuntimeException('Unsupported release file');
@@ -32,7 +33,6 @@ final class Generation
                 if($f->isFile())$add($f->getPathname());
             }
         }
-        if(is_link($root.'/wp-content'))throw new \RuntimeException('Symlinked content root');
         if(is_dir($root.'/wp-content')){
             foreach(new \DirectoryIterator($root.'/wp-content') as $f){
                 if(!$f->isDot() && str_ends_with($f->getFilename(),'.php'))$add($f->getPathname());
