@@ -1,0 +1,52 @@
+name: Tensekai Z2.8 Temporary Arena Lab
+on:
+  push:
+    branches: [experiment/tensei-z28-temp-arena]
+    paths:
+      - '.github/workflows/tensei-z28-lab.yml'
+      - 'experiments/isekai-memory/z28-temp-arena-lab.c'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  lab:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and run isolated ownership lab
+        run: |
+          set -euo pipefail
+          ulimit -c 0
+          mkdir -p z28-results
+          cc -O2 -Wall -Wextra -Werror -pthread experiments/isekai-memory/z28-temp-arena-lab.c -o z28-results/lab
+          { uname -a; lscpu; cc --version; } > z28-results/host.txt
+          for owners in 1 4; do
+            z28-results/lab "$owners" | tee "z28-results/owners-$owners.txt"
+          done
+      - name: Summarize paired CPU costs
+        run: |
+          python3 - <<'PY'
+          import json,pathlib,statistics
+          root=pathlib.Path('z28-results')
+          result={}
+          for owners in (1,4):
+              text=(root/f'owners-{owners}.txt').read_text()
+              assert 'Z28_STALE_RAW_GUARD_OK' in text and 'Z28_LAB_OK' in text
+              rows=[dict((k,int(v)) for k,v in (f.split('=') for f in line.split()[1:])) for line in text.splitlines() if line.startswith('Z28_RESULT ')]
+              assert len(rows)==21 and len({r['checksum'] for r in rows})==1
+              report={}
+              for mode,name in enumerate(('copy','discard','guarded_discard')):
+                  sample=[r for r in rows if not r['verify'] and r['mode']==mode]
+                  reference={r['block']:r for r in rows if not r['verify'] and r['mode']==0}
+                  assert len(sample)==6 and len(reference)==6
+                  report[name]=dict(cpu_us=statistics.median(r['cpu_ns']/r['jobs']/1000 for r in sample),cpu_ratio=statistics.median(r['cpu_ns']/reference[r['block']]['cpu_ns'] for r in sample),wall_ratio=statistics.median(r['wall_ns']/reference[r['block']]['wall_ns'] for r in sample))
+              result[str(owners)]=report
+          (root/'summary.json').write_text(json.dumps(result,indent=2))
+          print('Z28_SUMMARY',json.dumps(result))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: tensei-z28-temp-lab
+          path: z28-results
