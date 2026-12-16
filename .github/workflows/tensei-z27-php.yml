@@ -1,4 +1,4 @@
-name: Tensekai Z2.7 Dispatch
+name: Tensekai Z2.7 PGO Holdout
 on:
   push:
     branches: [experiment/tensei-z2]
@@ -37,7 +37,7 @@ jobs:
           restore-keys: |
             tensei-composer-downloads-v1-${{ runner.os }}-
       - name: Validate driver
-        run: python3 -m py_compile experiments/isekai-memory/z2-suite.py experiments/isekai-memory/z27-lto.py experiments/isekai-memory/z27-dispatch.py
+        run: python3 -m py_compile experiments/isekai-memory/z2-suite.py experiments/isekai-memory/z27-lto.py experiments/isekai-memory/z27-holdout.py experiments/isekai-memory/z27-holdout-client.py
       - name: Install full PHP SDK dependencies
         run: |
           set -euo pipefail
@@ -54,6 +54,12 @@ jobs:
         with:
           path: z2-build/b2/php
           key: tensei-z27-php-8.5.13-b2-${{ runner.os }}-${{ runner.arch }}-${{ steps.sdk-key.outputs.fingerprint }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: tensei-z27-dispatch
+          path: pinned-z27-inputs
+          github-token: ${{ github.token }}
+          run-id: 49757377160
       - name: Build independent reference SDKs and gateways
         run: |
           set -euo pipefail
@@ -62,7 +68,7 @@ jobs:
           git worktree add --detach "$RUNNER_TEMP/b0-src" f4d6023800468479be2c1005336fbf03e64f367c
           git worktree add --detach "$RUNNER_TEMP/b1-src" 6ffb903d179b17e05dee202c687b27c94d718709
           mkdir -p "$workspace/z2-build" "$workspace/z2-results"
-          cargo generate-lockfile --manifest-path "$RUNNER_TEMP/b0-src/experiments/isekai-memory/http/Cargo.toml"
+          cp "$workspace/pinned-z27-inputs/Cargo.lock" "$RUNNER_TEMP/b0-src/experiments/isekai-memory/http/Cargo.lock"
           cp "$RUNNER_TEMP/b0-src/experiments/isekai-memory/http/Cargo.lock" "$RUNNER_TEMP/b1-src/experiments/isekai-memory/http/Cargo.lock"
           cp "$RUNNER_TEMP/b0-src/experiments/isekai-memory/http/Cargo.lock" "$workspace/z2-results/Cargo.lock"
           sha256sum "$workspace/z2-results/Cargo.lock"
@@ -91,7 +97,7 @@ jobs:
           PY
           cp "$workspace/experiments/isekai-memory/http.c" "$RUNNER_TEMP/b2-src/experiments/isekai-memory/http.c"
           cp "$workspace/experiments/isekai-memory/probe.c" "$RUNNER_TEMP/b2-src/experiments/isekai-memory/probe.c"
-          for arm in b2; do
+          for arm in b2 rustlto; do
             src="$RUNNER_TEMP/b2-src"
             export CFLAGS="-O2" LDFLAGS="" CARGO_PROFILE_RELEASE_LTO=false
             if [[ "$arm" == phplto || "$arm" == bothlto ]]; then export CFLAGS="-O2 -flto=auto" LDFLAGS="-flto=auto"; fi
@@ -155,6 +161,7 @@ jobs:
           chmod +x fixed32-runtime/phrunner fixed32-cli/php
           mkdir -p "$RUNNER_TEMP/framework-vendor" z2-results
           printf '%s\n' '{"name":"saker/competitive-fixture","require":{"symfony/framework-bundle":"8.2.1"},"config":{"platform":{"php":"8.5.13"}}}' > "$RUNNER_TEMP/framework-vendor/composer.json"
+          cp "$PWD/pinned-z27-inputs/composer.lock" "$RUNNER_TEMP/framework-vendor/composer.lock"
           fixed32-cli/php -n "$(command -v composer)" --working-dir="$RUNNER_TEMP/framework-vendor" install --no-dev --no-interaction --no-scripts --prefer-dist
           fixed32-cli/php -n "$(command -v composer)" --working-dir="$RUNNER_TEMP/framework-vendor" check-platform-reqs --no-dev
           cp "$RUNNER_TEMP/framework-vendor/composer.lock" z2-results/
@@ -279,7 +286,6 @@ jobs:
           workspace="$PWD"
           src="$RUNNER_TEMP/b2-src"
           "$workspace/z2-build/phptrain/php/bin/php" -n -r 'if (PHP_VERSION !== "8.5.13" || !PHP_ZTS) exit(1);'
-          cp "$workspace/experiments/isekai-memory/z27-dispatch.rs" "$src/experiments/isekai-memory/http/src/main.rs"
           for arm in rusttrain; do
             root="$workspace/z2-build/$arm"
             mkdir -p "$root"
@@ -293,7 +299,7 @@ jobs:
             sha256sum "$root/php/bin/php" "$root/target/release/tensei-http-probe" > "z2-results/$arm-provenance.txt"
           done
           rustup component add llvm-tools-preview
-          Z27_TRAIN_ONLY=1 python3 -u experiments/isekai-memory/z27-dispatch.py z2-build "$RUNNER_TEMP/framework-app" "$RUNNER_TEMP/framework-suite.json" z2-results/combined-training
+          Z27_TRAIN_ONLY=1 Z27_TRAIN_ARM=rusttrain python3 -u experiments/isekai-memory/z27-lto.py z2-build "$RUNNER_TEMP/framework-app" "$RUNNER_TEMP/framework-suite.json" z2-results/combined-training
           profdata="$(rustc --print sysroot)/lib/rustlib/$(rustc -vV | sed -n 's/^host: //p')/bin/llvm-profdata"
           test -x "$profdata"
           mapfile -t profiles < <(find "$RUNNER_TEMP/z27-combined-pgo" -name '*.profraw' -type f -size +0c)
@@ -310,7 +316,7 @@ jobs:
           set -euo pipefail
           ulimit -c 0
           { uname -a; lscpu; cc --version; rustc -Vv; sha256sum z2-results/composer.lock; } > z2-results/host.txt
-          python3 -u experiments/isekai-memory/z27-dispatch.py z2-build "$RUNNER_TEMP/framework-app" "$RUNNER_TEMP/framework-suite.json" z2-results
+          Z27_HOLDOUT=1 python3 -u experiments/isekai-memory/z27-holdout.py z2-build "$RUNNER_TEMP/framework-app" "$RUNNER_TEMP/framework-suite.json" z2-results/holdout
       - uses: actions/cache/save@v4
         if: always() && steps.cargo-downloads.outputs.cache-hit != 'true'
         with:
@@ -327,5 +333,5 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: tensei-z27-dispatch
+          name: tensei-z27-holdout
           path: z2-results
