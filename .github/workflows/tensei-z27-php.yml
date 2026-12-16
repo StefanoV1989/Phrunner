@@ -1,4 +1,4 @@
-name: Tensekai Z2.7 Combined PGO
+name: Tensekai Z2.7 Dispatch
 on:
   push:
     branches: [experiment/tensei-z2]
@@ -37,7 +37,7 @@ jobs:
           restore-keys: |
             tensei-composer-downloads-v1-${{ runner.os }}-
       - name: Validate driver
-        run: python3 -m py_compile experiments/isekai-memory/z2-suite.py experiments/isekai-memory/z27-lto.py
+        run: python3 -m py_compile experiments/isekai-memory/z2-suite.py experiments/isekai-memory/z27-lto.py experiments/isekai-memory/z27-dispatch.py
       - name: Install full PHP SDK dependencies
         run: |
           set -euo pipefail
@@ -91,7 +91,7 @@ jobs:
           PY
           cp "$workspace/experiments/isekai-memory/http.c" "$RUNNER_TEMP/b2-src/experiments/isekai-memory/http.c"
           cp "$workspace/experiments/isekai-memory/probe.c" "$RUNNER_TEMP/b2-src/experiments/isekai-memory/probe.c"
-          for arm in b2 rustlto; do
+          for arm in b2; do
             src="$RUNNER_TEMP/b2-src"
             export CFLAGS="-O2" LDFLAGS="" CARGO_PROFILE_RELEASE_LTO=false
             if [[ "$arm" == phplto || "$arm" == bothlto ]]; then export CFLAGS="-O2 -flto=auto" LDFLAGS="-flto=auto"; fi
@@ -279,7 +279,8 @@ jobs:
           workspace="$PWD"
           src="$RUNNER_TEMP/b2-src"
           "$workspace/z2-build/phptrain/php/bin/php" -n -r 'if (PHP_VERSION !== "8.5.13" || !PHP_ZTS) exit(1);'
-          for arm in phppgo rusttrain; do
+          cp "$workspace/experiments/isekai-memory/z27-dispatch.rs" "$src/experiments/isekai-memory/http/src/main.rs"
+          for arm in rusttrain; do
             root="$workspace/z2-build/$arm"
             mkdir -p "$root"
             ln -s "$workspace/z2-build/phptrain/php" "$root/php"
@@ -292,7 +293,7 @@ jobs:
             sha256sum "$root/php/bin/php" "$root/target/release/tensei-http-probe" > "z2-results/$arm-provenance.txt"
           done
           rustup component add llvm-tools-preview
-          Z27_TRAIN_ONLY=1 Z27_TRAIN_ARM=rusttrain python3 -u experiments/isekai-memory/z27-lto.py z2-build "$RUNNER_TEMP/framework-app" "$RUNNER_TEMP/framework-suite.json" z2-results/combined-training
+          Z27_TRAIN_ONLY=1 python3 -u experiments/isekai-memory/z27-dispatch.py z2-build "$RUNNER_TEMP/framework-app" "$RUNNER_TEMP/framework-suite.json" z2-results/combined-training
           profdata="$(rustc --print sysroot)/lib/rustlib/$(rustc -vV | sed -n 's/^host: //p')/bin/llvm-profdata"
           test -x "$profdata"
           mapfile -t profiles < <(find "$RUNNER_TEMP/z27-combined-pgo" -name '*.profraw' -type f -size +0c)
@@ -309,7 +310,7 @@ jobs:
           set -euo pipefail
           ulimit -c 0
           { uname -a; lscpu; cc --version; rustc -Vv; sha256sum z2-results/composer.lock; } > z2-results/host.txt
-          Z27_ARMS=rustlto,phppgo,combined python3 -u experiments/isekai-memory/z27-lto.py z2-build "$RUNNER_TEMP/framework-app" "$RUNNER_TEMP/framework-suite.json" z2-results
+          python3 -u experiments/isekai-memory/z27-dispatch.py z2-build "$RUNNER_TEMP/framework-app" "$RUNNER_TEMP/framework-suite.json" z2-results
       - uses: actions/cache/save@v4
         if: always() && steps.cargo-downloads.outputs.cache-hit != 'true'
         with:
@@ -326,5 +327,5 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: tensei-z27-combined-pgo
+          name: tensei-z27-dispatch
           path: z2-results
