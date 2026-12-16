@@ -30,7 +30,7 @@ try:
     vendor(True)
     if os.environ.get('Z27_TRAIN_ONLY')=='1':
         for o in (1,4):
-            run(f'pgo-train-{o}','rusttrain',dict(TENSEI_GATE_ONLY=1,TENSEI_Z2_LONG_GATE=1,TENSEI_RESET_MODE='tracked-verified',TENSEI_TRACKED_EPOCH=128,TENSEI_OWNERS=o,TENSEI_MAP_COPY='block256'))
+            run(f'pgo-train-{o}',os.environ.get('Z27_TRAIN_ARM','rusttrain'),dict(TENSEI_GATE_ONLY=1,TENSEI_Z2_LONG_GATE=1,TENSEI_RESET_MODE='tracked-verified',TENSEI_TRACKED_EPOCH=128,TENSEI_OWNERS=o,TENSEI_MAP_COPY='block256'))
         sys.exit(0)
     names=os.environ.get('Z27_ARMS','b2,rustlto').split(',')
     reference=names[0]
