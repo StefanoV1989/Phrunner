@@ -61,6 +61,7 @@ extern int tensei_pcre_quiesce(HashTable*);
 extern void tensei_pcre_restore_cache(const HashTable*);
 extern void *tensei_hash_bind(HashTable*,void*,size_t);
 extern int tensei_hash_unbind(HashTable*,void*,void*,size_t);
+extern int tensei_mm_seal_pages(zend_mm_heap*,void*,size_t,unsigned char*);
 extern void tensei_mm_observe(zend_mm_heap*,void(*)(void*,unsigned,void*,size_t,unsigned),void*);
 
 #define CHECK(x,label) do{if(!(x)){fprintf(stderr,"ISEKAI_MEMORY_FAIL %s line=%d errno=%d\n",label,__LINE__,errno);fflush(stderr);_Exit(1);}}while(0)
@@ -88,7 +89,7 @@ typedef struct {
     unsigned epoch_pos;
     uint64_t epoch_generation,restore_seq,verify_seed;
     bool verify_this;
-    unsigned char *mm_touched;
+    unsigned char *mm_touched,*mm_sealed;
     uint64_t mm_alloc[32],mm_free[32],mm_bytes[32],mm_slow[32],mm_realloc,mm_outside;
     void *tsrm_image;
     void *gc_image;
@@ -608,6 +609,7 @@ static void epoch_restore(arena *a,size_t len){
     }
     if(mm_census){
         ++mm_observed;
+        size_t z1_dirty[4]={0},z1_changed[4]={0};
         // Compare every byte in the already validated cumulative union.
         // Region 0 native prefix, 1 chunk metadata page, 2 other Zend pages.
         // Allocator-touch overlap is an attribution hint, not proof of store origin.
@@ -621,9 +623,11 @@ static void epoch_restore(arena *a,size_t len){
                 for(size_t k=0;k<stop;k++)diff+=a->track_base[off+j+k]!=a->resident_image[off+j+k];
                 density_lines[kind]+=diff!=0;changes+=diff;
             }
+            if(kind&&off<a->image_len){unsigned c=a->mm_sealed[(q-(uintptr_t)a->base)/4096];++z1_dirty[c];z1_changed[c]+=changes!=0;}
             density_bytes[kind]+=changes;density_diff[kind]+=changes!=0;
             if(kind&&a->mm_touched[(q-(uintptr_t)a->base)/4096])++density_alloc_overlap[kind];
         }
+        if(mm_observed<=4)fprintf(stderr,"TENSEI_Z1_DIRTY unknown=%zu metadata=%zu free=%zu allocated=%zu changed_free=%zu changed_allocated=%zu\n",z1_dirty[0],z1_dirty[1],z1_dirty[2],z1_dirty[3],z1_changed[2],z1_changed[3]);
         for(size_t i=0;i<a->baseline/4096;i++)if(a->mm_touched[i]){
             size_t page=i+a->prefix/4096;
             if(!(a->epoch_now[page/64]&(UINT64_C(1)<<(page%64))))++density_alloc_only;
@@ -734,7 +738,7 @@ static void create_with_boot(int id,const char *bootstrap,const char *function){
     eval_ok(bootstrap,"bootstrap");
     ZVAL_STRING(&a->callable,function);
     seal(a,id);
-    if(mm_census){a->mm_touched=calloc(CAPACITY/4096,1);CHECK(a->mm_touched,"allocator census buffer");}
+    if(mm_census){a->mm_touched=calloc(CAPACITY/4096,1);a->mm_sealed=calloc(CAPACITY/4096,1);CHECK(a->mm_touched&&a->mm_sealed,"allocator census buffer");CHECK(tensei_mm_seal_pages(a->heap,a->base,CAPACITY,a->mm_sealed),"Z1 seal classifier");size_t counts[4]={0};for(size_t i=0;i<a->baseline/4096;i++)++counts[a->mm_sealed[i]];fprintf(stderr,"TENSEI_Z1_SEAL unknown=%zu metadata=%zu free=%zu allocated=%zu\n",counts[0],counts[1],counts[2],counts[3]);}
     if(prefix_mask&&getenv("TENSEI_PREFIX_NEGATIVE")){
         HashTable *ht=EG(zend_constants);
         zend_hash_extend(ht,ht->nTableSize*2,0);
@@ -886,7 +890,7 @@ static void destroy_worlds(int width){
         SG(server_context)=NULL;
         CHECK(saker_tsrm_probe_select(-1),"root for shutdown");
         CHECK(saker_tsrm_probe_destroy(i),"destroy TSRM");
-        free(a->mm_touched);free(a->tsrm_image);free(a->gc_image);free(a->map_image);for(int t=0;t<3;t++)free(a->native_tables[t].data);if(a->resident_image)CHECK(munmap((void*)a->resident_image,a->image_len)==0,"release resident image");CHECK(munmap(a->base-a->reserved_prefix,CAPACITY+a->reserved_prefix)==0,"release arena");close(a->fd);
+        free(a->mm_sealed);free(a->mm_touched);free(a->tsrm_image);free(a->gc_image);free(a->map_image);for(int t=0;t<3;t++)free(a->native_tables[t].data);if(a->resident_image)CHECK(munmap((void*)a->resident_image,a->image_len)==0,"release resident image");CHECK(munmap(a->base-a->reserved_prefix,CAPACITY+a->reserved_prefix)==0,"release arena");close(a->fd);
     }
 }
 static void *owner_main(void *arg){
