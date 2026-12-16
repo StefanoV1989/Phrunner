@@ -14,9 +14,11 @@ cpus=','.join(map(str,allowed[:4]));client=','.join(map(str,allowed[4:8] or allo
 ini=out/'php.ini'
 ini.write_text('memory_limit=128M\nmax_execution_time=0\nmax_input_time=-1\nopcache.enable=1\nopcache.enable_cli=1\nopcache.validate_timestamps=0\nopcache.file_update_protection=0\nopcache.memory_consumption=128\nopcache.jit=tracing\nopcache.jit_buffer_size=128M\nsession.auto_start=0\nvariables_order=GPCS\ndisplay_errors=0\nlog_errors=1\nrealpath_cache_size=0\n')
 jit_mode=os.environ.get('WP_EARLY_JIT','tracing')
-assert jit_mode in ('tracing','off')
-if jit_mode=='off':
+assert jit_mode in ('tracing','off','opcache-off')
+if jit_mode in ('off','opcache-off'):
     ini.write_text(ini.read_text().replace('opcache.jit=tracing','opcache.jit=off').replace('opcache.jit_buffer_size=128M','opcache.jit_buffer_size=0'))
+if jit_mode=='opcache-off':
+    ini.write_text(ini.read_text().replace('opcache.enable=1','opcache.enable=0').replace('opcache.enable_cli=1','opcache.enable_cli=0'))
 print('TENSEKAI_WP_EARLY_DIAGNOSTIC_JIT',jit_mode,flush=True)
 env={k:v for k,v in os.environ.items() if not k.startswith('TENSEI_')}
 env.update(PHP_INI_SCAN_DIR='',USE_ZEND_ALLOC='1',SAKER_EXPERIMENTAL_FIXED32_ACCELERATOR='1',TENSEI_APP=str(app),TENSEI_BOOTSTRAP=str(here/'wordpress-early-bootstrap.php'),TENSEI_DISPATCH_SCRIPT=str(here/'wordpress-early-dispatch.php'),TENSEI_SCRIPT_SHUTDOWN='1',TENSEI_SCAN_VEC='128',TENSEI_MAP_COPY='block256')
