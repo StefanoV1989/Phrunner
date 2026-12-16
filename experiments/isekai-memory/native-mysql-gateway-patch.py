@@ -18,6 +18,7 @@ replace(p,'let d=unsafe{std::slice::from_raw_parts(db,db_len)};','let d=if db_le
 replace(p,'let valid=pool.settings.user.as_slice().ct_eq(u)&pool.settings.password.as_slice().ct_eq(p)&pool.settings.db.as_slice().ct_eq(d);','''let scoped=d.is_empty()&&std::env::var("PHRUNNER_PROXY_SCOPED_DEFAULT_SCHEMA").as_deref()==Ok("1");
         let valid=pool.settings.user.as_slice().ct_eq(u)&pool.settings.password.as_slice().ct_eq(p)&(pool.settings.db.as_slice().ct_eq(d)|subtle::Choice::from(scoped as u8));''')
 p=root/'Cargo.toml'
+replace(p,'"time", "sync", "signal"','"time", "sync", "signal", "io-util", "macros"')
 replace(p,'[build-dependencies]','''sha2 = "0.10"
 sha1 = "0.10"
 rsa = { version = "0.9", features = ["pem"] }
