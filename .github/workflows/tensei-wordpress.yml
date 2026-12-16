@@ -331,6 +331,14 @@ jobs:
           ln -s "$workspace/z2-build/phptrain/php" "$root/php"
           CFLAGS="-O2 -fno-lto" CARGO_PROFILE_RELEASE_LTO=thin RUSTFLAGS="-Cprofile-use=$RUNNER_TEMP/z27-combined.profdata" PHP_CONFIG="$root/php/bin/php-config" CARGO_TARGET_DIR="$root/target" cargo build --locked --manifest-path "$src/experiments/isekai-memory/http/Cargo.toml" --release
           sha256sum "$RUNNER_TEMP/z27-combined.profdata" "$root/target/release/tensei-http-probe" > z2-results/combined-provenance.txt
+      - name: Build bounded larger arena diagnostic gateway
+        run: |
+          set -euo pipefail
+          src="$RUNNER_TEMP/b2-src"
+          python3 experiments/isekai-memory/arena-capacity-patch.py "$src/experiments/isekai-memory/probe.c"
+          root="$PWD/z2-build/combined"
+          CFLAGS="-O2 -fno-lto -DTENSEI_ARENA_MIB=256" CARGO_PROFILE_RELEASE_LTO=thin RUSTFLAGS="-Cprofile-use=$RUNNER_TEMP/z27-combined.profdata" PHP_CONFIG="$root/php/bin/php-config" CARGO_TARGET_DIR="$root/target" cargo build --locked --manifest-path "$src/experiments/isekai-memory/http/Cargo.toml" --release
+          sha256sum "$root/target/release/tensei-http-probe" > z2-results/large-arena-provenance.txt
       - name: Prepare real WordPress fixture
         run: |
           set -euo pipefail
