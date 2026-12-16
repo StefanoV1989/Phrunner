@@ -4,7 +4,6 @@ on:
     branches: [experiment/tensei-z2]
     paths:
       - '.github/workflows/tensei-z27.yml'
-      - 'experiments/isekai-memory/z27-lto.py'
   workflow_dispatch:
 permissions:
   contents: read
@@ -62,7 +61,7 @@ jobs:
           PY
           cp "$workspace/experiments/isekai-memory/http.c" "$RUNNER_TEMP/b2-src/experiments/isekai-memory/http.c"
           cp "$workspace/experiments/isekai-memory/probe.c" "$RUNNER_TEMP/b2-src/experiments/isekai-memory/probe.c"
-          for arm in b2 rustlto phplto bothlto; do
+          for arm in b2 rustlto; do
             src="$RUNNER_TEMP/b2-src"
             export CFLAGS="-O2" LDFLAGS="" CARGO_PROFILE_RELEASE_LTO=false
             if [[ "$arm" == phplto || "$arm" == bothlto ]]; then export CFLAGS="-O2 -flto=auto" LDFLAGS="-flto=auto"; fi
