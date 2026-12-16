@@ -17,6 +17,17 @@ replace(p,'if user.is_null()||password.is_null()||db.is_null()||user_len>64||pas
 replace(p,'let d=unsafe{std::slice::from_raw_parts(db,db_len)};','let d=if db_len==0{&[][..]}else{unsafe{std::slice::from_raw_parts(db,db_len)}};')
 replace(p,'let valid=pool.settings.user.as_slice().ct_eq(u)&pool.settings.password.as_slice().ct_eq(p)&pool.settings.db.as_slice().ct_eq(d);','''let scoped=d.is_empty()&&std::env::var("PHRUNNER_PROXY_SCOPED_DEFAULT_SCHEMA").as_deref()==Ok("1");
         let valid=pool.settings.user.as_slice().ct_eq(u)&pool.settings.password.as_slice().ct_eq(p)&(pool.settings.db.as_slice().ct_eq(d)|subtle::Choice::from(scoped as u8));''')
+p=root/'mysqlnd_bridge.c'
+replace(p,'    if(!profile)\n        return original_conn->connect_handshake(conn,scheme,username,password,database,flags);','''    if(!profile){
+        fprintf(stderr,"MYSQL_NATIVE_DIAG unmatched_endpoint\\n");
+        return original_conn->connect_handshake(conn,scheme,username,password,database,flags);
+    }
+    fprintf(stderr,"MYSQL_NATIVE_DIAG profile_selected schema_empty=%d\\n",database->l==0);''')
+replace(p,'        SET_CLIENT_ERROR(conn->error_info,CR_CONNECTION_ERROR,UNKNOWN_SQLSTATE,"Unsupported native MySQL handshake options");','''        fprintf(stderr,"MYSQL_NATIVE_DIAG unsupported_options persistent=%d charset=%u flags_unsupported=%u\\n",conn->persistent,charset?charset->nr:0,flags & ~allowed);
+        SET_CLIENT_ERROR(conn->error_info,CR_CONNECTION_ERROR,UNKNOWN_SQLSTATE,"Unsupported native MySQL handshake options");''')
+replace(p,'    if(!h){\n        if(err==1045)', '''    if(!h){
+        fprintf(stderr,"MYSQL_NATIVE_DIAG lease_error=%d\\n",err);
+        if(err==1045)''')
 p=root/'Cargo.toml'
 replace(p,'"time", "sync", "signal"','"time", "sync", "signal", "io-util", "macros"')
 replace(p,'[build-dependencies]','''sha2 = "0.10"
