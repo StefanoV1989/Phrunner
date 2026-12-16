@@ -13,7 +13,7 @@ ob_start();
 $app=require __DIR__.'/bootstrap.php';
 require __DIR__.'/request.php';
 $split=ob_get_clean();
-check($split==='["fixture","POST","/users"]'&&http_response_code()===201,'split response');
+check(json_decode($split,true,512,JSON_THROW_ON_ERROR)===['fixture','POST','/users']&&http_response_code()===201,'split response');
 check($GLOBALS['bootstrap_count']===1&&$GLOBALS['dispatch_count']===1,'split counts');
 ob_start();
 Runtime::run(static function(){++$GLOBALS['bootstrap_count'];return (object)['value'=>'fixture'];},
