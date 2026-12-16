@@ -20,5 +20,8 @@ replace('    if(++a->epoch_pos==epoch_k){', '''    // Copy/discard above is unch
         total>a->epoch_first_union&&total-a->epoch_first_union>=margin;
     if(a->epoch_pos==epoch_k||early){
         if(early)++epoch_early_rearms;''')
+p.write_text(s)
+p=p.with_name('http.c')
+s=p.read_text()
 replace('    if(epoch_k)fprintf(stderr,"TENSEI_EPOCH_PROFILE', '    if(epoch_k)fprintf(stderr,"TENSEI_Z25_ADAPTIVE enabled=%d early_rearms=%llu\\n",(int)epoch_adaptive,(unsigned long long)epoch_early_rearms);\n    if(epoch_k)fprintf(stderr,"TENSEI_EPOCH_PROFILE')
 p.write_text(s)
