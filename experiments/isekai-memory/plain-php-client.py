@@ -17,6 +17,18 @@ env.update(PHP_INI_SCAN_DIR='',USE_ZEND_ALLOC='1',SAKER_EXPERIMENTAL_FIXED32_ACC
 def user(i):return dict(id=i,name=f'user{i:05d}',email=f'user{i:05d}@example.test')
 cases={'/probe':dict(identity=None,scope=None,cookie=None,header=None,boot=None,autoload=None),'/__sandbox/symfony':dict(identity=None,header=None,cookie=None,boot=None,autoload=None),'/__sandbox/user?id=123':user(123),'/__sandbox/search?search=user01':dict(users=[user(i) for i in range(1000,1010)])}
 def compact(v):return json.dumps(v,separators=(',',':'),ensure_ascii=False)
+def db_diagnostics(label,pid):
+    if driver!='mysql':return
+    # Test-only status counters; no queries containing user data or credentials.
+    print('TENSEKAI_PLAIN_DB_DIAGNOSTICS',label,flush=True)
+    sql="SHOW GLOBAL STATUS WHERE Variable_name IN ('Aborted_connects','Aborted_clients','Connections','Threads_connected','Threads_running','Max_used_connections','Connection_errors_accept','Connection_errors_internal','Connection_errors_max_connections','Connection_errors_peer_address','Connection_errors_select','Connection_errors_tcpwrap');"
+    try:
+        d=sp.run(['docker','exec','tensekai-plain-db','mysql','-utensekai','-ptensekai-ci-only','tensekai','-N','-e',sql],text=True,capture_output=True,timeout=8)
+        print(d.stdout,flush=True)
+        print('DB status exit',d.returncode,flush=True)
+        print('TCP summary',sp.check_output(['ss','-s'],text=True,timeout=5),flush=True)
+        print('service_fds',len(list(pathlib.Path(f'/proc/{pid}/fd').iterdir())),flush=True)
+    except (OSError,sp.SubprocessError) as exc:print('diagnostics unavailable',type(exc).__name__,flush=True)
 def run(label,mode,owners,k,timed=False,order=0):
     dest=out/label;dest.mkdir(exist_ok=True)
     e=dict(env,TENSEI_RESET_MODE=mode,TENSEI_GATE_ONLY='0' if timed else '1')
@@ -99,6 +111,7 @@ def run(label,mode,owners,k,timed=False,order=0):
                     paths=list(cases.items())
                     if order:paths.reverse()
                     for path,expected in paths:
+                        db_diagnostics(f'{label} c={c} {path} before',p.pid)
                         for seconds,measure in ((2,False),(8,True)):
                             before=snapshot(p.pid) if measure else None
                             raw=sp.check_output(['taskset','-c',client,'wrk','-t'+str(min(c,4)),'-c'+str(c),'-d'+str(seconds)+'s','--timeout','15s','--latency','-s',str(lua),f'http://127.0.0.1:{port}'+path,'--','GET',compact(expected)],text=True,timeout=seconds+40)
@@ -111,6 +124,7 @@ def run(label,mode,owners,k,timed=False,order=0):
                                 s.update(delta(before,snapshot(p.pid),n));samples.append(s)
                                 (dest/f'wrk-{len(samples)}.txt').write_text(raw)
                     # Fixed-count unique write tokens, exact external effect audit.
+                    db_diagnostics(f'{label} c={c} crud before',p.pid)
                     n=256 if c==1 else 512
                     before_count=count();before=snapshot(p.pid);start=time.perf_counter_ns()
                     def timed_write(_):
@@ -123,6 +137,7 @@ def run(label,mode,owners,k,timed=False,order=0):
                 for path in cases:check(path)
                 canary(100000);canary(100001)
         finally:
+            db_diagnostics(f'{label} end',p.pid)
             if p.poll() is None:p.send_signal(signal.SIGTERM)
             try:p.wait(timeout=40)
             except sp.TimeoutExpired:p.kill();p.wait();raise
