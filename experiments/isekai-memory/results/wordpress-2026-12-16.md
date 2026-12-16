@@ -85,3 +85,122 @@ C64 paired 5.645x throughput, CPU ratio .09686, p99 ratio .19017. No claim of co
   }
 }
 ```
+
+## Overnight screening
+
+[CI 49813170059](https://github.com/StefanoV1989/Phrunner/actions/runs/49813170059), all three jobs green. Epoch comparison: retain K128 as candidate; K64 paired C64 throughput +1.58%, CPU +0.35%, not sufficient to promote; K32 worse. Four real MySQL committed-data visibility gates (K1/K128, 1/4 owners) passed for externally edited post titles. This does not qualify arbitrary mutable options or plugin data. DB profiling 25,863 requests: mean open/cache setup 690.499 us, mean rollback/close 149.288 us, wall-clock elapsed, not CPU. Investigate generic DB pool safely rather than snapshot live connections. No new production defaults.
+
+Early lifecycle [49813386775](https://github.com/StefanoV1989/Phrunner/actions/runs/49813386775) failed exact frontend comparison at fourth request: expected init URI /?p=4, rendered 4983. Preallocated symbol tables and guarded copy resolved earlier resize refusal, but correctness not established. Do not promote early mode or relax output assertion; diagnose global symbol collisions, opcache/JIT and request data lifecycle independently.
+
+```json
+{
+  "32": {
+    "1": {
+      "rps": {
+        "candidate": 535.6619473933167,
+        "baseline": 541.192412441063,
+        "ratio": 0.9901598689483813
+      },
+      "cpu_us_per_response": {
+        "candidate": 1051.0661367611985,
+        "baseline": 1036.2017821971813,
+        "ratio": 1.0151728902733186
+      },
+      "p99_ms": {
+        "candidate": 2.2835,
+        "baseline": 2.0505,
+        "ratio": 1.1055276858946232
+      }
+    },
+    "64": {
+      "rps": {
+        "candidate": 1283.9891428452336,
+        "baseline": 1290.6496440706742,
+        "ratio": 0.9926698969030561
+      },
+      "cpu_us_per_response": {
+        "candidate": 1311.9179066986624,
+        "baseline": 1295.0363779193715,
+        "ratio": 1.0076891907911694
+      },
+      "p99_ms": {
+        "candidate": 53.927499999999995,
+        "baseline": 53.639,
+        "ratio": 1.0139265799698076
+      }
+    }
+  },
+  "64": {
+    "1": {
+      "rps": {
+        "candidate": 539.993570933582,
+        "baseline": 541.192412441063,
+        "ratio": 0.9998379286654022
+      },
+      "cpu_us_per_response": {
+        "candidate": 1039.9767420000544,
+        "baseline": 1036.2017821971813,
+        "ratio": 1.0026739401349238
+      },
+      "p99_ms": {
+        "candidate": 2.089,
+        "baseline": 2.0505,
+        "ratio": 1.0185385835095138
+      }
+    },
+    "64": {
+      "rps": {
+        "candidate": 1312.896416764196,
+        "baseline": 1290.6496440706742,
+        "ratio": 1.0158291677474613
+      },
+      "cpu_us_per_response": {
+        "candidate": 1302.2526944919218,
+        "baseline": 1295.0363779193715,
+        "ratio": 1.003479677820002
+      },
+      "p99_ms": {
+        "candidate": 53.0935,
+        "baseline": 53.639,
+        "ratio": 0.9898277425451036
+      }
+    }
+  },
+  "128": {
+    "1": {
+      "rps": {
+        "candidate": 541.192412441063,
+        "baseline": 541.192412441063,
+        "ratio": 1
+      },
+      "cpu_us_per_response": {
+        "candidate": 1036.2017821971813,
+        "baseline": 1036.2017821971813,
+        "ratio": 1
+      },
+      "p99_ms": {
+        "candidate": 2.0505,
+        "baseline": 2.0505,
+        "ratio": 1
+      }
+    },
+    "64": {
+      "rps": {
+        "candidate": 1290.6496440706742,
+        "baseline": 1290.6496440706742,
+        "ratio": 1
+      },
+      "cpu_us_per_response": {
+        "candidate": 1295.0363779193715,
+        "baseline": 1295.0363779193715,
+        "ratio": 1
+      },
+      "p99_ms": {
+        "candidate": 53.639,
+        "baseline": 53.639,
+        "ratio": 1
+      }
+    }
+  }
+}
+```
