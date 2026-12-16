@@ -13,12 +13,13 @@ concurrency:
   cancel-in-progress: true
 jobs:
   screening:
-    name: WordPress early lifecycle (JIT ${{ matrix.jit }})
+    name: WordPress early heap diagnostic (${{ matrix.reset }})
     runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
       matrix:
         jit: ['opcache-off']
+        reset: [tracked-verified, cow]
     timeout-minutes: 240
     steps:
       - uses: actions/checkout@v4
@@ -347,10 +348,29 @@ jobs:
       - name: Verify early lifecycle, exact response and external shutdown audit
         env:
           WP_EARLY_JIT: ${{ matrix.jit }}
+          WP_EARLY_RESET: ${{ matrix.reset }}
         run: |
           set -euo pipefail
-          ulimit -c 0
-          python3 -u experiments/isekai-memory/wordpress-early-native.py z2-build/combined/target/release/tensei-http-probe z2-build/combined/php/bin/php "$RUNNER_TEMP/wordpress-app" z2-results/stock/native-reference.json z2-results/native-frontend
+          old_core_pattern="$(cat /proc/sys/kernel/core_pattern)"
+          core_dir="$(mktemp -d "$RUNNER_TEMP/tensekai-early-core.XXXXXX")"
+          chmod 700 "$core_dir"
+          cleanup_core() {
+            sudo sysctl -q -w "kernel.core_pattern=$old_core_pattern" || true
+            rm -rf -- "$core_dir"
+          }
+          trap cleanup_core EXIT
+          sudo sysctl -q -w "kernel.core_pattern=$core_dir/core-%p"
+          ulimit -c unlimited
+          if python3 -u experiments/isekai-memory/wordpress-early-native.py z2-build/combined/target/release/tensei-http-probe z2-build/combined/php/bin/php "$RUNNER_TEMP/wordpress-app" z2-results/stock/native-reference.json z2-results/native-frontend; then
+            :
+          else
+            shopt -s nullglob
+            for core in "$core_dir"/core-*; do
+              gdb -nx -nh -batch -iex 'set auto-load off' -ex 'set print frame-arguments none' -ex 'set pagination off' -ex 'thread apply all bt 24' z2-build/combined/target/release/tensei-http-probe "$core" 2>&1 | tee -a z2-results/heap-backtrace.log || true
+            done
+            exit 1
+          fi
+
       - name: Collect DB diagnostics and remove fixture
         if: always()
         run: |
@@ -374,7 +394,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: tensei-wordpress-early-lifecycle-${{ matrix.jit }}
+          name: tensei-wordpress-early-lifecycle-${{ matrix.jit }}-${{ matrix.reset }}
           path: z2-results
 
 # Fresh control uses only disposable-compatible flags (no tracked epoch/prefix).
