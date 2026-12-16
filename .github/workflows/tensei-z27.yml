@@ -1,4 +1,4 @@
-name: Tensekai Z2.7 LTO
+name: Tensekai Z2.7 Rust PGO
 on:
   push:
     branches: [experiment/tensei-z2]
@@ -72,11 +72,11 @@ jobs:
           PY
           cp "$workspace/experiments/isekai-memory/http.c" "$RUNNER_TEMP/b2-src/experiments/isekai-memory/http.c"
           cp "$workspace/experiments/isekai-memory/probe.c" "$RUNNER_TEMP/b2-src/experiments/isekai-memory/probe.c"
-          for arm in b2 rustlto; do
+          for arm in b2 rustlto rusttrain; do
             src="$RUNNER_TEMP/b2-src"
             export CFLAGS="-O2" LDFLAGS="" CARGO_PROFILE_RELEASE_LTO=false
             if [[ "$arm" == phplto || "$arm" == bothlto ]]; then export CFLAGS="-O2 -flto=auto" LDFLAGS="-flto=auto"; fi
-            if [[ "$arm" == rustlto || "$arm" == bothlto ]]; then export CARGO_PROFILE_RELEASE_LTO=thin; fi
+            if [[ "$arm" == rustlto || "$arm" == rusttrain ]]; then export CARGO_PROFILE_RELEASE_LTO=thin; fi
             root="$workspace/z2-build/$arm"
             mkdir -p "$root"
             cd "$root"
@@ -103,6 +103,11 @@ jobs:
             fi
             export CFLAGS="-O2 -fno-lto"
             if [[ "$arm" == phplto || "$arm" == bothlto ]]; then export RUSTFLAGS="-C linker=gcc -C link-arg=-fuse-ld=bfd -C link-arg=-flto=auto"; else unset RUSTFLAGS; fi
+            if [[ "$arm" == b2 ]]; then continue; fi
+            if [[ "$arm" == rusttrain ]]; then
+              mkdir -p "$RUNNER_TEMP/z27-pgo"
+              export RUSTFLAGS="-Cprofile-generate=$RUNNER_TEMP/z27-pgo"
+            fi
             PHP_CONFIG="$root/php/bin/php-config" CARGO_TARGET_DIR="$root/target" cargo build --locked --manifest-path "$src/experiments/isekai-memory/http/Cargo.toml" --release
             { git -C "$src" rev-parse HEAD; "$root/php/bin/php-config" --configure-options; sha256sum "$root/php/bin/php" "$root/target/release/tensei-http-probe"; } > "$workspace/z2-results/$arm-provenance.txt"
           done
@@ -136,12 +141,28 @@ jobs:
           cp "$RUNNER_TEMP/framework-vendor/composer.lock" z2-results/
           python3 tests/symfony_native_lifecycle.py --vendor "$RUNNER_TEMP/framework-vendor/vendor" --export-app "$RUNNER_TEMP/framework-app" --output z2-results/fixture
           python3 benchmarks/competitive_suite.py symfony "$RUNNER_TEMP/framework-suite.json"
+      - name: Train Rust PGO and build independent optimized gateway
+        run: |
+          set -euo pipefail
+          rustup component add llvm-tools-preview
+          Z27_TRAIN_ONLY=1 python3 -u experiments/isekai-memory/z27-lto.py z2-build "$RUNNER_TEMP/framework-app" "$RUNNER_TEMP/framework-suite.json" z2-results
+          profdata="$(rustc --print sysroot)/lib/rustlib/$(rustc -vV | sed -n 's/^host: //p')/bin/llvm-profdata"
+          test -x "$profdata"
+          mapfile -t profiles < <(find "$RUNNER_TEMP/z27-pgo" -name '*.profraw' -type f -size +0c)
+          test "${#profiles[@]}" -gt 0
+          "$profdata" merge -o "$RUNNER_TEMP/z27.profdata" "${profiles[@]}"
+          "$profdata" show "$RUNNER_TEMP/z27.profdata" > z2-results/pgo-profile.txt
+          root="$PWD/z2-build/rustpgo"
+          mkdir -p "$root"
+          ln -s "$PWD/z2-build/b2/php" "$root/php"
+          CFLAGS="-O2 -fno-lto" CARGO_PROFILE_RELEASE_LTO=thin RUSTFLAGS="-Cprofile-use=$RUNNER_TEMP/z27.profdata" PHP_CONFIG="$root/php/bin/php-config" CARGO_TARGET_DIR="$root/target" cargo build --locked --manifest-path "$RUNNER_TEMP/b2-src/experiments/isekai-memory/http/Cargo.toml" --release
+          sha256sum "$RUNNER_TEMP/z27.profdata" "$root/target/release/tensei-http-probe" > z2-results/rustpgo-provenance.txt
       - name: Paired reference screening
         run: |
           set -euo pipefail
           ulimit -c 0
           { uname -a; lscpu; cc --version; rustc -Vv; sha256sum z2-results/composer.lock; } > z2-results/host.txt
-          python3 -u experiments/isekai-memory/z27-lto.py z2-build "$RUNNER_TEMP/framework-app" "$RUNNER_TEMP/framework-suite.json" z2-results
+          Z27_ARMS=rustlto,rustpgo python3 -u experiments/isekai-memory/z27-lto.py z2-build "$RUNNER_TEMP/framework-app" "$RUNNER_TEMP/framework-suite.json" z2-results
       - uses: actions/upload-artifact@v4
         if: always()
         with:
