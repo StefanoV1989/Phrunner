@@ -13,8 +13,12 @@ concurrency:
   cancel-in-progress: true
 jobs:
   screening:
-    name: WordPress request-sensitive init and exactly-once shutdown
+    name: WordPress early lifecycle (JIT ${{ matrix.jit }})
     runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        jit: [tracing, 'off']
     timeout-minutes: 240
     steps:
       - uses: actions/checkout@v4
@@ -341,6 +345,8 @@ jobs:
           TENSEKAI_WP_EARLY_GATE=1 TENSEKAI_WP_STOCK_ONLY=1 python3 -u experiments/isekai-memory/wordpress-frontend-differential.py z2-build/combined/php/bin/php "$RUNNER_TEMP/wordpress-app" z2-results/stock
           { uname -a; lscpu; cc --version; rustc -Vv; } > z2-results/host.txt
       - name: Verify early lifecycle, exact response and external shutdown audit
+        env:
+          WP_EARLY_JIT: ${{ matrix.jit }}
         run: |
           set -euo pipefail
           ulimit -c 0
@@ -368,7 +374,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: tensei-wordpress-early-lifecycle
+          name: tensei-wordpress-early-lifecycle-${{ matrix.jit }}
           path: z2-results
 
 # Fresh control uses only disposable-compatible flags (no tracked epoch/prefix).
