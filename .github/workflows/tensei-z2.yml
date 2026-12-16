@@ -15,11 +15,11 @@ concurrency:
 jobs:
   reference:
     runs-on: ubuntu-24.04
-    timeout-minutes: 150
+    timeout-minutes: 210
     steps:
       - uses: actions/checkout@v4
       - name: Validate driver
-        run: python3 -m py_compile experiments/isekai-memory/z2-suite.py
+        run: python3 -m py_compile experiments/isekai-memory/z2-suite.py experiments/isekai-memory/z2-grouped.py
       - name: Install full PHP SDK dependencies
         run: |
           set -euo pipefail
@@ -38,7 +38,29 @@ jobs:
           cp "$RUNNER_TEMP/b0-src/experiments/isekai-memory/http/Cargo.lock" "$workspace/z2-results/Cargo.lock"
           sha256sum "$workspace/z2-results/Cargo.lock"
 
-          for arm in b0 b1; do
+          git worktree add --detach "$RUNNER_TEMP/b2-src" 6ffb903d179b17e05dee202c687b27c94d718709
+          cp "$workspace/z2-results/Cargo.lock" "$RUNNER_TEMP/b2-src/experiments/isekai-memory/http/Cargo.lock"
+          python3 - "$RUNNER_TEMP/b2-src/experiments/isekai-memory/patch.py" <<'PY'
+          import pathlib,sys
+          p=pathlib.Path(sys.argv[1])
+          s=p.read_text()
+          # Retain seal classifier, remove observer and Split hot-path edits.
+          z0=s.index('# Z0 small-bin')
+          z1=s.index('# Z1a:')
+          split=s.index('# Z1b.1:')
+          p.write_text(s[:z0]+s[z1:split]+"""
+          p=root/'Zend/zend_alloc.c'
+          with p.open('a') as f:
+              f.write(r'''
+          #ifdef ZTS
+          ZEND_API void tensei_mm_observe(zend_mm_heap *heap,void (*fn)(void*,unsigned,void*,size_t,unsigned),void *data) { if(fn) abort(); }
+          ZEND_API int tensei_mm_split_begin(zend_mm_heap *heap,void *base,size_t capacity,const unsigned char *classes) { return 0; }
+          ZEND_API int tensei_mm_split_end(zend_mm_heap *heap) { return 0; }
+          #endif
+          ''')
+          """)
+          PY
+          for arm in b0 b1 b2; do
             src="$RUNNER_TEMP/$arm-src"
             root="$workspace/z2-build/$arm"
             mkdir -p "$root"
@@ -86,7 +108,7 @@ jobs:
           set -euo pipefail
           ulimit -c 0
           { uname -a; lscpu; cc --version; rustc -Vv; sha256sum z2-results/composer.lock; } > z2-results/host.txt
-          python3 -u experiments/isekai-memory/z2-suite.py z2-build "$RUNNER_TEMP/framework-app" "$RUNNER_TEMP/framework-suite.json" z2-results
+          python3 -u experiments/isekai-memory/z2-grouped.py z2-build "$RUNNER_TEMP/framework-app" "$RUNNER_TEMP/framework-suite.json" z2-results
       - uses: actions/upload-artifact@v4
         if: always()
         with:
