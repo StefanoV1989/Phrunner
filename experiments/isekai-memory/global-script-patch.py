@@ -42,7 +42,7 @@ static void script_response(zval *retval,http_reply *out){
         const char *colon=memchr(h->header,':',h->header_len);
         CHECK(colon&&colon>h->header,"script header format");
         const char *end=h->header+h->header_len,*value=colon+1;
-        while(value<end&&(*value==' '||*value=='\\\\t'))++value;
+        while(value<end&&(*value==' '||*value=='\\t'))++value;
         zval pair;
         array_init_size(&pair,2);
         add_next_index_stringl(&pair,h->header,colon-h->header);
