@@ -8,7 +8,7 @@ if driver=='mysql':
     sql=['docker','exec','-i',name,'mysql','-utensekai','-ptensekai-ci-only','tensekai','-N']
 else:
     image='postgres:17'
-    args=['-e','POSTGRES_DB=tensekai','-e','POSTGRES_USER=tensekai','-e','POSTGRES_PASSWORD=tensekai-ci-only','--network','host']
+    args=['-e','POSTGRES_DB=tensekai','-e','POSTGRES_USER=tensekai','-e','POSTGRES_PASSWORD=tensekai-ci-only','-e','POSTGRES_INITDB_ARGS=--auth-host=scram-sha-256 --auth-local=trust','--network','host']
     sql=['docker','exec','-i','-e','PGPASSWORD=tensekai-ci-only',name,'psql','-h','127.0.0.1','-p','15432','-v','ON_ERROR_STOP=1','-U','tensekai','-d','tensekai','-At']
 server_args=['--port=13306','--bind-address=127.0.0.1','--mysqlx=OFF'] if driver=='mysql' else ['-p','15432','-c','listen_addresses=127.0.0.1']
 sp.run(['docker','run','-d','--name',name]+args+[image]+server_args,check=True)
@@ -18,6 +18,13 @@ while True:
     if p.returncode==0 and p.stdout.strip()=='1':break
     assert time.monotonic()<until,p.stderr
     time.sleep(1)
+if driver=='pgsql':
+    # A TCP login with the wrong password must fail. The Docker image's
+    # default loopback HBA rules can otherwise authenticate using trust.
+    wrong=[x if x!='PGPASSWORD=tensekai-ci-only' else 'PGPASSWORD=tensekai-ci-invalid' for x in sql]
+    rejected=sp.run(wrong,input='SELECT 1;\n',text=True,capture_output=True,timeout=15)
+    assert rejected.returncode!=0 and 'password authentication failed' in rejected.stderr.lower(), 'PostgreSQL TCP fixture must verify the password'
+    print('TENSEKAI_PLAIN_PG_PASSWORD_AUTH_OK',flush=True)
 seed="""CREATE TABLE users(id INTEGER PRIMARY KEY,name VARCHAR(64) NOT NULL,email VARCHAR(128) NOT NULL);
 CREATE INDEX users_name ON users(name);
 CREATE TABLE bench_writes(token VARCHAR(32) PRIMARY KEY,value INTEGER NOT NULL);
