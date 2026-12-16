@@ -22,7 +22,11 @@ final class Runtime
     /** Return status, ordered header pairs and body. No fallback after dispatch. */
     public function dispatch(string $method, string $uri, string $body, array $headers): array
     {
-        $response = ($this->handler)($this->application, $method, $uri, $body, $headers);
+        return self::validate(($this->handler)($this->application, $method, $uri, $body, $headers));
+    }
+
+    private static function validate(mixed $response): array
+    {
         if (!is_array($response) || count($response) !== 3 ||
             !is_int($response[0] ?? null) || $response[0] < 200 || $response[0] > 599 ||
             !is_array($response[1] ?? null) || !is_string($response[2] ?? null)) {
@@ -53,26 +57,58 @@ final class Runtime
         return null;
     }
 
-    /** Mode is trusted deployment configuration, never an HTTP request header.
-     * Default is ordinary PHP. Explicit ISEKAI requires native registration.
-     * Legacy names are an internal transitional ABI, not public aliases.
-     */
-    public static function run(callable $bootstrap, callable $handler, ?string $mode = null): void
+    private static function mode(?string $mode): string
     {
         $mode ??= getenv('TENSEKAI_RUNTIME_MODE') ?: 'classic';
-        if ($mode === 'isekai') {
-            $api = self::nativeApi();
-            if ($api === null) throw new \RuntimeException('ISEKAI registration API unavailable');
-            [$once,$request] = $api;
-            $runtime = $once(static fn()=>self::boot($bootstrap,$handler));
-            $request(static fn()=> $runtime->emit(), true);
-            return;
+        if (!in_array($mode, ['classic','isekai'], true)) {
+            throw new \InvalidArgumentException('Unknown runtime mode');
         }
-        if ($mode !== 'classic') throw new \InvalidArgumentException('Unknown runtime mode');
-        self::boot($bootstrap,$handler)->emit();
+        return $mode;
     }
 
-    private function emit(): void
+    private static function requireNativeApi(): array
+    {
+        return self::nativeApi() ?? throw new \RuntimeException('ISEKAI registration API unavailable');
+    }
+
+    /**
+     * Initialize and return application state, independently of request registration.
+     * In Classic this is ordinary PHP execution; in ISEKAI use native bootstrap.
+     * The mode must come from trusted deployment configuration, not HTTP headers.
+     */
+    public static function runOnce(callable $bootstrap, ?string $mode = null): mixed
+    {
+        if (self::mode($mode) === 'isekai') {
+            [$once] = self::requireNativeApi();
+            return $once($bootstrap);
+        }
+        return $bootstrap();
+    }
+
+    /**
+     * Register/execute a buffered handler accepting method, URI, body and headers.
+     * Capture the return value of runOnce() in a closure, even in a separate file.
+     * A failure after native registration or dispatch is never retried in Classic.
+     */
+    public static function request(callable $handler, ?string $mode = null): void
+    {
+        if (self::mode($mode) === 'isekai') {
+            [,$request] = self::requireNativeApi();
+            $request(static fn()=>self::emit($handler), true);
+            return;
+        }
+        self::emit($handler);
+    }
+
+    /** Convenience form of the same two operations. */
+    public static function run(callable $bootstrap, callable $handler, ?string $mode = null): void
+    {
+        $mode = self::mode($mode);
+        $app = self::runOnce($bootstrap, $mode);
+        self::request(static fn($method,$uri,$body,$headers)=>$handler($app,$method,$uri,$body,$headers), $mode);
+    }
+
+    private static function emit(callable $handler): void
     {
         $headers = [];
         foreach ($_SERVER as $key=>$value) {
@@ -82,11 +118,11 @@ final class Runtime
                 $headers[] = [str_replace('_','-',$key),$value];
             }
         }
-        [$status,$headers,$body] = $this->dispatch(
+        [$status,$headers,$body] = self::validate($handler(
             (string)($_SERVER['REQUEST_METHOD'] ?? 'GET'),
             (string)($_SERVER['REQUEST_URI'] ?? '/'),
             (string)file_get_contents('php://input'), $headers
-        );
+        ));
         if (headers_sent()) throw new \RuntimeException('Headers already sent');
         http_response_code($status);
         foreach ($headers as [$name,$value]) header($name.': '.$value,false);
