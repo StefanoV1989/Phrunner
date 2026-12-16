@@ -70,6 +70,7 @@ jobs:
             root="$workspace/z2-build/$arm"
             mkdir -p "$root"
             cd "$root"
+            if [[ "$arm" == b2 || "$arm" == phplto ]]; then
             curl -fL --retry 3 https://www.php.net/distributions/php-8.5.13.tar.xz -o php.tar.xz
             echo '607602acaf0c3061818e9916ec44a058e8b3d43959a83862b9cd3ec7bf5b785f  php.tar.xz' | sha256sum -c -
             tar -xf php.tar.xz
@@ -78,8 +79,16 @@ jobs:
             python3 "$src/experiments/isekai-memory/patch.py" "$PWD"
             python3 "$src/scripts/patch-mysqlnd-handle.py" "$PWD"
             ./configure --prefix="$root/php" --enable-zts --enable-embed=static --disable-cgi --without-pear --with-openssl --with-curl --with-zlib --enable-mbstring --enable-bcmath --enable-intl --with-mysqli=mysqlnd --with-pdo-mysql=mysqlnd --with-pdo-pgsql --with-pgsql --with-zip --enable-gd --with-jpeg --with-freetype --with-sodium --enable-exif --enable-sockets
+            if [[ "$arm" == phplto ]]; then
+              printf '\nZend/zend_execute.lo ext/opcache/jit/zend_jit_vm_helpers.lo: CFLAGS += -fno-lto\nZend/zend_execute.lo ext/opcache/jit/zend_jit_vm_helpers.lo: CFLAGS_CLEAN += -fno-lto\n' >> Makefile
+            fi
             make -j"$(nproc)"
             make install
+            else
+              sdk=b2; if [[ "$arm" == bothlto ]]; then sdk=phplto; fi
+              ln -s "$workspace/z2-build/$sdk/php" "$root/php"
+            fi
+            if [[ "$arm" == phplto || "$arm" == bothlto ]]; then export RUSTFLAGS="-C link-arg=-flto=auto"; else unset RUSTFLAGS; fi
             PHP_CONFIG="$root/php/bin/php-config" CARGO_TARGET_DIR="$root/target" cargo build --locked --manifest-path "$src/experiments/isekai-memory/http/Cargo.toml" --release
             { git -C "$src" rev-parse HEAD; "$root/php/bin/php-config" --configure-options; sha256sum "$root/php/bin/php" "$root/target/release/tensei-http-probe"; } > "$workspace/z2-results/$arm-provenance.txt"
           done
