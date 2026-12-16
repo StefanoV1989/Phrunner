@@ -15,7 +15,7 @@ def run(label,cmd,env,timeout=240):
     ok=r.returncode==0
     data=(folder/'run.log').read_text(errors='replace')
     for line in data.splitlines():
-        if any(x in line for x in ('TENSEI_HTTP_SAMPLE','TENSEI_PREFIX_PROFILE','TENSEI_MAP_PROFILE','TENSEI_MM_BIN','TENSEI_MM_DENSITY','TENSEI_F0 ','TENSEI_EPOCH_SYNTHETIC_OK','TENSEI_HTTP_GATE_ONLY_OK','ISEKAI_MEMORY_FAIL','AssertionError','TENSEI_PHP_DETAIL')):
+        if any(x in line for x in ('TENSEI_HTTP_SAMPLE','TENSEI_PREFIX_PROFILE','TENSEI_MAP_PROFILE','TENSEI_MM_BIN','TENSEI_MM_DENSITY','TENSEI_Z1_SEAL','TENSEI_Z1_DIRTY','TENSEI_F0 ','TENSEI_EPOCH_SYNTHETIC_OK','TENSEI_HTTP_GATE_ONLY_OK','ISEKAI_MEMORY_FAIL','AssertionError','TENSEI_PHP_DETAIL')):
             print(label,line,flush=True)
     if not ok:print(data[-20000:],flush=True)
     status[label]=ok;(out/'status.json').write_text(json.dumps(status,indent=2))
