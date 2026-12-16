@@ -335,6 +335,7 @@ jobs:
           # archive the exact dependency graph and require locked build.
           if [ ! -f Cargo.lock ]; then cargo generate-lockfile; fi
           cp Cargo.lock z2-results/pool-Cargo.lock
+          python3 experiments/isekai-memory/wire-scoped-schema-patch.py src/mysql_wire.rs
           sha256sum Cargo.lock > z2-results/pool-lock-sha256.txt
           PHP_CONFIG="$PWD/z2-build/b2/php/bin/php-config" CARGO_TARGET_DIR="$PWD/z2-build/pool-target" cargo build --locked --release --bin phrunner
           sha256sum z2-build/pool-target/release/phrunner > z2-results/pool-provenance.txt
