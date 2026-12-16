@@ -10,7 +10,7 @@ permissions:
   actions: read
 concurrency:
   group: tensei-wordpress-${{ github.ref }}
-  cancel-in-progress: false
+  cancel-in-progress: true
 jobs:
   package:
     name: WordPress update-safe adapter package
@@ -370,3 +370,5 @@ jobs:
         with:
           name: tensei-wordpress-feasibility
           path: z2-results
+
+# Fresh control uses only disposable-compatible flags (no tracked epoch/prefix).
