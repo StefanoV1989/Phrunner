@@ -14,7 +14,6 @@ final class Frontend
         // Conservative diagnostic subset. Real production admission must also
         // verify the exact qualified site generation before dispatch.
         if(($server['REQUEST_METHOD']??'')!=='GET'||$post!==[]||$cookies!==[]||$files!==[]
-            ||isset($server['HTTP_AUTHORIZATION'],$server['PHP_AUTH_USER'])
             ||isset($server['HTTP_X_WP_NONCE'])||isset($server['HTTP_RANGE']))return false;
         if(isset($server['HTTP_AUTHORIZATION'])||isset($server['PHP_AUTH_USER']))return false;
         $uri=$server['REQUEST_URI']??'';
@@ -47,6 +46,7 @@ final class Frontend
         if(!self::eligible($server,$get,$post,$cookies,$files))throw new \RuntimeException('Request requires Classic before dispatch');
         $_SERVER=$server;$_GET=$get;$_POST=$post;$_COOKIE=$cookies;$_FILES=$files;
         $_REQUEST=[];
+        wp_fix_server_vars();
         wp_magic_quotes();
         ResidentLifecycle::begin();
         unset($GLOBALS['current_user']);
