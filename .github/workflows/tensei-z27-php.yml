@@ -319,6 +319,12 @@ jobs:
           ln -s "$workspace/z2-build/phptrain/php" "$root/php"
           CFLAGS="-O2 -fno-lto" CARGO_PROFILE_RELEASE_LTO=thin RUSTFLAGS="-Cprofile-use=$RUNNER_TEMP/z27-combined.profdata" PHP_CONFIG="$root/php/bin/php-config" CARGO_TARGET_DIR="$root/target" cargo build --locked --manifest-path "$src/experiments/isekai-memory/http/Cargo.toml" --release
           sha256sum "$RUNNER_TEMP/z27-combined.profdata" "$root/target/release/tensei-http-probe" > z2-results/combined-provenance.txt
+      - uses: actions/download-artifact@v4
+        with:
+          name: tensei-z29-laravel
+          path: pinned-laravel-inputs
+          github-token: ${{ github.token }}
+          run-id: 49773405544
       - name: Export Laravel 13 fixture
         env:
           PHP_INI_SCAN_DIR: ''
@@ -326,6 +332,7 @@ jobs:
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/laravel-vendor"
           printf '%s\n' '{"name":"saker/laravel-transfer-fixture","require":{"laravel/framework":"^13.0"},"config":{"platform":{"php":"8.5.13"}}}' > "$RUNNER_TEMP/laravel-vendor/composer.json"
+          cp "$PWD/pinned-laravel-inputs/laravel-composer.lock" "$RUNNER_TEMP/laravel-vendor/composer.lock"
           fixed32-cli/php -n "$(command -v composer)" --working-dir="$RUNNER_TEMP/laravel-vendor" install --no-dev --no-interaction --no-scripts --prefer-dist
           fixed32-cli/php -n "$(command -v composer)" --working-dir="$RUNNER_TEMP/laravel-vendor" check-platform-reqs --no-dev
           cp "$RUNNER_TEMP/laravel-vendor/composer.lock" z2-results/laravel-composer.lock
