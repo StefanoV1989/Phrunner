@@ -300,3 +300,46 @@ Early lifecycle [49813386775](https://github.com/StefanoV1989/Phrunner/actions/r
   }
 }
 ```
+
+## Native physical mysqlnd pool qualification (2026-12-17)
+
+[49920697271](https://github.com/StefanoV1989/Phrunner/actions/runs/49920697271) green. The CI-only mysqli allocator compatibility variant distinguishes mysqlnd's persistent allocator (mysqli_init allocates this way even for normal connections) from cached persistent connections. Both arms disable mysqli.allow_persistent; native arm additionally requires zero active stream leases at snapshot seal and rollback, rejects wrong password and foreign schema in preflight, uses explicit scoped default-schema negotiation, and requires acknowledged physical resets and complete drain. Eight direct/native correctness gates plus eight timed arms, four balanced paired blocks at C1/C64. Across 8 native process runs, 64 physical sockets created (8 per run), 129680 reuses, 129744 acknowledged resets, 0 discards. All drained. C64 paired throughput +29.95%, p99 -22.77%, CPU/response +2.08%; C1 throughput +11.60%, CPU/response +7.00%, p99 -1.49%. Retain the native poll/physical/batch reset candidate for common-engine qualification, not the rejected external wire proxy. The higher throughput is not a CPU saving. Scoped schema and mysqli allocator compatibility are still experimental; general persistent-resource safety, arbitrary applications, early/late integration and negative/long-run regression remain unqualified. No claim of production readiness. Prior Symfony/Laravel sources and selected configurations unchanged.
+
+```json
+{
+  "1": {
+    "rps": {
+      "native": 593.5415771952169,
+      "direct": 532.7424748423784,
+      "ratio": 1.1160215606485606
+    },
+    "cpu_us_per_response": {
+      "native": 1134.2693462818702,
+      "direct": 1059.9217920599658,
+      "ratio": 1.06995225657638
+    },
+    "p99_ms": {
+      "native": 2.0374999999999996,
+      "direct": 2.0605,
+      "ratio": 0.9850738884372139
+    }
+  },
+  "64": {
+    "rps": {
+      "native": 1658.9991357137142,
+      "direct": 1276.5099790722093,
+      "ratio": 1.2994707083702064
+    },
+    "cpu_us_per_response": {
+      "native": 1351.5164525264765,
+      "direct": 1324.1577470660031,
+      "ratio": 1.0207942870868338
+    },
+    "p99_ms": {
+      "native": 42.29,
+      "direct": 54.717,
+      "ratio": 0.7723393177094289
+    }
+  }
+}
+```
