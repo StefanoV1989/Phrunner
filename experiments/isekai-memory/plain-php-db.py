@@ -1,0 +1,31 @@
+#!/usr/bin/env python3
+import pathlib,subprocess as sp,sys,time
+driver=sys.argv[1];out=pathlib.Path(sys.argv[2]);assert driver in ('mysql','pgsql')
+name='tensekai-plain-db'
+if driver=='mysql':
+    image='mysql:8.4'
+    args=['-e','MYSQL_ROOT_PASSWORD=tensekai-root-ci-only','-e','MYSQL_DATABASE=tensekai','-e','MYSQL_USER=tensekai','-e','MYSQL_PASSWORD=tensekai-ci-only','-p','127.0.0.1:13306:3306']
+    sql=['docker','exec','-i',name,'mysql','-utensekai','-ptensekai-ci-only','tensekai','-N']
+else:
+    image='postgres:17'
+    args=['-e','POSTGRES_DB=tensekai','-e','POSTGRES_USER=tensekai','-e','POSTGRES_PASSWORD=tensekai-ci-only','-p','127.0.0.1:15432:5432']
+    sql=['docker','exec','-i',name,'psql','-v','ON_ERROR_STOP=1','-U','tensekai','-d','tensekai','-At']
+sp.run(['docker','run','-d','--name',name]+args+[image],check=True)
+until=time.monotonic()+180
+while True:
+    p=sp.run(sql,input='SELECT 1;\n',text=True,capture_output=True)
+    if p.returncode==0 and p.stdout.strip()=='1':break
+    assert time.monotonic()<until,p.stderr
+    time.sleep(1)
+seed="""CREATE TABLE users(id INTEGER PRIMARY KEY,name VARCHAR(64) NOT NULL,email VARCHAR(128) NOT NULL);
+CREATE INDEX users_name ON users(name);
+CREATE TABLE bench_writes(token VARCHAR(32) PRIMARY KEY,value INTEGER NOT NULL);
+CREATE TABLE bench_audit(token VARCHAR(32) PRIMARY KEY);
+"""
+for start in range(1,2001,200):
+    seed+='INSERT INTO users(id,name,email) VALUES '+','.join(f"({i},'user{i:05d}','user{i:05d}@example.test')" for i in range(start,min(start+200,2001)))+';\n'
+sp.run(sql,input=seed,text=True,check=True)
+assert sp.check_output(sql,input='SELECT COUNT(*) FROM users;\n',text=True).strip()=='2000'
+(out/'plain-schema.sql').write_text(seed)
+(out/'db-image.json').write_text(sp.check_output(['docker','image','inspect',image],text=True))
+print('TENSEKAI_PLAIN_DB_READY',driver,flush=True)
