@@ -141,6 +141,12 @@ with tempfile.TemporaryDirectory(prefix='tensei-http-') as td:
             finally:print(log.read_text()[-16000:],flush=True)
             assert p.returncode==0,p.returncode
     text=log.read_text()
+    if os.environ.get('TENSEI_MM_CENSUS')=='1':
+        seal=[line for line in text.splitlines() if 'TENSEI_Z1_SEAL' in line]
+        dirty=[line for line in text.splitlines() if 'TENSEI_Z1_DIRTY' in line]
+        assert len(seal)>=owners and len(dirty)>=owners, 'missing Z1 HTTP ownership evidence'
+        (out/'z1-ownership.json').write_text(json.dumps(dict(seal=seal,dirty=dirty),indent=2))
+        for line in seal+dirty:print(line,flush=True)
     assert text.count('TENSEI_HTTP_OWNER_DRAINED')==owners and f'TENSEI_HTTP_DRAINED owners={owners}' in text,text[-12000:]
     if gate_only and mode in ('resident-block','resident-bulk'):
         assert text.count('TENSEI_LIGHT_HTTP_OK')==owners,text[-12000:]
