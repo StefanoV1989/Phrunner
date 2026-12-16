@@ -372,3 +372,5 @@ jobs:
 # Fresh control uses only disposable-compatible flags (no tracked epoch/prefix).
 
 # Verify post-install cookie issuance in stock PHP and resident PHP before native gates.
+
+# Generic bounded SAPI capture for script output and committed header list.
