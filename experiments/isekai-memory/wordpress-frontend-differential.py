@@ -70,6 +70,10 @@ def serve(label,resident,paths):
     (out/(label+'.json')).write_text(json.dumps(result,indent=2))
     return result
 stock=serve('stock',False,cases+fallback)
+if os.environ.get('TENSEKAI_WP_STOCK_ONLY')=='1':
+    (out/'native-reference.json').write_text(json.dumps({uri:stock[uri] for uri in cases},indent=2))
+    print('TENSEKAI_WP_NATIVE_REFERENCE_READY',flush=True)
+    raise SystemExit(0)
 late=serve('neutral-late',True,cases+fallback)
 def signature(x):return (x['status'],x['content_type'],x['location'],x['body_hash'])
 diff={uri:signature(stock[uri])==signature(late[uri]) for uri in cases}
