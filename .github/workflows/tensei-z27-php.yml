@@ -1,4 +1,4 @@
-name: Tensekai Z2.7 PHP PGO
+name: Tensekai Z2.7 Combined PGO
 on:
   push:
     branches: [experiment/tensei-z2]
@@ -202,7 +202,19 @@ jobs:
             z2-build/phptrain/php-8.5.13
             ${{ runner.temp }}/z27-php-profile
           key: ${{ steps.php-training.outputs.cache-primary-key }}
+      - name: Fingerprint optimized SDK
+        id: opt-key
+        run: |
+          set -euo pipefail
+          fingerprint=$({ printf '%s\n' "${{ steps.train-key.outputs.fingerprint }}"; sed -n '/^      - name: Rebuild PHP from the same paths/,/^      - name: Build combined gateways/p' .github/workflows/tensei-z27-php.yml; } | sha256sum | cut -d' ' -f1)
+          echo "fingerprint=$fingerprint" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache/restore@v4
+        id: php-optimized
+        with:
+          path: z2-build/phptrain/php
+          key: tensei-php-pgo-sdk-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.opt-key.outputs.fingerprint }}
       - name: Rebuild PHP from the same paths using collected profiles
+        if: steps.php-optimized.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
           workspace="$PWD"
@@ -237,20 +249,50 @@ jobs:
           "$root/php/bin/php" -n -r 'if (PHP_VERSION !== "8.5.13" || !PHP_ZTS) exit(1);'
           if grep -E 'Zend/(zend_execute|zend_alloc)\\.c:.*profile.*not found' "$workspace/z2-results/php-pgo-build.log" "$workspace/z2-results/php-pgo-preflight.log"; then exit 1; fi
           cp config.log "$workspace/z2-results/php-pgo-config.log"
-          cd "$workspace"
-          mkdir -p z2-build/phppgo
-          ln -s "$root/php" z2-build/phppgo/php
-          root="$workspace/z2-build/phppgo"
-          CFLAGS="-O2 -fno-lto" CARGO_PROFILE_RELEASE_LTO=thin PHP_CONFIG="$root/php/bin/php-config" CARGO_TARGET_DIR="$root/target" cargo build --locked --manifest-path "$src/experiments/isekai-memory/http/Cargo.toml" --release
-          sha256sum "$root/php/bin/php" "$root/target/release/tensei-http-probe" > z2-results/phppgo-provenance.txt
+      - uses: actions/cache/save@v4
+        if: steps.php-optimized.outputs.cache-hit != 'true'
+        with:
+          path: z2-build/phptrain/php
+          key: ${{ steps.php-optimized.outputs.cache-primary-key }}
+      - name: Build combined gateways
+        run: |
+          set -euo pipefail
+          workspace="$PWD"
+          src="$RUNNER_TEMP/b2-src"
+          "$workspace/z2-build/phptrain/php/bin/php" -n -r 'if (PHP_VERSION !== "8.5.13" || !PHP_ZTS) exit(1);'
+          for arm in phppgo rusttrain; do
+            root="$workspace/z2-build/$arm"
+            mkdir -p "$root"
+            ln -s "$workspace/z2-build/phptrain/php" "$root/php"
+            unset RUSTFLAGS
+            if [[ "$arm" == rusttrain ]]; then
+              mkdir -p "$RUNNER_TEMP/z27-combined-pgo"
+              export RUSTFLAGS="-Cprofile-generate=$RUNNER_TEMP/z27-combined-pgo"
+            fi
+            CFLAGS="-O2 -fno-lto" CARGO_PROFILE_RELEASE_LTO=thin PHP_CONFIG="$root/php/bin/php-config" CARGO_TARGET_DIR="$root/target" cargo build --locked --manifest-path "$src/experiments/isekai-memory/http/Cargo.toml" --release
+            sha256sum "$root/php/bin/php" "$root/target/release/tensei-http-probe" > "z2-results/$arm-provenance.txt"
+          done
+          rustup component add llvm-tools-preview
+          Z27_TRAIN_ONLY=1 Z27_TRAIN_ARM=rusttrain python3 -u experiments/isekai-memory/z27-lto.py z2-build "$RUNNER_TEMP/framework-app" "$RUNNER_TEMP/framework-suite.json" z2-results/combined-training
+          profdata="$(rustc --print sysroot)/lib/rustlib/$(rustc -vV | sed -n 's/^host: //p')/bin/llvm-profdata"
+          test -x "$profdata"
+          mapfile -t profiles < <(find "$RUNNER_TEMP/z27-combined-pgo" -name '*.profraw' -type f -size +0c)
+          test "${#profiles[@]}" -gt 0
+          "$profdata" merge -o "$RUNNER_TEMP/z27-combined.profdata" "${profiles[@]}"
+          "$profdata" show "$RUNNER_TEMP/z27-combined.profdata" > z2-results/combined-profile.txt
+          root="$workspace/z2-build/combined"
+          mkdir -p "$root"
+          ln -s "$workspace/z2-build/phptrain/php" "$root/php"
+          CFLAGS="-O2 -fno-lto" CARGO_PROFILE_RELEASE_LTO=thin RUSTFLAGS="-Cprofile-use=$RUNNER_TEMP/z27-combined.profdata" PHP_CONFIG="$root/php/bin/php-config" CARGO_TARGET_DIR="$root/target" cargo build --locked --manifest-path "$src/experiments/isekai-memory/http/Cargo.toml" --release
+          sha256sum "$RUNNER_TEMP/z27-combined.profdata" "$root/target/release/tensei-http-probe" > z2-results/combined-provenance.txt
       - name: Paired reference screening
         run: |
           set -euo pipefail
           ulimit -c 0
           { uname -a; lscpu; cc --version; rustc -Vv; sha256sum z2-results/composer.lock; } > z2-results/host.txt
-          Z27_ARMS=rustlto,phppgo python3 -u experiments/isekai-memory/z27-lto.py z2-build "$RUNNER_TEMP/framework-app" "$RUNNER_TEMP/framework-suite.json" z2-results
+          Z27_ARMS=rustlto,phppgo,combined python3 -u experiments/isekai-memory/z27-lto.py z2-build "$RUNNER_TEMP/framework-app" "$RUNNER_TEMP/framework-suite.json" z2-results
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: tensei-z27-php-pgo
+          name: tensei-z27-combined-pgo
           path: z2-results
