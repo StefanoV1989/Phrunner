@@ -28,15 +28,14 @@ def run(label,arm,extra):
     return json.loads((dest/'samples.json').read_text()) if not extra.get('TENSEI_GATE_ONLY') else None
 try:
     vendor(True)
-    names=['b2','rustlto','phplto','bothlto']
+    names=os.environ.get('Z27_ARMS','b2,rustlto').split(',')
     for arm in names:
         for k in (1,128):
             for o in (1,4):
                 run(f'gate-{arm}-{k}-{o}',arm,dict(TENSEI_GATE_ONLY=1,TENSEI_Z2_LONG_GATE=1,TENSEI_RESET_MODE='tracked-verified',TENSEI_TRACKED_EPOCH=k,TENSEI_OWNERS=o,TENSEI_MAP_COPY='block256'))
     raw=[]
     for rep in range(8):
-        order=names[rep%4:]+names[:rep%4]
-        if rep>=4:order.reverse()
+        order=names[rep%len(names):]+names[:rep%len(names)]
         block={}
         for arm in order:
             block[arm]=run(f'lto-{rep}-{arm}',arm,dict(TENSEI_ORDER=rep%2,TENSEI_MAP_COPY='block256'))
