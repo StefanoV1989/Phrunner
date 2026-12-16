@@ -57,44 +57,7 @@ def parse_windows(text,owners,adaptive=False):
     # with independent owner shutdown records; fixed mode remains strict.
     if adaptive:
         if not phase:raise ValueError('missing adaptive phase telemetry')
-        early=[(int(a),int(b)) for a,b in re.findall(r'^TENSEI_Z25_ADAPTIVE enabled=([0-9]+) early_rearms=([0-9]+)
-    weighted={}
-    for w in sorted({x['window'] for x in phase}):
-        a=[x for x in phase if x['window']==w];groups={}
-        for x in a:
-            g=groups.setdefault(x['phase'],dict(jobs=0,samples=0,minflt=0,dispatch_ns=0,reset_ns=0,dispatch_cpu_ns=0,reset_cpu_ns=0))
-            for k in g:g[k]+=x[k]
-        total=sum(g['jobs'] for g in groups.values())
-        weighted[w]={k:sum(g['jobs']*g[k]/g['samples'] for g in groups.values())/total if all(g['samples'] for g in groups.values()) else None for k in ('minflt','dispatch_ns','reset_ns','dispatch_cpu_ns','reset_cpu_ns')}
-    ingress={}
-    for x in _records(text,'TENSEI_INGRESS',('window','accepted','rejected','received','timeout','closed')) if 'TENSEI_INGRESS ' in text else []:
-        w=x['window'];rr=[v for v in rust if v['window']==w]
-        if w in ingress or x['accepted']!=sum(v['requests'] for v in rr) or x['rejected'] or x['timeout'] or x['closed']:
-            raise ValueError('ingress/drain mismatch '+repr(x))
-        x['canceled']=sum(v['canceled'] for v in rr)
-        if x['received']>x['accepted']-x['canceled']:raise ValueError('invalid delivery counts')
-        ingress[w]=x
-    if ingress and set(ingress)!={x['window'] for x in rust}:raise ValueError('missing ingress window')
-    return dict(native=native,rust=rust,phase=phase,phase_weighted=weighted,ingress=ingress)
-if __name__=='__main__':
-    def record(tag,keys,values):
-        return tag+' '+' '.join(f'{k}={v}' for k,v in zip(keys,values))
-    lines=[]
-    for owner in range(4):
-        thread=100+owner
-        lines.append(record('TENSEI_RUST_WINDOW',RUST,(owner,thread,0,10,20,30,40,50,0)))
-        lines.append(record('TENSEI_NATIVE_WINDOW',NATIVE,(thread,0,10,20,30,1,5,0,0)))
-        lines.append('TENSEI_HTTP_OWNER_DRAINED requests=10 dispatch_mean_us=1.0 reset_mean_us=1.0')
-    good='\n'.join(lines)
-    assert len(parse_windows(good,4)['native'])==4
-    for bad in (good.replace('canceled=0','canceled=0TENSEI_HTTP_PROFILE',1),
-                good.replace('requests=10','requests=11',1),
-                '\n'.join(lines[1:]),good+'\n'+lines[0]):
-        try:parse_windows(bad,4)
-        except ValueError:pass
-        else:raise AssertionError('accepted corrupt or incomplete telemetry')
-    print('TENSEI_WINDOW_PARSER_SELFTEST_OK')
-,text,re.M)]
+        early=[(int(a),int(b)) for a,b in re.findall(r'^TENSEI_Z25_ADAPTIVE enabled=([0-9]+) early_rearms=([0-9]+)$',text,re.M)]
         if len(early)!=owners or any(a!=1 for a,b in early):raise ValueError('missing adaptive owner summary')
         if sum(b for a,b in early)!=sum(x['rearmed'] for x in phase if x['phase']<x['K']-1):raise ValueError('early rearm accounting mismatch')
         rearms=[int(x) for x in re.findall(r'^TENSEI_EPOCH_PROFILE .*?\brearms=([0-9]+) ',text,re.M)]
