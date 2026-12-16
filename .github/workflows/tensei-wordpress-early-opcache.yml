@@ -331,6 +331,7 @@ jobs:
           src="$RUNNER_TEMP/b2-src"
           python3 experiments/isekai-memory/arena-capacity-patch.py "$src/experiments/isekai-memory/probe.c"
           python3 experiments/isekai-memory/early-table-capacity-patch.py "$src/experiments/isekai-memory/probe.c"
+          python3 experiments/isekai-memory/early-memory-limit-patch.py "$src/experiments/isekai-memory/probe.c"
           python3 experiments/isekai-memory/global-script-patch.py "$src/experiments/isekai-memory/http.c"
           python3 experiments/isekai-memory/script-shutdown-patch.py "$src/experiments/isekai-memory/http.c"
           root="$PWD/z2-build/combined"
