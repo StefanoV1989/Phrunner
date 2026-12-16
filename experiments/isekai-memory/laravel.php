@@ -48,6 +48,17 @@ $row=json_decode($body,true,512,JSON_THROW_ON_ERROR);
 if($status!==200||$row['previous_config']!==null||$row['previous_binding']!==null||$row['identity']!==null||!$row['request_binding']||!$row['application_binding'])throw new RuntimeException('neutral sandbox prewarm mismatch');
 tensei_http_dispatch('GET','/__jit','',[]);
 // The prewarm must not snapshot a resolved request-scoped identity.
+// Explicit experimental neutral metadata/service materialization only.
+// No user, guard, rendered view, DB connection or application controller is cached.
+if(getenv('TENSEI_LARAVEL_NEUTRAL_SERVICES')==='1'){
+    foreach(['auth','view','events','router'] as $id){
+        if($GLOBALS['tensei_laravel_app']->bound($id))$GLOBALS['tensei_laravel_app']->make($id);
+    }
+    foreach([\Carbon\Carbon::class,\Carbon\CarbonImmutable::class,\Illuminate\Support\Carbon::class,\Illuminate\Http\JsonResponse::class,\Symfony\Component\HttpFoundation\JsonResponse::class] as $class){
+        (new \ReflectionClass($class))->getStaticProperties();
+    }
+    unset($id,$class);
+}
 $GLOBALS['tensei_laravel_app']->forgetScopedInstances();
 unset($i,$status,$headers,$body,$row);
 gc_collect_cycles();
