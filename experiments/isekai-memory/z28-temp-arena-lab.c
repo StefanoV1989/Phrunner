@@ -83,8 +83,10 @@ static void *worker(void *arg){
     job *j=arg;world w;open_world(&w,j->mode);
     int rc=pthread_barrier_wait(&ready);CHECK(rc==0||rc==PTHREAD_BARRIER_SERIAL_THREAD);
     uint64_t start=ns(CLOCK_THREAD_CPUTIME_ID),checksum=0;
+    handle previous={0};
     for(unsigned n=0;n<JOBS;n++){
         begin(&w);
+        CHECK(!resolve(&w,previous));
         size_t dirty= n%32==0 ? BASE_PAGES:12;
         for(size_t p=0;p<dirty;p++)w.base[p*PAGE+64]=(unsigned char)n;
         handle saved={0};
@@ -101,9 +103,8 @@ static void *worker(void *arg){
         CHECK(resolve(&w,saved)!=NULL);
         reset(&w,dirty,j->verify||n%128==0);
         CHECK(!resolve(&w,saved));
-        // Verify a stale logical reference still fails during the next reuse.
-        begin(&w);CHECK(!resolve(&w,saved));w.active=0;
-        if(w.mode==2)CHECK(mprotect(w.temp,TEMP_PAGES*PAGE,PROT_NONE)==0);
+        // Verify it again when the next real allocation phase starts.
+        previous=saved;
     }
     j->cpu=ns(CLOCK_THREAD_CPUTIME_ID)-start;j->checksum=checksum;
     close_world(&w);return NULL;
