@@ -61,6 +61,7 @@ jobs:
           """)
           PY
           cp "$workspace/experiments/isekai-memory/http.c" "$RUNNER_TEMP/b2-src/experiments/isekai-memory/http.c"
+          cp "$workspace/experiments/isekai-memory/probe.c" "$RUNNER_TEMP/b2-src/experiments/isekai-memory/probe.c"
           for arm in b2; do
             src="$RUNNER_TEMP/$arm-src"
             root="$workspace/z2-build/$arm"
