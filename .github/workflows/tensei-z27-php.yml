@@ -1,4 +1,4 @@
-name: Tensekai Z2.5 Adaptive Epoch
+name: Tensekai Z2.6 Small Bin Prewarm
 on:
   push:
     branches: [experiment/tensei-z2]
@@ -38,7 +38,7 @@ jobs:
             tensei-composer-downloads-v1-${{ runner.os }}-
       - name: Validate driver
         run: |
-          python3 -m py_compile experiments/isekai-memory/z2-suite.py experiments/isekai-memory/z27-lto.py experiments/isekai-memory/z27-holdout.py experiments/isekai-memory/z27-holdout-client.py experiments/isekai-memory/z25-adaptive-patch.py experiments/isekai-memory/z25-adaptive.py experiments/isekai-memory/z25-mixed-client.py experiments/isekai-memory/window_metrics.py
+          python3 -m py_compile experiments/isekai-memory/z2-suite.py experiments/isekai-memory/z27-lto.py experiments/isekai-memory/z27-holdout.py experiments/isekai-memory/z27-holdout-client.py experiments/isekai-memory/z25-adaptive-patch.py experiments/isekai-memory/z25-adaptive.py experiments/isekai-memory/z25-mixed-client.py experiments/isekai-memory/window_metrics.py experiments/isekai-memory/z26-prewarm.py experiments/isekai-memory/z26-prewarm-patch.py
           python3 experiments/isekai-memory/window_metrics.py
       - name: Install full PHP SDK dependencies
         run: |
@@ -290,6 +290,7 @@ jobs:
           "$workspace/z2-build/phptrain/php/bin/php" -n -r 'if (PHP_VERSION !== "8.5.13" || !PHP_ZTS) exit(1);'
           python3 "$workspace/experiments/isekai-memory/z25-adaptive-patch.py" "$src/experiments/isekai-memory/probe.c"
           grep -q TENSEI_Z25_ADAPTIVE "$src/experiments/isekai-memory/http.c"
+          python3 "$workspace/experiments/isekai-memory/z26-prewarm-patch.py" "$src/experiments/isekai-memory/probe.c"
           for arm in rusttrain; do
             root="$workspace/z2-build/$arm"
             mkdir -p "$root"
@@ -303,7 +304,7 @@ jobs:
             sha256sum "$root/php/bin/php" "$root/target/release/tensei-http-probe" > "z2-results/$arm-provenance.txt"
           done
           rustup component add llvm-tools-preview
-          Z27_TRAIN_ONLY=1 python3 -u experiments/isekai-memory/z25-adaptive.py z2-build "$RUNNER_TEMP/framework-app" "$RUNNER_TEMP/framework-suite.json" z2-results/combined-training
+          Z27_TRAIN_ONLY=1 python3 -u experiments/isekai-memory/z26-prewarm.py z2-build "$RUNNER_TEMP/framework-app" "$RUNNER_TEMP/framework-suite.json" z2-results/combined-training
           profdata="$(rustc --print sysroot)/lib/rustlib/$(rustc -vV | sed -n 's/^host: //p')/bin/llvm-profdata"
           test -x "$profdata"
           mapfile -t profiles < <(find "$RUNNER_TEMP/z27-combined-pgo" -name '*.profraw' -type f -size +0c)
@@ -320,7 +321,7 @@ jobs:
           set -euo pipefail
           ulimit -c 0
           { uname -a; lscpu; cc --version; rustc -Vv; sha256sum z2-results/composer.lock; } > z2-results/host.txt
-          python3 -u experiments/isekai-memory/z25-adaptive.py z2-build "$RUNNER_TEMP/framework-app" "$RUNNER_TEMP/framework-suite.json" z2-results/adaptive
+          python3 -u experiments/isekai-memory/z26-prewarm.py z2-build "$RUNNER_TEMP/framework-app" "$RUNNER_TEMP/framework-suite.json" z2-results/prewarm
       - uses: actions/cache/save@v4
         if: always() && steps.cargo-downloads.outputs.cache-hit != 'true'
         with:
@@ -337,5 +338,5 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: tensei-z25-adaptive
+          name: tensei-z26-prewarm
           path: z2-results
