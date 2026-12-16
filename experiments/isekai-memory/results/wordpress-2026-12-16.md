@@ -204,3 +204,7 @@ Early lifecycle [49813386775](https://github.com/StefanoV1989/Phrunner/actions/r
   }
 }
 ```
+
+## REST and early lifecycle follow-up
+
+[REST 49816242355](https://github.com/StefanoV1989/Phrunner/actions/runs/49816242355) green: exact stock JSON/status/security headers for anonymous posts list/single, context=edit denied (401), invalid per_page (400), absent route (404), all five gates including fresh and K1/K128 1/4 owners. Unsupported authenticated/write routes refused; no general REST certification. [Wire pool 49816421270](https://github.com/StefanoV1989/Phrunner/actions/runs/49816421270) failed before fixture/benchmark because root Cargo.lock absent. Generate once, archive and build locked in corrected run; no pool speed or isolation conclusion. [Early 49815678423](https://github.com/StefanoV1989/Phrunner/actions/runs/49815678423) and [OPcache-off 49816591739](https://github.com/StefanoV1989/Phrunner/actions/runs/49816591739): fresh control exact response and 37 shutdown audit writes passed in tracing/no-JIT/no-OPcache arms, tracked failed with URI corruption, SIGSEGV, and zend_mm_heap corrupted respectively. Early snapshot remains disallowed. Separate full private-page COW discard versus tracked diagnostic with native crash stack trace, no core files retained/uploaded. No change to qualified experimental late frontend path.
