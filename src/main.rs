@@ -1006,9 +1006,6 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
                     }
                 }else{eprintln!("TENSEKAI_MANAGED_FILE_PINS_REFUSED retained=classic-admission");}
             });
-                if files_match{eprintln!("TENSEKAI_MANAGED_FILE_PINS_OK inputs=sealed readiness=unverified");}
-                else{eprintln!("TENSEKAI_MANAGED_FILE_PINS_REFUSED retained=classic-admission");}
-            });
             if spawned.is_err(){eprintln!("TENSEKAI_MANAGED_FILE_PINS_UNAVAILABLE retained=classic-admission");}
         }
     }

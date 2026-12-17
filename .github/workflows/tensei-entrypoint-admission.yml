@@ -18,8 +18,11 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
-      - name: Validate fixtures before compiling
-        run: python3 -m py_compile tests/auto_registration.py tests/auto_promotion.py tests/deploy_refresh.py tests/admission_shadow.py tests/managed_scope_satellite.py
+      - name: Parse Rust and test fixtures before restoring SDK
+        run: |
+          set -euo pipefail
+          rustfmt --edition 2021 --emit stdout src/main.rs >/dev/null
+          python3 -m py_compile tests/auto_registration.py tests/auto_promotion.py tests/deploy_refresh.py tests/admission_shadow.py tests/managed_scope_satellite.py
       - name: Install native build dependencies
         run: |
           sudo apt-get update
