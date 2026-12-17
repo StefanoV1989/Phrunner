@@ -64,6 +64,16 @@ function tensei_http_dispatch(string $method, string $uri, string $body, array $
                 time.sleep(.05)
             else:
                 raise AssertionError(f"Gateway not ready: {positive_log.read_text()}")
+            for method, path in (("POST","/probe-unregistered"), ("POST","/__sandbox/unregistered"),
+                                 ("POST","/probe?other=1"), ("GET","/probe")):
+                conn = http.client.HTTPConnection("127.0.0.1",listen,timeout=10)
+                try:
+                    conn.request(method,path,"not-admitted",{"X-Runtime-Mode":"isekai"})
+                    reply=conn.getresponse()
+                    assert (reply.status,reply.read()) == (404,b"unqualified fixture route")
+                finally:
+                    conn.close()
+            assert not (root/"effects.log").exists(), "nonmatching request reached snapshot handler"
             for token in effects:
                 conn = http.client.HTTPConnection("127.0.0.1",listen,timeout=10)
                 try:

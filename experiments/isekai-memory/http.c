@@ -148,6 +148,11 @@ int tensei_owner_init(uint32_t owner){
     fault_samples=dispatch_minor=dispatch_major=reset_minor=reset_major=resident_compared=resident_copied=0;
     return 1;
 }
+/* Read only on the owner thread, after initialization and verification.
+ * A true result is scoped to this CI fixture, never a production ticket. */
+int tensei_owner_verified_fixture_ready(void){
+    return verified_fixture_required&&verified_fixture_ready;
+}
 static void span_string(zval *z,span s){ZVAL_STRINGL(z,(const char*)s.ptr,s.len);}
 int tensei_http_request(span method,span uri,span body,const http_header *headers,size_t n,http_reply *out,uint32_t window){
     CHECK(!verified_fixture_required||verified_fixture_ready,"verified fixture not admitted");

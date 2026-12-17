@@ -17,6 +17,7 @@ extern "C" {
     fn tensei_global_init(ini:*const c_char)->i32;
     fn tensei_global_end();
     fn tensei_owner_init(owner:u32)->i32;
+    fn tensei_owner_verified_fixture_ready()->i32;
     fn tensei_owner_end();
     fn tensei_log_rust_window(owner:u32,window:u32,metrics:*const u64);
     fn tensei_http_request(method:Span,uri:Span,body:Span,headers:*const Header,n:usize,out:*mut Reply,window:u32)->i32;
@@ -25,7 +26,14 @@ struct Job {method:String,uri:String,headers:HeaderMap,body:Vec<u8>,reply:onesho
 #[derive(Default)]
 struct WindowIngress{accepted:AtomicU64,rejected:AtomicU64,received:AtomicU64,timeout:AtomicU64,closed:AtomicU64}
 #[derive(Clone)]
-struct App{tx:crossbeam_channel::Sender<Job>,admission:Arc<Semaphore>,ingress:Arc<[WindowIngress;64]>}
+struct App{tx:crossbeam_channel::Sender<Job>,admission:Arc<Semaphore>,ingress:Arc<[WindowIngress;64]>,verified_mount:Option<VerifiedMount>}
+#[derive(Clone,Copy)]
+struct VerifiedMount;
+impl VerifiedMount {
+    fn admits(self,req:&Request)->bool {
+        req.method()==axum::http::Method::POST&&req.uri().path()=="/probe"&&req.uri().query().is_none()
+    }
+}
 fn plain(code:StatusCode,s:&'static str)->Response{Response::builder().status(code).body(Body::from(s)).unwrap()}
 async fn route(State(app):State<App>,req:Request)->Response{
     let arrived=Instant::now();
@@ -35,6 +43,11 @@ async fn route(State(app):State<App>,req:Request)->Response{
             Ok(Ok(_all))=>plain(StatusCode::OK,"drained"),
             _=>plain(StatusCode::GATEWAY_TIMEOUT,"drain")
         };
+    }
+    // The strict laboratory worker owns one mounted fixture. A similarly
+    // named route, alternate method or user-provided header is not evidence.
+    if app.verified_mount.is_some_and(|mount|!mount.admits(&req)){
+        return plain(StatusCode::NOT_FOUND,"unqualified fixture route");
     }
     let (mut parts,body)=req.into_parts();
     // CI telemetry only; never pass the marker to PHP.
@@ -55,11 +68,11 @@ async fn route(State(app):State<App>,req:Request)->Response{
         Ok(Err(_))=>{metric.closed.fetch_add(1,Ordering::Relaxed);plain(StatusCode::SERVICE_UNAVAILABLE,"owner stopped")},
         Err(_)=>{metric.timeout.fetch_add(1,Ordering::Relaxed);plain(StatusCode::GATEWAY_TIMEOUT,"deadline")}}
 }
-fn owner(rx:crossbeam_channel::Receiver<Job>,ready:mpsc::Sender<()>,id:usize){
+fn owner(rx:crossbeam_channel::Receiver<Job>,ready:mpsc::Sender<bool>,id:usize){
     assert_eq!(unsafe{tensei_owner_init(id as u32)},1);
     let mut body=vec![0u8;65536];let mut headers=vec![0u8;16384];
     let owner_header=HeaderValue::from_str(&id.to_string()).unwrap();
-    ready.send(()).unwrap();drop(ready);
+    ready.send(unsafe{tensei_owner_verified_fixture_ready()==1}).unwrap();drop(ready);
     let mut windows:BTreeMap<u32,[u64;6]>=BTreeMap::new();
     for job in rx.iter(){
         let begin=Instant::now();
@@ -99,18 +112,24 @@ fn main(){
     assert_eq!(unsafe{tensei_global_init(ini.as_ptr())},1);
     let (tx,rx)=crossbeam_channel::bounded(CAP);let (started,ready)=mpsc::channel();
     let mut workers=Vec::new();
+    let strict_fixture=std::env::var_os("TENSEI_REQUIRE_VERIFIED_FIXTURE").is_some();
+    let mut all_verified=true;
     let rotate:usize=std::env::var("TENSEI_BOOT_ROTATE").unwrap_or("0".into()).parse().unwrap();
     assert!(rotate<owners);
     for rank in 0..owners{
         let id=(rank+rotate)%owners;
         let r=rx.clone();let s=started.clone();
         workers.push(std::thread::Builder::new().name(format!("tensei-{id}")).spawn(move||owner(r,s,id)).unwrap());
-        ready.recv_timeout(Duration::from_secs(60)).expect("owner boot");
+        all_verified &= ready.recv_timeout(Duration::from_secs(60)).expect("owner boot");
     }
     drop(started);drop(rx);
     let admission=Arc::new(Semaphore::new(CAP));
     let ingress=Arc::new(std::array::from_fn(|_|WindowIngress::default()));
-    let app=App{tx,admission:admission.clone(),ingress:ingress.clone()};
+    // Open the listener only after every strict worker attests a sealed
+    // verified baseline from native owner-local state.
+    assert!(!strict_fixture||all_verified,"verified fixture owner missing");
+    let verified_mount=strict_fixture.then_some(VerifiedMount);
+    let app=App{tx,admission:admission.clone(),ingress:ingress.clone(),verified_mount};
     let rt=tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
     rt.block_on(async move{
         let fd=tokio::io::unix::AsyncFd::new(signal).unwrap();
