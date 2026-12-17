@@ -4,6 +4,7 @@
 #undef main
 #include "ext/json/php_json.h"
 #include <limits.h>
+#include <openssl/sha.h>
 #include <sys/stat.h>
 typedef struct {const unsigned char *ptr;size_t len;} span;
 typedef struct {span name,value;} http_header;
@@ -63,10 +64,18 @@ static void thread_usage(struct rusage *u){CHECK(getrusage(RUSAGE_THREAD,u)==0,"
 // value into the detached Zend heap, never interpreted as PHP source.
 static char literal_plan[4096];
 static size_t literal_plan_len;
+static bool literal_digest_matches(const unsigned char *actual,const char *hex){
+    const char digits[]="0123456789abcdef";
+    if(!hex||strlen(hex)!=64)return false;
+    for(size_t n=0;n<32;++n)
+        if(hex[2*n]!=digits[actual[n]>>4]||hex[2*n+1]!=digits[actual[n]&15])return false;
+    return true;
+}
 static void read_literal_plan(void){
     const char *raw=getenv("TENSEI_CI_NEUTRAL_PLAN_FD");
     literal_plan_len=0;
-    if(!raw)return;
+    const bool managed=getenv("TENSEI_CI_MANAGED_PLAN_FRAME")!=NULL;
+    if(!raw){CHECK(!managed,"missing managed literal descriptor");return;}
     CHECK(getenv("TENSEI_REQUIRE_VERIFIED_FIXTURE")&&
           !strcmp(getenv("TENSEI_REQUIRE_VERIFIED_FIXTURE"),"1"),"literal plan requires verified fixture");
     CHECK(strlen(raw)>0&&strlen(raw)<=10&&strspn(raw,"0123456789")==strlen(raw),"invalid literal plan descriptor");
@@ -76,18 +85,35 @@ static void read_literal_plan(void){
     struct stat st;
     const int required=F_SEAL_WRITE|F_SEAL_GROW|F_SEAL_SHRINK|F_SEAL_SEAL;
     const int seals=fcntl(fd,F_GET_SEALS);
+    enum { header=74,trailer=SHA256_DIGEST_LENGTH };
+    unsigned char wire[header+sizeof(literal_plan)+trailer];
+    const size_t limit=managed?sizeof(wire):sizeof(literal_plan);
     CHECK(seals>=0&&(seals&required)==required&&fstat(fd,&st)==0&&S_ISREG(st.st_mode)&&
-          st.st_size>0&&st.st_size<=(off_t)sizeof(literal_plan),"literal plan must be sealed and bounded");
+          st.st_size>0&&st.st_size<=(off_t)limit,"literal plan must be sealed and bounded");
     size_t total=0;
     while(total<(size_t)st.st_size){
-        ssize_t got=pread(fd,literal_plan+total,(size_t)st.st_size-total,(off_t)total);
+        ssize_t got=pread(fd,wire+total,(size_t)st.st_size-total,(off_t)total);
         if(got<0&&errno==EINTR)continue;
         CHECK(got>0,"literal plan read failure");
         total+=(size_t)got;
     }
     CHECK(close(fd)==0,"literal plan close failure");
     unsetenv("TENSEI_CI_NEUTRAL_PLAN_FD");
-    literal_plan_len=total;
+    if(managed){
+        CHECK(total>header+trailer&&memcmp(wire,"TNSPLAN1",8)==0,"invalid managed literal frame");
+        const size_t payload=((size_t)wire[72]<<8)|wire[73];
+        CHECK(payload==total-header-trailer&&payload<=sizeof(literal_plan),"invalid managed literal length");
+        CHECK(literal_digest_matches(wire+8,getenv("TENSEI_FIXTURE_SCOPE"))&&
+              literal_digest_matches(wire+40,getenv("TENSEI_FIXTURE_CODE")),"wrong managed literal scope or source");
+        unsigned char hash[trailer];
+        CHECK(SHA256(wire,total-trailer,hash)&&!memcmp(hash,wire+total-trailer,trailer),"invalid managed literal checksum");
+        memcpy(literal_plan,wire+header,payload);
+        literal_plan_len=payload;
+        unsetenv("TENSEI_CI_MANAGED_PLAN_FRAME");
+    }else{
+        memcpy(literal_plan,wire,total);
+        literal_plan_len=total;
+    }
 }
 static bool literal_value(const zval *value,unsigned depth,unsigned *nodes){
     if(depth>6||++*nodes>128)return false;

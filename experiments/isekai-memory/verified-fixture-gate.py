@@ -186,45 +186,60 @@ def exercise_literal_seed(root, ini, env, port):
     assert json.loads(plan) == {"schema":1,"shape":"combined-candidate","state":expected}
     mode_env = dict(env,TENSEI_RESET_MODE="tracked-verified",TENSEI_TRACKED_EPOCH="1",
                     TENSEI_BOOTSTRAP=str(sentinel))
-    for label,wire,seal in (
-        ("unsealed",plan,False),
-        ("object",json.dumps({"schema":1,"shape":"combined-candidate","state":{"0":"not a list"}}).encode(),True),
-        ("valid",plan,True),
+    scope = os.urandom(32)
+    code = hashlib.sha256(source.encode()).digest()
+
+    def frame(payload, *, scope_id=scope, code_id=code):
+        raw = b"TNSPLAN1" + scope_id + code_id + len(payload).to_bytes(2, "big") + payload
+        return raw + hashlib.sha256(raw).digest()
+
+    valid = frame(plan)
+    obj = json.dumps({"schema":1,"shape":"combined-candidate","state":{"0":"not a list"}}).encode()
+    for label,wire,seal,failure in (
+        ("unsealed",valid,False,"literal plan must be sealed and bounded"),
+        ("object",frame(obj),True,"unsupported neutral plan value"),
+        ("wrong-scope",frame(plan,scope_id=os.urandom(32)),True,"wrong managed literal scope or source"),
+        ("wrong-source",frame(plan,code_id=os.urandom(32)),True,"wrong managed literal scope or source"),
+        ("modified",valid[:-1]+bytes([valid[-1]^1]),True,"invalid managed literal checksum"),
+        ("valid",valid,True,None),
     ):
         descriptor=os.memfd_create("neutral-fixture",os.MFD_CLOEXEC|os.MFD_ALLOW_SEALING)
-        with os.fdopen(descriptor,"w+b") as handle, (out/f"literal-seed-{label}.log").open("wb") as log:
+        receipt, notify = socket.socketpair()
+        log_path=out/f"literal-seed-{label}.log"
+        with receipt, notify, os.fdopen(descriptor,"w+b") as handle, log_path.open("wb") as log:
             handle.write(wire)
             handle.flush()
             if seal:
                 fcntl.fcntl(descriptor,fcntl.F_ADD_SEALS,fcntl.F_SEAL_WRITE|fcntl.F_SEAL_GROW|fcntl.F_SEAL_SHRINK|fcntl.F_SEAL_SEAL)
-            launch=dict(mode_env,TENSEI_CI_NEUTRAL_PLAN_FD=str(descriptor))
+            launch=dict(mode_env,TENSEI_CI_NEUTRAL_PLAN_FD=str(descriptor),TENSEI_CI_MANAGED_PLAN_FRAME="1",
+                        TENSEI_FIXTURE_READY_FDS=str(notify.fileno()),TENSEI_FIXTURE_SCOPE=scope.hex(),
+                        TENSEI_FIXTURE_CODE=code.hex())
             listen=port()
-            args=[gateway,str(listen),str(ini),"1"]
-            if label!="valid":
-                rejected=subprocess.run(args,env=launch,pass_fds=(descriptor,),stdout=log,stderr=subprocess.STDOUT,timeout=20)
-                log_text=(out/f"literal-seed-{label}.log").read_text()
-                assert rejected.returncode!=0 and "TENSEI_HTTP_READY" not in log_text,log_text
-                assert ("literal plan must be sealed and bounded" if label=="unsealed" else "unsupported neutral plan value") in log_text,log_text
-                assert not forbidden.exists()
-                continue
-            worker=subprocess.Popen(args,env=launch,pass_fds=(descriptor,),stdout=log,stderr=subprocess.STDOUT)
+            worker=subprocess.Popen([gateway,str(listen),str(ini),"1"],env=launch,
+                                    pass_fds=(descriptor,notify.fileno()),stdout=log,stderr=subprocess.STDOUT)
+            notify.close()
             try:
-                for _ in range(200):
-                    log_text=(out/"literal-seed-valid.log").read_text()
-                    assert worker.poll() is None,log_text
-                    if "TENSEI_HTTP_READY" in log_text and "TENSEI_VERIFIED_FIXTURE_READY owner=0" in log_text:
-                        break
-                    time.sleep(.05)
-                else:
-                    raise AssertionError(log_text)
+                receipt.settimeout(30)
+                with receipt.makefile("rb") as read:
+                    reported=read.read(87)
+                if failure:
+                    assert worker.wait(timeout=20)!=0 and not reported,log_path.read_text()
+                    log_text=log_path.read_text()
+                    assert failure in log_text and "TENSEI_HTTP_READY" not in log_text,log_text
+                    assert not forbidden.exists()
+                    continue
+                expected_receipt=(b"TNSEAL02"+listen.to_bytes(2,"big")+(1).to_bytes(8,"big")+
+                                  scope+code+worker.pid.to_bytes(4,"big"))
+                assert reported==expected_receipt,log_path.read_text()
+                assert worker.poll() is None and "TENSEI_VERIFIED_FIXTURE_READY owner=0" in log_path.read_text()
                 for payload in ("seed-a","seed-b","seed-c"):
                     status,body=request(listen,"POST","/probe/",payload)
                     assert status==200 and json.loads(body)==[payload,1,expected],(status,body)
                 assert not forbidden.exists()
             finally:
                 stop(worker)
-            assert worker.returncode==0,(out/"literal-seed-valid.log").read_text()
-            assert "TENSEI_LITERAL_STATE_SEEDED owner=0" in (out/"literal-seed-valid.log").read_text()
+            assert worker.returncode==0 and "TENSEI_LITERAL_STATE_SEEDED owner=0" in log_path.read_text()
+    print("TENSEKAI_MANAGED_FRAME_NATIVE_OWNER_READY_OK")
     print("TENSEKAI_LITERAL_OWNER_SEED_RESTORED_OK")
 
 
