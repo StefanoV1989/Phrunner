@@ -56,18 +56,28 @@ jobs:
         with:
           path: .build/hosting-opt/php
           key: hosting-opt-php-ubuntu24-${{ runner.arch }}-${{ hashFiles('scripts/build-php-hosting-opt.sh', 'scripts/patch-mysqlnd-handle.py', 'scripts/ci-noble-libpq.sh') }}
-      - name: Build candidate PHP O3 and LTO
+      - name: Build candidate PHP O3 and LTO SDK
         if: matrix.screen == 'compiler'
-        run: |
-          bash scripts/build-php-hosting-opt.sh
-          RUSTFLAGS="-C linker=gcc -C link-arg=-fuse-ld=bfd -C link-arg=-flto=auto" PHP_CONFIG="$PWD/.build/hosting-opt/php/bin/php-config" cargo build --release --bin phrunner
-          cp target/release/phrunner "$RUNNER_TEMP/tensekai-optimized"
-          echo "TENSEKAI_OPTIMIZED=$RUNNER_TEMP/tensekai-optimized" >> "$GITHUB_ENV"
+        run: bash scripts/build-php-hosting-opt.sh
       - uses: actions/cache/save@v4
         if: matrix.screen == 'compiler' && steps.opt-sdk.outputs.cache-hit != 'true'
         with:
           path: .build/hosting-opt/php
           key: ${{ steps.opt-sdk.outputs.cache-primary-key }}
+      - name: Link optimized PHP into Classic gateway
+        if: matrix.screen == 'compiler'
+        run: |
+          # rustc passes -nodefaultlibs; GCC's CPU dispatch builtins live in
+          # static libgcc, not libgcc_s. Force archive extraction before LTO.
+          gcc_static="$(gcc -print-libgcc-file-name)"
+          test -f "$gcc_static"
+          RUSTFLAGS="-C linker=gcc -C link-arg=-fuse-ld=bfd -C link-arg=-flto=auto" PHP_CONFIG="$PWD/.build/hosting-opt/php/bin/php-config" cargo rustc --release --bin phrunner -- \
+            -C link-arg=-Wl,--undefined=__cpu_indicator_init \
+            -C link-arg=-Wl,--undefined=__cpu_model \
+            -C link-arg=-Wl,--undefined=__cpu_features2 \
+            -C "link-arg=$gcc_static"
+          cp target/release/phrunner "$RUNNER_TEMP/tensekai-optimized"
+          echo "TENSEKAI_OPTIMIZED=$RUNNER_TEMP/tensekai-optimized" >> "$GITHUB_ENV"
       - name: Paired stock WordPress hosting benchmark
         run: |
           mkdir -p wordpress-hosting-results

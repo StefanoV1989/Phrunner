@@ -12,6 +12,7 @@ import statistics
 import subprocess as sp
 import sys
 import tempfile
+import traceback
 import uuid
 
 from run_wordpress_comparison import POLICY, NGINX, FPM, MEM, DB, checked, budget, group_path, wait_ready, is_listening
@@ -63,7 +64,7 @@ def policy(cache,jit):
                   .replace("opcache.jit_buffer_size=128M","opcache.jit_buffer_size="+("0" if jit=="disable" else "128M"))
             +"mysqli.allow_persistent=0\n")
 
-def http(path,probe=False):
+def request_http(path,probe=False):
     if probe:path+=("&" if "?" in path else "?")+"tk_hosting_probe=1"
     with closing(http.client.HTTPConnection("127.0.0.1",18080,timeout=30)) as conn:
         conn.request("GET",path,headers={"Connection":"close"})
@@ -79,7 +80,7 @@ def http(path,probe=False):
         return hashlib.sha256(data).hexdigest()
 
 def verify(mode,cache,jit):
-    p=http("/",True)
+    p=request_http("/",True)
     assert p["php"]=="8.5.13" and p["opcache"] and p["zts"]==(mode!="fpm"),p
     assert p["jit"]==(jit!="disable"),p
     if jit=="tracing":assert p["jit_kind"]==5,p
@@ -186,9 +187,9 @@ def main():
                         with ctx as group:
                             data["evidence"][name]={"runtime":verify(mode,cache,jit),"budget":budget(group,cpus)}
                             for label,path in WORKLOADS:
-                                digest=http(path)
+                                digest=request_http(path)
                                 assert fingerprints.setdefault(label,digest)==digest,"response parity failed"
-                                for _ in range(4):http(path,True)
+                                for _ in range(4):request_http(path,True)
                                 for clients in (1,64):
                                     # Warm serially; avoid carrying outstanding load into a sample.
                                     params=dict(url=f"http://{HOST}"+path,host=HOST,marker="TensekaiFixture",status=200,
@@ -196,7 +197,7 @@ def main():
                                                 expected_route="classic" if mode!="fpm" else "unchecked")
                                     run_http_sample(**dict(params,clients=1),seconds=2,raw_log=out/f"{label}-c{clients}-warm.txt")
                                     row=run_http_sample(**params,seconds=5,raw_log=out/f"{label}-c{clients}.txt")
-                                    assert http(path)==digest
+                                    assert request_http(path)==digest
                                     data["samples"].append(dict(repeat=repeat,mode=mode,cache=cache,jit=jit,load=label,concurrency=clients,**row))
                                     save()
                         assert not is_listening()
@@ -210,6 +211,7 @@ def main():
                     except Exception as exc:
                         data["failures"].append({"arm":name,"reason":repr(exc)})
                         save()
+                        traceback.print_exc()
                         print(f"::error::{name}: {exc}",flush=True)
                         # Do not mix invalid arms or claim a victory with missing qualification.
                         if is_listening():raise
