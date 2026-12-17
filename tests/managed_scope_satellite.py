@@ -14,7 +14,7 @@ import time
 ROOT = Path(__file__).resolve().parents[1]
 BIN = ROOT / "target/release/phrunner"
 OUT = ROOT / "benchmark-results/auto-registration"
-def exercise(binary, cli, out, listen):
+def exercise(binary, cli, out, listen, replacement=False):
     """Return the untouched datagram and independently expected identities."""
     out.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="tensekai-managed-pins-") as temp:
@@ -25,7 +25,11 @@ def exercise(binary, cli, out, listen):
         entry = public / "index.php"
         valid = r"<?php \Tensekai\Runtime::run(static function(){return ['ready', 1];}, static function(){"
         valid += f"file_put_contents({json.dumps(str(marker))},'unexpected');" + "});"
-        dynamic = valid.replace("return ['ready', 1];", f"file_put_contents({json.dumps(str(marker))},'unexpected');return ['ready', 1];")
+        expected_state=["ready",1]
+        if replacement:
+            valid=valid.replace("return ['ready', 1];","return ['replacement', 2];")
+            expected_state=["replacement",2]
+        dynamic = valid.replace("static function(){return", f"static function(){{file_put_contents({json.dumps(str(marker))},'unexpected');return", 1)
         entry.write_text(valid)
         helper = app / "dependency.php"
         helper.write_text("<?php echo 'dependency';")
@@ -89,7 +93,7 @@ def exercise(binary, cli, out, listen):
                             size=int.from_bytes(packet[72:74],"big")
                             assert len(packet)==74+size+32
                             assert hashlib.sha256(packet[:-32]).digest()==packet[-32:]
-                            assert json.loads(packet[74:-32])["state"]==["ready",1]
+                            assert json.loads(packet[74:-32])["state"]==expected_state
                             accepted=packet
                         else:
                             receive.settimeout(.2)

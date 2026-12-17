@@ -149,7 +149,9 @@ fn main(){
             assert!(receipt_fds.is_none()||receipt_socket.is_none(),"only one receipt transport");
             let scope=fixture_readiness::digest(&std::env::var("TENSEI_FIXTURE_SCOPE").unwrap()).expect("receipt scope");
             let code=fixture_readiness::digest(&std::env::var("TENSEI_FIXTURE_CODE").unwrap()).expect("receipt code");
-            let ready=fixture_readiness::Ready{port:listener.local_addr().unwrap().port(),generation:1,scope,code,pid:std::process::id()};
+            let generation=std::env::var("TENSEI_FIXTURE_GENERATION").unwrap_or_else(|_|"1".into()).parse::<u64>().expect("receipt generation");
+            assert!(generation>0);
+            let ready=fixture_readiness::Ready{port:listener.local_addr().unwrap().port(),generation,scope,code,pid:std::process::id()};
             if let Some(path)=receipt_socket{
                 // A fresh connection lets the test supervisor obtain the
                 // actual child credentials, not the socketpair creator's.

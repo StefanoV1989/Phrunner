@@ -18,9 +18,10 @@ impl Drop for Scratch {
     fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); }
 }
 
-fn supervise_fixture(
-    binary: &Path, libraries: &Path, dir: &Path, output: &Path,
-) -> io::Result<u32> {
+fn launch_fixture(
+    binary: &Path, libraries: &Path, dir: &Path, output: &Path, tag: &str, generation:u64,
+) -> io::Result<Spawned> {
+    fs::create_dir(dir)?;
     let ini = dir.join("php.ini");
     fs::write(&ini, "opcache.enable=0\nopcache.enable_cli=0\nsession.auto_start=0\ndisplay_errors=0\n")?;
     let endpoint = dir.join("ready.sock");
@@ -31,12 +32,12 @@ fn supervise_fixture(
     let port = reserved.local_addr()?.port();
     let outputs = output.parent().ok_or_else(|| io::Error::other("missing fixture results"))?;
     let mut ids = Vec::new();
-    File::open(outputs.join("supervisor-native-expected.bin"))?.take(65).read_to_end(&mut ids)?;
+    File::open(outputs.join(format!("supervisor-{tag}-expected.bin")))?.take(65).read_to_end(&mut ids)?;
     if ids.len()!=64 {return Err(io::Error::other("invalid fixture launch identities"))}
     let scope: [u8;32] = ids[..32].try_into().unwrap();
     let source: [u8;32] = ids[32..].try_into().unwrap();
     let mut packet = Vec::new();
-    File::open(outputs.join("supervisor-native-offer.bin"))?.take(4203).read_to_end(&mut packet)?;
+    File::open(outputs.join(format!("supervisor-{tag}-offer.bin")))?.take(4203).read_to_end(&mut packet)?;
     // Replay only the captured synthetic fixture datagram through the shared
     // supervisor code. No Python-created memfd is given to this native owner.
     let (parent, upstream) = UnixDatagram::pair()?;
@@ -60,6 +61,7 @@ fn supervise_fixture(
         .env("TENSEI_REQUIRE_VERIFIED_FIXTURE", "1")
         .env("TENSEI_RESET_MODE", "tracked-verified").env("TENSEI_TRACKED_EPOCH", "1")
         .env("TENSEI_CI_MANAGED_PLAN_FRAME", "1").env("TENSEI_CI_NEUTRAL_PLAN_FD", fd.to_string())
+        .env("TENSEI_FIXTURE_GENERATION", generation.to_string())
         .env("TENSEI_FIXTURE_SCOPE", hex(scope)).env("TENSEI_FIXTURE_CODE", hex(source))
         .env("TENSEI_FIXTURE_READY_SOCKET", &endpoint)
         .env("TENSEI_FIXTURE_DATA_SOCKET", &data)
@@ -80,32 +82,42 @@ fn supervise_fixture(
         });
     }
     drop(reserved);
-    let mut child = cmd.spawn()?;
+    let child = cmd.spawn()?;
     drop(input);
 
     let expect = ExpectedOwner {
         pid: child.id(), uid: unsafe { libc::geteuid() }, gid: unsafe { libc::getegid() },
-        port, generation: 1, scope, code: source,
+        port, generation, scope, code: source,
     };
-    let result = wait_for_receipt(&listener, &mut child, &expect).and_then(|()| {
-        // Do not send readiness probes over HTTP. These are the first actual
-        // requests and are allowed only after the separately verified receipt.
-        fixture_post(&data, &expect, "first-managed")?;
-        fixture_post(&data, &expect, "second-managed")
-    });
-    // Neither a successful receipt nor a failure can leave a fixture serving.
-    if child.try_wait()?.is_none() {
-        let _ = child.kill();
-    }
-    let _ = child.wait()?;
-    result?;
-    if UnixStream::connect(&data).is_ok() {
-        return Err(io::Error::other("retired owner socket was still reachable"));
-    }
-    Ok(expect.pid)
+    Ok(Spawned{child,listener,data,expect})
 }
 
-fn fixture_post(path: &Path, owner: &ExpectedOwner, body: &str) -> io::Result<()> {
+struct Spawned {
+    child:Child, listener:UnixListener, data:PathBuf, expect:ExpectedOwner,
+}
+impl Spawned {
+    fn verify(self)->io::Result<Verified>{
+        let mut child=self;
+        wait_for_receipt(&child.listener,&mut child.child,&child.expect)?;
+        Ok(Verified(child))
+    }
+    fn stop(&mut self)->io::Result<()>{
+        if self.child.try_wait()?.is_none(){self.child.kill()?;}
+        self.child.wait()?;
+        Ok(())
+    }
+}
+impl Drop for Spawned{
+    fn drop(&mut self){let _=self.stop();}
+}
+struct Verified(Spawned);
+impl Verified{
+    fn post(&self,body:&str,state:serde_json::Value)->io::Result<()>{
+        fixture_post(&self.0.data,&self.0.expect,body,state)
+    }
+}
+
+fn fixture_post(path: &Path, owner: &ExpectedOwner, body: &str, state:serde_json::Value) -> io::Result<()> {
     let mut stream = UnixStream::connect(path)?;
     fixture_readiness::require_owner_peer(&stream, owner)?;
     stream.set_read_timeout(Some(Duration::from_secs(2)))?;
@@ -119,7 +131,7 @@ fn fixture_post(path: &Path, owner: &ExpectedOwner, body: &str) -> io::Result<()
         return Err(io::Error::other(format!("fixture HTTP status: {headers}")));
     }
     let received:serde_json::Value = serde_json::from_str(payload).map_err(io::Error::other)?;
-    if received != serde_json::json!([body,1,["ready",1]]) {
+    if received != serde_json::json!([body,1,state]) {
         return Err(io::Error::other(format!("fixture response not restored: {received}")));
     }
     Ok(())
@@ -164,11 +176,35 @@ fn native_owner_started_and_attested_by_supervisor() {
     DirBuilder::new().mode(0o700).create(&dir).unwrap();
     let _scratch = Scratch(dir.clone());
     let log = outputs.join("rust-supervisor-owner.log");
-    let result = supervise_fixture(&binary, &libraries, &dir, &log);
+    let next_log = outputs.join("rust-supervisor-next-owner.log");
+    let result=(||->io::Result<()>{
+        let mut active=launch_fixture(&binary,&libraries,&dir.join("old"),&log,"native",1)?.verify()?;
+        active.post("first-managed",serde_json::json!(["ready",1]))?;
+        let pending=launch_fixture(&binary,&libraries,&dir.join("next"),&next_log,"next",2)?;
+        assert_ne!(active.0.expect.scope,pending.expect.scope);
+        assert_ne!(active.0.expect.code,pending.expect.code);
+        assert_ne!(active.0.expect.pid,pending.expect.pid);
+        // Keep selecting the old fixture until the successor attests.
+        active.post("while-candidate-pending",serde_json::json!(["ready",1]))?;
+        let next=pending.verify()?;
+        let mut retired=std::mem::replace(&mut active,next);
+        active.post("first-after-swap",serde_json::json!(["replacement",2]))?;
+        active.post("second-after-swap",serde_json::json!(["replacement",2]))?;
+        retired.0.stop()?;
+        if UnixStream::connect(&retired.0.data).is_ok(){
+            return Err(io::Error::other("retired owner still accepts connections"));
+        }
+        active.post("after-old-exit",serde_json::json!(["replacement",2]))?;
+        Ok(())
+    })();
     let evidence = fs::read_to_string(&log).unwrap_or_default();
-    assert!(result.is_ok(), "owner launch failed: {result:?}\n{evidence}");
-    assert!(evidence.contains("TENSEI_LITERAL_STATE_SEEDED owner=0"));
-    assert!(evidence.contains("TENSEI_VERIFIED_FIXTURE_READY owner=0"));
+    let next_evidence = fs::read_to_string(&next_log).unwrap_or_default();
+    assert!(result.is_ok(), "owner swap failed: {result:?}\n{evidence}\n{next_evidence}");
+    for log in [&evidence,&next_evidence]{
+        assert!(log.contains("TENSEI_LITERAL_STATE_SEEDED owner=0"));
+        assert!(log.contains("TENSEI_VERIFIED_FIXTURE_READY owner=0"));
+    }
     println!("TENSEKAI_REAL_OFFER_SUPERVISOR_NATIVE_OWNER_READY_OK");
     println!("TENSEKAI_SUPERVISOR_NATIVE_FIRST_POST_AND_RESTORE_OK");
+    println!("TENSEKAI_SUPERVISOR_NATIVE_GENERATION_SWAP_OK");
 }

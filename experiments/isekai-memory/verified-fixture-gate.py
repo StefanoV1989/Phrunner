@@ -223,6 +223,12 @@ def exercise_literal_seed(root, ini, env, port):
     # independent launch/source expectations, not the received wire header.
     (out/"supervisor-native-offer.bin").write_bytes(actual)
     (out/"supervisor-native-expected.bin").write_bytes(actual_scope+actual_source)
+    replacement, next_scope, next_source = satellite(
+        release,Path("/opt/tensekai-ci/php-cli"),out/"satellite-replacement",port(),replacement=True)
+    assert actual_scope!=next_scope and actual_source!=next_source
+    (out/"supervisor-next-offer.bin").write_bytes(replacement)
+    (out/"supervisor-next-expected.bin").write_bytes(next_scope+next_source)
+
 
     obj = json.dumps({"schema":1,"shape":"combined-candidate","state":{"0":"not a list"}}).encode()
     for label,wire,seal,failure in (
