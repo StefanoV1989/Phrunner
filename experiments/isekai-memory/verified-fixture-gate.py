@@ -45,24 +45,34 @@ def start_release(binary, root, ini, public_port, worker_port):
     public.mkdir(parents=True)
     classic=r"""<?php
 if($_SERVER['REQUEST_METHOD']==='POST'){
-    file_put_contents(dirname(__DIR__).'/classic.log',file_get_contents('php://input')."\n",FILE_APPEND|LOCK_EX);
+    file_put_contents(dirname(__DIR__,2).'/classic.log',file_get_contents('php://input')."\n",FILE_APPEND|LOCK_EX);
 }
 header('Content-Type: text/plain');
 echo 'classic';
 """
-    for name in ("classic.php","index.php"):
-        (public/name).write_text(classic)
+    (public/"classic.php").write_text(classic)
+    index=public/"index.php"
+    index.write_text(r"""<?php
+$boot=phrunner_run_once(static fn()=>true);
+phrunner_on_request(static function() use($boot){
+    if (!$boot) throw new LogicException('boot not observed');
+    file_put_contents(dirname(__DIR__,2).'/classic.log',file_get_contents('php://input')."\n",FILE_APPEND|LOCK_EX);
+    header('Content-Type: text/plain');
+    echo 'classic-discovery';
+},true);
+""")
     cfg=root/"gateway.toml"
     cfg.write_text(
         f'[server]\nlisten="127.0.0.1:{public_port}"\nphp_threads=1\nmax_inflight=8\n'
         f'[application]\nroot={json.dumps(str(site))}\n'
-        f'[php]\nini={json.dumps(str(ini))}\nentrypoints=["/index.php","/classic.php"]\n'
+        f'[php]\nini={json.dumps(str(ini))}\npersistent_auto=true\nentrypoints=["/index.php","/classic.php"]\n'
         f'[proxy]\nmax_inflight=4\nconnect_timeout_ms=800\ntimeout_ms=2500\npool_idle_per_route=0\n'
         f'[[proxy.routes]]\nprefix="/probe/"\naddress="127.0.0.1:{worker_port}"\nhost="fixture.test"\n'
     )
     log_path=out/"release-gateway.log"
     with log_path.open("wb") as log:
-        proc=subprocess.Popen([binary,"--config",str(cfg)],stdout=log,stderr=subprocess.STDOUT)
+        proc=subprocess.Popen([binary,"--config",str(cfg)],stdout=log,stderr=subprocess.STDOUT,
+                              env=dict(os.environ,TENSEKAI_CI_SNAPSHOT_BRIDGE="1"))
         try:
             for _ in range(180):
                 assert proc.poll() is None, log_path.read_text()
@@ -73,7 +83,7 @@ echo 'classic';
                     time.sleep(.05)
             else:
                 raise AssertionError("release gateway not ready")
-            yield site/"classic.log"
+            yield root/"classic.log",index,log_path
         finally:
             stop(proc,signal.SIGINT)
         assert proc.returncode==0, log_path.read_text()
@@ -154,7 +164,9 @@ function tensei_http_dispatch(string $method, string $uri, string $body, array $
                 assert status==200 and json.loads(body)==["POST",token,1], (status,body)
             if release:
                 release_port=port()
-                with start_release(release,root,ini,release_port,listen) as classic_log:
+                with start_release(release,root,ini,release_port,listen) as (classic_log,index,release_log):
+                    assert request(release_port,"POST","/probe/","first-classic",
+                                   {"X-Runtime-Mode":"isekai"}) == (200,b"classic-discovery")
                     for token in ("via-gateway-1","via-gateway-2"):
                         status,body=request(release_port,"POST","/probe/",token)
                         assert status==200 and json.loads(body)==["POST",token,1], (status,body)
@@ -166,7 +178,19 @@ function tensei_http_dispatch(string $method, string $uri, string $body, array $
                     stop(proc)
                     status,_=request(release_port,"POST","/probe/","worker-stopped")
                     assert status==502, status
-                    assert classic_log.read_text().splitlines()==["via-gateway-1","via-gateway-2"]
+                    assert classic_log.read_text().splitlines()==["first-classic","via-gateway-1","via-gateway-2"]
+                    with index.open("a") as file:
+                        file.write("\n// new fixture generation\n")
+                    for _ in range(200):
+                        if "SAKER_PERSISTENT_GENERATION epoch=2" in release_log.read_text():
+                            break
+                        time.sleep(.05)
+                    else:
+                        raise AssertionError("deployment observer did not invalidate the fixture generation")
+                    assert request(release_port,"POST","/probe/","new-generation") == (200,b"classic-discovery")
+                    assert classic_log.read_text().splitlines()==[
+                        "first-classic","via-gateway-1","via-gateway-2","new-generation"
+                    ]
         finally:
             stop(proc)
         assert proc.returncode==0, positive_log.read_text()
@@ -178,4 +202,4 @@ function tensei_http_dispatch(string $method, string $uri, string $body, array $
 print("TENSEI_VERIFIED_FIXTURE_OK: sealed baseline used, state restored, one effect per POST")
 
 if release:
-    print("TENSEKAI_RELEASE_BRIDGE_OK: Classic and snapshot coexist; unavailable worker does not replay into Classic")
+    print("TENSEKAI_RELEASE_BRIDGE_OK: first POST Classic, qualified POSTs snapshot, stale deployment Classic, no replay on worker loss")

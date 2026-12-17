@@ -101,7 +101,10 @@ struct Job {
     _admission: Arc<OwnedSemaphorePermit>,
 }
 struct Script { name:String, filename:String, native:CString }
-struct App { persistent_php:bool, cache:Arc<http_cache::Cache>,rules:sakerfile_live::Snapshot, tx: crossbeam_channel::Sender<Job>, admission: Arc<Semaphore>, public: PathBuf, public_fd: Arc<std::fs::File>, static_policy:Arc<static_http::Policy>, access:Option<access::Policy>, requests:Option<Arc<connection_limit::Limit>>, basic_auth:Option<basic_auth::Policy>, response:Option<Arc<response_policy::Policy>>, hotlink:Option<hotlink::Policy>, bandwidth:Option<u64>, logging:Option<Arc<telemetry::Log>>, proxy:Option<reverse_proxy::Policy>, private_delivery:Option<Arc<private_delivery::Policy>>, scripts:HashMap<String,Arc<Script>>, default_script:Option<Arc<Script>>, forward_authorization:bool, local: SocketAddr, profile:bool, tls:bool, hosts:Vec<String> }
+struct App {
+    #[cfg(feature="experimental-ci-snapshot-bridge")]
+    ci_snapshot_bridge:Option<Arc<CiSnapshotBridge>>,
+    persistent_php:bool, cache:Arc<http_cache::Cache>,rules:sakerfile_live::Snapshot, tx: crossbeam_channel::Sender<Job>, admission: Arc<Semaphore>, public: PathBuf, public_fd: Arc<std::fs::File>, static_policy:Arc<static_http::Policy>, access:Option<access::Policy>, requests:Option<Arc<connection_limit::Limit>>, basic_auth:Option<basic_auth::Policy>, response:Option<Arc<response_policy::Policy>>, hotlink:Option<hotlink::Policy>, bandwidth:Option<u64>, logging:Option<Arc<telemetry::Log>>, proxy:Option<reverse_proxy::Policy>, private_delivery:Option<Arc<private_delivery::Policy>>, scripts:HashMap<String,Arc<Script>>, default_script:Option<Arc<Script>>, forward_authorization:bool, local: SocketAddr, profile:bool, tls:bool, hosts:Vec<String> }
 fn plain(status: StatusCode, msg: &'static str) -> Reply {
     Response::builder().status(status).header(header::CONTENT_TYPE,"text/plain; charset=utf-8")
         .body(Body::from(msg)).unwrap()
@@ -156,6 +159,10 @@ fn execute(job:&Job, stream:&mut streaming::State, profile:Option<&mut sapi_prof
             // deployment generation is still current. No snapshot proof
             // is made here, and this signal never selects a runtime.
             if observed==1&&rc==0&&p.generation().ok()==Some(generation){
+                #[cfg(feature="experimental-ci-snapshot-bridge")]
+                if let Some(bridge)=&p.ci_snapshot_bridge {
+                    bridge.observe(job,generation);
+                }
                 let _=std::io::Write::write_all(&mut std::io::stderr().lock(),b"TENSEKAI_CLASSIC_LIFECYCLE_OBSERVED source=gateway\n");
             }
             rc
@@ -499,7 +506,18 @@ async fn handle_routed(app:Arc<App>,peer:SocketAddr,local:SocketAddr,tls:bool,ef
     if rewritten_path&&app.hotlink.as_ref().is_some_and(|p|!p.permits(&path,req.headers())){return hotlink_denial()}
     if rewritten_path{restricted|=app.hotlink.as_ref().is_some_and(|p|p.matches(&path));}
     if let Some(proxy)=&app.proxy{
-        if proxy.matches(&path){
+        let matched=proxy.matches(&path);
+        #[cfg(feature="experimental-ci-snapshot-bridge")]
+        let matched=if matched&&path.starts_with("/probe/") {
+            if let Some(bridge)=&app.ci_snapshot_bridge{
+                if rewritten_path||req.uri().path()!="/probe/"||
+                   req.uri().query().is_some()||req.method()!=axum::http::Method::POST{
+                    return plain(StatusCode::NOT_FOUND,"unqualified fixture route")
+                }
+                bridge.may_route()
+            }else{matched}
+        }else{matched};
+        if matched{
             let target=if rewritten_path{
                 // Rewritten paths are normalized decoded strings; only allow
                 // unambiguous URI-safe bytes rather than encode twice.
@@ -698,7 +716,30 @@ async fn handle_routed(app:Arc<App>,peer:SocketAddr,local:SocketAddr,tls:bool,ef
     }
 }
 // Experimental opt-in application callback, confined to the private root.
-struct Persistent{bootstrap:CString,generation:Arc<AtomicU64>,auto:bool}
+struct Persistent{
+    bootstrap:CString,generation:Arc<AtomicU64>,auto:bool,
+    #[cfg(feature="experimental-ci-snapshot-bridge")]
+    ci_snapshot_bridge:Option<Arc<CiSnapshotBridge>>,
+}
+// The CI harness owns the single neutral, verified snapshot worker and
+// declares its fixed loopback mount. This is not a production trust path.
+#[cfg(feature="experimental-ci-snapshot-bridge")]
+struct CiSnapshotBridge{
+    generation:Arc<AtomicU64>, qualified_generation:u64, observed:AtomicU64, script:String
+}
+#[cfg(feature="experimental-ci-snapshot-bridge")]
+impl CiSnapshotBridge{
+    fn observe(&self,job:&Job,generation:u64){
+        if generation==self.qualified_generation&&job.script.filename==self.script&&
+           job.uri=="/probe/"&&job.method=="POST"{
+            self.observed.store(generation,Ordering::Release);
+        }
+    }
+    fn may_route(&self)->bool{
+        self.observed.load(Ordering::Acquire)==self.qualified_generation&&
+            self.generation.load(Ordering::Acquire)==self.qualified_generation
+    }
+}
 impl Persistent{
     #[inline]
     fn generation(&self)->std::io::Result<u64>{
@@ -901,7 +942,8 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
     if inline_persistent && legacy_path.is_some(){
         return Err("php.persistent cannot be combined with a legacy separate bootstrap".into())
     }
-    let persistent=if inline_persistent || legacy_path.is_some() {
+    #[allow(unused_mut)]
+    let mut persistent=if inline_persistent || legacy_path.is_some() {
         if scripts.len()!=1 || default_script.is_none(){return Err("persistent mode requires exactly one /index.php entrypoint".into())}
         let path=if inline_persistent {
             PathBuf::from(&default_script.as_ref().unwrap().filename)
@@ -911,7 +953,9 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
             path
         };
         if !std::fs::symlink_metadata(root.join(".phrunner-generation"))?.is_file(){return Err("invalid persistent generation marker".into())}
-        let p=Persistent{bootstrap:c(path.to_str().ok_or("invalid bootstrap path")?),generation:Arc::new(AtomicU64::new(0)),auto:false};
+        let p=Persistent{bootstrap:c(path.to_str().ok_or("invalid bootstrap path")?),generation:Arc::new(AtomicU64::new(0)),auto:false,
+            #[cfg(feature="experimental-ci-snapshot-bridge")]
+            ci_snapshot_bridge:None};
         println!("PHRUNNER_PERSISTENT_EXPERIMENTAL mode={}, recycle=10000",if inline_persistent{"index"}else{"legacy"});
         Some(Arc::new(p))
     }else if persistent_auto{
@@ -919,7 +963,9 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
             let relative=Path::new(&script.filename).strip_prefix(&root)?;
             if persistent_watch_exclude.iter().any(|p|relative.starts_with(p)){return Err("automatic registration entrypoint cannot be excluded from observer".into())}
         }
-        Some(Arc::new(Persistent{bootstrap:c(""),generation:Arc::new(AtomicU64::new(0)),auto:true}))
+        Some(Arc::new(Persistent{bootstrap:c(""),generation:Arc::new(AtomicU64::new(0)),auto:true,
+            #[cfg(feature="experimental-ci-snapshot-bridge")]
+            ci_snapshot_bridge:None}))
     }else{None};
     let manifest=std::env::var("PHRUNNER_MANAGED_EXTENSIONS").unwrap_or_default();
     std::env::remove_var("PHRUNNER_MANAGED_EXTENSIONS");
@@ -1036,6 +1082,22 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
     }
     let rules=sakerfile_live::Watcher::start(&root,handoff_sock.is_some(),cache.clone())?;
     let persistent_watcher=persistent.as_ref().map(|p|persistent_watch::Watcher::start(root.clone(),persistent_watch_exclude,p.generation.clone(),cache.clone(),!p.auto)).transpose()?;
+    #[cfg(feature="experimental-ci-snapshot-bridge")]
+    let ci_snapshot_bridge=if std::env::var_os("TENSEKAI_CI_SNAPSHOT_BRIDGE").is_some(){
+        if std::env::var("TENSEKAI_CI_SNAPSHOT_BRIDGE").as_deref()!=Ok("1")||
+           std::env::var("GITHUB_ACTIONS").as_deref()!=Ok("true")||
+           local.ip()!=std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)||
+           tls.is_some()||handoff_sock.is_some()||!persistent_auto||threads!=1||
+           !proxy.as_ref().is_some_and(|p|p.matches("/probe/"))||
+           scripts.contains_key("/probe/index.php"){
+            return Err("CI snapshot bridge requires an isolated loopback fixture".into())
+        }
+        let script=default_script.as_ref().ok_or("missing Classic fixture entrypoint")?;
+        let p=persistent.as_mut().and_then(Arc::get_mut).ok_or("missing Classic observation state")?;
+        let bridge=Arc::new(CiSnapshotBridge{generation:p.generation.clone(),
+            qualified_generation:p.generation()?,observed:AtomicU64::new(0),script:script.filename.clone()});
+        p.ci_snapshot_bridge=Some(bridge.clone());Some(bridge)
+    }else{None};
     let rt=tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
     if let Some(registry)=private_delivery.as_ref().and_then(|p|p.ghosts.clone()){
         rt.spawn(async move{
@@ -1118,7 +1180,10 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
     let (logging,log_writer,metrics_endpoint)=match logging{Some(settings)=>{let (log,writer,endpoint)=telemetry::start(settings)?;(Some(log),writer,endpoint)},None=>(None,None,None)};
     if private_delivery.as_ref().is_some_and(|p|p.ghosts_enabled()){if let Some(log)=&logging{ghost_delivery::install_audit(log.clone());}}
     let shutdown_log=logging.clone();
-    let app=Arc::new(App{persistent_php:persistent.is_some()||persistent_auto||experimental_fixed32,cache,rules:rules.snapshot.clone(),tx:tx.clone(),admission,public_fd,public,static_policy:Arc::new(static_policy),access,requests,basic_auth,response,hotlink,bandwidth,logging,proxy,private_delivery,scripts,default_script,forward_authorization,local,profile,tls:tls.is_some(),hosts});
+    let app=Arc::new(App{
+        #[cfg(feature="experimental-ci-snapshot-bridge")]
+        ci_snapshot_bridge,
+        persistent_php:persistent.is_some()||persistent_auto||experimental_fixed32,cache,rules:rules.snapshot.clone(),tx:tx.clone(),admission,public_fd,public,static_policy:Arc::new(static_policy),access,requests,basic_auth,response,hotlink,bandwidth,logging,proxy,private_delivery,scripts,default_script,forward_authorization,local,profile,tls:tls.is_some(),hosts});
     let result=rt.block_on(async move{
         if let Some(proxy)=&app.proxy{proxy.start_reaper();}
         if let (Some(endpoint),Some(log))=(metrics_endpoint,app.logging.as_ref()){

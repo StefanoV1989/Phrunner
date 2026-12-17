@@ -102,12 +102,12 @@ jobs:
           test -n "$libpq" && test -f "$libpq"
           install -Dm0644 "$libpq" "$RUNNER_TEMP/tensei-fixture-libs/libpq.so.5"
           sha256sum "$RUNNER_TEMP/tensei-fixture-libs/libpq.so.5"
-      - name: Build the unmodified release gateway for the bridge check
+      - name: Build the release gateway with the CI-only admission feature
         run: |
           set -euo pipefail
           bash scripts/ci-noble-libpq.sh
           bash scripts/build-php.sh
-          PHP_CONFIG="$PWD/.build/php/bin/php-config" cargo build --release --bin phrunner
+          PHP_CONFIG="$PWD/.build/php/bin/php-config" cargo build --release --features experimental-ci-snapshot-bridge --bin phrunner
       - name: Test sealed snapshot, Classic coexistence and exactly-once POST
         run: |
           ulimit -c 0
