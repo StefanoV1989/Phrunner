@@ -851,6 +851,51 @@ fn worker_has_tls(config:&Path)->Result<bool>{
     let worker:toml::Value=toml::from_str(&read_toml(config)?)?;
     Ok(worker.get("server").ok_or("missing worker server")?.get("tls").is_some())
 }
+// Scope preparation is optional and out of the request path. The privileged
+// launcher only reads protected admin files, never the entrypoint/dependencies
+// listed in the manifest. Their expected hashes are not execution licenses.
+fn prepare_managed_scope(site:&Site,config:&Path,catalog:&Catalog,worker:&toml::Value,
+    runtime:&Path,version:Option<&str>,extensions:&str)->Result<Option<std::fs::File>>{
+    if site.deploy.is_none()||site.uid.is_none()||site.gid.is_none(){return Ok(None)}
+    let manifest_path=config.with_extension("isekai-scope.toml");
+    match std::fs::symlink_metadata(&manifest_path){
+        Err(e) if e.kind()==io::ErrorKind::NotFound=>return Ok(None),
+        Err(e)=>return Err(e.into()),
+        Ok(_)=>{}
+    }
+    protected(&manifest_path,true)?;
+    let manifest=crate::admission_scope::Manifest::parse(&read_toml(&manifest_path)?)?;
+    verify_runtime_binary(runtime,manifest.runtime_digest())?;
+    let version=version.ok_or("managed admission scope requires exact catalog PHP identity")?;
+    let application=worker.get("application").ok_or("missing managed application")?;
+    let base=config.parent().ok_or("missing worker revision directory")?;
+    let root=std::fs::canonicalize(base.join(application.get("root").and_then(|v|v.as_str()).ok_or("missing private application root")?))?;
+    let public=Path::new(application.get("public").and_then(|v|v.as_str()).unwrap_or("public"));
+    let php=worker.get("php").ok_or("missing configured PHP profile")?;
+    let routes=php.get("entrypoints").and_then(|v|v.as_array()).ok_or("managed admission requires explicit PHP routes")?;
+    manifest.verify_route(public,routes.iter().filter_map(|v|v.as_str()))?;
+    let ini=base.join(php.get("ini").and_then(|v|v.as_str()).unwrap_or("php.ini"));
+    let ini_sha256=protected_digest(&ini,false)?;
+    let config_sha256=protected_digest(config,false)?;
+    let runtime_id=php.get("runtime_id").and_then(|v|v.as_str()).or(site.runtime_id.as_deref())
+        .ok_or("managed admission requires catalog runtime")?;
+    let selected=catalog.get(runtime_id).ok_or("missing scoped runtime")?;
+    let mut extension_identity=extensions.to_owned();
+    for line in extensions.lines(){
+        let name=line.split_once('\t').ok_or("invalid selected extension")?.0;
+        let entry=selected.extensions.get(name).ok_or("missing pinned extension")?;
+        extension_identity.push_str(name);extension_identity.push('=');extension_identity.push_str(&entry.sha256);extension_identity.push('\n');
+    }
+    let mut launch_id=[0u8;32];
+    getrandom::getrandom(&mut launch_id).map_err(|_|"managed scope entropy unavailable")?;
+    let identity=crate::admission_scope::SiteIdentity{
+        uid:site.uid.unwrap(),gid:site.gid.unwrap(),root:&root,revision:config,
+        config_sha256:&config_sha256,php_version:version,ini_sha256:&ini_sha256,
+        extensions:&extension_identity,hosts:&site.hosts,
+    };
+    Ok(Some(crate::managed_scope_wire::seal(manifest.bind(&identity,launch_id))?))
+}
+
 fn launch(site:&Site,config:&Path,catalog:&Catalog,stop:&AtomicBool,group:Option<&cgroup::Group>,downloads:Option<&Arc<SiteBroker>>)->Result<(Child,Arc<UnixDatagram>,Option<GenerationHandle>)>{
     let pending_tls=site.initial_tls&&!worker_has_tls(config)?;
     if pending_tls&&(!site.public_tls||site.secondary_http.is_none()||site.acme_webroot.is_none()){return Err("invalid initial TLS worker mode".into())}
@@ -866,6 +911,11 @@ fn launch(site:&Site,config:&Path,catalog:&Catalog,stop:&AtomicBool,group:Option
     let attach=if let Some(g)=group{g.clear()?;Some(g.attach_file()?)}else{None};
     let (runtime,expected_php,managed_extensions)=resolve_runtime(site,config,catalog)?;
     if site.uid.is_some(){protected(&runtime,false)?;protected(config,false)?;}
+    let admission_scope=match prepare_managed_scope(site,config,catalog,&worker,&runtime,expected_php.as_deref(),&managed_extensions){
+        Ok(scope)=>scope,
+        Err(_)=>{eprintln!("TENSEKAI_MANAGED_SCOPE_UNAVAILABLE retained=classic-admission");None}
+    };
+    let admission_scope_fd=admission_scope.as_ref().map(|f|f.as_raw_fd());
     if site.validate_portable_ini{
         validate_portable_ini(&runtime,expected_php.as_deref().ok_or("INI guard requires exact runtime version")?,config)?;
     }
@@ -893,6 +943,7 @@ fn launch(site:&Site,config:&Path,catalog:&Catalog,stop:&AtomicBool,group:Option
         }
         if let Some(fd)=download_fd{cmd.env("PHRUNNER_DOWNLOAD_BROKER_FD",fd.to_string());}
         if let Some(fd)=quic_fd{cmd.env("PHRUNNER_QUIC_RELAY_FD",fd.to_string());}
+        if let Some(fd)=admission_scope_fd{cmd.env("TENSEKAI_MANAGED_SCOPE_FD",fd.to_string());}
         if let Some(state_fd)=state_fd{cmd.env("PHRUNNER_SAKERFILE_STATE_FD",state_fd.to_string());}
         if let Some(version)=&expected_php{cmd.env("PHRUNNER_EXPECTED_PHP_VERSION",version);}
         if !managed_extensions.is_empty(){cmd.env("PHRUNNER_MANAGED_EXTENSIONS",managed_extensions);}
@@ -927,9 +978,11 @@ fn launch(site:&Site,config:&Path,catalog:&Catalog,stop:&AtomicBool,group:Option
             if let Some(state_fd)=state_fd{if libc::fcntl(state_fd,libc::F_SETFD,0)<0{return Err(io::Error::last_os_error())}}
             if let Some(fd)=download_fd{if libc::fcntl(fd,libc::F_SETFD,0)<0{return Err(io::Error::last_os_error())}}
              if let Some(fd)=quic_fd{if libc::fcntl(fd,libc::F_SETFD,0)<0{return Err(io::Error::last_os_error())}}
+            if let Some(fd)=admission_scope_fd{if libc::fcntl(fd,libc::F_SETFD,0)<0{return Err(io::Error::last_os_error())}}
             Ok(())
         });}
         let mut child=cmd.spawn()?;
+        drop(admission_scope);
          let quic=quic.map(|(handle,client)|{drop(client);handle});
         if let Some((server,client))=download_channel{
             drop(client);

@@ -9,6 +9,9 @@ on:
       - 'src/deploy_control.rs'
       - 'src/admission_watch.rs'
       - 'src/fixture_readiness.rs'
+      - 'src/managed_scope_wire.rs'
+      - 'master/src/admission_scope.rs'
+      - 'master/src/supervisor.rs'
       - 'src/admission_shadow.rs'
       - 'src/http_cache.rs'
       - 'src/routing.rs'
@@ -38,3 +41,22 @@ jobs:
           set -euo pipefail
           php -r 'exit(function_exists("token_get_all") ? 0 : 1);'
           cargo test --manifest-path experiments/isekai-memory/admission-observer/Cargo.toml
+
+  supervisor:
+    name: Managed scope and sealed supervisor handoff
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            target/master-scope
+          key: master-scope-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('master/Cargo.toml') }}-${{ github.sha }}
+          restore-keys: master-scope-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('master/Cargo.toml') }}-
+      - name: Compile the actual PHP-free supervisor and test scope controls
+        run: |
+          set -euo pipefail
+          cargo test --manifest-path master/Cargo.toml --target-dir target/master-scope admission_scope::
+          cargo test --manifest-path master/Cargo.toml --target-dir target/master-scope managed_scope_wire::

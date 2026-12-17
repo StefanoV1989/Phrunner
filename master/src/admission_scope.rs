@@ -1,0 +1,118 @@
+//! Administrator-published intent, consumed only during managed launch.
+//! Never opens or executes tenant PHP; pinned app file hashes are assertions
+//! to be checked by the unprivileged owner before any neutral preparation.
+use serde::Deserialize;
+use sha2::{Digest,Sha256};
+use std::{collections::BTreeMap,io,path::{Component,Path,PathBuf}};
+
+const MAX:usize=32*1024;
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Manifest{
+    schema:u32,
+    release_sha256:String,
+    runtime_sha256:String,
+    entrypoint:PathBuf,
+    entrypoint_sha256:String,
+    #[serde(default)]
+    dependencies:BTreeMap<PathBuf,String>,
+}
+
+fn invalid()->io::Error{io::Error::other("invalid administrator admission scope")}
+fn valid_digest(s:&str)->bool{s.len()==64&&s.bytes().all(|b|matches!(b,b'0'..=b'9'|b'a'..=b'f'))}
+fn relative(path:&Path)->bool{
+    !path.as_os_str().is_empty()&&path.as_os_str().len()<=1024&&
+        path.components().all(|p|matches!(p,Component::Normal(_)))&&path.to_str().is_some_and(|s|{
+            !s.bytes().any(|b|b<32||b==127||b==b'\\')&&s.split('/').all(|p|!p.is_empty()&&p!="."&&p!="..")
+        })
+}
+
+impl Manifest{
+    pub(crate) fn parse(bytes:&str)->io::Result<Self>{
+        if bytes.len()>MAX{return Err(invalid())}
+        let m:Self=toml::from_str(bytes).map_err(|_|invalid())?;
+        if m.schema!=1||!relative(&m.entrypoint)||m.entrypoint.extension().and_then(|v|v.to_str())!=Some("php")||
+            !valid_digest(&m.release_sha256)||!valid_digest(&m.runtime_sha256)||!valid_digest(&m.entrypoint_sha256)||
+            m.dependencies.len()>64||
+            m.dependencies.iter().any(|(p,d)|p==&m.entrypoint||!relative(p)||!valid_digest(d)){
+            return Err(invalid())
+        }
+        Ok(m)
+    }
+    pub(crate) fn runtime_digest(&self)->&str{&self.runtime_sha256}
+
+    pub(crate) fn verify_route<'a>(&self,public:&Path,urls:impl IntoIterator<Item=&'a str>)->io::Result<()>{
+        if !relative(public){return Err(invalid())}
+        if !urls.into_iter().any(|s|{
+            s.strip_prefix('/').is_some_and(|r|relative(Path::new(r))&&public.join(r)==self.entrypoint)
+        }){return Err(invalid())}
+        Ok(())
+    }
+
+    pub(crate) fn bind(&self,site:&SiteIdentity<'_>,launch:[u8;32])->[u8;32]{
+        let mut h=Sha256::new();
+        field(&mut h,b"tensekai.managed-scope.v1");
+        field(&mut h,&launch);
+        field(&mut h,&site.uid.to_be_bytes());
+        field(&mut h,&site.gid.to_be_bytes());
+        field(&mut h,site.root.as_os_str().as_encoded_bytes());
+        field(&mut h,site.revision.as_os_str().as_encoded_bytes());
+        field(&mut h,site.config_sha256.as_bytes());
+        field(&mut h,site.php_version.as_bytes());
+        field(&mut h,site.ini_sha256.as_bytes());
+        field(&mut h,site.extensions.as_bytes());
+        field(&mut h,&(site.hosts.len() as u64).to_be_bytes());
+        for name in site.hosts{field(&mut h,name.as_bytes());}
+        field(&mut h,self.release_sha256.as_bytes());
+        field(&mut h,self.runtime_sha256.as_bytes());
+        field(&mut h,self.entrypoint.as_os_str().as_encoded_bytes());
+        field(&mut h,self.entrypoint_sha256.as_bytes());
+        field(&mut h,&(self.dependencies.len() as u64).to_be_bytes());
+        for (p,d) in &self.dependencies{field(&mut h,p.as_os_str().as_encoded_bytes());field(&mut h,d.as_bytes());}
+        h.finalize().into()
+    }
+}
+fn field(h:&mut Sha256,b:&[u8]){
+    h.update((b.len() as u64).to_be_bytes());h.update(b);
+}
+
+pub(crate) struct SiteIdentity<'a>{
+    pub(crate) uid:u32,
+    pub(crate) gid:u32,
+    pub(crate) root:&'a Path,
+    pub(crate) revision:&'a Path,
+    pub(crate) config_sha256:&'a str,
+    pub(crate) php_version:&'a str,
+    pub(crate) ini_sha256:&'a str,
+    pub(crate) extensions:&'a str,
+    pub(crate) hosts:&'a [String],
+}
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    fn manifest()->String{
+        let d="a".repeat(64);
+        format!("schema=1\nrelease_sha256='{d}'\nruntime_sha256='{d}'\nentrypoint='public/index.php'\nentrypoint_sha256='{d}'\n[dependencies]\n'lib.php'='{d}'\n")
+    }
+    #[test]
+    fn scope_binds_release_and_never_extends_the_configured_route(){
+        let m=Manifest::parse(&manifest()).unwrap();
+        assert!(m.verify_route(Path::new("public"),["/index.php"]).is_ok());
+        assert!(m.verify_route(Path::new("elsewhere"),["/index.php"]).is_err());
+        assert!(m.verify_route(Path::new("public"),["/a/../index.php"]).is_err());
+        assert!(Manifest::parse(&manifest().replace("lib.php","../lib.php")).is_err());
+        assert!(Manifest::parse(&manifest().replace("lib.php","public/index.php")).is_err());
+        let hosts=vec!["a.test".into()];
+        let mut s=SiteIdentity{uid:1001,gid:1001,root:Path::new("/sites/a"),revision:Path::new("/revisions/a.toml"),
+          config_sha256:"cfg",php_version:"8.5.13",ini_sha256:"ini",extensions:"ext",hosts:&hosts};
+        let before=m.bind(&s,[1;32]);
+        assert_eq!(before,m.bind(&s,[1;32]));
+        assert_ne!(before,m.bind(&s,[2;32]));
+        let deps=Manifest::parse(&manifest().replace("lib.php","lib2.php")).unwrap();
+        assert_ne!(before,deps.bind(&s,[1;32]));
+        s.ini_sha256="ini2";assert_ne!(before,m.bind(&s,[1;32]));s.ini_sha256="ini";
+        s.uid=1002;assert_ne!(before,m.bind(&s,[1;32]));s.uid=1001;
+        s.revision=Path::new("/revisions/b.toml");assert_ne!(before,m.bind(&s,[1;32]));
+    }
+}

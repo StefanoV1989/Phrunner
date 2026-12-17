@@ -18,6 +18,7 @@ mod persistent_watch;
 mod deploy_control;
 mod admission_watch;
 mod admission_shadow;
+mod managed_scope_wire;
 #[cfg(feature="experimental-ci-snapshot-bridge")]
 #[allow(dead_code)]
 mod fixture_readiness;
@@ -875,6 +876,14 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
         args.drain(1..3);
         Some(sock)
     }else{None};
+    if let Some(value)=std::env::var_os("TENSEKAI_MANAGED_SCOPE_FD"){
+        std::env::remove_var("TENSEKAI_MANAGED_SCOPE_FD");
+        let scope=handoff_sock.as_ref().zip(value.to_str()).and_then(|(handoff,value)|
+            managed_scope_wire::consume_inherited(value,std::os::fd::AsRawFd::as_raw_fd(handoff)).ok()
+        );
+        if scope.is_some(){eprintln!("TENSEKAI_MANAGED_SCOPE_RECEIVED readiness=unverified");}
+        else{eprintln!("TENSEKAI_MANAGED_SCOPE_REFUSED retained=classic-admission");}
+    }
     let public_tls=match std::env::var_os("PHRUNNER_PUBLIC_TLS_HANDOFF"){
         None=>false,
         Some(flag) if flag=="1"&&handoff_sock.is_some()&&std::env::var("PHRUNNER_HANDOFF_READY_ACK").as_deref()==Ok("1")=>true,

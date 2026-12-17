@@ -3,6 +3,9 @@
 #[path = "../../src/handoff.rs"]
 mod handoff;
 mod supervisor;
+mod admission_scope;
+#[path="../../src/managed_scope_wire.rs"]
+mod managed_scope_wire;
 // Process-manager foundation; executor/control plane wired in subsequent batches.
 #[allow(dead_code)]
 mod process_manager;
