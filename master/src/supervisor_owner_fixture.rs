@@ -40,6 +40,9 @@ fn supervise_fixture(
     let mut cmd = Command::new(binary);
     cmd.arg(port.to_string()).arg(&ini).arg("1")
         .env_clear().current_dir(dir)
+        // Native fixture independently refuses to start outside CI. The test
+        // entry point verifies this before constructing the cleared child env.
+        .env("GITHUB_ACTIONS", "true")
         .env("PHP_INI_SCAN_DIR", "").env("USE_ZEND_ALLOC", "1")
         .env("LD_LIBRARY_PATH", libraries)
         .env("TENSEI_REQUIRE_VERIFIED_FIXTURE", "1")
