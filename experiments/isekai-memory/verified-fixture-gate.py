@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import signal
 import statistics
+import struct
 import re
 import runpy
 import socket
@@ -172,6 +173,25 @@ end
     print("TENSEKAI_ADMISSION_AB "+json.dumps(medians,separators=(",",":")))
 
 
+def read_owner_receipt(listener, worker, *, rejected_peers):
+    deadline = time.monotonic() + 30
+    credential = struct.Struct("3i")
+    while True:
+        left = deadline - time.monotonic()
+        assert left > 0, "native owner receipt timed out"
+        listener.settimeout(left)
+        peer, _ = listener.accept()
+        with peer:
+            observed = peer.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, credential.size)
+            if credential.unpack(observed) != (worker.pid, os.geteuid(), os.getegid()):
+                rejected_peers.append("not-owner")
+                continue
+            assert worker.poll() is None, "native owner exited before receipt"
+            peer.settimeout(left)
+            with peer.makefile("rb") as stream:
+                return stream.read(87)
+
+
 def exercise_literal_seed(root, ini, env, port):
     """Use parser-generated data, not tenant PHP, to seed a strict owner."""
     php = (Path(__file__).resolve().parents[2]/".build/php/bin/php").resolve()
@@ -212,7 +232,7 @@ def exercise_literal_seed(root, ini, env, port):
         descriptor=os.memfd_create("neutral-fixture",os.MFD_CLOEXEC|os.MFD_ALLOW_SEALING)
         receipt, notify = socket.socketpair()
         log_path=out/f"literal-seed-{label}.log"
-        with receipt, notify, os.fdopen(descriptor,"w+b") as handle, log_path.open("wb") as log:
+        with ExitStack() as stack, receipt, notify, os.fdopen(descriptor,"w+b") as handle, log_path.open("wb") as log:
             handle.write(wire)
             handle.flush()
             if seal:
@@ -223,13 +243,34 @@ def exercise_literal_seed(root, ini, env, port):
                         TENSEI_FIXTURE_READY_FDS=str(notify.fileno()),TENSEI_FIXTURE_SCOPE=scope_for_run.hex(),
                         TENSEI_FIXTURE_CODE=code_for_run.hex())
             listen=port()
+            named = None
+            peers = []
+            notify_fds = (notify.fileno(),)
+            if label == "satellite":
+                private = root/"owner-ready"
+                private.mkdir(mode=0o700)
+                endpoint = private/"ready.sock"
+                named = stack.enter_context(socket.socket(socket.AF_UNIX,socket.SOCK_STREAM))
+                named.bind(str(endpoint))
+                named.listen(4)
+                # An unrelated local process connects without providing a receipt.
+                # Its connection must be rejected based on kernel credentials.
+                with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as unrelated:
+                    unrelated.connect(str(endpoint))
+                launch.pop("TENSEI_FIXTURE_READY_FDS")
+                launch["TENSEI_FIXTURE_READY_SOCKET"] = str(endpoint)
+                notify_fds = ()
             worker=subprocess.Popen([gateway,str(listen),str(ini),"1"],env=launch,
-                                    pass_fds=(descriptor,notify.fileno()),stdout=log,stderr=subprocess.STDOUT)
+                                    pass_fds=(descriptor,*notify_fds),stdout=log,stderr=subprocess.STDOUT)
             notify.close()
             try:
-                receipt.settimeout(30)
-                with receipt.makefile("rb") as read:
-                    reported=read.read(87)
+                if named is not None:
+                    reported=read_owner_receipt(named,worker,rejected_peers=peers)
+                    assert peers == ["not-owner"], peers
+                else:
+                    receipt.settimeout(30)
+                    with receipt.makefile("rb") as read:
+                        reported=read.read(87)
                 if failure:
                     assert worker.wait(timeout=20)!=0 and not reported,log_path.read_text()
                     log_text=log_path.read_text()
@@ -247,6 +288,7 @@ def exercise_literal_seed(root, ini, env, port):
             finally:
                 stop(worker)
             assert worker.returncode==0 and "TENSEI_LITERAL_STATE_SEEDED owner=0" in log_path.read_text()
+    print("TENSEKAI_NATIVE_OWNER_KERNEL_PEER_READY_OK")
     print("TENSEKAI_REAL_SATELLITE_TO_NATIVE_OWNER_FIXTURE_OK")
     print("TENSEKAI_MANAGED_FRAME_NATIVE_OWNER_READY_OK")
     print("TENSEKAI_LITERAL_OWNER_SEED_RESTORED_OK")

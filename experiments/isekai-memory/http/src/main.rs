@@ -142,15 +142,25 @@ fn main(){
             assert!(strict_fixture&&all_verified&&owners==1,"private transport is fixture-only");
             tokio::net::UnixListener::bind(std::path::PathBuf::from(path)).expect("bind private snapshot socket")
         });
-        if let Ok(fds)=std::env::var("TENSEI_FIXTURE_READY_FDS"){
+        let receipt_fds=std::env::var("TENSEI_FIXTURE_READY_FDS").ok();
+        let receipt_socket=std::env::var_os("TENSEI_FIXTURE_READY_SOCKET");
+        if receipt_fds.is_some()||receipt_socket.is_some(){
             assert!(strict_fixture&&all_verified&&owners==1,"receipt requires the strict sealed fixture");
+            assert!(receipt_fds.is_none()||receipt_socket.is_none(),"only one receipt transport");
             let scope=fixture_readiness::digest(&std::env::var("TENSEI_FIXTURE_SCOPE").unwrap()).expect("receipt scope");
             let code=fixture_readiness::digest(&std::env::var("TENSEI_FIXTURE_CODE").unwrap()).expect("receipt code");
             let ready=fixture_readiness::Ready{port:listener.local_addr().unwrap().port(),generation:1,scope,code,pid:std::process::id()};
-            let fds:Vec<_>=fds.split(',').collect();
-            assert!((1..=3).contains(&fds.len())&&fds.iter().enumerate().all(|(i,fd)|!fds[..i].contains(fd)),"invalid receipt descriptor list");
-            for fd in fds{
-                fixture_readiness::write(fixture_readiness::inherited(fd).expect("readiness socket"),&ready).expect("send readiness receipt");
+            if let Some(path)=receipt_socket{
+                // A fresh connection lets the test supervisor obtain the
+                // actual child credentials, not the socketpair creator's.
+                let socket=std::os::unix::net::UnixStream::connect(path).expect("connect readiness socket");
+                fixture_readiness::write(socket,&ready).expect("send readiness receipt");
+            }else if let Some(fds)=receipt_fds{
+                let fds:Vec<_>=fds.split(',').collect();
+                assert!((1..=3).contains(&fds.len())&&fds.iter().enumerate().all(|(i,fd)|!fds[..i].contains(fd)),"invalid receipt descriptor list");
+                for fd in fds{
+                    fixture_readiness::write(fixture_readiness::inherited(fd).expect("readiness socket"),&ready).expect("send readiness receipt");
+                }
             }
         }
         println!("TENSEI_HTTP_READY owners={owners}");
