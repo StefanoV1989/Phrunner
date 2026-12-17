@@ -53,20 +53,23 @@ def summaries(samples):
                 "ram_mib_median": median(e["ram_mib_median"] for e in entries),
                 "ram_mib_peak": max(e["ram_mib_sampled_peak"] for e in entries),
             }
+        socket_errors=sum(r.get("socket_errors",0) for r in rows)
         result.append(dict(mode=mode, load=load, concurrency=concurrency, runs=len(rows),
+                           socket_errors_total=socket_errors, clean_transport=socket_errors==0,
                            comparison_scope="internal diagnostic; isolation not equivalent" if mode=="cairo-classic" else "matched HTTP comparison",
                            **http, resources=resources))
     reference = {(x["load"],x["concurrency"]):x
                  for x in result if x["mode"]=="tensekai-classic"}
     for row in result:
         classic = reference.get((row["load"],row["concurrency"]))
-        if classic:
+        if classic and classic["clean_transport"] and row["clean_transport"]:
             row["rps_vs_tensekai_classic_pct"] = (row["rps"]/classic["rps"]-1)*100
     return result
 
 
 def compare(*, launcher, modes, not_applicable, workloads, output, load_cpus,
-            repeats=4, concurrency=(1,25,64), seconds=10, measure=run_http_sample):
+            repeats=4, concurrency=(1,25,64), seconds=10, measure=run_http_sample,
+            optional_modes=()):
     """launcher(mode) is a context manager yielding an isolated, qualified arm.
 
     Each arm provides its common public origin/host, complete runtime cgroups,
@@ -82,6 +85,9 @@ def compare(*, launcher, modes, not_applicable, workloads, output, load_cpus,
         raise ValueError("missing or duplicate required WordPress arms")
     if set(modes) & set(not_applicable) or any(not x.strip() for x in not_applicable.values()):
         raise ValueError("unsupported arms require non-overlapping reasons")
+    optional_modes=set(optional_modes)
+    if not optional_modes <= set(modes)-set(REQUIRED):
+        raise ValueError("only non-required diagnostics may be optional")
     workloads = tuple(workloads)
     if tuple(w.name for w in workloads) != PROBES:
         raise ValueError("this gate requires the pinned home/post/search workload")
@@ -91,47 +97,58 @@ def compare(*, launcher, modes, not_applicable, workloads, output, load_cpus,
         raise ValueError("invalid sample duration")
     out=Path(output)
     out.mkdir(parents=True,exist_ok=True)
-    raw, evidence, baseline = [], {}, {}
+    raw, evidence, baseline, optional_failures = [], {}, {}, {}
     def save(result=None, failure=None):
         (out/"wordpress-comparison.json").write_text(json.dumps(dict(
             not_applicable=not_applicable, evidence=evidence, samples=raw,
-            results=result, failure=failure),indent=2))
+            results=result, failure=failure, optional_failures=optional_failures),indent=2))
     try:
         for n, order in enumerate(round_order(modes,repeats)):
             for mode in order:
-                with launcher(mode) as arm:
-                    if not arm.manifest:
-                        raise ValueError(f"missing deployment evidence: {mode}")
-                    evidence[f"{n}:{mode}"]=arm.manifest
-                    for case in workloads:
-                        def qualify():
-                            digest, route=arm.prove(case)
-                            if not isinstance(digest,str) or len(digest)!=64 or any(c not in "0123456789abcdef" for c in digest):
-                                raise ValueError(f"invalid response fingerprint: {mode}/{case.name}")
-                            if digest != baseline.setdefault(case.name,digest):
-                                raise ValueError(f"response parity failed: {mode}/{case.name}")
-                            if mode.startswith("tensekai-") and route!=mode.split("-",1)[1]:
-                                raise ValueError(f"wrong runtime mode: {mode}/{case.name}: {route}")
-                        qualify()
-                        for clients in concurrency:
-                            label=f"{n}-{mode}-{case.name}-c{clients}"
-                            params=dict(url=arm.origin+case.path,host=arm.host,marker=case.marker,
-                                status=case.status,clients=clients,load_cpus=load_cpus,
-                                runtime_groups=arm.runtime_groups,db_group=arm.db_group,
-                                expected_route=mode.removeprefix("tensekai-") if mode.startswith("tensekai-") else "unchecked")
-                            print(f"WP_MEASURE {label}", flush=True)
-                            # Warm up at C1 to avoid leaving a saturated owner queue.
-                            if clients == concurrency[0]:
-                                measure(**dict(params, clients=1),seconds=3,raw_log=out/(label+"-warm.txt"))
+                if mode in optional_failures:
+                    continue
+                try:
+                    with launcher(mode) as arm:
+                        if not arm.manifest:
+                            raise ValueError(f"missing deployment evidence: {mode}")
+                        evidence[f"{n}:{mode}"]=arm.manifest
+                        for case in workloads:
+                            def qualify():
+                                digest, route=arm.prove(case)
+                                if not isinstance(digest,str) or len(digest)!=64 or any(c not in "0123456789abcdef" for c in digest):
+                                    raise ValueError(f"invalid response fingerprint: {mode}/{case.name}")
+                                if digest != baseline.setdefault(case.name,digest):
+                                    raise ValueError(f"response parity failed: {mode}/{case.name}")
+                                if mode.startswith("tensekai-") and route!=mode.split("-",1)[1]:
+                                    raise ValueError(f"wrong runtime mode: {mode}/{case.name}: {route}")
                             qualify()
-                            try:
-                                row=measure(**params,seconds=seconds,raw_log=out/(label+".txt"))
-                            except Exception as error:
-                                raise ValueError(f"{label}: {error}") from error
-                            qualify()
-                            raw.append(dict(row,mode=mode,load=case.name,concurrency=clients,repeat=n))
-                            save()
-        result=summaries(raw)
+                            for clients in concurrency:
+                                label=f"{n}-{mode}-{case.name}-c{clients}"
+                                params=dict(url=arm.origin+case.path,host=arm.host,marker=case.marker,
+                                    status=case.status,clients=clients,load_cpus=load_cpus,
+                                    runtime_groups=arm.runtime_groups,db_group=arm.db_group,
+                                    expected_route=mode.removeprefix("tensekai-") if mode.startswith("tensekai-") else "unchecked")
+                                print(f"WP_MEASURE {label}", flush=True)
+                                # Warm up at C1 to avoid leaving a saturated owner queue.
+                                if clients == concurrency[0]:
+                                    measure(**dict(params, clients=1),seconds=3,raw_log=out/(label+"-warm.txt"))
+                                qualify()
+                                try:
+                                    row=measure(**params,seconds=seconds,raw_log=out/(label+".txt"))
+                                except Exception as error:
+                                    raise ValueError(f"{label}: {error}") from error
+                                qualify()
+                                raw.append(dict(row,mode=mode,load=case.name,concurrency=clients,repeat=n))
+                                save()
+                except Exception as exc:
+                    if mode not in optional_modes:
+                        raise
+                    # Unqualified diagnostics stay in the raw evidence but never
+                    # enter the ranked comparison. Continue the required matrix.
+                    optional_failures[mode]=f"round={n}: {exc}"
+                    print(f"::warning::WordPress diagnostic {mode} unqualified: {exc}",flush=True)
+                    save()
+        result=summaries([r for r in raw if r["mode"] not in optional_failures])
         save(result=result)
         return result
     except Exception as error:

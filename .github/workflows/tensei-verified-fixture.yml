@@ -9,6 +9,9 @@ on:
       - 'tests/managed_scope_satellite.py'
       - '.github/workflows/tensei-verified-fixture.yml'
       - 'master/src/supervisor_owner_fixture.rs'
+      - 'benchmarks/run_wordpress_comparison.py'
+      - 'benchmarks/wordpress_comparison.py'
+      - 'benchmarks/wordpress_metrics.py'
   workflow_dispatch:
     inputs:
       wordpress_comparison:

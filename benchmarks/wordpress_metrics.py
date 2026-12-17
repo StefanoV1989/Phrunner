@@ -94,12 +94,14 @@ def docker_cgroup(container, *, cgroot=Path("/sys/fs/cgroup"), proc=Path("/proc"
     return group
 
 
-def parse_wrk(raw):
+def parse_wrk(raw, *, report_socket_errors=False):
     m = METRIC.search(raw)
     if not m:
         raise ValueError("wrk did not emit a complete measurement")
     requests, checked, bad, duration, p50, p95, p99, socket_errors = map(int, m.groups())
-    if not requests or checked != requests or bad or socket_errors or not duration:
+    # Body/status/routing violations remain fatal. Transport failures may be
+    # reported as a degraded measurement rather than erasing valid responses.
+    if not requests or checked != requests or bad or (socket_errors and not report_socket_errors) or not duration:
         raise ValueError(f"invalid HTTP sample: {requests=} {checked=} {bad=} {socket_errors=}")
     return {
         "requests": requests, "rps": requests * 1_000_000 / duration,
@@ -132,7 +134,8 @@ def summarize(snapshots, requests):
 
 
 def run_http_sample(*, url, host, marker, status, clients, seconds,
-                    load_cpus, runtime_groups, db_group, raw_log, expected_route="unchecked"):
+                    load_cpus, runtime_groups, db_group, raw_log, expected_route="unchecked",
+                    report_socket_errors=False):
     """Check every body/status while sampling all server and database cgroups."""
     parsed = urlsplit(url)
     if parsed.scheme != "http" or parsed.hostname not in ("127.0.0.1", "::1") or parsed.username:
@@ -185,7 +188,7 @@ def run_http_sample(*, url, host, marker, status, clients, seconds,
         snapshots.append(snapshot())
     if errors:
         raise RuntimeError(f"resource observation failed: {errors[0]}")
-    row = parse_wrk(proc.stdout)
+    row = parse_wrk(proc.stdout, report_socket_errors=report_socket_errors)
     row["resources"] = summarize(snapshots,row["requests"])
     row["resource_samples"] = len(snapshots)
     return row

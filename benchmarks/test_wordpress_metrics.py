@@ -16,6 +16,14 @@ class BenchmarkMetricsTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 parse_wrk(bad)
 
+    def test_socket_errors_are_reported_not_hidden(self):
+        row=parse_wrk("WP_METRIC 2584 2584 0 10023129 246482 263435 270324 16\n",
+                      report_socket_errors=True)
+        self.assertEqual(row["socket_errors"],16)
+        self.assertGreater(row["rps"],250)
+        with self.assertRaises(ValueError):
+            parse_wrk("WP_METRIC 100 100 1 2000000 1000 2000 3000 16\n",report_socket_errors=True)
+
     def test_joint_peak_and_per_request_cpu(self):
         def frame(t, rcpu, rmem, dcpu, dmem):
             return (t, {"runtime":(rcpu,rmem*MIB), "database":(dcpu,dmem*MIB),

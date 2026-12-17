@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Disposable, same-runner WordPress comparison. Never deploy these CI arms."""
 import contextlib
+from functools import partial
 import hashlib
 import http.client
 import json
@@ -15,7 +16,7 @@ import uuid
 import time
 
 from wordpress_comparison import REQUIRED, Workload, compare
-from wordpress_metrics import counters, docker_cgroup
+from wordpress_metrics import counters, docker_cgroup, run_http_sample
 
 HOST = "127.0.0.1:18080"
 DB = "tensekai-wp-ci-db"
@@ -64,6 +65,10 @@ http {
 }
 """
 APACHE = r"""<VirtualHost 127.0.0.1:18080>
+    # Match the other persistent HTTP/1.1 listeners; avoid forced connection rotation.
+    KeepAlive On
+    MaxKeepAliveRequests 0
+    KeepAliveTimeout 15
     DocumentRoot /wp
     DirectoryIndex index.php
     <Directory /wp>
@@ -339,10 +344,22 @@ def main():
     result=compare(launcher=driver.arm,modes=MODES,workloads=workloads,output=base/"comparison",
         not_applicable={"frankenphp-worker":"No qualified stock WordPress persistent worker adapter; do not relabel Classic.",
                         "roadrunner":"No qualified stock WordPress HTTP worker adapter; do not benchmark a synthetic callback."},
-        load_cpus=",".join(map(str,clients)),repeats=2,concurrency=(1,25,64),seconds=10)
-    if len(result)!=len(MODES)*len(workloads)*3:
-        raise RuntimeError(f"unexpected matrix shape: {len(result)}")
-    print("TENSEKAI_WP_MATCHED_MATRIX_COMPLETE",flush=True)
+        load_cpus=",".join(map(str,clients)),repeats=2,concurrency=(1,25,64),seconds=10,
+        measure=partial(run_http_sample,report_socket_errors=True),
+        optional_modes=("apache-fpm","cairo-classic"))
+    report=json.loads((base/"comparison/wordpress-comparison.json").read_text())
+    eligible=set(MODES)-set(report["optional_failures"])
+    expected={(mode,w.name,n) for mode in eligible for w in workloads for n in (1,25,64)}
+    actual={(r["mode"],r["load"],r["concurrency"]) for r in result}
+    if actual!=expected or any(r["runs"]!=2 for r in result):
+        raise RuntimeError(f"incomplete qualified matrix: {expected-actual}")
+    dirty=[r for r in result if not r["clean_transport"]]
+    for r in dirty:
+        print(f"::warning::{r['mode']}/{r['load']}/C{r['concurrency']}: {r['socket_errors_total']} socket errors; diagnostic only, not ranked",flush=True)
+    if report["optional_failures"] or dirty:
+        print("TENSEKAI_WP_MATRIX_COMPLETE_WITH_REPORTED_DIAGNOSTICS",flush=True)
+    else:
+        print("TENSEKAI_WP_MATCHED_MATRIX_COMPLETE",flush=True)
 
 
 if __name__=="__main__":
