@@ -287,6 +287,15 @@ impl PendingOwnerInput {
         (sender, Self { _receiver: receiver })
     }
 }
+// Shared control-plane path; a successful send only buffers sealed input.
+fn buffer_owner_offer(
+    channel:UnixDatagram,scope:[u8;32],source:[u8;32],
+    send:std::sync::mpsc::SyncSender<std::fs::File>,
+)->io::Result<()>{
+    let offer=crate::managed_plan_wire::Offer::receive(channel,scope,source)?;
+    send.try_send(offer.seal_for_owner()?)
+        .map_err(|_|io::Error::other("owner mailbox not available"))
+}
 struct Managed {
     site:Site, slot:handoff::RouteSlot, child:Option<Child>,generation:Option<cgroup::Group>,retired:Option<Retired>,group:Option<cgroup::Group>,watch:Option<observer::Observer>,sequence:u64,
     owner_input:Option<PendingOwnerInput>,quic:Option<GenerationHandle>,started:Instant, retry_at:Instant, attempts:u32, downloads:Option<Arc<SiteBroker>>, download_cleanup:Instant,
@@ -1025,11 +1034,8 @@ fn launch(site:&Site,config:&Path,catalog:&Catalog,stop:&AtomicBool,group:Option
             drop(child_end);
             let (send,input)=PendingOwnerInput::channel();
             std::thread::Builder::new().name("tensekai-managed-plan-offer".into()).spawn(move||{
-                if let Ok(offer)=crate::managed_plan_wire::Offer::receive(parent,scope,source){
-                    match offer.seal_for_owner(){
-                        Ok(file)=>{if send.try_send(file).is_ok(){eprintln!("TENSEKAI_MANAGED_OWNER_INPUT_BUFFERED readiness=unverified");}},
-                        Err(_)=>eprintln!("TENSEKAI_MANAGED_OWNER_INPUT_UNAVAILABLE readiness=unverified"),
-                    }
+                if buffer_owner_offer(parent,scope,source,send).is_ok(){
+                    eprintln!("TENSEKAI_MANAGED_OWNER_INPUT_BUFFERED readiness=unverified");
                 }
             }).ok().map(|_|input)
         }else{None};

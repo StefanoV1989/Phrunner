@@ -124,7 +124,7 @@ jobs:
           export TENSEI_FIXTURE_LIBDIR="$RUNNER_TEMP/tensei-fixture-libs"
           export TENSEKAI_CI_OWNER_TEST_OUTPUT="$PWD/verified-fixture-results"
           cargo test --manifest-path master/Cargo.toml --target-dir target/master-scope supervisor::owner_fixture::native_owner_started_and_attested_by_supervisor -- --ignored --exact --nocapture | tee verified-fixture-results/rust-supervisor-test.log
-          grep -q "^TENSEKAI_SUPERVISOR_NATIVE_OWNER_READINESS_OK$" verified-fixture-results/rust-supervisor-test.log
+          grep -q "^TENSEKAI_REAL_OFFER_SUPERVISOR_NATIVE_OWNER_READY_OK$" verified-fixture-results/rust-supervisor-test.log
       - uses: actions/upload-artifact@v4
         if: always()
         with:

@@ -219,6 +219,11 @@ def exercise_literal_seed(root, ini, env, port):
     satellite=runpy.run_path(str(repo/"tests/managed_scope_satellite.py"))["exercise"]
     actual, actual_scope, actual_source = satellite(
         release,Path("/opt/tensekai-ci/php-cli"),out/"satellite",port())
+    # These are synthetic test inputs. Identities come from the fixture's
+    # independent launch/source expectations, not the received wire header.
+    (out/"supervisor-native-offer.bin").write_bytes(actual)
+    (out/"supervisor-native-expected.bin").write_bytes(actual_scope+actual_source)
+
     obj = json.dumps({"schema":1,"shape":"combined-candidate","state":{"0":"not a list"}}).encode()
     for label,wire,seal,failure in (
         ("unsealed",valid,False,"literal plan must be sealed and bounded"),

@@ -1,11 +1,12 @@
 //! This test-only launcher is compiled inside the real supervisor module.
 //! It owns a known CI Zend child, never reads site PHP and never routes traffic.
-use crate::{fixture_readiness::{self, ExpectedOwner}, managed_plan_wire::Offer};
+use crate::fixture_readiness::{self, ExpectedOwner};
+use super::{buffer_owner_offer, PendingOwnerInput};
 use std::{
     fs::{self, DirBuilder, File},
-    io,
+    io::{self, Read},
     net::TcpListener,
-    os::{fd::AsRawFd, unix::{fs::{DirBuilderExt, MetadataExt}, net::UnixListener, process::CommandExt}},
+    os::{fd::AsRawFd, unix::{fs::{DirBuilderExt, MetadataExt}, net::{UnixDatagram, UnixListener}, process::CommandExt}},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     thread,
@@ -27,12 +28,22 @@ fn supervise_fixture(
     listener.set_nonblocking(true)?;
     let reserved = TcpListener::bind(("127.0.0.1", 0))?;
     let port = reserved.local_addr()?.port();
-    let source = [25; 32];
-    let scope = [41; 32];
-    let input = Offer {
-        scope, source,
-        plan: br#"{"schema":1,"shape":"combined-candidate","state":["supervised",9]}"#.to_vec(),
-    }.seal_for_owner()?;
+    let outputs = output.parent().ok_or_else(|| io::Error::other("missing fixture results"))?;
+    let mut ids = Vec::new();
+    File::open(outputs.join("supervisor-native-expected.bin"))?.take(65).read_to_end(&mut ids)?;
+    if ids.len()!=64 {return Err(io::Error::other("invalid fixture launch identities"))}
+    let scope: [u8;32] = ids[..32].try_into().unwrap();
+    let source: [u8;32] = ids[32..].try_into().unwrap();
+    let mut packet = Vec::new();
+    File::open(outputs.join("supervisor-native-offer.bin"))?.take(4203).read_to_end(&mut packet)?;
+    // Replay only the captured synthetic fixture datagram through the shared
+    // supervisor code. No Python-created memfd is given to this native owner.
+    let (parent, upstream) = UnixDatagram::pair()?;
+    upstream.set_write_timeout(Some(Duration::from_millis(250)))?;
+    let (send, pending) = PendingOwnerInput::channel();
+    if upstream.send(&packet)? != packet.len() {return Err(io::Error::other("short fixture packet"))}
+    buffer_owner_offer(parent,scope,source,send)?;
+    let input = pending._receiver.try_recv().map_err(io::Error::other)?;
     let fd = input.as_raw_fd();
     let hex = |b: [u8; 32]| b.iter().map(|n| format!("{n:02x}")).collect::<Vec<_>>().join("");
     let log = File::create(output)?;
@@ -127,5 +138,5 @@ fn native_owner_started_and_attested_by_supervisor() {
     assert!(result.is_ok(), "owner launch failed: {result:?}\n{evidence}");
     assert!(evidence.contains("TENSEI_LITERAL_STATE_SEEDED owner=0"));
     assert!(evidence.contains("TENSEI_VERIFIED_FIXTURE_READY owner=0"));
-    println!("TENSEKAI_SUPERVISOR_NATIVE_OWNER_READINESS_OK");
+    println!("TENSEKAI_REAL_OFFER_SUPERVISOR_NATIVE_OWNER_READY_OK");
 }
