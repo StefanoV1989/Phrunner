@@ -87,6 +87,14 @@ fn launch_fixture(
             }
         }
         cmd.env("TENSEI_APP",root).env("TENSEI_BOOTSTRAP",repo.join("experiments/isekai-memory/wordpress-early-bootstrap.php"));
+        if std::env::var("TENSEKAI_CI_WP_HTTP_COMPARE").as_deref()==Ok("1"){
+            fs::write(&ini,"memory_limit=128M\nmax_execution_time=0\nmax_input_time=-1\nopcache.enable=0\nopcache.enable_cli=0\nsession.auto_start=0\nvariables_order=GPCS\ndisplay_errors=0\nlog_errors=1\nrealpath_cache_size=0\n")?;
+            cmd.env("TENSEI_CI_WORDPRESS_EARLY_HTTP","1")
+                .env("TENSEI_DISPATCH_SCRIPT",repo.join("experiments/isekai-memory/wordpress-early-dispatch.php"))
+                .env("TENSEI_SCRIPT_SHUTDOWN","1").env("TENSEI_TRACKED_EPOCH","16")
+                .env("TENSEI_NATIVE_COPY","block256").env("TENSEI_MAP_COPY","block256")
+                .env("TENSEI_SCAN_VEC","128");
+        }
     }else if let Some(fd)=fd{
         cmd.env("TENSEI_CI_MANAGED_PLAN_FRAME","1").env("TENSEI_CI_NEUTRAL_PLAN_FD",fd.to_string())
             .env("TENSEI_BOOTSTRAP",dir.join("must-not-be-read.php"));
@@ -260,6 +268,66 @@ fn wordpress_early_adapter_attested_before_site_boot(){
     assert!(evidence.contains("TENSEI_VERIFIED_FIXTURE_READY owner=0"));
     assert!(!evidence.contains("TENSEI_LITERAL_STATE_SEEDED"));
     assert!(!app.join("unexpected-managed-wordpress-bootstrap").exists());
+    if std::env::var("TENSEKAI_CI_WP_HTTP_COMPARE").as_deref()==Ok("1"){
+        compare_wordpress_http(&owner,&outputs).unwrap_or_else(|e|panic!("WordPress HTTP comparison failed: {e}\n{}",fs::read_to_string(&log).unwrap_or_default()));
+        assert!(app.join("unexpected-managed-wordpress-bootstrap").exists());
+        println!("TENSEKAI_MANAGED_WORDPRESS_HTTP_CLASSIC_PARITY_OK");
+    }
     owner.0.stop().unwrap();
     println!("TENSEKAI_MANAGED_WORDPRESS_EARLY_OWNER_READY_NO_SITE_BOOT_OK");
+}
+
+fn wp_http(worker:&Verified, target:&str, headers:&str)->io::Result<(u16,String,String)>{
+    let mut sock=UnixStream::connect(&worker.0.data)?;
+    fixture_readiness::require_owner_peer(&sock,&worker.0.expect)?;
+    sock.set_read_timeout(Some(Duration::from_secs(10)))?;
+    sock.set_write_timeout(Some(Duration::from_secs(5)))?;
+    write!(sock,"GET {target} HTTP/1.1\r\nHost: fixture.test\r\n{headers}Connection: close\r\n\r\n")?;
+    let mut response=String::new();
+    sock.take(65_537).read_to_string(&mut response)?;
+    if response.len()>65_536 {return Err(io::Error::other("WordPress fixture response too large"))}
+    let (head,body)=response.split_once("\r\n\r\n").ok_or_else(||io::Error::other("missing HTTP header/body boundary"))?;
+    let status=head.split_ascii_whitespace().nth(1).and_then(|s|s.parse().ok()).ok_or_else(||io::Error::other("missing status"))?;
+    Ok((status,head.to_owned(),body.to_owned()))
+}
+
+fn compare_wordpress_http(worker:&Verified,outputs:&Path)->io::Result<()>{
+    use std::collections::{BTreeMap,HashMap};
+    let stock: BTreeMap<String,serde_json::Value> =
+        serde_json::from_slice(&fs::read(outputs.join("wordpress-stock/native-reference.json"))?).map_err(io::Error::other)?;
+    if stock.len()!=5{return Err(io::Error::other("stock WordPress suite is incomplete"))}
+    let mut first_boot=None;
+    for _ in 0..2{
+        for (uri,reference) in &stock{
+            let query=uri.strip_prefix('/').filter(|s|s.is_empty()||s.starts_with('?'))
+                .ok_or_else(||io::Error::other("fixture path outside approved scope"))?;
+            let (status,head,body)=wp_http(worker,&format!("/__sandbox/frontend{query}"),"")?;
+            let headers:HashMap<_,_>=head.lines().skip(1).filter_map(|s|s.split_once(':'))
+                .map(|(k,v)|(k.to_ascii_lowercase(),v.trim())).collect();
+            if reference["status"].as_u64()!=Some(status as u64)
+                || reference["content_type"].as_str()!=headers.get("content-type").copied()
+                || reference["location"].as_str()!=headers.get("location").copied()
+                || reference["body"].as_str()!=Some(body.as_str())
+            {
+                return Err(io::Error::other(format!("Classic response mismatch for {uri}, got {status}")));
+            }
+            let boot=headers.get("x-tensekai-boot").ok_or_else(||io::Error::other("missing early boot identity"))?;
+            if first_boot.get_or_insert_with(||boot.to_string()).as_str()!=*boot{
+                return Err(io::Error::other("early boot identity changed"));
+            }
+        }
+    }
+    for (path,headers) in [("/wp-admin/",""),("/__sandbox/frontend","Cookie: ci_demo=1\r\n"),
+        ("/__sandbox/frontend","Authorization: Bearer fixture\r\n")]{
+        if wp_http(worker,path,headers)?.0!=404{return Err(io::Error::other("unqualified request was not rejected by the fixture"))}
+    }
+    let sql=Command::new("docker").args(["exec","tensekai-wp-ci-db","mysql","-h127.0.0.1","-P13306",
+        "-uwordpress","-ptensekai-ci-fixture-only","wordpress","-N","-e",
+        "SELECT uri, COUNT(*) FROM tensekai_wp_shutdown GROUP BY uri"]).output()?;
+    if !sql.status.success(){return Err(io::Error::other("WordPress external shutdown audit unavailable"))}
+    let audit=std::str::from_utf8(&sql.stdout).map_err(io::Error::other)?;
+    let got:BTreeMap<_,_>=audit.lines().filter_map(|line|line.split_once('\t')).collect();
+    let expected:BTreeMap<_,_>=stock.keys().map(|uri|(uri.as_str(),"2")).collect();
+    if got!=expected{return Err(io::Error::other(format!("WordPress shutdown count mismatch: {got:?}")))}
+    Ok(())
 }

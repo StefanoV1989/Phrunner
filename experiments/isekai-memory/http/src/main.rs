@@ -31,10 +31,14 @@ struct WindowIngress{accepted:AtomicU64,rejected:AtomicU64,received:AtomicU64,ti
 #[derive(Clone)]
 struct App{tx:crossbeam_channel::Sender<Job>,admission:Arc<Semaphore>,ingress:Arc<[WindowIngress;64]>,verified_mount:Option<VerifiedMount>}
 #[derive(Clone,Copy)]
-struct VerifiedMount;
+enum VerifiedMount { Literal, WordPressEarly }
 impl VerifiedMount {
     fn admits(self,req:&Request)->bool {
-        req.method()==axum::http::Method::POST&&req.uri().path()=="/probe/"&&req.uri().query().is_none()
+        match self{
+            Self::Literal=>req.method()==axum::http::Method::POST&&req.uri().path()=="/probe/"&&req.uri().query().is_none(),
+            Self::WordPressEarly=>req.method()==axum::http::Method::GET&&req.uri().path()=="/__sandbox/frontend"&&
+                !["cookie","authorization","x-wp-nonce"].iter().any(|key|req.headers().contains_key(*key)),
+        }
     }
 }
 fn plain(code:StatusCode,s:&'static str)->Response{Response::builder().status(code).body(Body::from(s)).unwrap()}
@@ -131,7 +135,9 @@ fn main(){
     // Open the listener only after every strict worker attests a sealed
     // verified baseline from native owner-local state.
     assert!(!strict_fixture||all_verified,"verified fixture owner missing");
-    let verified_mount=strict_fixture.then_some(VerifiedMount);
+    let wordpress_http=std::env::var("TENSEI_CI_WORDPRESS_EARLY_HTTP").as_deref()==Ok("1");
+    assert!(!wordpress_http||(strict_fixture&&all_verified&&owners==1),"WordPress route is fixture-only");
+    let verified_mount=strict_fixture.then_some(if wordpress_http{VerifiedMount::WordPressEarly}else{VerifiedMount::Literal});
     let app=App{tx,admission:admission.clone(),ingress:ingress.clone(),verified_mount};
     let rt=tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
     rt.block_on(async move{

@@ -155,6 +155,22 @@ jobs:
           PYTHON
           cargo test --manifest-path master/Cargo.toml --target-dir target/master-scope supervisor::owner_fixture::wordpress_early_adapter_attested_before_site_boot -- --ignored --exact --nocapture | tee verified-fixture-results/rust-supervisor-wordpress.log
           grep -q "^TENSEKAI_MANAGED_WORDPRESS_EARLY_OWNER_READY_NO_SITE_BOOT_OK$" verified-fixture-results/rust-supervisor-wordpress.log
+          TENSEKAI_WP_EARLY_GATE=1 TENSEKAI_WP_STOCK_ONLY=1 python3 -u experiments/isekai-memory/wordpress-frontend-differential.py "$PWD/.build/php/bin/php" "$TENSEKAI_CI_MANAGED_WORDPRESS" "$TENSEKAI_CI_OWNER_TEST_OUTPUT/wordpress-stock"
+          rm -f "$TENSEKAI_CI_MANAGED_WORDPRESS/unexpected-managed-wordpress-bootstrap"
+          # Patch only this disposable CI build; leave runtime and first
+          # snapshot gate on the ordinary, unmodified source path.
+          probe=experiments/isekai-memory/probe.c
+          http=experiments/isekai-memory/http.c
+          sed -i 's/static _Thread_local bool warm_diagnostic,disposable,verified_fixture_required,verified_fixture_ready;/static _Thread_local bool warm_diagnostic,disposable;\nstatic _Thread_local bool verified_fixture_required,verified_fixture_ready;/' "$http"
+          for patch in arena-capacity early-table-capacity early-memory-limit early-ini-record; do
+            python3 "experiments/isekai-memory/$patch-patch.py" "$probe"
+          done
+          python3 experiments/isekai-memory/global-script-patch.py "$http"
+          python3 experiments/isekai-memory/script-shutdown-patch.py "$http"
+          export PHP_CONFIG="$PWD/z2-build/b2/php/bin/php-config" CARGO_TARGET_DIR="$RUNNER_TEMP/tensei-target"
+          CFLAGS="-O2 -DTENSEI_ARENA_MIB=256" cargo build --locked --release --manifest-path experiments/isekai-memory/http/Cargo.toml
+          TENSEKAI_CI_WP_HTTP_COMPARE=1 cargo test --manifest-path master/Cargo.toml --target-dir "$PWD/target/master-scope" supervisor::owner_fixture::wordpress_early_adapter_attested_before_site_boot -- --ignored --exact --nocapture | tee verified-fixture-results/rust-supervisor-wordpress-http.log
+          grep -q "^TENSEKAI_MANAGED_WORDPRESS_HTTP_CLASSIC_PARITY_OK$" verified-fixture-results/rust-supervisor-wordpress-http.log
       - uses: actions/upload-artifact@v4
         if: always()
         with:
