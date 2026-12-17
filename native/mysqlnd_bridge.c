@@ -22,6 +22,7 @@ typedef struct {
     unsigned char version[128];
 } pr_backend_meta;
 extern int pr_mysql_native_direct_enabled(void);
+extern int pr_mysql_native_mysqli_scoped(void);
 extern size_t pr_mysql_native_select(const uint8_t *,size_t,const uint8_t *,size_t,const uint8_t *,size_t);
 extern void *pr_mysql_native_open_authenticated(size_t,const uint8_t *,size_t,const uint8_t *,size_t,const uint8_t *,size_t,pr_backend_meta *,int *);
 /* Unlike VIO, mysqlnd_conn_data_set_methods retains the pointer, not a
@@ -32,6 +33,19 @@ static int direct_installed;
 
 static MYSQLND_CLASS_METHODS_TYPE(mysqlnd_vio) original;
 static int installed;
+static int scoped_mode;
+static _Thread_local unsigned active_leases;
+unsigned pr_mysqlnd_active_leases(void){return active_leases;}
+/* mysqli_init uses mysqlnd's persistent allocator even for noncached
+ * connections. Never grant this exception to a PDO persistent object. */
+static bool scoped_mysqli_call(void){
+    zend_execute_data *frame=EG(current_execute_data);
+    return scoped_mode &&
+        zend_ini_long("mysqli.allow_persistent",sizeof("mysqli.allow_persistent")-1,0)==0 &&
+        frame && frame->func && frame->func->type==ZEND_INTERNAL_FUNCTION &&
+        frame->func->internal_function.module &&
+        !strcmp(frame->func->internal_function.module->name,"mysqli");
+}
 
 static ssize_t native_write(php_stream *s,const char *p,size_t n) {
     return pr_mysql_native_write(s->abstract,(const uint8_t *)p,n);
@@ -44,6 +58,7 @@ static ssize_t native_read(php_stream *s,char *p,size_t n) {
 static int native_close(php_stream *s,int close_handle) {
     (void)close_handle;
     void *h=s->abstract;s->abstract=NULL;
+    if(scoped_mode){if(!active_leases)abort();--active_leases;}
     pr_mysql_native_close(h);return 0;
 }
 static int native_flush(php_stream *s){(void)s;return 0;}
@@ -64,6 +79,7 @@ static php_stream *native_stream(void *h){
         efree(s->res);s->res=NULL;
     }
     s->flags|=PHP_STREAM_FLAG_NO_SEEK|PHP_STREAM_FLAG_NO_BUFFER|PHP_STREAM_FLAG_SUPPRESS_ERRORS;
+    if(scoped_mode)++active_leases;
     return s;
 }
 static php_stream *native_open(MYSQLND_VIO * const vio,const MYSQLND_CSTRING scheme,
@@ -118,7 +134,8 @@ static enum_func_status native_handshake(MYSQLND_CONN_DATA *conn,
        our restricted backend, as in the previous wire implementation.
        Reject options that would change framing or affected-row semantics. */
     const unsigned int allowed=MYSQLND_CAPABILITIES|CLIENT_CONNECT_WITH_DB|CLIENT_CONNECT_ATTRS|CLIENT_MULTI_STATEMENTS;
-    if(conn->persistent || !charset || charset->nr!=45 ||
+    bool scoped=scoped_mysqli_call();
+    if((conn->persistent && !scoped) || (database->l==0 && !scoped) || !charset || charset->nr!=45 ||
        (flags & ~allowed) ||
        vio->data->options.ssl_key || vio->data->options.ssl_cert ||
        vio->data->options.ssl_ca || vio->data->options.ssl_capath ||
@@ -161,6 +178,7 @@ static enum_func_status native_handshake(MYSQLND_CONN_DATA *conn,
 
 void pr_mysqlnd_install(void) {
     if(!pr_mysql_native_enabled()||installed)return;
+    scoped_mode=pr_mysql_native_mysqli_scoped();
     original=*mysqlnd_vio_get_methods();
     MYSQLND_CLASS_METHODS_TYPE(mysqlnd_vio) methods=original;
     /* Direct mode selects the complete identity in the handshake hook.
@@ -180,4 +198,5 @@ void pr_mysqlnd_install(void) {
 void pr_mysqlnd_uninstall(void) {
     if(direct_installed){mysqlnd_conn_data_set_methods(original_conn);direct_installed=0;}
     if(installed){mysqlnd_vio_set_methods(&original);installed=0;}
+    scoped_mode=0;
 }

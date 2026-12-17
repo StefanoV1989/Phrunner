@@ -495,6 +495,7 @@ struct NativeService {
     runtime:tokio::runtime::Runtime,
     pools:Vec<(Vec<u8>,Arc<Pool>)>,
     multi:bool,
+    mysqli_scoped:bool,
     admission:Arc<Semaphore>,
     ids:AtomicU32,
     direct_handshake:bool,
@@ -516,6 +517,13 @@ struct NativeStream {
 pub fn start_native_from_env()->Result<()> {
     use crate::db_profiles as cfg;
     let multi=cfg::multi();
+    let mysqli_scoped=match std::env::var("PHRUNNER_NATIVE_MYSQLI_SCOPED"){
+        Ok(v) if v=="1"=>true,Ok(v) if v=="0"=>false,
+        Err(std::env::VarError::NotPresent)=>false,_=>return Err(config_error()),
+    };
+    // Explicit single-profile scope only: null-schema mysqli must never
+    // select an ambiguous database or implicitly enable a pool.
+    if mysqli_scoped&&(multi||std::env::var("PHRUNNER_NATIVE_MYSQL").as_deref()!=Ok("1")){return Err(config_error())}
     if !multi&&std::env::var("PHRUNNER_NATIVE_MYSQL").as_deref()!=Ok("1"){return Ok(())}
     let mut configs=Vec::new();
     if multi{
@@ -550,6 +558,7 @@ pub fn start_native_from_env()->Result<()> {
     if sync_reset&&(!physical||!batch){return Err(config_error())}
     if poll_read&&!physical{return Err(config_error())}
     if physical&&!direct_handshake{return Err(config_error())}
+    if mysqli_scoped&&(!physical||!batch||!direct_handshake){return Err(config_error())}
     if multi&&!direct_handshake{return Err(config_error())}
     let mut pools=Vec::new();
     let mut keepalive_tasks=Vec::new();
@@ -573,7 +582,7 @@ pub fn start_native_from_env()->Result<()> {
     if multi{let reaper=pools.iter().map(|(_,p)|p.clone()).collect::<Vec<_>>();runtime.spawn(async move{loop{tokio::time::sleep(Duration::from_secs(1)).await;for p in &reaper{p.expire_idle();}}});}
     let mut guard=NATIVE.lock().map_err(|_|invalid())?;
     if guard.is_some(){return Err(config_error())}
-    *guard=Some(NativeService{runtime,pools,multi,admission:Arc::new(Semaphore::new(128)),ids:AtomicU32::new(1),direct_handshake,physical,keepalive_tasks});
+    *guard=Some(NativeService{runtime,pools,multi,mysqli_scoped,admission:Arc::new(Semaphore::new(128)),ids:AtomicU32::new(1),direct_handshake,physical,keepalive_tasks});
     Ok(())
 }
 pub fn stop_native(){
@@ -636,6 +645,10 @@ pub extern "C" fn pr_mysql_native_open()->*mut std::ffi::c_void {
 pub extern "C" fn pr_mysql_native_direct_enabled()->i32{
     NATIVE.lock().ok().and_then(|s|s.as_ref().map(|v|i32::from(v.direct_handshake))).unwrap_or(0)
 }
+#[no_mangle]
+pub extern "C" fn pr_mysql_native_mysqli_scoped()->i32{
+    NATIVE.lock().ok().and_then(|s|s.as_ref().map(|v|i32::from(v.mysqli_scoped))).unwrap_or(0)
+}
 // Profile selection by endpoint + account + schema; password is checked
 // separately by open_authenticated, so a wrong password cannot bypass a pool.
 #[no_mangle]
@@ -657,25 +670,26 @@ pub unsafe extern "C" fn pr_mysql_native_open_authenticated(
 )->*mut std::ffi::c_void{
     if error.is_null()||meta.is_null(){return std::ptr::null_mut()}
     unsafe{*error=2002};
-    if user.is_null()||password.is_null()||db.is_null()||user_len>64||password_len>1024||db_len>64{
+    if user.is_null()||password.is_null()||(db.is_null()&&db_len!=0)||user_len>64||password_len>1024||db_len>64{
         unsafe{*error=1045};return std::ptr::null_mut()
     }
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(||{
-        let (pool,rt,permit,id,physical)={
+        let (pool,rt,permit,id,physical,mysqli_scoped)={
             let guard=NATIVE.lock().ok()?;
             let s=guard.as_ref()?;
             if !s.direct_handshake{return None}
             let permit=s.admission.clone().try_acquire_owned().ok()?;
-            (s.pools.get(profile_id.checked_sub(1)?)?.1.clone(),s.runtime.handle().clone(),permit,s.ids.fetch_add(1,Ordering::Relaxed),s.physical)
+            (s.pools.get(profile_id.checked_sub(1)?)?.1.clone(),s.runtime.handle().clone(),permit,s.ids.fetch_add(1,Ordering::Relaxed),s.physical,s.mysqli_scoped)
         };
         let sampled=pool.profile.enabled&&id%256==0;
         let start=if sampled{Some(Instant::now())}else{None};
         let u=unsafe{std::slice::from_raw_parts(user,user_len)};
         let p=unsafe{std::slice::from_raw_parts(password,password_len)};
-        let d=unsafe{std::slice::from_raw_parts(db,db_len)};
+        let d=if db_len==0{&[][..]}else{unsafe{std::slice::from_raw_parts(db,db_len)}};
         // Compare all three fields; do not fall back to direct TCP for
         // a matching endpoint on authentication or pool failure.
-        let valid=pool.settings.user.as_slice().ct_eq(u)&pool.settings.password.as_slice().ct_eq(p)&pool.settings.db.as_slice().ct_eq(d);
+        let scoped=mysqli_scoped&&d.is_empty();
+        let valid=pool.settings.user.as_slice().ct_eq(u)&pool.settings.password.as_slice().ct_eq(p)&(pool.settings.db.as_slice().ct_eq(d)|subtle::Choice::from(scoped as u8));
         if !bool::from(valid){unsafe{*error=1045};return None}
         finish(if sampled{Some(&pool.profile.phases[0])}else{None},start);
         let start=if sampled{Some(Instant::now())}else{None};

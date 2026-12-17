@@ -1,10 +1,11 @@
-name: Tensekai WordPress Classic smoke
+name: Tensekai WordPress Classic pool and profile
 on:
   push:
     branches: [experiment/tensei-z2]
     paths:
       - '.github/workflows/tensei-wordpress-classic.yml'
       - 'tests/wordpress_classic.py'
+      - 'tests/wordpress_classic_pool.py'
   workflow_dispatch:
 permissions:
   contents: read
@@ -18,7 +19,7 @@ jobs:
         run: |
           sudo apt-get -o Acquire::Retries=3 update
           bash scripts/ci-noble-libpq.sh
-          sudo apt-get install -y build-essential pkg-config autoconf bison re2c curl xz-utils libxml2-dev libssl-dev libcurl4-openssl-dev libonig-dev libicu-dev libpq-dev libzip-dev libjpeg-dev libpng-dev libfreetype6-dev libsodium-dev libsqlite3-dev zlib1g-dev
+          sudo apt-get install -y build-essential pkg-config autoconf bison re2c curl xz-utils libxml2-dev libssl-dev libcurl4-openssl-dev libonig-dev libicu-dev libpq-dev libzip-dev libjpeg-dev libpng-dev libfreetype6-dev libsodium-dev libsqlite3-dev zlib1g-dev wrk
       - uses: actions/cache/restore@v4
         with:
           path: .build/php
@@ -36,9 +37,9 @@ jobs:
         run: |
           bash scripts/build-php.sh
           PHP_CONFIG="$PWD/.build/php/bin/php-config" cargo build --release --bin phrunner
-      - name: Test stock WordPress and MySQL on Classic
+      - name: Qualify stock Classic then compare native mysqli pool OFF and ON
         run: |
-          python3 -W error -m py_compile tests/wordpress_classic.py
+          python3 -W error -m py_compile tests/wordpress_classic.py tests/wordpress_classic_pool.py
           python3 -u tests/wordpress_classic.py
       - uses: actions/upload-artifact@v4
         if: always()

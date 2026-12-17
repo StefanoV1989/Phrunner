@@ -9,6 +9,7 @@ import subprocess as sp
 import sys
 import tempfile
 import time
+from wordpress_classic_pool import run_pool_screen
 
 ROOT = Path(__file__).resolve().parents[1]
 OUT = ROOT / "wordpress-classic-results"
@@ -136,5 +137,6 @@ add_action('template_redirect', static function(){
                             server.kill()
                             server.wait()
         print("TENSEKAI_WORDPRESS_CLASSIC_HTTP_OK home search rest login not-found")
+        run_pool_screen(root,public,identities,OUT)
     finally:
         sp.run(["docker", "rm", "-f", "tensekai-wp-ci-db"], check=False, capture_output=True, timeout=20)

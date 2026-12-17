@@ -743,6 +743,9 @@ static const zend_function_entry pr_inline_functions[] = {
 
 extern void pr_mysqlnd_install(void);
 extern void pr_mysqlnd_uninstall(void);
+extern int pr_mysql_native_mysqli_scoped(void);
+extern unsigned pr_mysqlnd_active_leases(void);
+static int pr_scoped_mysqli_pool;
 extern int pr_mysql_handle_init(void);
 extern void pr_mysql_handle_thread_shutdown(void);
 extern void pr_mysql_handle_summary(void);
@@ -772,6 +775,10 @@ int pr_init(const char *ini, const char *binary, int inline_persistent, const ch
      * as upstream php_embed_init does. Rust owns the buffer through shutdown. */
     if (extra_ini) php_embed_module.ini_entries=(char *)extra_ini;
     if (php_embed_module.startup(&php_embed_module)!=SUCCESS) return -1;
+    pr_scoped_mysqli_pool=pr_mysql_native_mysqli_scoped();
+    if(pr_scoped_mysqli_pool && (inline_persistent || zend_ini_long("mysqli.allow_persistent",sizeof("mysqli.allow_persistent")-1,0)!=0)){
+        fprintf(stderr,"Tensekai: scoped mysqli pool requires Classic and mysqli.allow_persistent=0\n");return -1;
+    }
     pr_mysqlnd_install();
     if(pr_mysql_handle_init()!=0)return -1;
     return 0;
@@ -1013,6 +1020,9 @@ auto_classic_done:;
         fprintf(stderr,"PHrunner: PHP request shutdown failed\n");
         abort();
     } zend_end_try();
+    if(pr_scoped_mysqli_pool && pr_mysqlnd_active_leases()!=0){
+        fprintf(stderr,"Tensekai: scoped mysqli lease survived Classic shutdown; refusing context reuse\n");abort();
+    }
     if(req->profile)res->shutdown_ns=pr_elapsed(shutdown_begin,pr_now_ns());
     SG(server_context)=NULL;
     SG(request_info).request_method=NULL;
