@@ -20,6 +20,7 @@ impl Drop for Scratch {
 
 fn launch_fixture(
     binary: &Path, libraries: &Path, dir: &Path, output: &Path, tag: &str, generation:u64,
+    wordpress:Option<&Path>,
 ) -> io::Result<Spawned> {
     fs::create_dir(dir)?;
     let ini = dir.join("php.ini");
@@ -44,9 +45,11 @@ fn launch_fixture(
     upstream.set_write_timeout(Some(Duration::from_millis(250)))?;
     let (send, pending) = PendingOwnerInput::channel();
     if upstream.send(&packet)? != packet.len() {return Err(io::Error::other("short fixture packet"))}
-    buffer_owner_offer(parent,scope,source,crate::admission_scope::OwnerProfile::Literal,send)?;
+    use crate::admission_scope::OwnerProfile;
+    let profile=if wordpress.is_some(){OwnerProfile::WordPressEarlyFrontend}else{OwnerProfile::Literal};
+    buffer_owner_offer(parent,scope,source,profile,send)?;
     let input = pending._receiver.try_recv().map_err(io::Error::other)?;
-    let fd = input.as_raw_fd();
+    let fd = wordpress.is_none().then(||input.as_raw_fd());
     let hex = |b: [u8; 32]| b.iter().map(|n| format!("{n:02x}")).collect::<Vec<_>>().join("");
     let log = File::create(output)?;
     let parent = std::process::id() as libc::pid_t;
@@ -60,13 +63,35 @@ fn launch_fixture(
         .env("LD_LIBRARY_PATH", libraries)
         .env("TENSEI_REQUIRE_VERIFIED_FIXTURE", "1")
         .env("TENSEI_RESET_MODE", "tracked-verified").env("TENSEI_TRACKED_EPOCH", "1")
-        .env("TENSEI_CI_MANAGED_PLAN_FRAME", "1").env("TENSEI_CI_NEUTRAL_PLAN_FD", fd.to_string())
         .env("TENSEI_FIXTURE_GENERATION", generation.to_string())
         .env("TENSEI_FIXTURE_SCOPE", hex(scope)).env("TENSEI_FIXTURE_CODE", hex(source))
         .env("TENSEI_FIXTURE_READY_SOCKET", &endpoint)
         .env("TENSEI_FIXTURE_DATA_SOCKET", &data)
-        .env("TENSEI_BOOTSTRAP", dir.join("must-not-be-read.php"))
         .stdin(Stdio::null()).stdout(log.try_clone()?).stderr(log);
+    if let Some(root)=wordpress{
+        use sha2::{Digest,Sha256};
+        let parsed=crate::managed_plan_wire::Offer::read_owner_input(&input,scope,source)?;
+        if !profile.accepts_offer(&parsed.plan)||Sha256::digest(fs::read(root.join("index.php"))?).as_slice()!=source.as_slice(){
+            return Err(io::Error::other("fixture WordPress release does not match approved offer"));
+        }
+        let repo=Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        // Literal-plan descriptors are not passed to this executor. Choose
+        // only repository-owned bootstrap code matching the checked recipe.
+        for (relative,built) in [
+            ("adapters/wordpress/src/Frontend.php",include_bytes!("../../adapters/wordpress/src/Frontend.php").as_slice()),
+            ("experiments/isekai-memory/wordpress-early-bootstrap.php",include_bytes!("../../experiments/isekai-memory/wordpress-early-bootstrap.php").as_slice()),
+            ("experiments/isekai-memory/wordpress-early-dispatch.php",include_bytes!("../../experiments/isekai-memory/wordpress-early-dispatch.php").as_slice()),
+        ]{
+            if fs::read(repo.join(relative))?!=built{
+                return Err(io::Error::other("fixture adapter differs from its compiled recipe"));
+            }
+        }
+        cmd.env("TENSEI_APP",root).env("TENSEI_BOOTSTRAP",repo.join("experiments/isekai-memory/wordpress-early-bootstrap.php"));
+    }else if let Some(fd)=fd{
+        cmd.env("TENSEI_CI_MANAGED_PLAN_FRAME","1").env("TENSEI_CI_NEUTRAL_PLAN_FD",fd.to_string())
+            .env("TENSEI_BOOTSTRAP",dir.join("must-not-be-read.php"));
+    }
+
     unsafe {
         cmd.pre_exec(move || {
             if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) < 0 {
@@ -75,8 +100,10 @@ fn launch_fixture(
             if libc::getppid() != parent {
                 return Err(io::Error::from_raw_os_error(libc::ESRCH));
             }
-            if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
-                return Err(io::Error::last_os_error());
+            if let Some(fd)=fd{
+                if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
+                    return Err(io::Error::last_os_error());
+                }
             }
             Ok(())
         });
@@ -178,9 +205,9 @@ fn native_owner_started_and_attested_by_supervisor() {
     let log = outputs.join("rust-supervisor-owner.log");
     let next_log = outputs.join("rust-supervisor-next-owner.log");
     let result=(||->io::Result<()>{
-        let mut active=launch_fixture(&binary,&libraries,&dir.join("old"),&log,"native",1)?.verify()?;
+        let mut active=launch_fixture(&binary,&libraries,&dir.join("old"),&log,"native",1,None)?.verify()?;
         active.post("first-managed",serde_json::json!(["ready",1]))?;
-        let pending=launch_fixture(&binary,&libraries,&dir.join("next"),&next_log,"next",2)?;
+        let pending=launch_fixture(&binary,&libraries,&dir.join("next"),&next_log,"next",2,None)?;
         assert_ne!(active.0.expect.scope,pending.expect.scope);
         assert_ne!(active.0.expect.code,pending.expect.code);
         assert_ne!(active.0.expect.pid,pending.expect.pid);
@@ -207,4 +234,32 @@ fn native_owner_started_and_attested_by_supervisor() {
     println!("TENSEKAI_REAL_OFFER_SUPERVISOR_NATIVE_OWNER_READY_OK");
     println!("TENSEKAI_SUPERVISOR_NATIVE_FIRST_POST_AND_RESTORE_OK");
     println!("TENSEKAI_SUPERVISOR_NATIVE_GENERATION_SWAP_OK");
+}
+
+#[test]
+#[ignore = "needs stock WordPress and pinned native SDK in the snapshot CI job"]
+fn wordpress_early_adapter_attested_before_site_boot(){
+    assert_eq!(std::env::var("GITHUB_ACTIONS").as_deref(),Ok("true"));
+    assert_ne!(unsafe{libc::geteuid()},0);
+    let path=|name|fs::canonicalize(std::env::var_os(name).unwrap()).unwrap();
+    let binary=path("TENSEKAI_CI_VERIFIED_OWNER_BINARY");
+    let libraries=path("TENSEI_FIXTURE_LIBDIR");
+    let outputs=path("TENSEKAI_CI_OWNER_TEST_OUTPUT");
+    let app=path("TENSEKAI_CI_MANAGED_WORDPRESS");
+    let mut entropy=[0u8;16];
+    getrandom::getrandom(&mut entropy).unwrap();
+    let label=entropy.iter().map(|n|format!("{n:02x}")).collect::<Vec<_>>().join("");
+    let root=PathBuf::from(format!("/tmp/tk-wp-owner-{label}"));
+    DirBuilder::new().mode(0o700).create(&root).unwrap();
+    let _scratch=Scratch(root.clone());
+    let log=outputs.join("rust-supervisor-wordpress-owner.log");
+    let result=launch_fixture(&binary,&libraries,&root.join("worker"),&log,"wordpress",1,Some(&app))
+        .and_then(Spawned::verify);
+    let evidence=fs::read_to_string(&log).unwrap_or_default();
+    let mut owner=result.unwrap_or_else(|e|panic!("WordPress early owner refused: {e}\n{evidence}"));
+    assert!(evidence.contains("TENSEI_VERIFIED_FIXTURE_READY owner=0"));
+    assert!(!evidence.contains("TENSEI_LITERAL_STATE_SEEDED"));
+    assert!(!app.join("unexpected-managed-wordpress-bootstrap").exists());
+    owner.0.stop().unwrap();
+    println!("TENSEKAI_MANAGED_WORDPRESS_EARLY_OWNER_READY_NO_SITE_BOOT_OK");
 }

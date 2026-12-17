@@ -29,7 +29,7 @@ def early_recipe():
     return h.hexdigest()
 
 
-def exercise(binary, cli, out, listen, replacement=False):
+def exercise(binary, cli, out, listen, replacement=False, wordpress_root=None):
     """Return the untouched datagram and independently expected identities."""
     out.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="tensekai-managed-pins-") as temp:
@@ -61,7 +61,10 @@ def exercise(binary, cli, out, listen, replacement=False):
         accepted=None
         for case, result in (("matching", "OK"), ("changed", "REFUSED"), ("disabled", "REFUSED"), ("dynamic", "OK"), ("profile", "OK"), ("profile-unpinned", "REFUSED")):
             helper.write_text("<?php echo 'dependency';")
-            entry.write_text(dynamic if case == "dynamic" else valid)
+            if wordpress_root is not None and case in ("profile","profile-unpinned"):
+                entry.write_bytes((wordpress_root/"index.php").read_bytes())
+            else:
+                entry.write_text(dynamic if case == "dynamic" else valid)
             (app / "Madosho").write_text("isekai=false" if case == "disabled" else "isekai=true")
             profile = ""
             if case in ("profile","profile-unpinned"):
@@ -118,6 +121,11 @@ def exercise(binary, cli, out, listen, replacement=False):
                             if case=="profile":
                                 assert packet[74:-32]==b"TNSWPE1:"+early_recipe().encode("ascii")
                                 assert "TENSEKAI_MANAGED_NEUTRAL_PLAN_OK" not in log_path.read_text()
+                                if wordpress_root is not None:
+                                    (out/"supervisor-wordpress-offer.bin").write_bytes(packet)
+                                    (out/"supervisor-wordpress-expected.bin").write_bytes(
+                                        scope_id+hashlib.sha256((wordpress_root/"index.php").read_bytes()).digest())
+
                             else:
                                 assert json.loads(packet[74:-32])["state"]==expected_state
                                 accepted=packet

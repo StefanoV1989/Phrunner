@@ -127,6 +127,34 @@ jobs:
           grep -q "^TENSEKAI_REAL_OFFER_SUPERVISOR_NATIVE_OWNER_READY_OK$" verified-fixture-results/rust-supervisor-test.log
           grep -q "^TENSEKAI_SUPERVISOR_NATIVE_FIRST_POST_AND_RESTORE_OK$" verified-fixture-results/rust-supervisor-test.log
           grep -q "^TENSEKAI_SUPERVISOR_NATIVE_GENERATION_SWAP_OK$" verified-fixture-results/rust-supervisor-test.log
+      - name: Verify approved WordPress early owner startup without site bootstrap
+        run: |
+          set -euo pipefail
+          ulimit -c 0
+          export TENSEKAI_CI_VERIFIED_OWNER_BINARY="$RUNNER_TEMP/tensei-target/release/tensei-http-probe"
+          export TENSEI_FIXTURE_LIBDIR="$RUNNER_TEMP/tensei-fixture-libs"
+          export TENSEKAI_CI_OWNER_TEST_OUTPUT="$PWD/verified-fixture-results"
+          export TENSEKAI_CI_MANAGED_WORDPRESS="$RUNNER_TEMP/managed-wordpress"
+          trap 'docker rm -f tensekai-wp-ci-db >/dev/null 2>&1 || true' EXIT
+          python3 -u experiments/isekai-memory/wordpress-fixture.py "$TENSEKAI_CI_MANAGED_WORDPRESS" "$PWD/.build/php/bin/php" "$TENSEKAI_CI_OWNER_TEST_OUTPUT/wordpress"
+          python3 - <<'PYTHON'
+          import os, pathlib, runpy, socket
+          root=pathlib.Path(os.environ["TENSEKAI_CI_MANAGED_WORDPRESS"])
+          plugin=root/"wp-content/mu-plugins"
+          plugin.mkdir(exist_ok=True)
+          (plugin/"tensekai-ci-never-load.php").write_text("<?php file_put_contents(ABSPATH.'unexpected-managed-wordpress-bootstrap','boot');")
+          with socket.socket() as listener:
+              listener.bind(("127.0.0.1",0))
+              port=listener.getsockname()[1]
+          runpy.run_path("tests/managed_scope_satellite.py")["exercise"](
+              pathlib.Path("target/release/phrunner").resolve(),
+              pathlib.Path("/opt/tensekai-ci/php-cli"),
+              pathlib.Path(os.environ["TENSEKAI_CI_OWNER_TEST_OUTPUT"]),
+              port,wordpress_root=root,
+          )
+          PYTHON
+          cargo test --manifest-path master/Cargo.toml --target-dir target/master-scope supervisor::owner_fixture::wordpress_early_adapter_attested_before_site_boot -- --ignored --exact --nocapture | tee verified-fixture-results/rust-supervisor-wordpress.log
+          grep -q "^TENSEKAI_MANAGED_WORDPRESS_EARLY_OWNER_READY_NO_SITE_BOOT_OK$" verified-fixture-results/rust-supervisor-wordpress.log
       - uses: actions/upload-artifact@v4
         if: always()
         with:
