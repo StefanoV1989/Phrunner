@@ -740,7 +740,7 @@ static void seal(arena *a,int id){
     CHECK(zend_mm_get_heap()==a->heap,"heap identity after mapping");
     fprintf(stderr,"ISEKAI_MEMORY_BASELINE world=%d heap_bytes=%zu tsrm_bytes=%zu owner=%u thread=%lu map_last=%zu\n",id,a->baseline,isekai_tsrm_image_size(a->tsrm_image),owner_rank,(unsigned long)pthread_self(),a->map_last);
 }
-static void create_with_boot(int id,const char *bootstrap,const char *function){
+static void create_with_seed(int id,const char *bootstrap,const char *function,void (*seed)(void)){
     arena *a=&worlds[id];reserve(a);arena *ptr=a;
     isekai_mm_arm(&handlers,&ptr,sizeof(ptr));
     CHECK(saker_tsrm_probe_create(id),"create detached TSRM");
@@ -761,6 +761,7 @@ static void create_with_boot(int id,const char *bootstrap,const char *function){
     // enabled as well as in release; the limit must remain functional.
     eval_ok("if(ini_set('memory_limit','32M')===false||ini_get('memory_limit')!=='32M')throw new Exception('memory limit');","custom heap memory limit");
     eval_ok("if(ini_set('precision','14')===false)throw new Exception('precision');","neutral precision");
+    if(seed)seed();
     eval_ok(bootstrap,"bootstrap");
     ZVAL_STRING(&a->callable,function);
     seal(a,id);
@@ -771,6 +772,9 @@ static void create_with_boot(int id,const char *bootstrap,const char *function){
         CHECK(false,"prefix forbidden resize unexpectedly returned");
     }
     CHECK(saker_tsrm_probe_select(-1),"root after capture");
+}
+static void create_with_boot(int id,const char *bootstrap,const char *function){
+    create_with_seed(id,bootstrap,function,NULL);
 }
 static void create(int id){create_with_boot(id,boot,"snapshot_request");}
 /* These modes operate only on the same committed anonymous arena.

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Exercise the real snapshot gateway and a matched synthetic admission screen."""
 from contextlib import contextmanager, ExitStack
+import fcntl
 import hashlib
 import http.client
 import json
@@ -168,6 +169,63 @@ end
     (out/"admission-screen.json").write_text(json.dumps({"scope":"synthetic, same sealed worker and authenticated Unix transport",
         "rows":rows,"median":medians},indent=2)+"\n")
     print("TENSEKAI_ADMISSION_AB "+json.dumps(medians,separators=(",",":")))
+
+
+def exercise_literal_seed(root, ini, env, port):
+    """Use parser-generated data, not tenant PHP, to seed a strict owner."""
+    php = (Path(__file__).resolve().parents[2]/".build/php/bin/php").resolve()
+    parser = Path(__file__).resolve().parents[2]/"adapters/runtime/tools/inspect-entrypoint.php"
+    forbidden = root / "unexpected-literal-execution"
+    sentinel = root / "must-not-bootstrap.php"
+    sentinel.write_text(f"<?php file_put_contents({json.dumps(str(forbidden))},'ran');")
+    source = r"""<?php \Tensekai\Runtime::run(static function(){return ['neutral', 7, [true, null]];}, static function(){throw new \LogicException('not loaded');});"""
+    result = subprocess.run([php,"-n",parser,"--neutral-plan"],input=source.encode(),
+                            capture_output=True,check=True,timeout=5)
+    plan = result.stdout
+    expected = ["neutral",7,[True,None]]
+    assert json.loads(plan) == {"schema":1,"shape":"combined-candidate","state":expected}
+    mode_env = dict(env,TENSEI_RESET_MODE="tracked-verified",TENSEI_TRACKED_EPOCH="1",
+                    TENSEI_BOOTSTRAP=str(sentinel))
+    for label,wire,seal in (
+        ("unsealed",plan,False),
+        ("object",json.dumps({"schema":1,"shape":"combined-candidate","state":{"0":"not a list"}}).encode(),True),
+        ("valid",plan,True),
+    ):
+        descriptor=os.memfd_create("neutral-fixture",os.MFD_CLOEXEC|os.MFD_ALLOW_SEALING)
+        with os.fdopen(descriptor,"w+b") as handle, (out/f"literal-seed-{label}.log").open("wb") as log:
+            handle.write(wire)
+            handle.flush()
+            if seal:
+                fcntl.fcntl(descriptor,fcntl.F_ADD_SEALS,fcntl.F_SEAL_WRITE|fcntl.F_SEAL_GROW|fcntl.F_SEAL_SHRINK|fcntl.F_SEAL_SEAL)
+            launch=dict(mode_env,TENSEI_CI_NEUTRAL_PLAN_FD=str(descriptor))
+            listen=port()
+            args=[gateway,str(listen),str(ini),"1"]
+            if label!="valid":
+                rejected=subprocess.run(args,env=launch,pass_fds=(descriptor,),stdout=log,stderr=subprocess.STDOUT,timeout=20)
+                log_text=(out/f"literal-seed-{label}.log").read_text()
+                assert rejected.returncode!=0 and "TENSEI_HTTP_READY" not in log_text,log_text
+                assert ("literal plan must be sealed and bounded" if label=="unsealed" else "unsupported neutral plan value") in log_text,log_text
+                assert not forbidden.exists()
+                continue
+            worker=subprocess.Popen(args,env=launch,pass_fds=(descriptor,),stdout=log,stderr=subprocess.STDOUT)
+            try:
+                for _ in range(200):
+                    log_text=(out/"literal-seed-valid.log").read_text()
+                    assert worker.poll() is None,log_text
+                    if "TENSEI_HTTP_READY" in log_text and "TENSEI_VERIFIED_FIXTURE_READY owner=0" in log_text:
+                        break
+                    time.sleep(.05)
+                else:
+                    raise AssertionError(log_text)
+                for payload in ("seed-a","seed-b","seed-c"):
+                    status,body=request(listen,"POST","/probe/",payload)
+                    assert status==200 and json.loads(body)==[payload,1,expected],(status,body)
+                assert not forbidden.exists()
+            finally:
+                stop(worker)
+            assert worker.returncode==0,(out/"literal-seed-valid.log").read_text()
+            assert "TENSEI_LITERAL_STATE_SEEDED owner=0" in (out/"literal-seed-valid.log").read_text()
+    print("TENSEKAI_LITERAL_OWNER_SEED_RESTORED_OK")
 
 
 with tempfile.TemporaryDirectory(prefix="tensei-verified-fixture-") as temp:
@@ -362,6 +420,7 @@ while True:
     assert "TENSEI_EPOCH_SELFTEST_OK" in text and "TENSEI_HTTP_DRAINED owners=1" in text
     assert (root/"bootstrap.log").read_text().splitlines()==["boot"]
     assert (root/"effects.log").read_text().splitlines()==effects
+    if release: exercise_literal_seed(root,ini,env,port)
 print("TENSEI_VERIFIED_FIXTURE_OK: sealed baseline used, state restored, one effect per POST")
 
 if release:

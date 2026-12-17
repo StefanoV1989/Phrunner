@@ -2,6 +2,9 @@
 #define main isekai_synthetic_main
 #include "probe.c"
 #undef main
+#include "ext/json/php_json.h"
+#include <limits.h>
+#include <sys/stat.h>
 typedef struct {const unsigned char *ptr;size_t len;} span;
 typedef struct {span name,value;} http_header;
 typedef struct {
@@ -56,9 +59,88 @@ static void disposable_end(zval *callable){
     SG(server_context)=NULL;
 }
 static void thread_usage(struct rusage *u){CHECK(getrusage(RUSAGE_THREAD,u)==0,"thread rusage");}
+// Experimental data-only seed path. This payload is decoded as a literal
+// value into the detached Zend heap, never interpreted as PHP source.
+static char literal_plan[4096];
+static size_t literal_plan_len;
+static void read_literal_plan(void){
+    const char *raw=getenv("TENSEI_CI_NEUTRAL_PLAN_FD");
+    literal_plan_len=0;
+    if(!raw)return;
+    CHECK(getenv("TENSEI_REQUIRE_VERIFIED_FIXTURE")&&
+          !strcmp(getenv("TENSEI_REQUIRE_VERIFIED_FIXTURE"),"1"),"literal plan requires verified fixture");
+    CHECK(strlen(raw)>0&&strlen(raw)<=10&&strspn(raw,"0123456789")==strlen(raw),"invalid literal plan descriptor");
+    const long n=strtol(raw,NULL,10);
+    CHECK(n>=3&&n<=INT_MAX,"invalid literal plan descriptor");
+    int fd=(int)n;
+    struct stat st;
+    const int required=F_SEAL_WRITE|F_SEAL_GROW|F_SEAL_SHRINK|F_SEAL_SEAL;
+    const int seals=fcntl(fd,F_GET_SEALS);
+    CHECK(seals>=0&&(seals&required)==required&&fstat(fd,&st)==0&&S_ISREG(st.st_mode)&&
+          st.st_size>0&&st.st_size<=(off_t)sizeof(literal_plan),"literal plan must be sealed and bounded");
+    size_t total=0;
+    while(total<(size_t)st.st_size){
+        ssize_t got=pread(fd,literal_plan+total,(size_t)st.st_size-total,(off_t)total);
+        if(got<0&&errno==EINTR)continue;
+        CHECK(got>0,"literal plan read failure");
+        total+=(size_t)got;
+    }
+    CHECK(close(fd)==0,"literal plan close failure");
+    unsetenv("TENSEI_CI_NEUTRAL_PLAN_FD");
+    literal_plan_len=total;
+}
+static bool literal_value(const zval *value,unsigned depth,unsigned *nodes){
+    if(depth>6||++*nodes>128)return false;
+    switch(Z_TYPE_P(value)){
+        case IS_NULL: case IS_TRUE: case IS_FALSE: return true;
+        case IS_LONG: return Z_LVAL_P(value)>=0&&Z_LVAL_P(value)<=999999999;
+        case IS_STRING:
+            if(Z_STRLEN_P(value)>256)return false;
+            for(size_t i=0;i<Z_STRLEN_P(value);i++){
+                unsigned char c=(unsigned char)Z_STRVAL_P(value)[i];
+                if(c<32||c>126||c==39||c==92)return false;
+            }
+            return true;
+        case IS_ARRAY:{
+            if(!zend_array_is_list(Z_ARRVAL_P(value)))return false;
+            zval *item;
+            ZEND_HASH_FOREACH_VAL(Z_ARRVAL_P(value),item){
+                if(!literal_value(item,depth+1,nodes))return false;
+            }ZEND_HASH_FOREACH_END();
+            return true;
+        }
+        default:return false;
+    }
+}
+static void seed_literal_state(void){
+    zval plan;
+    ZVAL_UNDEF(&plan);
+    CHECK(php_json_decode_ex(&plan,literal_plan,literal_plan_len,0,9)==SUCCESS&&Z_TYPE(plan)==IS_OBJECT,
+          "invalid literal plan JSON");
+    HashTable *fields=Z_OBJPROP(plan);
+    zval *schema=zend_hash_str_find(fields,ZEND_STRL("schema"));
+    zval *shape=zend_hash_str_find(fields,ZEND_STRL("shape"));
+    zval *state=zend_hash_str_find(fields,ZEND_STRL("state"));
+    unsigned nodes=0;
+    CHECK(zend_hash_num_elements(fields)==3&&schema&&Z_TYPE_P(schema)==IS_LONG&&Z_LVAL_P(schema)==1&&
+          shape&&Z_TYPE_P(shape)==IS_STRING&&
+          (zend_string_equals_literal(Z_STR_P(shape),"combined-candidate")||zend_string_equals_literal(Z_STR_P(shape),"split-candidate"))&&
+          state&&literal_value(state,0,&nodes),"unsupported neutral plan value");
+    zval copy;
+    ZVAL_COPY(&copy,state);
+    CHECK(zend_hash_str_add_new(&EG(symbol_table),ZEND_STRL("tensekai_literal_seed"),&copy),"literal seed already defined");
+    zval_ptr_dtor(&plan);
+}
+static const char literal_fixture_dispatch[]=
+    "function tensei_http_dispatch(string $method,string $uri,string $body,array $headers):array{"
+    "static $counter=0;$counter++;"
+    "$old=$GLOBALS['tensekai_literal_seed'];$GLOBALS['tensekai_literal_seed']=['changed',$body];"
+    "return [200,[['Content-Type','application/json']],json_encode([$body,$counter,$old],JSON_THROW_ON_ERROR)];}";
 static char *embed_argv[]={"tensei-http",NULL};
 int tensei_global_init(const char *ini){
     CHECK(getenv("GITHUB_ACTIONS")&&!strcmp(getenv("GITHUB_ACTIONS"),"true"),"CI only");
+    read_literal_plan();
+    CHECK(!literal_plan_len||!getenv("TENSEI_Z2_PRIME"),"literal plan forbids root priming");
     php_embed_module.php_ini_ignore_cwd=1;
     php_embed_module.php_ini_path_override=(char*)ini;
     if(php_embed_init(1,embed_argv)!=SUCCESS)return 0;
@@ -110,7 +192,12 @@ int tensei_owner_init(uint32_t owner){
     }else{
         SG(options)|=SAPI_OPTION_NO_CHDIR;
         CHECK(php_request_startup()==SUCCESS,"HTTP owner root startup");
-        create_with_boot(0,"require getenv('TENSEI_BOOTSTRAP');","tensei_http_dispatch");
+        if(literal_plan_len){
+            create_with_seed(0,literal_fixture_dispatch,"tensei_http_dispatch",seed_literal_state);
+            fprintf(stderr,"TENSEI_LITERAL_STATE_SEEDED owner=%u\n",owner);
+        }else{
+            create_with_boot(0,"require getenv('TENSEI_BOOTSTRAP');","tensei_http_dispatch");
+        }
     }
     if(verified_fixture_required){
         const arena *a=&worlds[0];
