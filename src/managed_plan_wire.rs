@@ -173,4 +173,86 @@ mod tests{
         assert_eq!(unsafe { libc::fcntl(fd, libc::F_ADD_SEALS, libc::F_SEAL_WRITE) }, 0);
         assert!(Offer::read_owner_input(&mutable, [4;32], [5;32]).is_err());
     }
+
+    // Launch-bound harness, not native Zend readiness. This runs in a fresh
+    // test executable and exercises descriptor inheritance independently.
+    fn fixture_receipt(offer: &Offer) -> [u8; 32] {
+        let mut hash = Sha256::new();
+        hash.update(b"tensekai-owner-process-fixture-v1");
+        hash.update(std::process::id().to_be_bytes());
+        hash.update(offer.encode().unwrap());
+        hash.finalize().into()
+    }
+
+    #[test]
+    fn owner_process_fixture_child() {
+        use std::io::Write;
+        use std::os::unix::net::UnixStream;
+        let Ok(mode) = std::env::var("TENSEKAI_OWNER_TEST_MODE") else { return };
+        let parse = |name: &str| std::env::var(name).unwrap().parse::<RawFd>().unwrap();
+        let input_fd = parse("TENSEKAI_OWNER_TEST_INPUT");
+        let reply_fd = parse("TENSEKAI_OWNER_TEST_REPLY");
+        assert!(input_fd >= 3 && reply_fd >= 3 && input_fd != reply_fd);
+        let input = unsafe { File::from_raw_fd(input_fd) };
+        let mut reply = unsafe { UnixStream::from_raw_fd(reply_fd) };
+        let scope = if mode == "wrong-scope" { [9; 32] } else { [4; 32] };
+        let offer = Offer::read_owner_input(&input, scope, [5; 32]);
+        if mode == "wrong-scope" {
+            assert!(offer.is_err());
+            return;
+        }
+        let offer = offer.unwrap();
+        assert_eq!(offer.plan, b"[1,true]");
+        if mode != "silent" {
+            reply.write_all(&fixture_receipt(&offer)).unwrap();
+        }
+    }
+
+    #[test]
+    fn sealed_input_does_not_substitute_for_child_receipt() {
+        use std::{io::Read, os::unix::{net::UnixStream, process::CommandExt}, process::Command};
+        let offer = Offer { scope: [4; 32], source: [5; 32], plan: b"[1,true]".to_vec() };
+        let input = offer.seal_for_owner().unwrap();
+        for mode in ["matching", "silent", "wrong-scope"] {
+            let (reader, writer) = UnixStream::pair().unwrap();
+            reader.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            let input_fd = input.as_raw_fd();
+            let writer_fd = writer.as_raw_fd();
+            let mut cmd = Command::new(std::env::current_exe().unwrap());
+            cmd.env_clear()
+                .args(["--exact", "managed_plan_wire::tests::owner_process_fixture_child"])
+                .env("TENSEKAI_OWNER_TEST_MODE", mode)
+                .env("TENSEKAI_OWNER_TEST_INPUT", input_fd.to_string())
+                .env("TENSEKAI_OWNER_TEST_REPLY", writer_fd.to_string());
+            // Only the child receives the two handles across exec.
+            unsafe {
+                cmd.pre_exec(move || {
+                    for fd in [input_fd, writer_fd] {
+                        if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
+                            return Err(io::Error::last_os_error());
+                        }
+                    }
+                    Ok(())
+                });
+            }
+            let mut child = cmd.spawn().unwrap();
+            drop(writer);
+            let mut bytes = Vec::new();
+            let read = reader.take(33).read_to_end(&mut bytes);
+            if read.is_err() {
+                let _ = child.kill();
+            }
+            assert!(child.wait().unwrap().success(), "{mode}");
+            read.unwrap();
+            if mode == "matching" {
+                let mut expected = Sha256::new();
+                expected.update(b"tensekai-owner-process-fixture-v1");
+                expected.update(child.id().to_be_bytes());
+                expected.update(offer.encode().unwrap());
+                assert_eq!(bytes.as_slice(), &expected.finalize()[..]);
+            } else {
+                assert!(bytes.is_empty(), "{mode}");
+            }
+        }
+    }
 }
