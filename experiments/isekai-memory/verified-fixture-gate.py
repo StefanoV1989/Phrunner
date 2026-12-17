@@ -10,6 +10,7 @@ from pathlib import Path
 import signal
 import statistics
 import re
+import runpy
 import socket
 import subprocess
 import sys
@@ -194,6 +195,10 @@ def exercise_literal_seed(root, ini, env, port):
         return raw + hashlib.sha256(raw).digest()
 
     valid = frame(plan)
+    repo=Path(__file__).resolve().parents[2]
+    satellite=runpy.run_path(str(repo/"tests/managed_scope_satellite.py"))["exercise"]
+    actual, actual_scope, actual_source = satellite(
+        release,Path("/opt/tensekai-ci/php-cli"),out/"satellite",port())
     obj = json.dumps({"schema":1,"shape":"combined-candidate","state":{"0":"not a list"}}).encode()
     for label,wire,seal,failure in (
         ("unsealed",valid,False,"literal plan must be sealed and bounded"),
@@ -202,6 +207,7 @@ def exercise_literal_seed(root, ini, env, port):
         ("wrong-source",frame(plan,code_id=os.urandom(32)),True,"wrong managed literal scope or source"),
         ("modified",valid[:-1]+bytes([valid[-1]^1]),True,"invalid managed literal checksum"),
         ("valid",valid,True,None),
+        ("satellite",actual,True,None),
     ):
         descriptor=os.memfd_create("neutral-fixture",os.MFD_CLOEXEC|os.MFD_ALLOW_SEALING)
         receipt, notify = socket.socketpair()
@@ -211,9 +217,11 @@ def exercise_literal_seed(root, ini, env, port):
             handle.flush()
             if seal:
                 fcntl.fcntl(descriptor,fcntl.F_ADD_SEALS,fcntl.F_SEAL_WRITE|fcntl.F_SEAL_GROW|fcntl.F_SEAL_SHRINK|fcntl.F_SEAL_SEAL)
+            scope_for_run, code_for_run, state_for_run=(actual_scope,actual_source,["ready",1]) \
+                if label=="satellite" else (scope,code,expected)
             launch=dict(mode_env,TENSEI_CI_NEUTRAL_PLAN_FD=str(descriptor),TENSEI_CI_MANAGED_PLAN_FRAME="1",
-                        TENSEI_FIXTURE_READY_FDS=str(notify.fileno()),TENSEI_FIXTURE_SCOPE=scope.hex(),
-                        TENSEI_FIXTURE_CODE=code.hex())
+                        TENSEI_FIXTURE_READY_FDS=str(notify.fileno()),TENSEI_FIXTURE_SCOPE=scope_for_run.hex(),
+                        TENSEI_FIXTURE_CODE=code_for_run.hex())
             listen=port()
             worker=subprocess.Popen([gateway,str(listen),str(ini),"1"],env=launch,
                                     pass_fds=(descriptor,notify.fileno()),stdout=log,stderr=subprocess.STDOUT)
@@ -229,16 +237,17 @@ def exercise_literal_seed(root, ini, env, port):
                     assert not forbidden.exists()
                     continue
                 expected_receipt=(b"TNSEAL02"+listen.to_bytes(2,"big")+(1).to_bytes(8,"big")+
-                                  scope+code+worker.pid.to_bytes(4,"big"))
+                                  scope_for_run+code_for_run+worker.pid.to_bytes(4,"big"))
                 assert reported==expected_receipt,log_path.read_text()
                 assert worker.poll() is None and "TENSEI_VERIFIED_FIXTURE_READY owner=0" in log_path.read_text()
                 for payload in ("seed-a","seed-b","seed-c"):
                     status,body=request(listen,"POST","/probe/",payload)
-                    assert status==200 and json.loads(body)==[payload,1,expected],(status,body)
+                    assert status==200 and json.loads(body)==[payload,1,state_for_run],(status,body)
                 assert not forbidden.exists()
             finally:
                 stop(worker)
             assert worker.returncode==0 and "TENSEI_LITERAL_STATE_SEEDED owner=0" in log_path.read_text()
+    print("TENSEKAI_REAL_SATELLITE_TO_NATIVE_OWNER_FIXTURE_OK")
     print("TENSEKAI_MANAGED_FRAME_NATIVE_OWNER_READY_OK")
     print("TENSEKAI_LITERAL_OWNER_SEED_RESTORED_OK")
 

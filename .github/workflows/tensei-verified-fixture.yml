@@ -4,6 +4,7 @@ on:
     branches: [experiment/tensei-z2]
     paths:
       - 'experiments/isekai-memory/verified-fixture-gate.py'
+      - 'tests/managed_scope_satellite.py'
       - '.github/workflows/tensei-verified-fixture.yml'
   workflow_dispatch:
 permissions:
@@ -110,7 +111,9 @@ jobs:
           PHP_CONFIG="$PWD/.build/php/bin/php-config" cargo build --release --features experimental-ci-snapshot-bridge --bin phrunner
       - name: Test sealed snapshot, Classic coexistence and exactly-once POST
         run: |
+          set -euo pipefail
           ulimit -c 0
+          sudo install -D -m 0755 "$PWD/.build/php/bin/php" /opt/tensekai-ci/php-cli
           TENSEI_FIXTURE_LIBDIR="$RUNNER_TEMP/tensei-fixture-libs" python3 -u experiments/isekai-memory/verified-fixture-gate.py "$RUNNER_TEMP/tensei-target/release/tensei-http-probe" verified-fixture-results "$PWD/target/release/phrunner"
       - uses: actions/upload-artifact@v4
         if: always()
