@@ -50,7 +50,8 @@ def exercise(binary, cli, out, listen, replacement=False, wordpress_root=None):
         helper.write_text("<?php echo 'dependency';")
         (app / "Madosho").write_text("isekai=true")
         cfg = app / "managed.toml"
-        cfg.write_text(
+        (public / "alternate.php").write_text("<?php echo 'classic';")
+        config_text = (
             f'[server]\nlisten="127.0.0.1:{listen}"\nphp_threads=1\nhosts=["scope.test"]\n'
             f'[application]\nroot={json.dumps(str(app))}\n'
             f'[php]\nini={json.dumps(str(ROOT / "php.ini"))}\nentrypoints=["/index.php"]\n'
@@ -59,16 +60,18 @@ def exercise(binary, cli, out, listen, replacement=False, wordpress_root=None):
         scope_id=os.urandom(32)
         source=hashlib.sha256(valid.encode()).digest()
         accepted=None
-        for case, result in (("matching", "OK"), ("changed", "REFUSED"), ("disabled", "REFUSED"), ("dynamic", "OK"), ("profile", "OK"), ("profile-unpinned", "REFUSED")):
+        for case, result in (("matching", "OK"), ("changed", "REFUSED"), ("disabled", "REFUSED"), ("dynamic", "OK"), ("profile", "OK"), ("profile-unpinned", "REFUSED"), ("profile-unrouted", "REFUSED")):
+            cfg.write_text(config_text.replace('["/index.php"]', '["/alternate.php"]')
+                           if case == "profile-unrouted" else config_text)
             helper.write_text("<?php echo 'dependency';")
-            if wordpress_root is not None and case in ("profile","profile-unpinned"):
+            if wordpress_root is not None and case in ("profile","profile-unpinned","profile-unrouted"):
                 entry.write_bytes((wordpress_root/"index.php").read_bytes())
             else:
                 entry.write_text(dynamic if case == "dynamic" else valid)
             (app / "Madosho").write_text("isekai=false" if case == "disabled" else "isekai=true")
             profile = ""
-            if case in ("profile","profile-unpinned"):
-                recipe=early_recipe() if case=="profile" else "0"*64
+            if case in ("profile","profile-unpinned","profile-unrouted"):
+                recipe=early_recipe() if case!="profile-unpinned" else "0"*64
                 profile=f'owner_profile="wordpress-early-frontend-v1"\nowner_recipe_sha256="{recipe}"\n'
 
             manifest = (
@@ -149,6 +152,7 @@ def exercise(binary, cli, out, listen, replacement=False, wordpress_root=None):
         print("TENSEKAI_MANAGED_PLAN_OFFER_SCOPED_OK")
         print("TENSEKAI_MANAGED_WORDPRESS_TYPED_OFFER_OK")
         print("TENSEKAI_MANAGED_WORDPRESS_RECIPE_PIN_OK")
+        print("TENSEKAI_MANAGED_WORDPRESS_EFFECTIVE_ROUTE_OK")
         assert accepted is not None
         return accepted, scope_id, source
 

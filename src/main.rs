@@ -989,6 +989,8 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
     std::env::remove_var("TENSEKAI_EXPERIMENTAL_INSPECTOR_PHP");
     if inspector_php.is_some()&&handoff_sock.is_some(){return Err("admission observer shadow is standalone only".into())}
     if let Some((scope,cli,channel))=managed_scope{
+        let wordpress_front = entrypoints.iter().find(|(url,_)|url=="/index.php")
+            .and_then(|(_,path)|path.strip_prefix(&root).ok()).map(Path::to_owned);
         let root=root.clone();
         let version=php_version.to_owned();
         // Diagnostic only. No HTTP probes and nothing in this thread can
@@ -996,6 +998,10 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
         if unsafe{libc::geteuid()}!=0{
             let spawned=std::thread::Builder::new().name("tensekai-managed-file-proof".into()).spawn(move||{
                 let prepared=deployment_scope::Manifest::parse(&scope.manifest).ok().and_then(|manifest|{
+                    if manifest.owner_profile()==deployment_scope::OwnerProfile::WordPressEarlyFrontend
+                        &&wordpress_front.as_deref()!=Some(manifest.entrypoint()){
+                        return None;
+                    }
                     let root=std::fs::File::open(root).ok()?;
                     let inputs=admission_watch::prepare_managed_inputs(&root,&manifest)?;
                     let entry=inputs.bytes_for(manifest.entrypoint()).filter(|b|!b.is_empty())?;
