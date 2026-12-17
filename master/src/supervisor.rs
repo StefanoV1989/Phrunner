@@ -1011,8 +1011,11 @@ fn launch(site:&Site,config:&Path,catalog:&Catalog,stop:&AtomicBool,group:Option
         if let Some((parent,child_end,scope,source))=plan_channel{
             drop(child_end);
             let _=std::thread::Builder::new().name("tensekai-managed-plan-offer".into()).spawn(move||{
-                if crate::managed_plan_wire::Offer::receive(parent,scope,source).is_ok(){
-                    eprintln!("TENSEKAI_MANAGED_PLAN_OFFER_RECEIVED readiness=unverified");
+                if let Ok(offer)=crate::managed_plan_wire::Offer::receive(parent,scope,source){
+                    match offer.seal_for_owner(){
+                        Ok(_input)=>eprintln!("TENSEKAI_MANAGED_OWNER_INPUT_SEALED readiness=unverified"),
+                        Err(_)=>eprintln!("TENSEKAI_MANAGED_OWNER_INPUT_UNAVAILABLE readiness=unverified"),
+                    }
                 }
             });
         }
