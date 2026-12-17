@@ -27,12 +27,26 @@ pub(crate) struct Manifest{
     entrypoint_sha256:String,
     #[serde(default)]
     owner_profile:OwnerProfile,
+    owner_recipe_sha256:Option<String>,
     #[serde(default)]
     dependencies:BTreeMap<PathBuf,String>,
 }
 
 fn invalid()->io::Error{io::Error::other("invalid administrator admission scope")}
 fn valid_digest(s:&str)->bool{s.len()==64&&s.bytes().all(|b|matches!(b,b'0'..=b'9'|b'a'..=b'f'))}
+// No tenant-supplied path participates. These three repository-owned
+// components are the previously qualified experimental early recipe;
+// hashing their bytes is a startup compatibility check, not execution.
+pub(crate) fn wordpress_early_recipe_sha256()->String{
+    let mut h=Sha256::new();
+    field(&mut h,b"tensekai.wordpress.early.recipe.v1");
+    for bytes in [
+        include_bytes!("../adapters/wordpress/src/Frontend.php").as_slice(),
+        include_bytes!("../experiments/isekai-memory/wordpress-early-bootstrap.php").as_slice(),
+        include_bytes!("../experiments/isekai-memory/wordpress-early-dispatch.php").as_slice(),
+    ]{field(&mut h,bytes);}
+    format!("{:x}",h.finalize())
+}
 fn relative(path:&Path)->bool{
     !path.as_os_str().is_empty()&&path.as_os_str().len()<=1024&&
         path.components().all(|p|matches!(p,Component::Normal(_)))&&path.to_str().is_some_and(|s|{
@@ -51,6 +65,12 @@ impl Manifest{
             m.dependencies.iter().any(|(p,d)|p==&m.entrypoint||!relative(p)||!valid_digest(d)){
             return Err(invalid())
         }
+        let valid_recipe=match m.owner_profile{
+            OwnerProfile::Literal=>m.owner_recipe_sha256.is_none(),
+            OwnerProfile::WordPressEarlyFrontend=>
+                m.owner_recipe_sha256.as_deref()==Some(wordpress_early_recipe_sha256().as_str()),
+        };
+        if !valid_recipe{return Err(invalid())}
         Ok(m)
     }
     pub(crate) fn owner_profile(&self)->OwnerProfile{self.owner_profile}
@@ -96,6 +116,7 @@ impl Manifest{
         for name in site.hosts{field(&mut h,name.as_bytes());}
         if self.owner_profile==OwnerProfile::WordPressEarlyFrontend{
             field(&mut h,b"tensekai.owner-profile.wordpress-early-frontend-v1");
+            field(&mut h,self.owner_recipe_sha256.as_deref().expect("validated owner recipe").as_bytes());
         }
         field(&mut h,self.release_sha256.as_bytes());
         field(&mut h,self.runtime_sha256.as_bytes());
@@ -154,12 +175,18 @@ mod tests{
     fn explicit_wordpress_profile_is_bound_and_not_a_path(){
         let implicit=Manifest::parse(&manifest()).unwrap();
         let with=|profile:&str|manifest().replace("[dependencies]",&format!("owner_profile='{profile}'\n[dependencies]"));
-        let typed=Manifest::parse(&with("wordpress-early-frontend-v1")).unwrap();
+        let unpinned=with("wordpress-early-frontend-v1");
+        assert!(Manifest::parse(&unpinned).is_err());
+        let recipe=wordpress_early_recipe_sha256();
+        let pinned=unpinned.replace("[dependencies]",&format!("owner_recipe_sha256='{recipe}'\n[dependencies]"));
+        assert!(Manifest::parse(&pinned.replace(&recipe,&"0".repeat(64))).is_err());
+        assert!(Manifest::parse(&pinned.replace("wordpress-early-frontend-v1","literal-v1")).is_err());
+        let typed=Manifest::parse(&pinned).unwrap();
         assert_eq!(implicit.owner_profile(),OwnerProfile::Literal);
         assert_eq!(typed.owner_profile(),OwnerProfile::WordPressEarlyFrontend);
         assert!(Manifest::parse(&with("./wp-load.php")).is_err());
         assert!(Manifest::parse(&with("wordpress-early-frontend-v2")).is_err());
-        assert!(Manifest::parse(&with("wordpress-early-frontend-v1").replace("public/index.php","public/wp-login.php")).is_err());
+        assert!(Manifest::parse(&pinned.replace("public/index.php","public/wp-login.php")).is_err());
         let hosts=vec!["example.invalid".into()];
         let identity=SiteIdentity{uid:1001,gid:1001,root:Path::new("/site"),revision:Path::new("/rev"),
             config_sha256:"cfg",php_version:"8.5.13",ini_sha256:"ini",extensions:"ext",hosts:&hosts};

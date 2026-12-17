@@ -14,6 +14,21 @@ import time
 ROOT = Path(__file__).resolve().parents[1]
 BIN = ROOT / "target/release/phrunner"
 OUT = ROOT / "benchmark-results/auto-registration"
+def early_recipe():
+    h=hashlib.sha256()
+    def field(b):
+        h.update(len(b).to_bytes(8,"big"))
+        h.update(b)
+    field(b"tensekai.wordpress.early.recipe.v1")
+    for path in (
+        "adapters/wordpress/src/Frontend.php",
+        "experiments/isekai-memory/wordpress-early-bootstrap.php",
+        "experiments/isekai-memory/wordpress-early-dispatch.php",
+    ):
+        field((ROOT/path).read_bytes())
+    return h.hexdigest()
+
+
 def exercise(binary, cli, out, listen, replacement=False):
     """Return the untouched datagram and independently expected identities."""
     out.mkdir(parents=True, exist_ok=True)
@@ -44,11 +59,15 @@ def exercise(binary, cli, out, listen, replacement=False):
         scope_id=os.urandom(32)
         source=hashlib.sha256(valid.encode()).digest()
         accepted=None
-        for case, result in (("matching", "OK"), ("changed", "REFUSED"), ("disabled", "REFUSED"), ("dynamic", "OK"), ("profile", "OK")):
+        for case, result in (("matching", "OK"), ("changed", "REFUSED"), ("disabled", "REFUSED"), ("dynamic", "OK"), ("profile", "OK"), ("profile-unpinned", "REFUSED")):
             helper.write_text("<?php echo 'dependency';")
             entry.write_text(dynamic if case == "dynamic" else valid)
             (app / "Madosho").write_text("isekai=false" if case == "disabled" else "isekai=true")
-            profile = 'owner_profile="wordpress-early-frontend-v1"\n' if case=="profile" else ""
+            profile = ""
+            if case in ("profile","profile-unpinned"):
+                recipe=early_recipe() if case=="profile" else "0"*64
+                profile=f'owner_profile="wordpress-early-frontend-v1"\nowner_recipe_sha256="{recipe}"\n'
+
             manifest = (
                 f'schema=1\nrelease_sha256="{hex_id}"\nruntime_sha256="{hex_id}"\n'
                 'entrypoint="public/index.php"\n'
@@ -117,6 +136,7 @@ def exercise(binary, cli, out, listen, replacement=False):
         print("TENSEKAI_MANAGED_NEUTRAL_SEALED_PLAN_OK")
         print("TENSEKAI_MANAGED_PLAN_OFFER_SCOPED_OK")
         print("TENSEKAI_MANAGED_WORDPRESS_PROFILE_STAYS_CLASSIC_OK")
+        print("TENSEKAI_MANAGED_WORDPRESS_RECIPE_PIN_OK")
         assert accepted is not None
         return accepted, scope_id, source
 
