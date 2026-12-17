@@ -93,11 +93,12 @@ pub struct Entrypoint {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RequestedLane {
+pub enum Disposition {
     Classic,
-    // These are preferences only. Both lanes need independent isolation proof.
-    FullRequestIsekai,
-    ReusableBootstrapIsekai,
+    // Operator opt-in remains in Madosho, but it does not authorize an
+    // expensive full-script ISEKAI fallback or a write back to config.
+    ClassicNoSupportedSplit,
+    ReusableBootstrapCandidate,
 }
 #[derive(Clone, Debug, Default)]
 pub struct Snapshot {
@@ -108,11 +109,11 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
-    pub fn requested_lane(&self, script:&Path)->RequestedLane{
+    pub fn disposition(&self, script:&Path)->Disposition{
         match (self.requested_isekai,self.candidates.get(script)){
-            (true,Some(Candidate::Classic))=>RequestedLane::FullRequestIsekai,
-            (true,Some(Candidate::Combined|Candidate::Split))=>RequestedLane::ReusableBootstrapIsekai,
-            _=>RequestedLane::Classic,
+            (true,Some(Candidate::Classic))=>Disposition::ClassicNoSupportedSplit,
+            (true,Some(Candidate::Combined|Candidate::Split))=>Disposition::ReusableBootstrapCandidate,
+            _=>Disposition::Classic,
         }
     }
 }
@@ -319,14 +320,18 @@ mod tests {
         assert_eq!(result(&p, "index.php"), Candidate::Classic);
         assert_eq!(result(&p, "other.php"), Candidate::Combined);
         let view=p.snapshot().unwrap();
-        assert_eq!(view.requested_lane(Path::new("index.php")),RequestedLane::FullRequestIsekai);
-        assert_eq!(view.requested_lane(Path::new("other.php")),RequestedLane::ReusableBootstrapIsekai);
-        assert_eq!(view.requested_lane(Path::new("unrelated.php")),RequestedLane::Classic);
+        assert_eq!(view.disposition(Path::new("index.php")),Disposition::ClassicNoSupportedSplit);
+        assert_eq!(view.disposition(Path::new("other.php")),Disposition::ReusableBootstrapCandidate);
+        assert_eq!(view.disposition(Path::new("unrelated.php")),Disposition::Classic);
+        assert_eq!(fs::read_to_string(a.0.join("Madosho")).unwrap(), "# test\nisekai = true\n");
+        a.put("index.php", &source);
+        assert!(o.reconcile(php));
+        assert_eq!(p.snapshot().unwrap().disposition(Path::new("index.php")),Disposition::ReusableBootstrapCandidate);
 
         fs::remove_file(a.0.join("Madosho")).unwrap();
         assert!(o.reconcile(classic_only));
         assert_eq!(result(&p, "other.php"), Candidate::Classic);
-        assert_eq!(p.snapshot().unwrap().requested_lane(Path::new("other.php")),RequestedLane::Classic);
+        assert_eq!(p.snapshot().unwrap().disposition(Path::new("other.php")),Disposition::Classic);
         assert!(!a.0.join("effect").exists());
     }
 
