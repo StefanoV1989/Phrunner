@@ -1,6 +1,6 @@
 //! Opt-in observer in the real standalone satellite. It publishes structural
 //! candidates for diagnostics, never routing modes or neutral snapshots.
-use crate::admission_watch::{Candidate, Entrypoint, Observer, Publication};
+use crate::admission_watch::{Candidate, Entrypoint, Observer, Publication, RequestedLane};
 use std::{
     fs::{self, File},
     io::{self, Read, Seek, Write},
@@ -81,7 +81,10 @@ impl Shadow{
                 if changed{
                     if let Some(snapshot)=publication.snapshot(){
                         let candidates=snapshot.candidates.values().filter(|v|**v!=Candidate::Classic).count();
-                        eprintln!("TENSEKAI_ADMISSION_SHADOW epoch={} candidates={} routes={}",snapshot.epoch,candidates,snapshot.candidates.len());
+                        let full_requested=snapshot.candidates.keys().filter(|script|
+                            snapshot.requested_lane(script)==RequestedLane::FullRequestIsekai).count();
+                        eprintln!("TENSEKAI_ADMISSION_SHADOW epoch={} candidates={} routes={} requested_isekai={} full_requested={}",
+                            snapshot.epoch,candidates,snapshot.candidates.len(),snapshot.requested_isekai,full_requested);
                     }
                 }
                 thread::park_timeout(POLL);

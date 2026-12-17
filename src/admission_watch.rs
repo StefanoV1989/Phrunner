@@ -79,7 +79,9 @@ fn requested(bytes: &[u8]) -> bool {
     std::str::from_utf8(bytes).ok().is_some_and(|s| {
         let mut lines = s.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#'));
         lines.next().and_then(|l| l.split_once('=')).is_some_and(|(k, v)| {
-            k.trim() == "mode" && v.trim() == "isekai" && lines.next().is_none()
+            // The old spelling is temporary for the pinned experimental CI.
+            matches!((k.trim(),v.trim()),("isekai","true")|("mode","isekai")) &&
+                lines.next().is_none()
         })
     })
 }
@@ -90,11 +92,29 @@ pub struct Entrypoint {
     pub dependencies: Vec<PathBuf>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RequestedLane {
+    Classic,
+    // These are preferences only. Both lanes need independent isolation proof.
+    FullRequestIsekai,
+    ReusableBootstrapIsekai,
+}
 #[derive(Clone, Debug, Default)]
 pub struct Snapshot {
     pub epoch: u64,
+    pub requested_isekai: bool,
     pub candidates: BTreeMap<PathBuf, Candidate>,
     pub candidates_digest: BTreeMap<PathBuf, [u8;32]>,
+}
+
+impl Snapshot {
+    pub fn requested_lane(&self, script:&Path)->RequestedLane{
+        match (self.requested_isekai,self.candidates.get(script)){
+            (true,Some(Candidate::Classic))=>RequestedLane::FullRequestIsekai,
+            (true,Some(Candidate::Combined|Candidate::Split))=>RequestedLane::ReusableBootstrapIsekai,
+            _=>RequestedLane::Classic,
+        }
+    }
 }
 
 struct State { desired: u64, active: Option<Arc<Snapshot>> }
@@ -180,7 +200,7 @@ impl Observer {
             state.desired = state.desired.checked_add(1).expect("deployment epoch exhausted");
             state.desired
         };
-        let mut snapshot = Snapshot { epoch, ..Snapshot::default() };
+        let mut snapshot = Snapshot { epoch, requested_isekai:opted, ..Snapshot::default() };
         for (i, route) in self.routes.iter().enumerate() {
             let result = if !opted { Candidate::Classic }
             else if !forced && !mode_changed && self.seen.get(i) == seen.get(i) {
@@ -279,11 +299,11 @@ mod tests {
         let mut o = a.watch(&[("index.php", &["Adapter.lock"]), ("other.php", &[])], &p);
         assert!(o.reconcile(classic_only));
         assert_eq!(result(&p, "index.php"), Candidate::Classic);
-        a.put("Madosho", "mode=classic");
+        a.put("Madosho", "isekai=false");
         assert!(o.reconcile(classic_only));
-        a.put("Madosho", "mode=isekai\nmode=classic");
+        a.put("Madosho", "isekai=true\nmode=classic");
         assert!(o.reconcile(classic_only));
-        a.put("Madosho", "# test\nmode = isekai\n");
+        a.put("Madosho", "# test\nisekai = true\n");
         assert!(o.reconcile(php));
         assert_eq!(result(&p, "index.php"), Candidate::Combined);
         assert!(!a.0.join("effect").exists());
@@ -298,10 +318,15 @@ mod tests {
         assert!(o.reconcile(php));
         assert_eq!(result(&p, "index.php"), Candidate::Classic);
         assert_eq!(result(&p, "other.php"), Candidate::Combined);
+        let view=p.snapshot().unwrap();
+        assert_eq!(view.requested_lane(Path::new("index.php")),RequestedLane::FullRequestIsekai);
+        assert_eq!(view.requested_lane(Path::new("other.php")),RequestedLane::ReusableBootstrapIsekai);
+        assert_eq!(view.requested_lane(Path::new("unrelated.php")),RequestedLane::Classic);
 
         fs::remove_file(a.0.join("Madosho")).unwrap();
         assert!(o.reconcile(classic_only));
         assert_eq!(result(&p, "other.php"), Candidate::Classic);
+        assert_eq!(p.snapshot().unwrap().requested_lane(Path::new("other.php")),RequestedLane::Classic);
         assert!(!a.0.join("effect").exists());
     }
 
