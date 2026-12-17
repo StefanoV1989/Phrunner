@@ -44,6 +44,7 @@ jobs:
       - name: Check registration and promotion independently
         run: |
           set -u
+          sudo install -D -m 0755 "$PWD/.build/php/bin/php" /opt/tensekai-ci/php-cli || exit 1
           python3 -u tests/auto_registration.py & registration=$!
           python3 -u tests/auto_promotion.py & promotion=$!
           python3 -u tests/deploy_refresh.py & refresh=$!

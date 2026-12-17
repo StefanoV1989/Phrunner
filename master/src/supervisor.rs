@@ -882,6 +882,11 @@ fn prepare_managed_scope(site:&Site,config:&Path,catalog:&Catalog,worker:&toml::
         .ok_or("managed admission requires catalog runtime")?;
     let selected=catalog.get(runtime_id).ok_or("missing scoped runtime")?;
     let mut extension_identity=extensions.to_owned();
+    if let Some(cli)=&selected.cli {
+        extension_identity.push_str("pinned-cli=");
+        extension_identity.push_str(&cli.sha256);
+        extension_identity.push('\n');
+    }
     for line in extensions.lines(){
         let name=line.split_once('\t').ok_or("invalid selected extension")?.0;
         let entry=selected.extensions.get(name).ok_or("missing pinned extension")?;
@@ -917,6 +922,16 @@ fn launch(site:&Site,config:&Path,catalog:&Catalog,stop:&AtomicBool,group:Option
         Err(_)=>{eprintln!("TENSEKAI_MANAGED_SCOPE_UNAVAILABLE retained=classic-admission");None}
     };
     let admission_scope_fd=admission_scope.as_ref().map(|f|f.as_raw_fd());
+    let admission_cli=if admission_scope.is_some(){
+        (||->Result<Option<std::fs::File>>{
+            use std::os::unix::fs::OpenOptionsExt;
+            let id=worker.get("php").and_then(|p|p.get("runtime_id")).and_then(|v|v.as_str()).or(site.runtime_id.as_deref());
+            let Some(cli)=id.and_then(|id|catalog.get(id)).and_then(|r|r.cli.as_ref())else{return Ok(None)};
+            verify_runtime_binary(&cli.binary,&cli.sha256)?;
+            Ok(Some(std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW|libc::O_NONBLOCK).open(&cli.binary)?))
+        })().unwrap_or_else(|_|{eprintln!("TENSEKAI_MANAGED_PARSER_UNAVAILABLE");None})
+    }else{None};
+    let admission_cli_fd=admission_cli.as_ref().map(|f|f.as_raw_fd());
     if site.validate_portable_ini{
         validate_portable_ini(&runtime,expected_php.as_deref().ok_or("INI guard requires exact runtime version")?,config)?;
     }
@@ -945,6 +960,7 @@ fn launch(site:&Site,config:&Path,catalog:&Catalog,stop:&AtomicBool,group:Option
         if let Some(fd)=download_fd{cmd.env("PHRUNNER_DOWNLOAD_BROKER_FD",fd.to_string());}
         if let Some(fd)=quic_fd{cmd.env("PHRUNNER_QUIC_RELAY_FD",fd.to_string());}
         if let Some(fd)=admission_scope_fd{cmd.env("TENSEKAI_MANAGED_SCOPE_FD",fd.to_string());}
+        if let Some(fd)=admission_cli_fd{cmd.env("TENSEKAI_MANAGED_CLI_FD",fd.to_string());}
         if let Some(state_fd)=state_fd{cmd.env("PHRUNNER_SAKERFILE_STATE_FD",state_fd.to_string());}
         if let Some(version)=&expected_php{cmd.env("PHRUNNER_EXPECTED_PHP_VERSION",version);}
         if !managed_extensions.is_empty(){cmd.env("PHRUNNER_MANAGED_EXTENSIONS",managed_extensions);}
@@ -980,10 +996,11 @@ fn launch(site:&Site,config:&Path,catalog:&Catalog,stop:&AtomicBool,group:Option
             if let Some(fd)=download_fd{if libc::fcntl(fd,libc::F_SETFD,0)<0{return Err(io::Error::last_os_error())}}
              if let Some(fd)=quic_fd{if libc::fcntl(fd,libc::F_SETFD,0)<0{return Err(io::Error::last_os_error())}}
             if let Some(fd)=admission_scope_fd{if libc::fcntl(fd,libc::F_SETFD,0)<0{return Err(io::Error::last_os_error())}}
+            if let Some(fd)=admission_cli_fd{if libc::fcntl(fd,libc::F_SETFD,0)<0{return Err(io::Error::last_os_error())}}
             Ok(())
         });}
         let mut child=cmd.spawn()?;
-        drop(admission_scope);
+        drop(admission_scope);drop(admission_cli);
          let quic=quic.map(|(handle,client)|{drop(client);handle});
         if let Some((server,client))=download_channel{
             drop(client);

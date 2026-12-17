@@ -878,6 +878,8 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
         args.drain(1..3);
         Some(sock)
     }else{None};
+    let managed_cli_arg=std::env::var("TENSEKAI_MANAGED_CLI_FD").ok();
+    std::env::remove_var("TENSEKAI_MANAGED_CLI_FD");
     let managed_scope=if let Some(value)=std::env::var_os("TENSEKAI_MANAGED_SCOPE_FD"){
         std::env::remove_var("TENSEKAI_MANAGED_SCOPE_FD");
         let scope=handoff_sock.as_ref().zip(value.to_str()).and_then(|(handoff,value)|
@@ -885,7 +887,12 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
         );
         if scope.is_some(){eprintln!("TENSEKAI_MANAGED_SCOPE_RECEIVED readiness=unverified");}
         else{eprintln!("TENSEKAI_MANAGED_SCOPE_REFUSED retained=classic-admission");}
-        scope
+        scope.map(|scope|{
+            let handoff=std::os::fd::AsRawFd::as_raw_fd(handoff_sock.as_ref().expect("verified scope handoff"));
+            let scope_fd=value.to_str().and_then(|s|s.parse().ok()).unwrap_or(-1);
+            let cli=managed_cli_arg.as_deref().and_then(|s|admission_shadow::pinned_cli(s,&[handoff,scope_fd]).ok());
+            (scope,cli)
+        })
     }else{None};
     let public_tls=match std::env::var_os("PHRUNNER_PUBLIC_TLS_HANDOFF"){
         None=>false,
@@ -976,20 +983,29 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
     let inspector_php=std::env::var_os("TENSEKAI_EXPERIMENTAL_INSPECTOR_PHP").map(PathBuf::from);
     std::env::remove_var("TENSEKAI_EXPERIMENTAL_INSPECTOR_PHP");
     if inspector_php.is_some()&&handoff_sock.is_some(){return Err("admission observer shadow is standalone only".into())}
-    if let Some(scope)=managed_scope{
+    if let Some((scope,cli))=managed_scope{
         let root=root.clone();
+        let version=php_version.to_owned();
         // Diagnostic only. No HTTP probes and nothing in this thread can
         // publish live routing or claim that bootstrap isolation is safe.
         if unsafe{libc::geteuid()}!=0{
             let spawned=std::thread::Builder::new().name("tensekai-managed-file-proof".into()).spawn(move||{
-                let _launch_identity=scope.scope;
-                let configured=deployment_scope::Manifest::parse(&scope.manifest).ok().zip(std::fs::File::open(root).ok());
-                let files_match=configured.is_some_and(|(manifest,root)|{
-                    let Some(inputs)=admission_watch::prepare_managed_inputs(&root,&manifest)else{return false};
-                    // This diagnostic copies and seals admitted input bytes;
-                    // it does not launch a worker or retain an executable plan.
-                    inputs.bytes_for(manifest.entrypoint()).is_some_and(|b|!b.is_empty())
+                let prepared=deployment_scope::Manifest::parse(&scope.manifest).ok().and_then(|manifest|{
+                    let root=std::fs::File::open(root).ok()?;
+                    let inputs=admission_watch::prepare_managed_inputs(&root,&manifest)?;
+                    let entry=inputs.bytes_for(manifest.entrypoint()).filter(|b|!b.is_empty())?;
+                    Some((root,inputs,entry))
                 });
+                if let Some((root,inputs,entry))=prepared{
+                    eprintln!("TENSEKAI_MANAGED_FILE_PINS_OK inputs=sealed readiness=unverified");
+                    if let Some(cli)=cli{
+                        let plan=admission_shadow::bind_neutral_plan(&cli,&version,&entry,scope.scope);
+                        if plan.is_some()&&inputs.still_current(&root){
+                            eprintln!("TENSEKAI_MANAGED_NEUTRAL_PLAN_OK readiness=unverified");
+                        }else{eprintln!("TENSEKAI_MANAGED_NEUTRAL_PLAN_REFUSED retained=classic-admission");}
+                    }
+                }else{eprintln!("TENSEKAI_MANAGED_FILE_PINS_REFUSED retained=classic-admission");}
+            });
                 if files_match{eprintln!("TENSEKAI_MANAGED_FILE_PINS_OK inputs=sealed readiness=unverified");}
                 else{eprintln!("TENSEKAI_MANAGED_FILE_PINS_REFUSED retained=classic-admission");}
             });

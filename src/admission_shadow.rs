@@ -1,10 +1,12 @@
 //! Opt-in observer in the real standalone satellite. It publishes structural
 //! candidates for diagnostics, never routing modes or neutral snapshots.
 use crate::admission_watch::{Candidate, Disposition, Entrypoint, Observer, Publication};
+use serde::Deserialize;
+use sha2::{Digest,Sha256};
 use std::{
     fs::{self, File},
     io::{self, Read, Seek, Write},
-    os::{fd::FromRawFd, unix::fs::{MetadataExt, PermissionsExt}},
+    os::{fd::{AsRawFd,FromRawFd,RawFd}, unix::fs::{MetadataExt, PermissionsExt}},
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{Arc, atomic::{AtomicBool, Ordering}},
@@ -16,7 +18,7 @@ const POLL:Duration=Duration::from_millis(250);
 const PHP_TIME:Duration=Duration::from_millis(750);
 const PASS_TIME:Duration=Duration::from_secs(2);
 
-fn run(php:&Path,bytes:&[u8],stop:&AtomicBool,deadline:Instant)->io::Result<Candidate>{
+fn run_tool(php:&Path,bytes:&[u8],stop:&AtomicBool,deadline:Instant,neutral_version:Option<&str>)->io::Result<Vec<u8>>{
     if stop.load(Ordering::Relaxed)||Instant::now()>=deadline{return Err(io::ErrorKind::Interrupted.into())}
     let fd=unsafe{libc::memfd_create(c"tensekai-source".as_ptr(),libc::MFD_CLOEXEC)};
     if fd<0{return Err(io::Error::last_os_error())}
@@ -25,13 +27,23 @@ fn run(php:&Path,bytes:&[u8],stop:&AtomicBool,deadline:Instant)->io::Result<Cand
     input.rewind()?;
     // Constant, embedded program; the observed PHP is stdin data only.
     let mut code=PHP_SOURCE.strip_prefix("<?php").ok_or_else(||io::Error::other("missing inspector prefix"))?.to_owned();
-    code.push_str(r#"
+    if neutral_version.is_some(){
+        code.push_str(r#"
+if (!\PHP_ZTS || \PHP_VERSION !== $argv[1]) exit(12);
+$source = stream_get_contents(\STDIN, EntrypointInspector::MAX_BYTES + 1);
+$plan = \json_encode(\is_string($source) ? EntrypointInspector::neutralPlan($source) : null, \JSON_THROW_ON_ERROR);
+echo \strlen($plan) <= 4096 ? $plan : 'null';
+"#);
+    }else{
+        code.push_str(r#"
 $source = stream_get_contents(\STDIN, EntrypointInspector::MAX_BYTES + 1);
 echo \is_string($source) ? EntrypointInspector::inspect($source) : 'classic';
 "#);
-    let mut child=Command::new(php).env_clear().current_dir("/")
-        .args(["-n","-d","memory_limit=32M","-r",&code])
-        .stdin(Stdio::from(input)).stdout(Stdio::piped()).stderr(Stdio::null()).spawn()?;
+    }
+    let mut command=Command::new(php);
+    command.env_clear().current_dir("/").args(["-n","-d","memory_limit=32M","-r",&code]);
+    if let Some(version)=neutral_version{command.args(["--",version]);}
+    let mut child=command.stdin(Stdio::from(input)).stdout(Stdio::piped()).stderr(Stdio::null()).spawn()?;
     let expires=deadline.min(Instant::now()+PHP_TIME);
     loop{
         match child.try_wait(){
@@ -39,18 +51,70 @@ echo \is_string($source) ? EntrypointInspector::inspect($source) : 'classic';
                 if !s.success(){return Err(io::Error::other("inspector failed"))}
                 let mut bytes=Vec::new();
                 child.stdout.take().ok_or_else(||io::Error::other("missing inspector output"))?
-                    .take(32).read_to_end(&mut bytes)?;
-                return match bytes.as_slice(){
-                    b"combined-candidate"=>Ok(Candidate::Combined),
-                    b"split-candidate"=>Ok(Candidate::Split),
-                    b"classic"=>Ok(Candidate::Classic),
-                    _=>Err(io::Error::other("invalid inspector output")),
-                }
+                    .take(4097).read_to_end(&mut bytes)?;
+                if bytes.len()>4096{return Err(io::Error::other("inspector output limit"))}
+                return Ok(bytes);
             }
             Ok(None) if Instant::now()<expires&&!stop.load(Ordering::Relaxed)=>thread::sleep(Duration::from_millis(5)),
             _=>{let _=child.kill();let _=child.wait();return Err(io::ErrorKind::TimedOut.into())}
         }
     }
+}
+
+fn run(php:&Path,bytes:&[u8],stop:&AtomicBool,deadline:Instant)->io::Result<Candidate>{
+    match run_tool(php,bytes,stop,deadline,None)?.as_slice(){
+        b"combined-candidate"=>Ok(Candidate::Combined),
+        b"split-candidate"=>Ok(Candidate::Split),
+        b"classic"=>Ok(Candidate::Classic),
+        _=>Err(io::Error::other("invalid inspector output")),
+    }
+}
+
+// Manager has opened a protected runtime-catalog executable. Keep its exact
+// descriptor rather than resolving a user-controlled program name or PATH.
+pub(crate) fn pinned_cli(value:&str,protected_fds:&[RawFd])->io::Result<File>{
+    let fd:RawFd=value.parse().ok().filter(|n|*n>=3&&!protected_fds.contains(n))
+        .ok_or_else(||io::Error::other("invalid approved CLI descriptor"))?;
+    if unsafe{libc::fcntl(fd,libc::F_SETFD,libc::FD_CLOEXEC)}!=0{return Err(io::Error::last_os_error())}
+    let f=unsafe{File::from_raw_fd(fd)};
+    let m=f.metadata()?;
+    if !m.is_file()||m.uid()!=0||m.mode()&0o6022!=0||m.mode()&0o111==0{
+        return Err(io::Error::other("approved CLI must be a protected executable"))
+    }
+    Ok(f)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LiteralPlan{schema:u8,shape:String,state:serde_json::Value}
+
+fn valid_literal(value:&serde_json::Value,depth:usize,nodes:&mut usize)->bool{
+    *nodes+=1;
+    if *nodes>128||depth>6{return false}
+    match value{
+        serde_json::Value::Null|serde_json::Value::Bool(_)=>true,
+        serde_json::Value::Number(n)=>n.as_u64().is_some_and(|v|v<=999_999_999),
+        serde_json::Value::String(s)=>s.len()<=256&&s.bytes().all(|b|(32..=126).contains(&b)&&b!=39&&b!=92),
+        serde_json::Value::Array(a)=>a.iter().all(|v|valid_literal(v,depth+1,nodes)),
+        serde_json::Value::Object(_)=>false,
+    }
+}
+
+pub(crate) fn bind_neutral_plan(cli:&File,version:&str,source:&[u8],scope:[u8;32])->Option<[u8;32]>{
+    let executable=PathBuf::from(format!("/proc/self/fd/{}",cli.as_raw_fd()));
+    let out=run_tool(&executable,source,&AtomicBool::new(false),Instant::now()+PASS_TIME,Some(version)).ok()?;
+    let plan:LiteralPlan=serde_json::from_slice(&out).ok()?;
+    let mut nodes=0;
+    if plan.schema!=1||!matches!(plan.shape.as_str(),"combined-candidate"|"split-candidate")||
+        !valid_literal(&plan.state,0,&mut nodes){
+        return None
+    }
+    let mut digest=Sha256::new();
+    digest.update(b"TENSEKAI-LITERAL-PLAN-v1");
+    digest.update(scope);
+    digest.update(Sha256::digest(source));
+    digest.update(out);
+    Some(digest.finalize().into())
 }
 
 pub(crate) struct Shadow{stop:Arc<AtomicBool>,worker:Option<JoinHandle<()>>,
