@@ -55,13 +55,14 @@ with tempfile.TemporaryDirectory(prefix="tensekai-managed-pins-") as temp:
             scope.flush()
             fcntl.fcntl(fd, fcntl.F_ADD_SEALS, fcntl.F_SEAL_WRITE | fcntl.F_SEAL_GROW | fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_SEAL)
             master, satellite = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)
+            receive, offer = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)
             log_path = OUT / f"managed-pins-{case}.log"
-            with master, satellite, log_path.open("wb") as log, cli.open("rb") as parser:
+            with master, satellite, receive, offer, log_path.open("wb") as log, cli.open("rb") as parser:
                 env = dict(os.environ, PHRUNNER_HANDOFF_READY_ACK="1", TENSEKAI_MANAGED_SCOPE_FD=str(fd),
-                           TENSEKAI_MANAGED_CLI_FD=str(parser.fileno()))
+                           TENSEKAI_MANAGED_CLI_FD=str(parser.fileno()),TENSEKAI_MANAGED_PLAN_OFFER_FD=str(offer.fileno()))
                 proc = subprocess.Popen(
                     [BIN, "--handoff-fd", str(satellite.fileno()), "--config", cfg],
-                    env=env, pass_fds=(fd, satellite.fileno(), parser.fileno()), stdout=log, stderr=subprocess.STDOUT,
+                    env=env, pass_fds=(fd, satellite.fileno(), parser.fileno(), offer.fileno()), stdout=log, stderr=subprocess.STDOUT,
                 )
                 try:
                     expected = f"TENSEKAI_MANAGED_FILE_PINS_{result}" + (" inputs=sealed" if result == "OK" else "")
@@ -77,6 +78,22 @@ with tempfile.TemporaryDirectory(prefix="tensekai-managed-pins-") as temp:
                     else:
                         raise AssertionError(log_path.read_text())
                     assert not marker.exists()
+                    if case == "matching":
+                        receive.settimeout(2)
+                        packet=receive.recv(8192)
+                        assert packet[:8]==b"TNSPLAN1" and packet[8:40]==b"A"*32
+                        assert packet[40:72]==hashlib.sha256(entry.read_bytes()).digest()
+                        size=int.from_bytes(packet[72:74],"big")
+                        assert len(packet)==74+size+32
+                        assert hashlib.sha256(packet[:-32]).digest()==packet[-32:]
+                        assert json.loads(packet[74:-32])["state"]==["ready",1]
+                    else:
+                        receive.settimeout(.2)
+                        try:
+                            packet=receive.recv(8192)
+                        except TimeoutError:
+                            packet=None
+                        assert packet is None, "refused entrypoint published a plan"
                 finally:
                     if proc.poll() is None:
                         proc.send_signal(signal.SIGTERM)
@@ -87,3 +104,4 @@ with tempfile.TemporaryDirectory(prefix="tensekai-managed-pins-") as temp:
                             proc.wait()
     print("TENSEKAI_MANAGED_SATELLITE_PINS_OK")
     print("TENSEKAI_MANAGED_NEUTRAL_SEALED_PLAN_OK")
+    print("TENSEKAI_MANAGED_PLAN_OFFER_SCOPED_OK")

@@ -855,7 +855,7 @@ fn worker_has_tls(config:&Path)->Result<bool>{
 // launcher only reads protected admin files, never the entrypoint/dependencies
 // listed in the manifest. Their expected hashes are not execution licenses.
 fn prepare_managed_scope(site:&Site,config:&Path,catalog:&Catalog,worker:&toml::Value,
-    runtime:&Path,version:Option<&str>,extensions:&str)->Result<Option<std::fs::File>>{
+    runtime:&Path,version:Option<&str>,extensions:&str)->Result<Option<(std::fs::File,[u8;32],[u8;32])>>{
     if site.deploy.is_none()||site.uid.is_none()||site.gid.is_none(){return Ok(None)}
     let manifest_path=config.with_extension("isekai-scope.toml");
     match std::fs::symlink_metadata(&manifest_path){
@@ -899,7 +899,8 @@ fn prepare_managed_scope(site:&Site,config:&Path,catalog:&Catalog,worker:&toml::
         config_sha256:&config_sha256,php_version:version,ini_sha256:&ini_sha256,
         extensions:&extension_identity,hosts:&site.hosts,
     };
-    Ok(Some(crate::managed_scope_wire::seal(manifest.bind(&identity,launch_id),manifest_text.as_bytes())?))
+    let scope=manifest.bind(&identity,launch_id);
+    Ok(Some((crate::managed_scope_wire::seal(scope,manifest_text.as_bytes())?,scope,manifest.entrypoint_digest())))
 }
 
 fn launch(site:&Site,config:&Path,catalog:&Catalog,stop:&AtomicBool,group:Option<&cgroup::Group>,downloads:Option<&Arc<SiteBroker>>)->Result<(Child,Arc<UnixDatagram>,Option<GenerationHandle>)>{
@@ -921,7 +922,7 @@ fn launch(site:&Site,config:&Path,catalog:&Catalog,stop:&AtomicBool,group:Option
         Ok(scope)=>scope,
         Err(_)=>{eprintln!("TENSEKAI_MANAGED_SCOPE_UNAVAILABLE retained=classic-admission");None}
     };
-    let admission_scope_fd=admission_scope.as_ref().map(|f|f.as_raw_fd());
+    let admission_scope_fd=admission_scope.as_ref().map(|(f,_,_)|f.as_raw_fd());
     let admission_cli=if admission_scope.is_some(){
         (||->Result<Option<std::fs::File>>{
             use std::os::unix::fs::OpenOptionsExt;
@@ -932,6 +933,10 @@ fn launch(site:&Site,config:&Path,catalog:&Catalog,stop:&AtomicBool,group:Option
         })().unwrap_or_else(|_|{eprintln!("TENSEKAI_MANAGED_PARSER_UNAVAILABLE");None})
     }else{None};
     let admission_cli_fd=admission_cli.as_ref().map(|f|f.as_raw_fd());
+    let plan_channel=admission_scope.as_ref().filter(|_|admission_cli_fd.is_some()).and_then(|(_,scope,source)|{
+        UnixDatagram::pair().ok().map(|(parent,child)|(parent,child,*scope,*source))
+    });
+    let plan_fd=plan_channel.as_ref().map(|(_,child,_,_)|child.as_raw_fd());
     if site.validate_portable_ini{
         validate_portable_ini(&runtime,expected_php.as_deref().ok_or("INI guard requires exact runtime version")?,config)?;
     }
@@ -961,6 +966,7 @@ fn launch(site:&Site,config:&Path,catalog:&Catalog,stop:&AtomicBool,group:Option
         if let Some(fd)=quic_fd{cmd.env("PHRUNNER_QUIC_RELAY_FD",fd.to_string());}
         if let Some(fd)=admission_scope_fd{cmd.env("TENSEKAI_MANAGED_SCOPE_FD",fd.to_string());}
         if let Some(fd)=admission_cli_fd{cmd.env("TENSEKAI_MANAGED_CLI_FD",fd.to_string());}
+        if let Some(fd)=plan_fd{cmd.env("TENSEKAI_MANAGED_PLAN_OFFER_FD",fd.to_string());}
         if let Some(state_fd)=state_fd{cmd.env("PHRUNNER_SAKERFILE_STATE_FD",state_fd.to_string());}
         if let Some(version)=&expected_php{cmd.env("PHRUNNER_EXPECTED_PHP_VERSION",version);}
         if !managed_extensions.is_empty(){cmd.env("PHRUNNER_MANAGED_EXTENSIONS",managed_extensions);}
@@ -997,10 +1003,19 @@ fn launch(site:&Site,config:&Path,catalog:&Catalog,stop:&AtomicBool,group:Option
              if let Some(fd)=quic_fd{if libc::fcntl(fd,libc::F_SETFD,0)<0{return Err(io::Error::last_os_error())}}
             if let Some(fd)=admission_scope_fd{if libc::fcntl(fd,libc::F_SETFD,0)<0{return Err(io::Error::last_os_error())}}
             if let Some(fd)=admission_cli_fd{if libc::fcntl(fd,libc::F_SETFD,0)<0{return Err(io::Error::last_os_error())}}
+            if let Some(fd)=plan_fd{if libc::fcntl(fd,libc::F_SETFD,0)<0{return Err(io::Error::last_os_error())}}
             Ok(())
         });}
         let mut child=cmd.spawn()?;
         drop(admission_scope);drop(admission_cli);
+        if let Some((parent,child_end,scope,source))=plan_channel{
+            drop(child_end);
+            let _=std::thread::Builder::new().name("tensekai-managed-plan-offer".into()).spawn(move||{
+                if crate::managed_plan_wire::Offer::receive(parent,scope,source).is_ok(){
+                    eprintln!("TENSEKAI_MANAGED_PLAN_OFFER_RECEIVED readiness=unverified");
+                }
+            });
+        }
          let quic=quic.map(|(handle,client)|{drop(client);handle});
         if let Some((server,client))=download_channel{
             drop(client);

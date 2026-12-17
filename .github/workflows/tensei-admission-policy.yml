@@ -10,6 +10,7 @@ on:
       - 'src/admission_watch.rs'
       - 'src/fixture_readiness.rs'
       - 'src/managed_scope_wire.rs'
+      - 'src/managed_plan_wire.rs'
       - 'src/deployment_scope.rs'
       - 'master/src/supervisor.rs'
       - 'src/admission_shadow.rs'
@@ -60,3 +61,4 @@ jobs:
           set -euo pipefail
           cargo test --manifest-path master/Cargo.toml --target-dir target/master-scope admission_scope::
           cargo test --manifest-path master/Cargo.toml --target-dir target/master-scope managed_scope_wire::
+          cargo test --manifest-path master/Cargo.toml --target-dir target/master-scope managed_plan_wire::

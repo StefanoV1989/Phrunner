@@ -19,6 +19,7 @@ mod deploy_control;
 mod admission_watch;
 mod admission_shadow;
 mod managed_scope_wire;
+mod managed_plan_wire;
 #[allow(dead_code)]
 mod deployment_scope;
 #[cfg(feature="experimental-ci-snapshot-bridge")]
@@ -879,7 +880,9 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
         Some(sock)
     }else{None};
     let managed_cli_arg=std::env::var("TENSEKAI_MANAGED_CLI_FD").ok();
+    let offer_arg=std::env::var("TENSEKAI_MANAGED_PLAN_OFFER_FD").ok();
     std::env::remove_var("TENSEKAI_MANAGED_CLI_FD");
+    std::env::remove_var("TENSEKAI_MANAGED_PLAN_OFFER_FD");
     let managed_scope=if let Some(value)=std::env::var_os("TENSEKAI_MANAGED_SCOPE_FD"){
         std::env::remove_var("TENSEKAI_MANAGED_SCOPE_FD");
         let scope=handoff_sock.as_ref().zip(value.to_str()).and_then(|(handoff,value)|
@@ -891,7 +894,9 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
             let handoff=std::os::fd::AsRawFd::as_raw_fd(handoff_sock.as_ref().expect("verified scope handoff"));
             let scope_fd=value.to_str().and_then(|s|s.parse().ok()).unwrap_or(-1);
             let cli=managed_cli_arg.as_deref().and_then(|s|admission_shadow::pinned_cli(s,&[handoff,scope_fd]).ok());
-            (scope,cli)
+            let cli_fd=cli.as_ref().map(std::os::fd::AsRawFd::as_raw_fd).unwrap_or(-1);
+            let offer=offer_arg.as_deref().and_then(|s|managed_plan_wire::inherited(s,&[handoff,scope_fd,cli_fd]).ok());
+            (scope,cli,offer)
         })
     }else{None};
     let public_tls=match std::env::var_os("PHRUNNER_PUBLIC_TLS_HANDOFF"){
@@ -983,7 +988,7 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
     let inspector_php=std::env::var_os("TENSEKAI_EXPERIMENTAL_INSPECTOR_PHP").map(PathBuf::from);
     std::env::remove_var("TENSEKAI_EXPERIMENTAL_INSPECTOR_PHP");
     if inspector_php.is_some()&&handoff_sock.is_some(){return Err("admission observer shadow is standalone only".into())}
-    if let Some((scope,cli))=managed_scope{
+    if let Some((scope,cli,channel))=managed_scope{
         let root=root.clone();
         let version=php_version.to_owned();
         // Diagnostic only. No HTTP probes and nothing in this thread can
@@ -1000,8 +1005,15 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
                     eprintln!("TENSEKAI_MANAGED_FILE_PINS_OK inputs=sealed readiness=unverified");
                     if let Some(cli)=cli{
                         let plan=admission_shadow::bind_neutral_plan(&cli,&version,&entry,scope.scope);
-                        if plan.is_some()&&inputs.still_current(&root){
-                            eprintln!("TENSEKAI_MANAGED_NEUTRAL_PLAN_OK readiness=unverified");
+                        if let Some(plan)=plan.filter(|_|inputs.still_current(&root)){
+                            if let Some(channel)=channel{
+                                match plan.send(channel){
+                                    Ok(())=>eprintln!("TENSEKAI_MANAGED_NEUTRAL_PLAN_OK readiness=unverified"),
+                                    Err(_)=>eprintln!("TENSEKAI_MANAGED_PLAN_OFFER_UNAVAILABLE retained=classic-admission"),
+                                }
+                            }else{
+                                eprintln!("TENSEKAI_MANAGED_NEUTRAL_PLAN_OK readiness=unverified");
+                            }
                         }else{eprintln!("TENSEKAI_MANAGED_NEUTRAL_PLAN_REFUSED retained=classic-admission");}
                     }
                 }else{eprintln!("TENSEKAI_MANAGED_FILE_PINS_REFUSED retained=classic-admission");}

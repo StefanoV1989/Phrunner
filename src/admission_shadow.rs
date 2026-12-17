@@ -100,7 +100,7 @@ fn valid_literal(value:&serde_json::Value,depth:usize,nodes:&mut usize)->bool{
     }
 }
 
-pub(crate) fn bind_neutral_plan(cli:&File,version:&str,source:&[u8],scope:[u8;32])->Option<[u8;32]>{
+pub(crate) fn bind_neutral_plan(cli:&File,version:&str,source:&[u8],scope:[u8;32])->Option<crate::managed_plan_wire::Offer>{
     let executable=PathBuf::from(format!("/proc/self/fd/{}",cli.as_raw_fd()));
     let out=run_tool(&executable,source,&AtomicBool::new(false),Instant::now()+PASS_TIME,Some(version)).ok()?;
     let plan:LiteralPlan=serde_json::from_slice(&out).ok()?;
@@ -109,12 +109,7 @@ pub(crate) fn bind_neutral_plan(cli:&File,version:&str,source:&[u8],scope:[u8;32
         !valid_literal(&plan.state,0,&mut nodes){
         return None
     }
-    let mut digest=Sha256::new();
-    digest.update(b"TENSEKAI-LITERAL-PLAN-v1");
-    digest.update(scope);
-    digest.update(Sha256::digest(source));
-    digest.update(out);
-    Some(digest.finalize().into())
+    Some(crate::managed_plan_wire::Offer{scope,source:Sha256::digest(source).into(),plan:out})
 }
 
 pub(crate) struct Shadow{stop:Arc<AtomicBool>,worker:Option<JoinHandle<()>>,

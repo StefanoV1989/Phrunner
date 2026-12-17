@@ -46,6 +46,14 @@ impl Manifest{
             .chain(self.dependencies.iter().map(|(p,d)|(p.as_path(),d.as_str())))
     }
 
+    pub(crate) fn entrypoint_digest(&self)->[u8;32]{
+        let mut out=[0;32];
+        for (i,value) in out.iter_mut().enumerate(){
+            *value=u8::from_str_radix(&self.entrypoint_sha256[i*2..i*2+2],16).expect("validated source digest");
+        }
+        out
+    }
+
     pub(crate) fn runtime_digest(&self)->&str{&self.runtime_sha256}
 
     pub(crate) fn verify_route<'a>(&self,public:&Path,urls:impl IntoIterator<Item=&'a str>)->io::Result<()>{

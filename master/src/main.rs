@@ -7,6 +7,8 @@ mod supervisor;
 mod admission_scope;
 #[path="../../src/managed_scope_wire.rs"]
 mod managed_scope_wire;
+#[path="../../src/managed_plan_wire.rs"]
+mod managed_plan_wire;
 // Process-manager foundation; executor/control plane wired in subsequent batches.
 #[allow(dead_code)]
 mod process_manager;
