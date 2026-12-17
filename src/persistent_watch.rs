@@ -185,6 +185,8 @@ impl Watcher{
         Ok(Self{stop,thread:Some(thread),refresh})
     }
 
+    pub(crate) fn refresh_ticket(&self)->u64{self.refresh.version()}
+
     // In-process only. Passing a directory and authenticating the caller
     // belongs to the supervisor, not to this tenant-local object.
     #[allow(dead_code)]

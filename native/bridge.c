@@ -947,8 +947,9 @@ static void pr_phase_dump(void){
     pr_phase_enabled=0;
 }
 #endif
-static int pr_execute_classic(const pr_request *req,pr_response *res,int *lifecycle_observed) {
+static int pr_execute_classic(const pr_request *req,pr_response *res,int *lifecycle_observed,int deploy_action,int *deploy_ready) {
     if(lifecycle_observed)*lifecycle_observed=0;
+    if(deploy_ready)*deploy_ready=0;
     pr_context context={req,res,0,0,0};
     pr_auto_once_completed=0;pr_auto_dispatched=0;
     volatile int started=0, failed=0;
@@ -979,6 +980,9 @@ static int pr_execute_classic(const pr_request *req,pr_response *res,int *lifecy
                 if(pr_auto_generation>1&&!pr_invalidate_cached_code()){failed=1;goto auto_classic_done;}
                 pr_auto_seen_generation=pr_auto_generation;
             }
+            if(deploy_action==2&&!pr_invalidate_cached_code()){failed=1;goto auto_classic_done;}
+            if(deploy_action==1)php_clear_stat_cache(1,NULL,0);
+            if(deploy_ready)*deploy_ready=1;
             zend_file_handle file;
             zend_stream_init_filename(&file,req->script);
             context.allow_stream=1;
@@ -1037,7 +1041,11 @@ auto_classic_done:;
     return res->failed ? -1 : 0;
 }
 int pr_execute(const pr_request *req,pr_response *res) {
-    return pr_execute_classic(req,res,NULL);
+    return pr_execute_classic(req,res,NULL,0,NULL);
+}
+// Called only by the opt-in standalone worker gate, not by discovery.
+int pr_execute_deploy(const pr_request *req,pr_response *res,int action,int *ready){
+    return pr_execute_classic(req,res,NULL,action,ready);
 }
 void pr_free(pr_response *res) {
     free(res->body); free(res->headers);
@@ -3430,7 +3438,7 @@ int pr_auto_execute(const pr_request *req,pr_response *res,uint64_t generation,i
     }
     if(!eligible){
         pr_auto_forget();
-        return pr_execute_classic(req,res,lifecycle_observed);
+        return pr_execute_classic(req,res,lifecycle_observed,0,NULL);
     }
     if(!persistent_started){
         memset(res,0,sizeof(*res));res->status=500;
@@ -3442,7 +3450,7 @@ int pr_auto_execute(const pr_request *req,pr_response *res,uint64_t generation,i
             pr_auto_forget();
             // Only pre-execution declaration rejection may fall back.
             // No PHP handler was executed, so no application replay.
-            if(rejected)return pr_execute_classic(req,res,lifecycle_observed);
+            if(rejected)return pr_execute_classic(req,res,lifecycle_observed,0,NULL);
             res->failed=1;res->execution_failed=1;
             return -1;
         }

@@ -86,6 +86,7 @@ extern "C" {
     fn pr_thread_init();
     fn pr_thread_shutdown();
     fn pr_execute(req: *const NativeRequest, res: *mut NativeResponse) -> c_int;
+    fn pr_execute_deploy(req:*const NativeRequest,res:*mut NativeResponse,action:c_int,ready:*mut c_int)->c_int;
     fn pr_free(res: *mut NativeResponse);
     fn pr_persistent_execute(req:*const NativeRequest,res:*mut NativeResponse,bootstrap:*const c_char,generation:u64)->c_int;
     fn pr_auto_execute(req:*const NativeRequest,res:*mut NativeResponse,generation:u64,lifecycle_observed:*mut c_int)->c_int;
@@ -124,6 +125,7 @@ fn copy_bytes(p:*mut u8,n:usize)->Vec<u8>{
 struct MarshalScratch {
     bytes:Vec<u8>,
     vars:Vec<Var>,
+    deploy_seen:u64,
 }
 fn push_c(bytes:&mut Vec<u8>, s:&str)->*const c_char{
     let offset=bytes.len();
@@ -133,7 +135,14 @@ fn push_c(bytes:&mut Vec<u8>, s:&str)->*const c_char{
     bytes.push(0);
     bytes.as_ptr().wrapping_add(offset).cast()
 }
-fn execute(job:&Job, stream:&mut streaming::State, profile:Option<&mut sapi_profile::Profile>, persistent:Option<&Persistent>, scratch:&mut MarshalScratch)->Reply {
+fn execute(job:&Job, stream:&mut streaming::State, profile:Option<&mut sapi_profile::Profile>, persistent:Option<&Persistent>, deploy:Option<&deploy_control::OpcodeGate>, scratch:&mut MarshalScratch)->Reply {
+    let admission=match deploy{
+        Some(gate)=>match gate.enter(){
+            Some(admission)=>Some(admission),
+            None=>return plain(StatusCode::SERVICE_UNAVAILABLE,"Deployment refresh pending"),
+        },
+        None=>None,
+    };
     let start=profile.as_ref().map(|_|Instant::now());
     let fields=[&job.method,&job.uri,&job.query,&job.content_type,&job.cookie,&job.authorization];
     let size=fields.iter().map(|s|s.len()+1).sum::<usize>()+
@@ -168,7 +177,26 @@ fn execute(job:&Job, stream:&mut streaming::State, profile:Option<&mut sapi_prof
             }
             rc
         }else{unsafe{pr_persistent_execute(&req,&mut out,p.bootstrap.as_ptr(),generation)}}
-    }else{unsafe{pr_execute(&req,&mut out)}};
+    }else{
+        let (ticket,action)=match admission.as_ref(){
+            Some(deploy_control::Admission::Refresh(ticket,_))=>(*ticket,2),
+            Some(deploy_control::Admission::Current(ticket,_)) if *ticket!=scratch.deploy_seen=>(*ticket,1),
+            _=>(0,0),
+        };
+        if action==0{unsafe{pr_execute(&req,&mut out)}}else{
+            let mut ready=0;
+            let rc=unsafe{pr_execute_deploy(&req,&mut out,action,&mut ready)};
+            if ready!=1{
+                scratch.bytes.fill(0);scratch.vars.clear();
+                unsafe{pr_free(&mut out)};
+                return plain(StatusCode::SERVICE_UNAVAILABLE,"PHP code cache refresh unavailable");
+            }
+            if action==2{deploy.expect("deploy gate").publish(ticket)}
+            scratch.deploy_seen=ticket;
+            rc
+        }
+    };
+    drop(admission);
     let returned=profile.as_ref().map(|_|Instant::now());
     // No request credentials remain in the live reusable arena after FFI.
     scratch.bytes.fill(0);
@@ -974,6 +1002,7 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
             #[cfg(feature="experimental-ci-snapshot-bridge")]
             ci_snapshot_bridge:None}))
     }else{None};
+    if deploy_socket.is_some()&&persistent.is_some(){return Err("standalone deploy control currently requires Classic".into())}
     let manifest=std::env::var("PHRUNNER_MANAGED_EXTENSIONS").unwrap_or_default();
     std::env::remove_var("PHRUNNER_MANAGED_EXTENSIONS");
     if manifest.len()>100*1024{return Err("managed extension manifest too large".into())}
@@ -1033,6 +1062,7 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
         return Err("Fixed32 MySQL gate requires native Warm, one pinned-key physical MySQL profile, synchronous reset/read, keepalive disabled and no legacy PostgreSQL profile".into())
     }
     if experimental_fixed32 {
+        if deploy_socket.is_some(){return Err("standalone deploy control currently requires Classic".into())}
         if !cfg!(feature="experimental-fixed32"){return Err("Fixed32 requires an explicitly patched experimental build".into())}
         if !php_enabled||!(1..=4).contains(&threads)||inflight!=threads*isekai_count||!local.ip().is_loopback()||handoff_sock.is_some()||tls.is_some()||(persistent.is_some()&&!inline_persistent)||!managed.is_empty()||proxy.is_some()||private_delivery.is_some()
             ||std::env::var_os("SAKER_EXPERIMENTAL_ISEKAI_IO").is_some()||std::env::var_os("PHRUNNER_SAPI_PROFILE").is_some()
@@ -1113,6 +1143,9 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
             qualified_generation:p.generation()?,observed:AtomicU64::new(0),script:script.filename.clone()});
         p.ci_snapshot_bridge=Some(bridge.clone());Some(bridge)
     }else{None};
+    let deploy_gate=if deploy_control.is_some(){
+        persistent_watcher.as_ref().map(|w|Arc::new(deploy_control::OpcodeGate::new(w.clone())))
+    }else{None};
     let rt=tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
     if let Some(registry)=private_delivery.as_ref().and_then(|p|p.ghosts.clone()){
         rt.spawn(async move{
@@ -1160,7 +1193,7 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
     let experimental_io=std::env::var("SAKER_EXPERIMENTAL_ISEKAI_IO").as_deref()==Ok("1");
     let experimental_db=if experimental_io{let _entered=rt.enter();isekai_io::DbPools::from_env()?}else{None};
     for i in 0..threads{
-        let rx=rx.clone();let runtime=rt.handle().clone();let persistent=persistent.clone();let experimental_db=experimental_db.clone();
+        let rx=rx.clone();let runtime=rt.handle().clone();let persistent=persistent.clone();let experimental_db=experimental_db.clone();let deploy_gate=deploy_gate.clone();
         #[cfg(feature="experimental-fixed32")]
         let (fixed_ready_tx,fixed_ready_rx)=std::sync::mpsc::sync_channel::<()>(1);
         workers.push(std::thread::Builder::new().name(format!("php-{i}")).spawn(move||{
@@ -1180,7 +1213,7 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
                     requests=requests.wrapping_add(1);
                     let mut stream=streaming::State::new(reply,job._admission.clone(),runtime.clone());
                     let io_owner=if experimental_io{Some(isekai_io::RequestGuard::begin_with_db(runtime.clone(),experimental_db.clone()).expect("Isekai I/O scope"))}else{None};
-                    let r=execute(&job,&mut stream,if sampled{Some(&mut stats)}else{None},persistent.as_deref(),&mut scratch);
+                    let r=execute(&job,&mut stream,if sampled{Some(&mut stats)}else{None},persistent.as_deref(),deploy_gate.as_deref(),&mut scratch);
                     drop(io_owner);
                     if let Some(reply)=stream.reply.take(){let _=reply.send(r);}
                 }

@@ -7,7 +7,7 @@ use std::{
     net::Shutdown,
     os::{fd::AsRawFd, unix::{ffi::OsStrExt, fs::{FileTypeExt, MetadataExt, PermissionsExt}, net::{UnixListener, UnixStream}}},
     path::{Path, PathBuf},
-    sync::{Arc, atomic::{AtomicBool, Ordering}},
+    sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard, atomic::{AtomicBool, AtomicU64, Ordering}},
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
@@ -73,6 +73,34 @@ fn handle(mut stream:UnixStream,root:&Path,watcher:&Watcher)->io::Result<()>{
         r
     };
     stream.write_all(&response)
+}
+
+// Opt-in standalone PHP dispatch gate. An acknowledged refresh never waits
+// for handlers already running. The first new generation is admitted only
+// after those handlers drain and PHP reports that its opcode cache is fenced.
+pub(crate) struct OpcodeGate{
+    lock:RwLock<()>,
+    applied:AtomicU64,
+    watcher:Arc<Watcher>,
+}
+#[allow(dead_code)] // Guards pin scope through PHP teardown.
+pub(crate) enum Admission<'a>{
+    Current(u64,RwLockReadGuard<'a,()>),
+    Refresh(u64,RwLockWriteGuard<'a,()>),
+}
+impl OpcodeGate{
+    pub(crate) fn new(watcher:Arc<Watcher>)->Self{
+        Self{lock:RwLock::new(()),applied:AtomicU64::new(0),watcher}
+    }
+    pub(crate) fn enter(&self)->Option<Admission<'_>>{
+        let reader=self.lock.try_read().ok()?;
+        let expected=self.watcher.refresh_ticket();
+        if self.applied.load(Ordering::Acquire)==expected{return Some(Admission::Current(expected,reader))}
+        drop(reader);
+        let writer=self.lock.try_write().ok()?;
+        Some(Admission::Refresh(self.watcher.refresh_ticket(),writer))
+    }
+    pub(crate) fn publish(&self,ticket:u64){self.applied.store(ticket,Ordering::Release);}
 }
 
 struct SocketFile{_directory:File,path:PathBuf,dev:u64,ino:u64}
@@ -184,12 +212,23 @@ mod tests{
         let watcher=Arc::new(Watcher::start(a.clone(),vec![],generation.clone(),cache.clone(),false).unwrap());
         let socket=private.join("deploy.sock");
         let control=Control::start(&socket,a.clone(),watcher.clone()).unwrap();
+        let gate=OpcodeGate::new(watcher.clone());
+        let old_handler=gate.enter().expect("original generation");
+        assert!(matches!(&old_handler,Admission::Current(0,_)));
         assert!(Control::start(&socket,a.clone(),watcher).is_err());
         let old=cache.epoch().unwrap();
         assert!(client(&b,&socket).is_err());
         assert_eq!(cache.epoch(),Some(old));
         assert_eq!(client(&a,&socket).unwrap(),1);
         assert_ne!(cache.epoch(),Some(old));
+        assert!(gate.enter().is_none(),"no new PHP while the old handler drains");
+        drop(old_handler);
+        let refresh=gate.enter().expect("exclusive refresh");
+        assert!(matches!(&refresh,Admission::Refresh(1,_)));
+        assert!(gate.enter().is_none());
+        gate.publish(1);
+        drop(refresh);
+        assert!(matches!(gate.enter(),Some(Admission::Current(1,_))));
         let start=Instant::now();
         while generation.load(Ordering::Acquire)!=2{
             assert!(start.elapsed()<Duration::from_secs(5));

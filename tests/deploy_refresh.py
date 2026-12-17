@@ -25,7 +25,9 @@ with tempfile.TemporaryDirectory(prefix="tensekai-deploy-") as temp:
     public = app / "public"
     public.mkdir(parents=True)
     sock = private / "deploy.sock"
-    (public / "index.php").write_text("<?php echo 'old';")
+    (public / "index.php").write_text("<?php echo 'old-'; require dirname(__DIR__) . '/included.php';")
+    included = app / "included.php"
+    included.write_text("<?php echo 'include-old';")
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
         port = listener.getsockname()[1]
@@ -60,7 +62,7 @@ with tempfile.TemporaryDirectory(prefix="tensekai-deploy-") as temp:
             while time.monotonic() < deadline:
                 assert proc.poll() is None, log_path.read_text()
                 try:
-                    if sock.is_socket() and get() == (200, b"old"):
+                    if sock.is_socket() and get() == (200, b"old-include-old"):
                         break
                 except OSError:
                     pass
@@ -69,13 +71,20 @@ with tempfile.TemporaryDirectory(prefix="tensekai-deploy-") as temp:
                 raise AssertionError(log_path.read_text())
 
             assert refresh(unrelated).returncode != 0
-            next_release = public / "index.new"
-            next_release.write_text("<?php echo 'new';")
-            next_release.replace(public / "index.php")
+            for target, content in (
+                (public / "index.php", "<?php echo 'new-'; require dirname(__DIR__) . '/included.php';"),
+                (included, "<?php echo 'include-new';"),
+            ):
+                replacement = target.with_suffix(".next")
+                replacement.write_text(content)
+                previous = target.stat()
+                os.utime(replacement, ns=(previous.st_atime_ns, previous.st_mtime_ns))
+                replacement.replace(target)
             result = refresh(app)
             assert result.returncode == 0, result.stderr
             assert json.loads(result.stdout) == {"status": "accepted", "ticket": 1}
-            assert get() == (200, b"new")
+            observed = get()
+            assert observed == (200, b"new-include-new"), (observed, log_path.read_text())
             deadline = time.monotonic() + 5
             while "SAKER_PERSISTENT_GENERATION epoch=" not in log_path.read_text():
                 assert time.monotonic() < deadline, log_path.read_text()
