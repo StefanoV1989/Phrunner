@@ -149,6 +149,8 @@ static void pr_log(const char *message, int type) {
 static int pr_inline_mode;
 static __thread int pr_registration_open;
 static __thread int pr_auto_registered;
+static __thread unsigned pr_auto_once_completed;
+static __thread int pr_auto_dispatched;
 static __thread int pr_auto_candidate,pr_auto_bootstrap,pr_auto_bootstrap_rejected;
 static __thread char *pr_auto_path;
 static __thread uint64_t pr_auto_generation,pr_auto_eligible_generation,pr_auto_seen_generation;
@@ -228,6 +230,15 @@ ZEND_BEGIN_ARG_INFO_EX(arginfo_phrunner_on_request, 0, 0, 1)
     ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, native_http, _IS_BOOL, 0, "false")
 ZEND_END_ARG_INFO()
 
+/* Available only during the real Classic discovery request. This is
+ * not a neutral bootstrap, snapshot proof, or eligibility to use ISEKAI. */
+ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_tensekai_classic_discovery,0,0,_IS_BOOL,0)
+ZEND_END_ARG_INFO()
+PHP_FUNCTION(tensekai_classic_discovery) {
+    ZEND_PARSE_PARAMETERS_NONE();
+    RETURN_BOOL(pr_inline_mode==2&&pr_registration_open&&!pr_auto_bootstrap&&ctx());
+}
+
 PHP_FUNCTION(phrunner_run_once) {
     zval *callback;
     ZEND_PARSE_PARAMETERS_START(1,1)
@@ -246,6 +257,8 @@ PHP_FUNCTION(phrunner_run_once) {
         RETURN_THROWS();
     }
     if (EG(exception)) RETURN_THROWS();
+    if(pr_inline_mode==2&&!pr_auto_bootstrap&&pr_registration_open&&pr_auto_once_completed<2)
+        ++pr_auto_once_completed;
 }
 
 /* First-real-request compatibility boundary. Execute once under the
@@ -334,6 +347,7 @@ PHP_FUNCTION(phrunner_on_request) {
             if(!EG(exception))zend_throw_error(NULL,"Invalid automatic callback response");
             RETURN_THROWS();
         }
+        pr_auto_dispatched=1;
         pr_auto_candidate=eligible;
         RETURN_NULL();
     }
@@ -719,6 +733,7 @@ static const zend_function_entry pr_inline_functions[] = {
     PHP_FE(server_create_download,arginfo_server_create_download)
     PHP_FE(server_create_download_from_data,arginfo_server_create_download_from_data)
     PHP_FE(server_revoke_download,arginfo_server_revoke_download)
+    PHP_FE(tensekai_classic_discovery,arginfo_tensekai_classic_discovery)
     PHP_FE(phrunner_run_once,arginfo_phrunner_callback)
     PHP_FE(phrunner_on_request,arginfo_phrunner_on_request)
     PHP_FALIAS(saker_run_once,phrunner_run_once,arginfo_phrunner_callback)
@@ -934,6 +949,7 @@ static void pr_phase_dump(void){
 #endif
 int pr_execute(const pr_request *req, pr_response *res) {
     pr_context context={req,res,0,0,0};
+    pr_auto_once_completed=0;pr_auto_dispatched=0;
     volatile int started=0, failed=0;
     memset(res,0,sizeof(*res)); res->status=200;
     pr_diagnostic_mode=req->diagnostic_mode;
@@ -1004,6 +1020,10 @@ auto_classic_done:;
     res->execution_failed=failed?1:0;
     if (failed && context.streaming) res->failed=1;
     if (failed && res->status<400) res->status=500;
+    if(pr_inline_mode==2&&pr_auto_once_completed==1&&pr_auto_dispatched&&
+       !failed&&!res->failed&&!context.streaming&&res->status>=200&&res->status<300)
+        fprintf(stderr,"TENSEKAI_CLASSIC_LIFECYCLE_OBSERVED\n");
+    pr_auto_once_completed=0;pr_auto_dispatched=0;
     /* A redirect or a streamed response does not qualify this entrypoint
      * for resident dispatch. Only a completed buffered 2xx discovery does. */
     if(pr_inline_mode==2&&pr_auto_candidate&&!failed&&!res->failed&&

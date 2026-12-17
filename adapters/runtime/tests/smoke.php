@@ -6,7 +6,8 @@ require __DIR__.'/../src/Runtime.php';
 function tensekai_once(callable $callback): mixed { throw new LogicException('spoofed bootstrap invoked'); }
 function tensekai_request(callable $callback, bool $native = false): void { throw new LogicException('spoofed request invoked'); }
 function check(bool $ok,string $message):void{if(!$ok)throw new RuntimeException($message);}
-putenv('TENSEKAI_RUNTIME_MODE=classic');
+function tensekai_classic_discovery(): bool { throw new LogicException('spoofed discovery invoked'); }
+putenv('TENSEKAI_RUNTIME_MODE');
 $_SERVER=['REQUEST_METHOD'=>'POST','REQUEST_URI'=>'/users','HTTP_X_FIXTURE'=>'test'];
 $GLOBALS['bootstrap_count']=$GLOBALS['dispatch_count']=0;
 ob_start();

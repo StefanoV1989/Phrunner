@@ -59,7 +59,18 @@ final class Runtime
 
     private static function mode(?string $mode): string
     {
-        $mode ??= getenv('TENSEKAI_RUNTIME_MODE') ?: 'classic';
+        $configured = $mode ?? getenv('TENSEKAI_RUNTIME_MODE');
+        if ($mode === null && ($configured === false || $configured === '')) {
+            // These callbacks still run in the real Classic request. The
+            // native probe signals registration context, not ISEKAI admission.
+            $probe = 'tensekai_classic_discovery';
+            return function_exists($probe)
+                && (new \ReflectionFunction($probe))->isInternal()
+                && $probe()
+                && self::nativeApi() !== null
+                ? 'isekai' : 'classic';
+        }
+        $mode = $configured;
         if (!in_array($mode, ['classic','isekai'], true)) {
             throw new \InvalidArgumentException('Unknown runtime mode');
         }
