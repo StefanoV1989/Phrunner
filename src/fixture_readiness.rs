@@ -248,4 +248,17 @@ mod tests{
             assert_eq!(read_from_owner(reader, &expected).is_ok(), !changed);
         }
     }
+    #[test]
+    fn private_receipt_cannot_be_used_as_a_tcp_receipt(){
+        for private in [false,true]{
+            let (sender,reader)=UnixStream::pair().unwrap();
+            write(sender,&Ready{port:0,generation:1,scope:[1;32],code:[2;32],pid:std::process::id()}).unwrap();
+            let received=if private{read_private(reader)}else{read(reader)};
+            assert_eq!(received.is_ok(),private);
+        }
+        let (sender,reader)=UnixStream::pair().unwrap();
+        write(sender,&Ready{port:8080,generation:1,scope:[1;32],code:[2;32],pid:std::process::id()}).unwrap();
+        assert!(read_private(reader).is_err());
+    }
+
 }
