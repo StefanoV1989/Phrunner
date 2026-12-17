@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
-"""Exercise the real snapshot gateway, without loading a framework or benchmarking."""
-from contextlib import contextmanager
+"""Exercise the real snapshot gateway and a matched synthetic admission screen."""
+from contextlib import contextmanager, ExitStack
 import hashlib
 import http.client
 import json
 import os
 from pathlib import Path
 import signal
+import statistics
+import re
 import socket
 import subprocess
 import sys
@@ -49,7 +51,7 @@ ENTRYPOINT_SOURCE=r"""<?php
 
 
 @contextmanager
-def start_release(binary, root, ini, public_port, worker_port, receipt, scope, private_socket, *, mismatched=False):
+def start_release(binary, root, ini, public_port, worker_port, receipt, scope, private_socket, *, mismatched=False, lock_control=False):
     site=root/"site"
     public=site/"public"
     public.mkdir(parents=True)
@@ -74,18 +76,20 @@ echo 'classic';
         f'[server]\nlisten="127.0.0.1:{public_port}"\nphp_threads=1\nmax_inflight=8\n'
         f'[application]\nroot={json.dumps(str(site))}\n'
         f'[php]\nini={json.dumps(str(ini))}\npersistent_auto=true\nentrypoints=["/index.php","/classic.php"]\n'
-        f'[proxy]\nmax_inflight=4\nconnect_timeout_ms=800\ntimeout_ms=2500\npool_idle_per_route=0\n'
+        f'[proxy]\nmax_inflight=128\nconnect_timeout_ms=800\ntimeout_ms=2500\npool_idle_per_route=0\n'
         f'[[proxy.routes]]\nprefix="/probe/"\naddress="127.0.0.1:{worker_port}"\nhost="fixture.test"\n'
     )
-    log_path=out/("release-mismatch.log" if mismatched else "release-gateway.log")
+    log_path=out/("release-mismatch.log" if mismatched else "release-lock-control.log" if lock_control else "release-gateway.log")
     with log_path.open("wb") as log:
+        launch=dict(os.environ,TENSEKAI_CI_SNAPSHOT_BRIDGE="1",
+                    TENSEKAI_CI_SNAPSHOT_READY_FD=str(receipt.fileno()),
+                    TENSEKAI_CI_SNAPSHOT_SCOPE=scope,TENSEKAI_CI_SNAPSHOT_SOCKET=str(private_socket),
+                    TENSEKAI_EXPERIMENTAL_INSPECTOR_PHP=str(php))
+        launch.pop("TENSEKAI_CI_ADMISSION_LOCK_CONTROL",None)
+        if lock_control:
+            launch["TENSEKAI_CI_ADMISSION_LOCK_CONTROL"]="1"
         proc=subprocess.Popen([binary,"--config",str(cfg)],stdout=log,stderr=subprocess.STDOUT,
-                              pass_fds=(receipt.fileno(),),
-                              env=dict(os.environ,TENSEKAI_CI_SNAPSHOT_BRIDGE="1",
-                                       TENSEKAI_CI_SNAPSHOT_READY_FD=str(receipt.fileno()),
-                                       TENSEKAI_CI_SNAPSHOT_SCOPE=scope,
-                                       TENSEKAI_CI_SNAPSHOT_SOCKET=str(private_socket),
-                                       TENSEKAI_EXPERIMENTAL_INSPECTOR_PHP=str(php)))
+                              pass_fds=(receipt.fileno(),),env=launch)
         receipt.close()
         try:
             for _ in range(180):
@@ -99,10 +103,71 @@ echo 'classic';
                 time.sleep(.05)
             else:
                 raise AssertionError("release gateway not ready")
-            yield root/"classic.log",mode,log_path
+            yield root/"classic.log",mode,log_path,proc.pid
         finally:
             stop(proc,signal.SIGINT)
         assert proc.returncode==0, log_path.read_text()
+
+
+def memory(pid):
+    page=Path(f"/proc/{pid}/smaps_rollup").read_text()
+    return {
+        name.lower()+"_kib":int(re.search(rf"^{name}:\s+(\d+) kB$",page,re.M)[1])
+        for name in ("Rss","Pss")
+    }
+
+
+def admission_screen(worker_pid, arms):
+    # Identical real snapshot, request body, reset cadence, Unix transport
+    # and authenticated worker. The only difference is the admission read.
+    lua=out/"admission-screen.lua"
+    lua.write_text(r"""
+wrk.method="POST"
+wrk.body="admission-bench"
+wrk.headers["Content-Type"]="text/plain"
+done=function(s,l,r)
+    local e=s.errors
+    io.write(string.format(
+        "ADMISSION_SAMPLE %.5f %.3f %.3f %d %d\n",
+        s.requests*1000000/s.duration,l:percentile(95)/1000,l:percentile(99)/1000,
+        s.requests,e.connect+e.read+e.write+e.status+e.timeout))
+end
+""")
+    rows=[]
+    for round_no,order in enumerate((("lock","atomic"),("atomic","lock"),("lock","atomic"),("atomic","lock")),1):
+        for arm in order:
+            port,pid=arms[arm]
+            path=f"http://127.0.0.1:{port}/probe/"
+            cmd=["wrk","-t","2","-c","64","--timeout","3s","-s",lua]
+            assert request(port,"POST","/probe/","admission-bench")== (200,b'["POST","admission-bench",1]')
+            subprocess.run([*cmd,"-d","2s",path],check=True,capture_output=True,timeout=12)
+            proc=subprocess.Popen([*cmd,"-d","4s",path],stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True)
+            try:
+                time.sleep(2)
+                resources={"gateway":memory(pid),"same_worker":memory(worker_pid)}
+                output,_=proc.communicate(timeout=15)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait()
+            (out/f"admission-{round_no}-{arm}.log").write_text(output)
+            assert proc.returncode==0,output
+            sample=re.search(r"ADMISSION_SAMPLE (\S+) (\S+) (\S+) (\d+) (\d+)",output)
+            assert sample,output
+            rps,p95,p99=map(float,sample.groups()[:3])
+            done,errors=map(int,sample.groups()[3:])
+            assert done>0 and errors==0,output
+            rows.append(dict(round=round_no,arm=arm,concurrency=64,rps=rps,p95_ms=p95,p99_ms=p99,
+                             responses=done,errors=errors,**resources))
+    metrics=("rps","p95_ms","p99_ms")
+    medians={arm:{
+        **{k:statistics.median(row[k] for row in rows if row["arm"]==arm) for k in metrics},
+        **{f"{which}_{k}":statistics.median(row[which][k] for row in rows if row["arm"]==arm)
+           for which in ("gateway","same_worker") for k in ("rss_kib","pss_kib")},
+    } for arm in arms}
+    (out/"admission-screen.json").write_text(json.dumps({"scope":"synthetic, same sealed worker and authenticated Unix transport",
+        "rows":rows,"median":medians},indent=2)+"\n")
+    print("TENSEKAI_ADMISSION_AB "+json.dumps(medians,separators=(",",":")))
 
 
 with tempfile.TemporaryDirectory(prefix="tensei-verified-fixture-") as temp:
@@ -113,7 +178,7 @@ file_put_contents(__DIR__.'/bootstrap.log', "boot\n", FILE_APPEND);
 function tensei_http_dispatch(string $method, string $uri, string $body, array $headers): array {
     static $count = 0;
     ++$count;
-    file_put_contents(__DIR__.'/effects.log', $body."\n", FILE_APPEND | LOCK_EX);
+    if ($body!=='admission-bench') file_put_contents(__DIR__.'/effects.log', $body."\n", FILE_APPEND | LOCK_EX);
     return [200, [['Content-Type','application/json']], json_encode([$method,$body,$count],JSON_THROW_ON_ERROR)];
 }
 """)
@@ -160,7 +225,7 @@ function tensei_http_dispatch(string $method, string $uri, string $body, array $
     worker_sockets=[]
     release_sockets=[]
     if release:
-        for _ in range(2):
+        for _ in range(3):
             worker_side,release_side=socket.socketpair()
             worker_sockets.append(worker_side)
             release_sockets.append(release_side)
@@ -207,12 +272,19 @@ function tensei_http_dispatch(string $method, string $uri, string $body, array $
                 mismatch_root=root/"mismatched"
                 mismatch_root.mkdir()
                 reject_port=port()
-                with start_release(release,mismatch_root,ini,reject_port,listen,release_sockets[0],scope,private_socket,mismatched=True) as (classic_log,_,_):
+                with start_release(release,mismatch_root,ini,reject_port,listen,release_sockets[0],scope,private_socket,mismatched=True) as (classic_log,_,_,_):
                     assert request(reject_port,"POST","/probe/","digest-mismatch",
                                    {"X-Runtime-Mode":"isekai"}) == (200,b"classic-discovery")
                     assert classic_log.read_text().splitlines()==["digest-mismatch"]
                 release_port=port()
-                with start_release(release,root,ini,release_port,listen,release_sockets[1],scope,private_socket) as (classic_log,mode,release_log):
+                with ExitStack() as stack:
+                    classic_log,mode,release_log,gateway_pid=stack.enter_context(start_release(
+                        release,root,ini,release_port,listen,release_sockets[1],scope,private_socket))
+                    control_root=root/"benchmark-control"
+                    control_root.mkdir()
+                    control_port=port()
+                    control_log,_,_,control_pid=stack.enter_context(start_release(
+                        release,control_root,ini,control_port,listen,release_sockets[2],scope,private_socket,lock_control=True))
                     for token in ("first-live", "via-gateway-1","via-gateway-2"):
                         status,body=request(release_port,"POST","/probe/",token)
                         assert status==200 and json.loads(body)==["POST",token,1], (status,body)
@@ -222,6 +294,8 @@ function tensei_http_dispatch(string $method, string $uri, string $body, array $
                     status,_=request(release_port,"POST","/probe/wrong","unadmitted",
                                      {"X-Runtime-Mode":"isekai"})
                     assert status==404
+                    admission_screen(proc.pid,{"lock":(control_port,control_pid),"atomic":(release_port,gateway_pid)})
+                    assert not control_log.exists(),"control took Classic path during screen"
                     stop(proc)
                     private_socket.unlink()
                     # Real replacement process binds both old addresses.

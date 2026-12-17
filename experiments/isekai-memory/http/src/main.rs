@@ -148,7 +148,7 @@ fn main(){
             let code=fixture_readiness::digest(&std::env::var("TENSEI_FIXTURE_CODE").unwrap()).expect("receipt code");
             let ready=fixture_readiness::Ready{port:listener.local_addr().unwrap().port(),generation:1,scope,code,pid:std::process::id()};
             let fds:Vec<_>=fds.split(',').collect();
-            assert!((1..=2).contains(&fds.len())&&(fds.len()==1||fds[0]!=fds[1]),"invalid receipt descriptor list");
+            assert!((1..=3).contains(&fds.len())&&fds.iter().enumerate().all(|(i,fd)|!fds[..i].contains(fd)),"invalid receipt descriptor list");
             for fd in fds{
                 fixture_readiness::write(fixture_readiness::inherited(fd).expect("readiness socket"),&ready).expect("send readiness receipt");
             }

@@ -756,6 +756,7 @@ struct CiSnapshotBridge{
     generation:Arc<AtomicU64>,
     qualified_generation:u64,
     permit:admission_watch::RoutePermit,
+    benchmark_lock_control:Option<(admission_watch::Publication,PathBuf,[u8;32])>,
 }
 #[cfg(feature="experimental-ci-snapshot-bridge")]
 impl CiSnapshotBridge{
@@ -763,7 +764,12 @@ impl CiSnapshotBridge{
         // The harness starts a sealed worker and attests exactly one
         // startup generation. A later deployment is never re-admitted
         // to that worker. No request can supply or trigger attestation.
-        self.permit.allowed()&&self.generation.load(Ordering::Acquire)==self.qualified_generation
+        let allowed=if let Some((publisher,file,code))=&self.benchmark_lock_control{
+            publisher.snapshot().is_some_and(|view|{
+                view.epoch==1&&view.candidates_digest.get(file)==Some(code)
+            })
+        }else{self.permit.allowed()};
+        allowed&&self.generation.load(Ordering::Acquire)==self.qualified_generation
     }
 }
 impl Persistent{
@@ -1151,8 +1157,15 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
         proxy.as_mut().ok_or("missing snapshot proxy")?.bind_fixture_peer(data_socket,receipt.pid)?;
         let declarations=admission_shadow.as_ref().ok_or("fixture requires background declaration observer")?.publication.clone();
         let entrypoint=Path::new(&script.filename).strip_prefix(&root)?.to_owned();
+        let comparator=std::env::var_os("TENSEKAI_CI_ADMISSION_LOCK_CONTROL");
+        std::env::remove_var("TENSEKAI_CI_ADMISSION_LOCK_CONTROL");
+        let benchmark_lock_control=match comparator.as_deref(){
+            None=>None,
+            Some(flag) if flag=="1"=>Some((declarations.clone(),entrypoint.clone(),receipt.code)),
+            Some(_)=>return Err("invalid CI admission benchmark control".into()),
+        };
         let permit=declarations.bind_startup(entrypoint,receipt.code)?;
-        Some(Arc::new(CiSnapshotBridge{generation:p.generation.clone(),qualified_generation,permit}))
+        Some(Arc::new(CiSnapshotBridge{generation:p.generation.clone(),qualified_generation,permit,benchmark_lock_control}))
     }else{None};
     let deploy_gate=if deploy_control.is_some(){
         persistent_watcher.as_ref().map(|w|Arc::new(deploy_control::OpcodeGate::new(w.clone())))
