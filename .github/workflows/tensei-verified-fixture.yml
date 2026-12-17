@@ -181,6 +181,75 @@ jobs:
           grep -q "^TENSEKAI_MANAGED_WORDPRESS_HTTP_CLASSIC_PARITY_OK$" verified-fixture-results/rust-supervisor-wordpress-http.log
           grep -q "^TENSEKAI_MANAGED_WORDPRESS_MIXED_CLASSIC_ISEKAI_OK$" verified-fixture-results/rust-supervisor-wordpress-http.log
           grep -q "^TENSEKAI_WORDPRESS_REAL_GATEWAY_CI_ONLY_OK$" verified-fixture-results/rust-supervisor-wordpress-http.log
+          # Preserve every full isolation check above. Use only the same
+          # in-memory init marker in both benchmark arms, not the DB audit.
+          rm "$TENSEKAI_CI_MANAGED_WORDPRESS/wp-content/mu-plugins/tensekai-ci-early.php" \
+             "$TENSEKAI_CI_MANAGED_WORDPRESS/wp-content/mu-plugins/tensekai-ci-never-load.php"
+          cat > "$TENSEKAI_CI_MANAGED_WORDPRESS/wp-content/mu-plugins/tensekai-ci-request-marker.php" <<'PHP'
+          <?php
+          add_action('init',static function(){
+              $GLOBALS['tensekai_init_request']=(string)$_SERVER['REQUEST_URI'];
+          });
+          PHP
+          python3 - <<'PYTHON'
+          import contextlib, hashlib, http.client, json, os, pathlib, subprocess, time
+          base=pathlib.Path(os.environ["TENSEKAI_CI_OWNER_TEST_OUTPUT"])
+          reference=json.loads((base/"wordpress-stock/native-reference.json").read_text())
+          post=next(path for path,row in reference.items() if path.startswith("/?p=") and row["status"]==200)
+          cases=("/",post,"/?s=TensekaiFixture")
+
+          @contextlib.contextmanager
+          def arm(mode):
+              out=base/f"benchmark-{mode}"
+              out.mkdir()
+              for source in base.glob("supervisor-wordpress-*.bin"):
+                  (out/source.name).write_bytes(source.read_bytes())
+              with (out/"serve.log").open("w") as log:
+                  proc=subprocess.Popen(["cargo","test","--manifest-path","master/Cargo.toml",
+                       "--target-dir",str(pathlib.Path("target/master-scope").resolve()),
+                       "supervisor::owner_fixture::wordpress_comparison_serve_one_arm",
+                       "--","--ignored","--exact","--nocapture"],env=dict(os.environ,
+                       TENSEKAI_CI_WP_HTTP_COMPARE="1",TENSEKAI_CI_WP_BENCH_ARM=mode,
+                       TENSEKAI_CI_OWNER_TEST_OUTPUT=str(out)),stdout=log,stderr=subprocess.STDOUT)
+                  try:
+                      deadline=time.monotonic()+45
+                      ready=out/"wordpress-bench-ready"
+                      while not ready.exists() or ready.read_text().strip()!=mode:
+                          if proc.poll() is not None or time.monotonic()>deadline:
+                              raise RuntimeError(f"{mode} did not become ready; see {out}/serve.log")
+                          time.sleep(.1)
+                      yield
+                  finally:
+                      (out/"stop-wordpress-bench-arm").touch()
+                      try:
+                          code=proc.wait(timeout=20)
+                      except subprocess.TimeoutExpired:
+                          proc.kill()
+                          proc.wait()
+                          raise
+                  if code: raise RuntimeError(f"{mode} exited with {code}")
+
+          def qualify(path,mode):
+              with contextlib.closing(http.client.HTTPConnection("127.0.0.1",18080,timeout=10)) as conn:
+                  conn.putrequest("GET",path,skip_accept_encoding=True)
+                  conn.putheader("Connection","close")
+                  conn.endheaders()
+                  res=conn.getresponse()
+                  body=res.read(262145)
+                  marked=res.getheader("X-Tensekai-Boot") is not None
+                  if res.status!=200 or marked!=(mode=="isekai") or b"TensekaiFixture" not in body or len(body)>262144:
+                      raise RuntimeError(f"{mode} {path}: disqualified HTTP {res.status}, ISEKAI marker={marked}")
+                  return [res.status,res.getheader("Content-Type"),hashlib.sha256(body).hexdigest()]
+
+          observed={}
+          for mode in ("classic","isekai"):
+              with arm(mode):
+                  observed[mode]={path:qualify(path,mode) for path in cases}
+              (base/"benchmark-qualification.json").write_text(json.dumps(observed,indent=2))
+          if observed["classic"]!=observed["isekai"]:
+              raise RuntimeError("benchmark arm response parity failed; see qualification JSON")
+          print("TENSEKAI_WP_BENCHMARK_NATIVE_ARMS_QUALIFIED")
+          PYTHON
       - uses: actions/upload-artifact@v4
         if: always()
         with:

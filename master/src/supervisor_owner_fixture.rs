@@ -344,7 +344,7 @@ impl Drop for ClassicFixture{
     }
 }
 
-fn start_gateway(app:&Path,dir:&Path,outputs:&Path,worker:&Verified)->io::Result<ClassicFixture>{
+fn start_gateway(app:&Path,dir:&Path,outputs:&Path,worker:Option<&Verified>)->io::Result<ClassicFixture>{
     let bin=fs::canonicalize(std::env::var_os("TENSEKAI_CI_CLASSIC_GATEWAY")
         .ok_or_else(||io::Error::other("missing Classic binary"))?)?;
     let app_root=app.parent().unwrap();
@@ -355,28 +355,31 @@ fn start_gateway(app:&Path,dir:&Path,outputs:&Path,worker:&Verified)->io::Result
     let q=|s:&str|serde_json::json!(s).to_string();
     fs::write(&config,format!("[server]\nlisten=\"127.0.0.1:18080\"\nphp_threads=1\n[application]\nroot={}\npublic={}\n[php]\nini={}\nentrypoints=[\"/index.php\",\"/wp-login.php\",\"/wp-admin/index.php\"]\npersistent=false\npersistent_auto=false\n",
         q(&app_root.to_string_lossy()),q(&public),q(&ini.to_string_lossy())))?;
-    let port=worker.0.fixture_port;
-    let extra=format!("[proxy]\nmax_inflight=32\nconnect_timeout_ms=800\ntimeout_ms=5000\npool_idle_per_route=0\n[[proxy.routes]]\nprefix=\"/__sandbox/\"\naddress=\"127.0.0.1:{port}\"\nhost=\"fixture.test\"\n");
-    fs::OpenOptions::new().append(true).open(&config)?.write_all(extra.as_bytes())?;
-    let (tx,rx)=UnixStream::pair()?;
-    fixture_readiness::write(tx,worker.1.receipt())?;
-    let fd=rx.as_raw_fd();
-    let scope=worker.0.expect.scope.iter().map(|n|format!("{n:02x}")).collect::<String>();
     let log=File::create(outputs.join("rust-supervisor-wordpress-gateway.log"))?;
     let mut cmd=Command::new(bin);
-    cmd.arg("--config").arg(config).env_clear()
+    cmd.arg("--config").arg(&config).env_clear()
         .env("GITHUB_ACTIONS","true")
-        .env("TENSEKAI_CI_SNAPSHOT_BRIDGE","wordpress")
-        .env("TENSEKAI_CI_SNAPSHOT_READY_FD",fd.to_string())
-        .env("TENSEKAI_CI_SNAPSHOT_SCOPE",scope)
-        .env("TENSEKAI_CI_SNAPSHOT_SOCKET",&worker.0.data)
         .current_dir(dir).stdin(Stdio::null()).stdout(log.try_clone()?).stderr(log);
-    unsafe{cmd.pre_exec(move||{
-        if libc::fcntl(fd,libc::F_SETFD,0)<0{return Err(io::Error::last_os_error())}
-        Ok(())
-    });}
+    let ready=if let Some(worker)=worker{
+        let port=worker.0.fixture_port;
+        let extra=format!("[proxy]\nmax_inflight=32\nconnect_timeout_ms=800\ntimeout_ms=5000\npool_idle_per_route=0\n[[proxy.routes]]\nprefix=\"/__sandbox/\"\naddress=\"127.0.0.1:{port}\"\nhost=\"fixture.test\"\n");
+        fs::OpenOptions::new().append(true).open(&config)?.write_all(extra.as_bytes())?;
+        let (tx,rx)=UnixStream::pair()?;
+        fixture_readiness::write(tx,worker.1.receipt())?;
+        let fd=rx.as_raw_fd();
+        let scope=worker.0.expect.scope.iter().map(|n|format!("{n:02x}")).collect::<String>();
+        cmd.env("TENSEKAI_CI_SNAPSHOT_BRIDGE","wordpress")
+            .env("TENSEKAI_CI_SNAPSHOT_READY_FD",fd.to_string())
+            .env("TENSEKAI_CI_SNAPSHOT_SCOPE",scope)
+            .env("TENSEKAI_CI_SNAPSHOT_SOCKET",&worker.0.data);
+        unsafe{cmd.pre_exec(move||{
+            if libc::fcntl(fd,libc::F_SETFD,0)<0{return Err(io::Error::last_os_error())}
+            Ok(())
+        });}
+        Some(rx)
+    }else{None};
     let mut child=ClassicFixture(cmd.spawn()?);
-    drop(rx);
+    drop(ready);
     let limit=Instant::now()+Duration::from_secs(12);
     while Instant::now()<limit{
         if child.0.try_wait()?.is_some(){return Err(io::Error::other("Classic gateway exited"))}
@@ -408,7 +411,7 @@ fn shutdown_total()->io::Result<u64>{
 }
 
 fn mixed_wordpress(worker:&mut Verified,app:&Path,dir:&Path,outputs:&Path)->io::Result<()>{
-    let _gateway=start_gateway(app,dir,outputs,worker)?;
+    let _gateway=start_gateway(app,dir,outputs,Some(worker))?;
     let marker=|head:&str|head.lines().any(|s|s.to_ascii_lowercase().starts_with("x-tensekai-boot:"));
     for (target,cookie,want) in [
         ("/wp-login.php",false,"user_login"),
@@ -439,4 +442,51 @@ fn mixed_wordpress(worker:&mut Verified,app:&Path,dir:&Path,outputs:&Path)->io::
     let (status,head,_)=gateway_get("/wp-login.php",false)?;
     if status!=200||marker(&head){return Err(io::Error::other("Classic depended on retired owner"))}
     Ok(())
+}
+
+#[test]
+#[ignore = "benchmark-only runner; requires disposable stock WordPress and pinned SDK"]
+fn wordpress_comparison_serve_one_arm(){
+    assert_eq!(std::env::var("GITHUB_ACTIONS").as_deref(),Ok("true"));
+    assert_ne!(unsafe{libc::geteuid()},0);
+    let mode=std::env::var("TENSEKAI_CI_WP_BENCH_ARM").expect("missing benchmark arm");
+    assert!(matches!(mode.as_str(),"classic"|"isekai"));
+    let path=|name|fs::canonicalize(std::env::var_os(name).unwrap()).unwrap();
+    let app=path("TENSEKAI_CI_MANAGED_WORDPRESS");
+    let outputs=path("TENSEKAI_CI_OWNER_TEST_OUTPUT");
+    let mu=app.join("wp-content/mu-plugins");
+    let plugins=fs::read_dir(&mu).unwrap().collect::<Result<Vec<_>,_>>().unwrap();
+    assert!(plugins.len()==1&&plugins[0].file_name()=="tensekai-ci-request-marker.php",
+        "timing permits only the shared request marker, not shutdown canary DB writes");
+    let stop=outputs.join("stop-wordpress-bench-arm");
+    assert!(!stop.exists(),"each arm needs a fresh output directory");
+    let mut entropy=[0u8;16];
+    getrandom::getrandom(&mut entropy).unwrap();
+    let label=entropy.iter().map(|n|format!("{n:02x}")).collect::<String>();
+    let root=PathBuf::from(format!("/tmp/tk-wp-bench-{label}"));
+    DirBuilder::new().mode(0o700).create(&root).unwrap();
+    let _scratch=Scratch(root.clone());
+    let mut owner=if mode=="isekai"{
+        assert_eq!(std::env::var("TENSEKAI_CI_WP_HTTP_COMPARE").as_deref(),Ok("1"));
+        let binary=path("TENSEKAI_CI_VERIFIED_OWNER_BINARY");
+        let libraries=path("TENSEI_FIXTURE_LIBDIR");
+        Some(launch_fixture(&binary,&libraries,&root.join("worker"),
+            &outputs.join("wordpress-bench-owner.log"),"wordpress",1,Some(&app))
+            .and_then(Spawned::verify).expect("benchmark owner could not be attested"))
+    }else{None};
+    let mut gateway=start_gateway(&app,&root,&outputs,owner.as_ref()).unwrap();
+    let (status,head,body)=gateway_get("/?s=TensekaiFixture",false).unwrap();
+    let marked=head.lines().any(|s|s.to_ascii_lowercase().starts_with("x-tensekai-boot:"));
+    assert!(status==200&&body.contains("TensekaiFixture")&&marked==(mode=="isekai"),
+        "benchmark arm did not serve the selected mode: HTTP {status}, marker={marked}");
+    fs::write(outputs.join("wordpress-bench-ready"),format!("{mode}\n")).unwrap();
+    let deadline=Instant::now()+Duration::from_secs(900);
+    while !stop.exists(){
+        assert!(Instant::now()<deadline,"benchmark driver did not stop the arm");
+        assert!(gateway.0.try_wait().unwrap().is_none(),"benchmark gateway exited");
+        if let Some(owner)=owner.as_mut(){
+            assert!(owner.0.child.try_wait().unwrap().is_none(),"benchmark owner exited");
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
 }
