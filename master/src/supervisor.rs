@@ -2569,28 +2569,7 @@ mod pending_owner_input_tests {
         use std::os::unix::process::CommandExt;
         let parent=std::process::id() as i32;
         let mut child=std::process::Command::new("/bin/sh");
-        child.args(["-c","test \"$(ulimit -c)\" = 0 && grep -Eq '^NoNewPrivs:[[:space:]]+1
-        let digest="a".repeat(64);
-        let config=format!("binary='/runtime'\nphp_version='8.5.13'\n[isekai_owner]\nbinary='/owner'\nsha256='{digest}'\nprotocol='wordpress-frontend-v1'\n");
-        let original:Runtime=toml::from_str(&config).unwrap();
-        let pin=original.isekai_owner.as_ref().unwrap();
-        assert_eq!(pin.scope_identity(),format!("pinned-isekai-owner=wordpress-frontend-v1:{digest}\n"));
-        assert!(toml::from_str::<Runtime>(&config.replace("wordpress-frontend-v1","unknown")).is_err());
-        let mut invalid=pin.clone();
-        invalid.sha256="invalid".into();
-        assert!(invalid.verify().is_err());
-        let old=Catalog::from([("php".into(),original.clone())]);
-        for changed in [None,Some(IsekaiOwnerPin{sha256:"b".repeat(64),..pin.clone()}),
-                        Some(IsekaiOwnerPin{binary:"/other-owner".into(),..pin.clone()})]{
-            let mut candidate=original.clone();
-            candidate.isekai_owner=changed;
-            assert!(!retains_catalog(&old,&Catalog::from([("php".into(),candidate)])));
-        }
-        assert!(retains_catalog(&old,&old));
-    }
-
-}
- /proc/self/status"]);
+        child.args(["-c",r#"test "$(ulimit -c)" = 0 && grep -Eq '^NoNewPrivs:[[:space:]]+1$' /proc/self/status"#]);
         unsafe{child.pre_exec(move||super::constrain_site_child(None,None,parent));}
         assert!(child.status().unwrap().success());
     }
