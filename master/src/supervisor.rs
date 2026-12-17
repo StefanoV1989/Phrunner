@@ -45,13 +45,31 @@ fn verify_extension(e:&Extension)->Result<()>{
 struct Config{process_state_dir:Option<PathBuf>,#[serde(default)] http3:bool,#[serde(default)] audit_log:bool,tls_notifications:Option<crate::tls_notifications::Policy>,#[serde(default)] acme_renewal:crate::acme_policy::Policy,listen:SocketAddr,http_listen:Option<SocketAddr>,sites:Vec<Site>,#[serde(default)] tls:bool,#[serde(default)] public_tls:bool,#[serde(default)] public_http:bool,#[serde(default)] isolate_users:bool,#[serde(default)] restart_workers:bool,cgroup_parent:Option<PathBuf>,#[serde(default)] runtimes:HashMap<String,Runtime>,catalog_marker:Option<PathBuf>}
 #[derive(Deserialize,Serialize,Clone,PartialEq,Eq)]
 #[serde(deny_unknown_fields)]
-struct Runtime{binary:PathBuf,php_version:String,#[serde(default,skip_serializing_if="Option::is_none")] cli:Option<CliPin>,#[serde(default,skip_serializing_if="Option::is_none")] package:Option<RuntimePackagePin>,#[serde(default)] extensions:HashMap<String,Extension>}
+struct Runtime{binary:PathBuf,php_version:String,#[serde(default,skip_serializing_if="Option::is_none")] cli:Option<CliPin>,#[serde(default,skip_serializing_if="Option::is_none")] isekai_owner:Option<IsekaiOwnerPin>,#[serde(default,skip_serializing_if="Option::is_none")] package:Option<RuntimePackagePin>,#[serde(default)] extensions:HashMap<String,Extension>}
 #[derive(Deserialize,Serialize,Clone,PartialEq,Eq)]
 #[serde(deny_unknown_fields)]
 struct RuntimePackagePin{manifest:PathBuf,sha256:String}
 #[derive(Deserialize,Serialize,Clone,PartialEq,Eq)]
 #[serde(deny_unknown_fields)]
 struct CliPin{binary:PathBuf,sha256:String}
+#[derive(Deserialize,Serialize,Clone,PartialEq,Eq)]
+#[serde(deny_unknown_fields)]
+struct IsekaiOwnerPin{binary:PathBuf,sha256:String,protocol:IsekaiOwnerProtocol}
+#[derive(Deserialize,Serialize,Clone,Copy,PartialEq,Eq)]
+enum IsekaiOwnerProtocol{
+    #[serde(rename="wordpress-frontend-v1")]
+    WordPressFrontendV1,
+}
+impl IsekaiOwnerPin{
+    fn verify(&self)->Result<()>{
+        if !digest_valid(&self.sha256){return Err("invalid ISEKAI owner digest".into())}
+        verify_runtime_binary(&self.binary,&self.sha256)
+    }
+    fn scope_identity(&self)->String{
+        let protocol=match self.protocol{IsekaiOwnerProtocol::WordPressFrontendV1=>"wordpress-frontend-v1"};
+        format!("pinned-isekai-owner={protocol}:{}\n",self.sha256)
+    }
+}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RuntimePackageManifest{schema:u32,php_version:String,architecture:String,binary_sha256:String,defaults_sha256:String,#[serde(default)] cli_sha256:Option<String>}
@@ -216,7 +234,7 @@ pub fn install_runtime_package(args:&[String])->Result<()>{
     if verified.php_version!=package.php_version{return Err("runtime package copy version mismatch".into())}
     let cli=verified.cli_pin(&installed.manifest);
     if let Some(pin)=&cli{verify_php_cli_version(&pin.binary,&verified.php_version,65534,65534)?;}
-    let runtime=Runtime{binary,php_version:verified.php_version,package:Some(installed),cli,extensions:HashMap::new()};
+    let runtime=Runtime{binary,php_version:verified.php_version,package:Some(installed),cli,isekai_owner:None,extensions:HashMap::new()};
     // Native startup probe under the reserved unprivileged identity; also
     // rejects defaults for directives absent from this exact build.
     let names=crate::php_ini_migration::catalog(&discover_ini_inventory(&runtime,"")?)?;
@@ -256,7 +274,7 @@ pub fn check_runtime_package(args:&[String])->Result<()>{
     let (package,binary,defaults)=read_runtime_package(&pin)?;
     let cli=package.cli_pin(&pin.manifest);
     if let Some(companion)=&cli{verify_php_cli_version(&companion.binary,&package.php_version,65534,65534)?;}
-    let runtime=Runtime{binary,php_version:package.php_version,package:Some(pin),cli,extensions:HashMap::new()};
+    let runtime=Runtime{binary,php_version:package.php_version,package:Some(pin),cli,isekai_owner:None,extensions:HashMap::new()};
     let names=crate::php_ini_migration::catalog(&discover_ini_inventory(&runtime,"")?)?;
     let values=crate::ini_portable::parse(&read_toml(&defaults)?)?;
     if values.keys().any(|k|!names.contains(k)){return Err("runtime package defaults contain unregistered directives".into())}
@@ -359,6 +377,15 @@ fn validate_catalog(entries:Catalog,base:&Path,isolated:bool)->Result<Catalog>{
             cli.binary=std::fs::canonicalize(path)?;verify_runtime_binary(&cli.binary,&cli.sha256)?;
             if cli.binary==entry.binary{return Err("CLI companion must be a separate PHP CLI executable".into())}
         }
+        if let Some(owner)=entry.isekai_owner.as_mut(){
+            if !isolated{return Err("ISEKAI owner requires an isolated administrator catalog".into())}
+            owner.binary=base.join(&owner.binary);
+            owner.verify()?;
+            owner.binary=std::fs::canonicalize(&owner.binary)?;
+            if owner.binary==entry.binary||entry.cli.as_ref().is_some_and(|cli|cli.binary==owner.binary){
+                return Err("ISEKAI owner must be a separate executable".into())
+            }
+        }
         if entry.package.is_some(){
             if !isolated{return Err("pinned runtime packages require isolated administrator mode".into())}
             pinned_defaults(&entry)?;
@@ -387,6 +414,10 @@ fn load_catalog_revision(path:&Path,base:&Catalog)->Result<Catalog>{
         if let Some(old)=combined.get_mut(&id){
             if old.binary!=entry.binary||old.php_version!=entry.php_version||old.package!=entry.package{return Err("catalog runtime identity cannot change".into())}
             if let Some(cli)=entry.cli{if old.cli.as_ref().is_some_and(|c|c!=&cli){return Err("catalog CLI identity cannot change".into())}old.cli=Some(cli);}
+            if let Some(owner)=entry.isekai_owner{
+                if old.isekai_owner.as_ref().is_some_and(|p|p!=&owner){return Err("catalog ISEKAI owner identity cannot change".into())}
+                old.isekai_owner=Some(owner);
+            }
             for (name,module) in entry.extensions{
                 if old.extensions.get(&name).is_some_and(|existing|existing!=&module){return Err("catalog extension identity cannot change".into())}
                 old.extensions.insert(name,module);
@@ -401,7 +432,7 @@ fn load_catalog_revision(path:&Path,base:&Catalog)->Result<Catalog>{
 // Additive-only revisions: old runtime/extension identities are retained
 // so committed site revisions can always restart and roll back.
 fn retains_catalog(old:&Catalog,new:&Catalog)->bool{
-    old.iter().all(|(id,e)|new.get(id).is_some_and(|n|n.binary==e.binary&&n.php_version==e.php_version&&n.package==e.package&&e.cli.as_ref().is_none_or(|cli|n.cli.as_ref()==Some(cli))&&e.extensions.iter().all(|(name,x)|n.extensions.get(name)==Some(x))))
+    old.iter().all(|(id,e)|new.get(id).is_some_and(|n|n.binary==e.binary&&n.php_version==e.php_version&&n.package==e.package&&e.cli.as_ref().is_none_or(|cli|n.cli.as_ref()==Some(cli))&&e.isekai_owner.as_ref().is_none_or(|owner|n.isekai_owner.as_ref()==Some(owner))&&e.extensions.iter().all(|(name,x)|n.extensions.get(name)==Some(x))))
 }
 pub fn audit_enabled(path:&Path)->bool{
     let result=(||->Result<bool>{
@@ -905,6 +936,11 @@ fn prepare_managed_scope(site:&Site,config:&Path,catalog:&Catalog,worker:&toml::
         .ok_or("managed admission requires catalog runtime")?;
     let selected=catalog.get(runtime_id).ok_or("missing scoped runtime")?;
     let mut extension_identity=extensions.to_owned();
+    if manifest.owner_profile()==crate::admission_scope::OwnerProfile::WordPressEarlyFrontend{
+        let Some(owner)=selected.isekai_owner.as_ref() else{return Ok(None)};
+        owner.verify()?;
+        extension_identity.push_str(&owner.scope_identity());
+    }
     if let Some(cli)=&selected.cli {
         extension_identity.push_str("pinned-cli=");
         extension_identity.push_str(&cli.sha256);
@@ -2450,7 +2486,7 @@ fn probe_extension(runtime:&Runtime,name:&str)->Result<()>{
 mod extension_dependency_tests{
     use super::*;
     fn runtime(graph:&[(&str,&[&str])])->Runtime{
-        Runtime{binary:PathBuf::from("/runtime"),php_version:"8.4.28".into(),package:None,cli:None,extensions:graph.iter().map(|(name,deps)|((*name).to_owned(),Extension{path:PathBuf::from("/module.so"),version:"1.0".into(),sha256:"0".repeat(64),requires:deps.iter().map(|x|(*x).to_owned()).collect()})).collect()}
+        Runtime{binary:PathBuf::from("/runtime"),php_version:"8.4.28".into(),package:None,cli:None,isekai_owner:None,extensions:graph.iter().map(|(name,deps)|((*name).to_owned(),Extension{path:PathBuf::from("/module.so"),version:"1.0".into(),sha256:"0".repeat(64),requires:deps.iter().map(|x|(*x).to_owned()).collect()})).collect()}
     }
     #[test]
     fn dependency_order_deduplicates_shared_transitive_requirements(){
@@ -2492,7 +2528,7 @@ mod owner_fixture;
 
 #[cfg(test)]
 mod pending_owner_input_tests {
-    use super::PendingOwnerInput;
+    use super::{Catalog, IsekaiOwnerPin, PendingOwnerInput, Runtime, retains_catalog};
     use crate::managed_plan_wire::Offer;
     #[test]
     fn replacing_launch_drops_old_mailbox_and_refuses_late_input() {
@@ -2514,4 +2550,26 @@ mod pending_owner_input_tests {
         assert!(Offer::read_owner_input(&file,[1;32],[3;32]).is_err());
         assert!(Offer::read_owner_input(&file,[2;32],[3;32]).is_ok());
     }
+
+    #[test]
+    fn owner_protocol_and_binary_are_pinned_per_catalog_revision(){
+        let digest="a".repeat(64);
+        let config=format!("binary='/runtime'\nphp_version='8.5.13'\n[isekai_owner]\nbinary='/owner'\nsha256='{digest}'\nprotocol='wordpress-frontend-v1'\n");
+        let original:Runtime=toml::from_str(&config).unwrap();
+        let pin=original.isekai_owner.as_ref().unwrap();
+        assert_eq!(pin.scope_identity(),format!("pinned-isekai-owner=wordpress-frontend-v1:{digest}\n"));
+        assert!(toml::from_str::<Runtime>(&config.replace("wordpress-frontend-v1","unknown")).is_err());
+        let mut invalid=pin.clone();
+        invalid.sha256="invalid".into();
+        assert!(invalid.verify().is_err());
+        let old=Catalog::from([("php".into(),original.clone())]);
+        for changed in [None,Some(IsekaiOwnerPin{sha256:"b".repeat(64),..pin.clone()}),
+                        Some(IsekaiOwnerPin{binary:"/other-owner".into(),..pin.clone()})]{
+            let mut candidate=original.clone();
+            candidate.isekai_owner=changed;
+            assert!(!retains_catalog(&old,&Catalog::from([("php".into(),candidate)])));
+        }
+        assert!(retains_catalog(&old,&old));
+    }
+
 }
