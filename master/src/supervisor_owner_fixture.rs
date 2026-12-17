@@ -4,9 +4,9 @@ use crate::fixture_readiness::{self, ExpectedOwner};
 use super::{buffer_owner_offer, PendingOwnerInput};
 use std::{
     fs::{self, DirBuilder, File},
-    io::{self, Read},
+    io::{self, Read, Write},
     net::TcpListener,
-    os::{fd::AsRawFd, unix::{fs::{DirBuilderExt, MetadataExt}, net::{UnixDatagram, UnixListener}, process::CommandExt}},
+    os::{fd::AsRawFd, unix::{fs::{DirBuilderExt, MetadataExt}, net::{UnixDatagram, UnixListener, UnixStream}, process::CommandExt}},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     thread,
@@ -24,6 +24,7 @@ fn supervise_fixture(
     let ini = dir.join("php.ini");
     fs::write(&ini, "opcache.enable=0\nopcache.enable_cli=0\nsession.auto_start=0\ndisplay_errors=0\n")?;
     let endpoint = dir.join("ready.sock");
+    let data = dir.join("dispatch.sock");
     let listener = UnixListener::bind(&endpoint)?;
     listener.set_nonblocking(true)?;
     let reserved = TcpListener::bind(("127.0.0.1", 0))?;
@@ -61,6 +62,7 @@ fn supervise_fixture(
         .env("TENSEI_CI_MANAGED_PLAN_FRAME", "1").env("TENSEI_CI_NEUTRAL_PLAN_FD", fd.to_string())
         .env("TENSEI_FIXTURE_SCOPE", hex(scope)).env("TENSEI_FIXTURE_CODE", hex(source))
         .env("TENSEI_FIXTURE_READY_SOCKET", &endpoint)
+        .env("TENSEI_FIXTURE_DATA_SOCKET", &data)
         .env("TENSEI_BOOTSTRAP", dir.join("must-not-be-read.php"))
         .stdin(Stdio::null()).stdout(log.try_clone()?).stderr(log);
     unsafe {
@@ -85,13 +87,42 @@ fn supervise_fixture(
         pid: child.id(), uid: unsafe { libc::geteuid() }, gid: unsafe { libc::getegid() },
         port, generation: 1, scope, code: source,
     };
-    let result = wait_for_receipt(&listener, &mut child, &expect);
+    let result = wait_for_receipt(&listener, &mut child, &expect).and_then(|()| {
+        // Do not send readiness probes over HTTP. These are the first actual
+        // requests and are allowed only after the separately verified receipt.
+        fixture_post(&data, &expect, "first-managed")?;
+        fixture_post(&data, &expect, "second-managed")
+    });
     // Neither a successful receipt nor a failure can leave a fixture serving.
     if child.try_wait()?.is_none() {
         let _ = child.kill();
     }
     let _ = child.wait()?;
-    result.map(|()| expect.pid)
+    result?;
+    if UnixStream::connect(&data).is_ok() {
+        return Err(io::Error::other("retired owner socket was still reachable"));
+    }
+    Ok(expect.pid)
+}
+
+fn fixture_post(path: &Path, owner: &ExpectedOwner, body: &str) -> io::Result<()> {
+    let mut stream = UnixStream::connect(path)?;
+    fixture_readiness::require_owner_peer(&stream, owner)?;
+    stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(2)))?;
+    write!(stream, "POST /probe/ HTTP/1.1\r\nHost: fixture.test\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body)?;
+    let mut response = String::new();
+    stream.take(4097).read_to_string(&mut response)?;
+    if response.len()>4096 {return Err(io::Error::other("fixture response limit"))}
+    let (headers, payload) = response.split_once("\r\n\r\n").ok_or_else(||io::Error::other("missing fixture response"))?;
+    if !headers.starts_with("HTTP/1.1 200 ") {
+        return Err(io::Error::other(format!("fixture HTTP status: {headers}")));
+    }
+    let received:serde_json::Value = serde_json::from_str(payload).map_err(io::Error::other)?;
+    if received != serde_json::json!([body,1,["ready",1]]) {
+        return Err(io::Error::other(format!("fixture response not restored: {received}")));
+    }
+    Ok(())
 }
 
 fn wait_for_receipt(listener: &UnixListener, child: &mut Child, expect: &ExpectedOwner) -> io::Result<()> {
@@ -139,4 +170,5 @@ fn native_owner_started_and_attested_by_supervisor() {
     assert!(evidence.contains("TENSEI_LITERAL_STATE_SEEDED owner=0"));
     assert!(evidence.contains("TENSEI_VERIFIED_FIXTURE_READY owner=0"));
     println!("TENSEKAI_REAL_OFFER_SUPERVISOR_NATIVE_OWNER_READY_OK");
+    println!("TENSEKAI_SUPERVISOR_NATIVE_FIRST_POST_AND_RESTORE_OK");
 }

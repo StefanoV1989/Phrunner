@@ -105,7 +105,7 @@ pub struct ExpectedOwner {
     pub code: [u8; 32],
 }
 
-pub fn read_from_owner(socket: UnixStream, expected: &ExpectedOwner) -> io::Result<Ready> {
+pub fn require_owner_peer(socket: &UnixStream, expected: &ExpectedOwner) -> io::Result<()> {
     let mut peer: libc::ucred = unsafe { std::mem::zeroed() };
     let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
     let result = unsafe {
@@ -121,6 +121,11 @@ pub fn read_from_owner(socket: UnixStream, expected: &ExpectedOwner) -> io::Resu
     {
         return Err(bad("readiness sender is not the launched owner"));
     }
+    Ok(())
+}
+
+pub fn read_from_owner(socket: UnixStream, expected: &ExpectedOwner) -> io::Result<Ready> {
+    require_owner_peer(&socket,expected)?;
     let receipt = read(socket)?;
     if receipt.pid != expected.pid || receipt.code != expected.code
         || !receipt.matches(expected.port, expected.generation, &expected.scope)
