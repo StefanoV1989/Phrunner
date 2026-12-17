@@ -116,7 +116,8 @@ def compare(*, launcher, modes, not_applicable, workloads, output, load_cpus,
                             label=f"{n}-{mode}-{case.name}-c{clients}"
                             params=dict(url=arm.origin+case.path,host=arm.host,marker=case.marker,
                                 status=case.status,clients=clients,load_cpus=load_cpus,
-                                runtime_groups=arm.runtime_groups,db_group=arm.db_group)
+                                runtime_groups=arm.runtime_groups,db_group=arm.db_group,
+                                expected_route=mode.removeprefix("tensekai-") if mode.startswith("tensekai-") else "unchecked")
                             measure(**params,seconds=2,raw_log=out/(label+"-warm.txt"))
                             row=measure(**params,seconds=seconds,raw_log=out/(label+".txt"))
                             qualify()

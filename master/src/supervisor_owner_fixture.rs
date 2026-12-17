@@ -344,7 +344,7 @@ impl Drop for ClassicFixture{
     }
 }
 
-fn start_gateway(app:&Path,dir:&Path,outputs:&Path,worker:Option<&Verified>)->io::Result<ClassicFixture>{
+fn start_gateway(app:&Path,dir:&Path,outputs:&Path,worker:Option<&Verified>,bench:bool)->io::Result<ClassicFixture>{
     let bin=fs::canonicalize(std::env::var_os("TENSEKAI_CI_CLASSIC_GATEWAY")
         .ok_or_else(||io::Error::other("missing Classic binary"))?)?;
     let app_root=app.parent().unwrap();
@@ -355,6 +355,10 @@ fn start_gateway(app:&Path,dir:&Path,outputs:&Path,worker:Option<&Verified>)->io
     let q=|s:&str|serde_json::json!(s).to_string();
     fs::write(&config,format!("[server]\nlisten=\"127.0.0.1:18080\"\nphp_threads=1\n[application]\nroot={}\npublic={}\n[php]\nini={}\nentrypoints=[\"/index.php\",\"/wp-login.php\",\"/wp-admin/index.php\"]\npersistent=false\npersistent_auto=false\n",
         q(&app_root.to_string_lossy()),q(&public),q(&ini.to_string_lossy())))?;
+    if bench{
+        fs::OpenOptions::new().append(true).open(&ini)?.write_all(
+            b"max_execution_time=0\nmax_input_time=-1\nvariables_order=GPCS\nrealpath_cache_size=0\nsession.auto_start=0\n")?;
+    }
     let log=File::create(outputs.join("rust-supervisor-wordpress-gateway.log"))?;
     let mut cmd=Command::new(bin);
     cmd.arg("--config").arg(&config).env_clear()
@@ -362,7 +366,8 @@ fn start_gateway(app:&Path,dir:&Path,outputs:&Path,worker:Option<&Verified>)->io
         .current_dir(dir).stdin(Stdio::null()).stdout(log.try_clone()?).stderr(log);
     let ready=if let Some(worker)=worker{
         let port=worker.0.fixture_port;
-        let extra=format!("[proxy]\nmax_inflight=32\nconnect_timeout_ms=800\ntimeout_ms=5000\npool_idle_per_route=0\n[[proxy.routes]]\nprefix=\"/__sandbox/\"\naddress=\"127.0.0.1:{port}\"\nhost=\"fixture.test\"\n");
+        let inflight=if bench {128}else{32};
+        let extra=format!("[proxy]\nmax_inflight={inflight}\nconnect_timeout_ms=800\ntimeout_ms=5000\npool_idle_per_route=0\n[[proxy.routes]]\nprefix=\"/__sandbox/\"\naddress=\"127.0.0.1:{port}\"\nhost=\"fixture.test\"\n");
         fs::OpenOptions::new().append(true).open(&config)?.write_all(extra.as_bytes())?;
         let (tx,rx)=UnixStream::pair()?;
         fixture_readiness::write(tx,worker.1.receipt())?;
@@ -411,7 +416,7 @@ fn shutdown_total()->io::Result<u64>{
 }
 
 fn mixed_wordpress(worker:&mut Verified,app:&Path,dir:&Path,outputs:&Path)->io::Result<()>{
-    let _gateway=start_gateway(app,dir,outputs,Some(worker))?;
+    let _gateway=start_gateway(app,dir,outputs,Some(worker),false)?;
     let marker=|head:&str|head.lines().any(|s|s.to_ascii_lowercase().starts_with("x-tensekai-boot:"));
     for (target,cookie,want) in [
         ("/wp-login.php",false,"user_login"),
@@ -474,7 +479,7 @@ fn wordpress_comparison_serve_one_arm(){
             &outputs.join("wordpress-bench-owner.log"),"wordpress",1,Some(&app))
             .and_then(Spawned::verify).expect("benchmark owner could not be attested"))
     }else{None};
-    let mut gateway=start_gateway(&app,&root,&outputs,owner.as_ref()).unwrap();
+    let mut gateway=start_gateway(&app,&root,&outputs,owner.as_ref(),true).unwrap();
     let (status,head,body)=gateway_get("/?s=TensekaiFixture",false).unwrap();
     let marked=head.lines().any(|s|s.to_ascii_lowercase().starts_with("x-tensekai-boot:"));
     assert!(status==200&&body.contains("TensekaiFixture")&&marked==(mode=="isekai"),

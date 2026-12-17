@@ -16,17 +16,25 @@ import time
 
 MIB = 1024 * 1024
 LUA = r"""
-local threads, status, marker = {}, nil, nil
+local threads, status, marker, route = {}, nil, nil, nil
 function setup(t) table.insert(threads,t) end
 function init(args)
     status=tonumber(args[1])
     marker=args[2]
+    route=args[3]
     checked=0
     bad=0
 end
 function response(code, headers, body)
     checked=checked+1
-    if code~=status or not string.find(body,marker,1,true) then bad=bad+1 end
+    local marked=false
+    if route~="unchecked" then
+        for key,_ in pairs(headers) do
+            if string.lower(key)=="x-tensekai-boot" then marked=true; break end
+        end
+    end
+    if code~=status or not string.find(body,marker,1,true) or
+        (route~="unchecked" and marked~=(route=="isekai")) then bad=bad+1 end
 end
 function done(summary,latency,requests)
     local checked,bad=0,0
@@ -124,11 +132,13 @@ def summarize(snapshots, requests):
 
 
 def run_http_sample(*, url, host, marker, status, clients, seconds,
-                    load_cpus, runtime_groups, db_group, raw_log):
+                    load_cpus, runtime_groups, db_group, raw_log, expected_route="unchecked"):
     """Check every body/status while sampling all server and database cgroups."""
     parsed = urlsplit(url)
     if parsed.scheme != "http" or parsed.hostname not in ("127.0.0.1", "::1") or parsed.username:
         raise ValueError("the load target must be a disposable loopback listener")
+    if expected_route not in ("unchecked", "classic", "isekai"):
+        raise ValueError("invalid measured route")
     if not runtime_groups or not marker or seconds < 2 or clients < 1:
         raise ValueError("invalid WordPress sample settings")
     groups = [Path(p).resolve(strict=True) for p in (*runtime_groups, db_group)]
@@ -157,10 +167,11 @@ def run_http_sample(*, url, host, marker, status, clients, seconds,
     with tempfile.TemporaryDirectory(prefix="tensekai-wp-timing-") as scratch:
         script = Path(scratch, "check.lua")
         script.write_text(LUA)
-        threads = min(clients, 4, len(load_cpus.split(",")))
+        # wrk divides connections equally among threads, dropping the remainder.
+        threads = max(n for n in range(1, min(clients,4,len(load_cpus.split(",")))+1) if clients%n==0)
         cmd = ["taskset","-c",load_cpus,"wrk","-t",str(threads),"-c",str(clients),
                "-d",f"{seconds}s","--timeout","10s","--latency","-H",f"Host: {host}",
-               "-s",str(script),url,"--",str(status),marker]
+               "-s",str(script),url,"--",str(status),marker,expected_route]
         snapshots.append(snapshot())
         monitor = Thread(target=sample, daemon=True)
         monitor.start()

@@ -10,13 +10,18 @@ on:
       - '.github/workflows/tensei-verified-fixture.yml'
       - 'master/src/supervisor_owner_fixture.rs'
   workflow_dispatch:
+    inputs:
+      wordpress_comparison:
+        description: Run the four-arm WordPress timing screen on this runner
+        type: boolean
+        default: false
 permissions:
   contents: read
   actions: read
 jobs:
   snapshot:
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 65
     steps:
       - uses: actions/checkout@v4
       - name: Install pinned SDK build dependencies
@@ -130,6 +135,8 @@ jobs:
           grep -q "^TENSEKAI_SUPERVISOR_NATIVE_FIRST_POST_AND_RESTORE_OK$" verified-fixture-results/rust-supervisor-test.log
           grep -q "^TENSEKAI_SUPERVISOR_NATIVE_GENERATION_SWAP_OK$" verified-fixture-results/rust-supervisor-test.log
       - name: Verify approved WordPress early owner startup without site bootstrap
+        env:
+          RUN_WP_COMPARISON: ${{ inputs.wordpress_comparison || contains(github.event.head_commit.message, '[wp-compare]') }}
         run: |
           set -euo pipefail
           ulimit -c 0
@@ -250,6 +257,25 @@ jobs:
               raise RuntimeError("benchmark arm response parity failed; see qualification JSON")
           print("TENSEKAI_WP_BENCHMARK_NATIVE_ARMS_QUALIFIED")
           PYTHON
+          if [[ "$RUN_WP_COMPARISON" == true ]]; then
+            bash scripts/build-competitive-images.sh fpm franken
+            printf 'FROM saker-competitive-fpm\nRUN docker-php-ext-install mysqli\n' | docker build -t tensekai-wp-ref-fpm -f - .
+            printf 'FROM saker-competitive-franken\nRUN install-php-extensions mysqli\n' | docker build -t tensekai-wp-ref-franken -f - .
+            export TENSEKAI_WP_BENCH_PHP="$PWD/.build/php/bin/php"
+            cargo test --manifest-path master/Cargo.toml --target-dir "$PWD/target/master-scope" --no-run --message-format=json > "$RUNNER_TEMP/tensekai-wp-test-binaries.jsonl"
+            TENSEKAI_WP_BENCH_TEST_BINARY="$(python3 - "$RUNNER_TEMP/tensekai-wp-test-binaries.jsonl" <<'PYTHON'
+          import json, sys
+          with open(sys.argv[1]) as stream:
+              paths = [evt["executable"] for evt in map(json.loads,stream)
+                       if evt.get("reason")=="compiler-artifact" and evt.get("executable")
+                       and evt.get("profile",{}).get("test")]
+          if len(paths)!=1: raise RuntimeError(f"ambiguous test binary: {paths}")
+          print(paths[0])
+          PYTHON
+            )"
+            export TENSEKAI_WP_BENCH_TEST_BINARY
+            python3 -B -u benchmarks/run_wordpress_comparison.py
+          fi
       - uses: actions/upload-artifact@v4
         if: always()
         with:
