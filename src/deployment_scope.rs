@@ -113,6 +113,9 @@ impl Manifest{
     pub(crate) fn verify_route<'a>(&self,public:&Path,urls:impl IntoIterator<Item=&'a str>)->io::Result<()>{
         if !relative(public){return Err(invalid())}
         if !urls.into_iter().any(|s|{
+            // The WordPress classifier qualifies the root front controller only.
+            // A same-named script mounted below a subdirectory remains Classic.
+            if self.owner_profile==OwnerProfile::WordPressEarlyFrontend&&s!="/index.php"{return false}
             s.strip_prefix('/').is_some_and(|r|relative(Path::new(r))&&public.join(r)==self.entrypoint)
         }){return Err(invalid())}
         Ok(())
@@ -202,6 +205,12 @@ mod tests{
         let typed=Manifest::parse(&pinned).unwrap();
         assert_eq!(implicit.owner_profile(),OwnerProfile::Literal);
         assert_eq!(typed.owner_profile(),OwnerProfile::WordPressEarlyFrontend);
+        assert!(typed.verify_route(Path::new("public"),["/wp-login.php","/index.php"]).is_ok());
+        let nested=Manifest::parse(&pinned.replace("public/index.php","public/blog/index.php")).unwrap();
+        assert!(nested.verify_route(Path::new("public"),["/blog/index.php","/index.php"]).is_err());
+        assert!(nested.verify_route(Path::new("public/blog"),["/index.php"]).is_ok());
+        let literal_nested=Manifest::parse(&manifest().replace("public/index.php","public/blog/index.php")).unwrap();
+        assert!(literal_nested.verify_route(Path::new("public"),["/blog/index.php"]).is_ok());
         assert!(Manifest::parse(&with("./wp-load.php")).is_err());
         assert!(Manifest::parse(&with("wordpress-early-frontend-v2")).is_err());
         assert!(Manifest::parse(&pinned.replace("public/index.php","public/wp-login.php")).is_err());
