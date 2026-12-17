@@ -54,6 +54,7 @@ def summaries(samples):
                 "ram_mib_peak": max(e["ram_mib_sampled_peak"] for e in entries),
             }
         result.append(dict(mode=mode, load=load, concurrency=concurrency, runs=len(rows),
+                           comparison_scope="internal diagnostic; isolation not equivalent" if mode=="cairo-classic" else "matched HTTP comparison",
                            **http, resources=resources))
     reference = {(x["load"],x["concurrency"]):x
                  for x in result if x["mode"]=="tensekai-classic"}
@@ -118,8 +119,15 @@ def compare(*, launcher, modes, not_applicable, workloads, output, load_cpus,
                                 status=case.status,clients=clients,load_cpus=load_cpus,
                                 runtime_groups=arm.runtime_groups,db_group=arm.db_group,
                                 expected_route=mode.removeprefix("tensekai-") if mode.startswith("tensekai-") else "unchecked")
-                            measure(**params,seconds=2,raw_log=out/(label+"-warm.txt"))
-                            row=measure(**params,seconds=seconds,raw_log=out/(label+".txt"))
+                            print(f"WP_MEASURE {label}", flush=True)
+                            # Warm up at C1 to avoid leaving a saturated owner queue.
+                            if clients == concurrency[0]:
+                                measure(**dict(params, clients=1),seconds=3,raw_log=out/(label+"-warm.txt"))
+                            qualify()
+                            try:
+                                row=measure(**params,seconds=seconds,raw_log=out/(label+".txt"))
+                            except Exception as error:
+                                raise ValueError(f"{label}: {error}") from error
                             qualify()
                             raw.append(dict(row,mode=mode,load=case.name,concurrency=clients,repeat=n))
                             save()

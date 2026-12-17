@@ -20,7 +20,9 @@ from wordpress_metrics import counters, docker_cgroup
 HOST = "127.0.0.1:18080"
 DB = "tensekai-wp-ci-db"
 MEM = 2 * 1024**3
-IMAGES = {"nginx-fpm": "tensekai-wp-ref-fpm", "frankenphp-classic": "tensekai-wp-ref-franken"}
+IMAGES = {"nginx-fpm": "tensekai-wp-ref-fpm", "frankenphp-classic": "tensekai-wp-ref-franken",
+          "apache-fpm": "tensekai-wp-ref-apache", "cairo-classic": "saker-competitive-native"}
+MODES = (*REQUIRED, "apache-fpm", "cairo-classic")
 POLICY = """opcache.enable=0
 opcache.enable_cli=0
 opcache.jit_buffer_size=0
@@ -55,6 +57,20 @@ http {
     }
   }
 }
+"""
+APACHE = r"""<VirtualHost 127.0.0.1:18080>
+    DocumentRoot /wp
+    DirectoryIndex index.php
+    <Directory /wp>
+        AllowOverride None
+        Require all granted
+        FallbackResource /index.php
+    </Directory>
+    <FilesMatch "\.php$">
+        SetHandler "proxy:fcgi://127.0.0.1:19000"
+    </FilesMatch>
+    ErrorLog /dev/stderr
+</VirtualHost>
 """
 FPM = """[www]
 listen=127.0.0.1:19000
@@ -93,7 +109,7 @@ def hash_file(path):
 
 
 def prove(workload):
-    with contextlib.closing(http.client.HTTPConnection("127.0.0.1", 18080, timeout=12)) as conn:
+    with contextlib.closing(http.client.HTTPConnection("127.0.0.1", 18080, timeout=65)) as conn:
         conn.putrequest("GET", workload.path, skip_accept_encoding=True)
         conn.putheader("Connection", "close")
         conn.endheaders()
@@ -209,9 +225,21 @@ class Driver:
         image = checked("docker","image","inspect","-f","{{.Id}}",IMAGES[mode])
         name = "tensekai-wp-ref-" + uuid.uuid4().hex[:12]
         configs = {"zzzz-tensekai.ini": POLICY}
+        command = []
+        cairo = None
         if mode == "nginx-fpm":
             configs.update({"nginx.conf":NGINX, "zzzz-benchmark.conf": FPM})
             extras = {"nginx.conf":"/etc/nginx/nginx.conf","zzzz-benchmark.conf":"/usr/local/etc/php-fpm.d/zzzz-benchmark.conf"}
+        elif mode == "apache-fpm":
+            configs.update({"ports.conf":"Listen 127.0.0.1:18080\n", "wp.conf":APACHE, "zzzz-benchmark.conf":FPM})
+            extras = {"ports.conf":"/etc/apache2/ports.conf","wp.conf":"/etc/apache2/sites-enabled/000-default.conf",
+                      "zzzz-benchmark.conf":"/usr/local/etc/php-fpm.d/zzzz-benchmark.conf"}
+            command = ["sh","-ec","php-fpm -D; exec apache2ctl -D FOREGROUND"]
+        elif mode == "cairo-classic":
+            cairo = Path(os.environ["TENSEKAI_WP_CAIRO_BINARY"]).resolve(strict=True)
+            extras = {}
+            command = ["/opt/cairo","serve","/wp","--listen","127.0.0.1:18080","--threads","1",
+                       "--php-ini","/usr/local/etc/php/conf.d/zzzz-tensekai.ini"]
         else:
             configs["Caddyfile"] = CADDY
             extras = {"Caddyfile":"/etc/caddy/Caddyfile"}
@@ -223,18 +251,28 @@ class Driver:
              "-v",f"{self.app}:/wp:ro"]
         for file,path in mounts.items():
             cmd += ["-v",f"{out/file}:{path}:ro"]
+        if cairo is not None:
+            cmd += ["-v",f"{cairo}:/opt/cairo:ro"]
         try:
-            checked(*cmd,image)
+            checked(*cmd,image,*command)
             def live():
                 state = checked("docker","inspect","-f","{{.State.Status}}",name)
                 if state != "running":
                     raise RuntimeError(f"{mode} container is {state}; see {out}/container.log")
                 return is_listening()
             wait_ready(live)
-            version = checked("docker","exec",name,"php","-r","echo PHP_VERSION;")
+            if cairo is not None:
+                reported = checked("docker","exec",name,"/opt/cairo","php","-v")
+                match = re.search(r"PHP (8\.5\.\d+)",reported)
+                if not match: raise ValueError(f"Cairo PHP version not comparable: {reported}")
+                version = match[1]
+            else:
+                version = checked("docker","exec",name,"php","-r","echo PHP_VERSION;")
             if not re.fullmatch(r"8\.5\.\d+",version):
                 raise ValueError(f"{mode} PHP version not comparable: {version}")
-            yield docker_cgroup(name), {"deployment":"reference Classic","image_id":image,"php_cli_version":version}
+            yield docker_cgroup(name), {"deployment":"reference Classic","image_id":image,"php_cli_version":version,
+                "scope":"internal diagnostic; isolation not equivalent" if cairo else "classic comparison",
+                "cairo_binary_sha256":hash_file(cairo) if cairo else None}
         finally:
             with (out/"container.log").open("w") as log:
                 sp.run(["docker","logs","--tail","1000",name],stdout=log,stderr=sp.STDOUT,timeout=10,check=False)
@@ -277,14 +315,13 @@ def main():
     workloads=tuple(Workload(name,path,"TensekaiFixture")
                     for name,path in (("home","/"),("post",post),("search","/?s=TensekaiFixture")))
     driver=Driver(base,app,php,binary,server)
-    result=compare(launcher=driver.arm,modes=REQUIRED,workloads=workloads,output=base/"comparison",
-        not_applicable={"apache-fpm":"Not provisioned in this four-arm screen; no result.",
-                        "roadrunner":"No equivalent verified WordPress worker adapter in this matrix.",
-                        "cairo":"No equivalent isolation contract; excluded from public ranking."},
-        load_cpus=",".join(map(str,clients)),repeats=4,concurrency=(1,25,64),seconds=5)
-    if len(result)!=36:
+    result=compare(launcher=driver.arm,modes=MODES,workloads=workloads,output=base/"comparison",
+        not_applicable={"frankenphp-worker":"No qualified stock WordPress persistent worker adapter; do not relabel Classic.",
+                        "roadrunner":"No qualified stock WordPress HTTP worker adapter; do not benchmark a synthetic callback."},
+        load_cpus=",".join(map(str,clients)),repeats=2,concurrency=(1,25,64),seconds=15)
+    if len(result)!=len(MODES)*len(workloads)*3:
         raise RuntimeError(f"unexpected matrix shape: {len(result)}")
-    print("TENSEKAI_WP_FOUR_ARM_MATRIX_COMPLETE",flush=True)
+    print("TENSEKAI_WP_MATCHED_MATRIX_COMPLETE",flush=True)
 
 
 if __name__=="__main__":

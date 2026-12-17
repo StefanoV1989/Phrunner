@@ -12,7 +12,7 @@ on:
   workflow_dispatch:
     inputs:
       wordpress_comparison:
-        description: Run the four-arm WordPress timing screen on this runner
+        description: Run the matched WordPress timing screen on this runner
         type: boolean
         default: false
 permissions:
@@ -26,7 +26,8 @@ jobs:
       - uses: actions/checkout@v4
       - name: Install pinned SDK build dependencies
         run: |
-          sudo apt-get -o Acquire::Retries=3 update
+          # Only Ubuntu packages are needed; skip unrelated preinstalled Microsoft source.
+          sudo apt-get -o Dir::Etc::sourcelist=sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=- -o Acquire::Retries=3 update
           sudo apt-get install -y build-essential pkg-config autoconf bison re2c curl xz-utils libxml2-dev libssl-dev libcurl4-openssl-dev libonig-dev libicu-dev libpq-dev libzip-dev libjpeg-dev libpng-dev libfreetype6-dev libsodium-dev libsqlite3-dev zlib1g-dev wrk gdb
       - name: Fingerprint reference PHP SDK
         id: sdk-key
@@ -258,9 +259,14 @@ jobs:
           print("TENSEKAI_WP_BENCHMARK_NATIVE_ARMS_QUALIFIED")
           PYTHON
           if [[ "$RUN_WP_COMPARISON" == true ]]; then
-            bash scripts/build-competitive-images.sh fpm franken
+            bash scripts/build-competitive-images.sh fpm franken native
             printf 'FROM saker-competitive-fpm\nRUN docker-php-ext-install mysqli\n' | docker build -t tensekai-wp-ref-fpm -f - .
             printf 'FROM saker-competitive-franken\nRUN install-php-extensions mysqli\n' | docker build -t tensekai-wp-ref-franken -f - .
+            printf 'FROM tensekai-wp-ref-fpm\nRUN apt-get update && apt-get install -y --no-install-recommends apache2 && a2enmod proxy_fcgi && rm -rf /var/lib/apt/lists/*\n' | docker build -t tensekai-wp-ref-apache -f - .
+            export TENSEKAI_WP_CAIRO_BINARY="$RUNNER_TEMP/cairo-php8.5-linux-amd64"
+            curl -fSL --retry 3 https://github.com/cairophp/cairo/releases/download/v0.16.1/cairo-php8.5-linux-amd64 -o "$TENSEKAI_WP_CAIRO_BINARY"
+            echo "cb60549005fbb5d329b3357c217d48772352d86fc40ee5b262012a218c87a269  $TENSEKAI_WP_CAIRO_BINARY" | sha256sum -c -
+            chmod 755 "$TENSEKAI_WP_CAIRO_BINARY"
             export TENSEKAI_WP_BENCH_PHP="$PWD/.build/php/bin/php"
             cargo test --manifest-path master/Cargo.toml --target-dir "$PWD/target/master-scope" --no-run --message-format=json > "$RUNNER_TEMP/tensekai-wp-test-binaries.jsonl"
             TENSEKAI_WP_BENCH_TEST_BINARY="$(python3 - "$RUNNER_TEMP/tensekai-wp-test-binaries.jsonl" <<'PYTHON'

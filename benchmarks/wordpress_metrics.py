@@ -170,7 +170,7 @@ def run_http_sample(*, url, host, marker, status, clients, seconds,
         # wrk divides connections equally among threads, dropping the remainder.
         threads = max(n for n in range(1, min(clients,4,len(load_cpus.split(",")))+1) if clients%n==0)
         cmd = ["taskset","-c",load_cpus,"wrk","-t",str(threads),"-c",str(clients),
-               "-d",f"{seconds}s","--timeout","10s","--latency","-H",f"Host: {host}",
+               "-d",f"{seconds}s","--timeout","65s","--latency","-H",f"Host: {host}",
                "-s",str(script),url,"--",str(status),marker,expected_route]
         snapshots.append(snapshot())
         monitor = Thread(target=sample, daemon=True)

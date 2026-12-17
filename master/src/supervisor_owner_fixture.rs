@@ -367,7 +367,10 @@ fn start_gateway(app:&Path,dir:&Path,outputs:&Path,worker:Option<&Verified>,benc
     let ready=if let Some(worker)=worker{
         let port=worker.0.fixture_port;
         let inflight=if bench {128}else{32};
-        let extra=format!("[proxy]\nmax_inflight={inflight}\nconnect_timeout_ms=800\ntimeout_ms=5000\npool_idle_per_route=0\n[[proxy.routes]]\nprefix=\"/__sandbox/\"\naddress=\"127.0.0.1:{port}\"\nhost=\"fixture.test\"\n");
+        // The disposable single-owner timing arm gets a larger queue deadline.
+        // Qualification and deployed gateway settings remain unchanged.
+        let timeout_ms=if bench {60000}else{5000};
+        let extra=format!("[proxy]\nmax_inflight={inflight}\nconnect_timeout_ms=800\ntimeout_ms={timeout_ms}\npool_idle_per_route=0\n[[proxy.routes]]\nprefix=\"/__sandbox/\"\naddress=\"127.0.0.1:{port}\"\nhost=\"fixture.test\"\n");
         fs::OpenOptions::new().append(true).open(&config)?.write_all(extra.as_bytes())?;
         let (tx,rx)=UnixStream::pair()?;
         fixture_readiness::write(tx,worker.1.receipt())?;
