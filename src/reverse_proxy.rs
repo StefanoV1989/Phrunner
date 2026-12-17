@@ -54,6 +54,30 @@ struct Route{
     tls:Option<(Arc<rustls::ClientConfig>,rustls::pki_types::ServerName<'static>)>,
     forward_authorization:bool,
     stream_upload:bool,pool:Arc<Pool>,sse:Option<(Duration,Duration)>,websocket:Option<WebSocket>,
+    #[cfg(feature="experimental-ci-snapshot-bridge")]
+    fixture_peer:Option<FixturePeer>,
+}
+#[cfg(feature="experimental-ci-snapshot-bridge")]
+struct FixturePeer{
+    path:PathBuf,pid:i32,uid:u32,life:std::os::fd::OwnedFd,
+}
+#[cfg(feature="experimental-ci-snapshot-bridge")]
+impl FixturePeer{
+    fn alive(&self)->bool{
+        use std::os::fd::AsRawFd;
+        let mut p=libc::pollfd{fd:self.life.as_raw_fd(),events:libc::POLLIN,revents:0};
+        (unsafe{libc::poll(&mut p,1,0)})==0
+    }
+    async fn connect(&self)->io::Result<Box<dyn Io>>{
+        if !self.alive(){return Err(io::Error::other("snapshot peer retired"))}
+        let stream=tokio::net::UnixStream::connect(&self.path).await?;
+        let peer=stream.peer_cred()?;
+        if peer.pid()!=Some(self.pid)||peer.uid()!=self.uid||!self.alive(){
+            return Err(io::Error::other("snapshot peer identity changed"))
+        }
+        // No HTTP handshake or body has been handed to this socket yet.
+        Ok(Box::new(stream))
+    }
 }
 pub struct Policy{routes:Vec<RouteGroup>,slots:Arc<Semaphore>,connect:Duration,total:Duration,upload:usize,download:u64}
 fn valid_prefix(p:&str)->bool{
@@ -155,7 +179,10 @@ impl Config{
             let mut members=Vec::new();
             for e in endpoints{
                 let (address,host,tls)=compile_endpoint(e,base,app,listen,&remote)?;
-                members.push(Route{prefix:r.prefix.clone(),address,host,tls,forward_authorization:r.forward_authorization,stream_upload:r.stream_upload,sse,websocket:websocket.clone(),pool:Arc::new(Pool{max:self.pool_idle_per_route,idle_for:Duration::from_millis(self.pool_idle_timeout_ms),idle:Mutex::new(Vec::new())})});
+                members.push(Route{prefix:r.prefix.clone(),address,host,tls,forward_authorization:r.forward_authorization,stream_upload:r.stream_upload,sse,websocket:websocket.clone(),pool:Arc::new(Pool{max:self.pool_idle_per_route,idle_for:Duration::from_millis(self.pool_idle_timeout_ms),idle:Mutex::new(Vec::new())}),
+                    #[cfg(feature="experimental-ci-snapshot-bridge")]
+                    fixture_peer:None,
+                });
             }
             routes.push(RouteGroup{prefix:r.prefix,members,balance,failure_statuses:r.failure_statuses});
         }
@@ -317,6 +344,8 @@ impl HttpBody for Download{
 }
 async fn connect(route:&Route,connect_timeout:Duration,deadline:Instant)->Result<Connection,Response<Body>>{
     let socket=match timeout_at(deadline,timeout(connect_timeout,async{
+        #[cfg(feature="experimental-ci-snapshot-bridge")]
+        if let Some(peer)=&route.fixture_peer{return peer.connect().await}
         let stream=TcpStream::connect(route.address).await?;
         stream.set_nodelay(true)?;
         let io:Box<dyn Io>=if let Some((config,name))=&route.tls{
@@ -463,6 +492,25 @@ impl Policy{
         (group.prefix=="/probe/"&&group.balance.is_none()&&
          member.address.ip()==std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)&&
          member.tls.is_none()&&member.websocket.is_none()).then_some(member.address.port())
+    }
+    #[cfg(feature="experimental-ci-snapshot-bridge")]
+    pub(crate) fn bind_fixture_peer(&mut self,path:PathBuf,pid:u32)->io::Result<()>{
+        use std::os::{fd::{FromRawFd,OwnedFd},unix::fs::{FileTypeExt,MetadataExt}};
+        if self.fixture_worker_port().is_none(){return Err(io::Error::other("missing fixed fixture route"))}
+        let parent=path.parent().filter(|p|p.is_absolute()).ok_or_else(||io::Error::other("invalid fixture socket path"))?;
+        let uid=unsafe{libc::geteuid()};
+        let m=std::fs::symlink_metadata(parent)?;
+        let socket=std::fs::symlink_metadata(&path)?;
+        if !m.is_dir()||m.uid()!=uid||m.mode()&0o777!=0o700||std::fs::canonicalize(parent)?!=parent||
+            !socket.file_type().is_socket()||socket.uid()!=uid{
+            return Err(io::Error::other("fixture socket is not private"))
+        }
+        let pid=i32::try_from(pid).ok().filter(|n|*n>0).ok_or_else(||io::Error::other("invalid fixture worker process"))?;
+        let fd=unsafe{libc::syscall(libc::SYS_pidfd_open,pid,0)};
+        if fd<0{return Err(io::Error::last_os_error())}
+        let life=unsafe{OwnedFd::from_raw_fd(fd as std::os::fd::RawFd)};
+        self.routes[0].members[0].fixture_peer=Some(FixturePeer{path,pid,uid,life});
+        Ok(())
     }
     pub fn matches(&self,path:&str)->bool{self.routes.iter().any(|r|path.starts_with(&r.prefix))}
     // Keep the opt-in proxy's substantial async state (TLS, upload, pooling,

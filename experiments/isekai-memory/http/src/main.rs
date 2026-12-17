@@ -138,11 +138,15 @@ fn main(){
         let fd=tokio::io::unix::AsyncFd::new(signal).unwrap();
         let listener=tokio::net::TcpListener::bind(("127.0.0.1",port)).await.unwrap();
         let router=Router::new().fallback(route).with_state(app);
+        let private=std::env::var_os("TENSEI_FIXTURE_DATA_SOCKET").map(|path|{
+            assert!(strict_fixture&&all_verified&&owners==1,"private transport is fixture-only");
+            tokio::net::UnixListener::bind(std::path::PathBuf::from(path)).expect("bind private snapshot socket")
+        });
         if let Ok(fds)=std::env::var("TENSEI_FIXTURE_READY_FDS"){
             assert!(strict_fixture&&all_verified&&owners==1,"receipt requires the strict sealed fixture");
             let scope=fixture_readiness::digest(&std::env::var("TENSEI_FIXTURE_SCOPE").unwrap()).expect("receipt scope");
             let code=fixture_readiness::digest(&std::env::var("TENSEI_FIXTURE_CODE").unwrap()).expect("receipt code");
-            let ready=fixture_readiness::Ready{port:listener.local_addr().unwrap().port(),generation:1,scope,code};
+            let ready=fixture_readiness::Ready{port:listener.local_addr().unwrap().port(),generation:1,scope,code,pid:std::process::id()};
             let fds:Vec<_>=fds.split(',').collect();
             assert!((1..=2).contains(&fds.len())&&(fds.len()==1||fds[0]!=fds[1]),"invalid receipt descriptor list");
             for fd in fds{
@@ -150,9 +154,24 @@ fn main(){
             }
         }
         println!("TENSEI_HTTP_READY owners={owners}");
-        axum::serve(listener,router).with_graceful_shutdown(async move{
-            shutdown::wait(fd).await.unwrap();admission.close();
-        }).await.unwrap();
+        if let Some(private)=private{
+            let (signal_tx,mut public_rx)=tokio::sync::watch::channel(false);
+            let mut private_rx=public_rx.clone();
+            let stop=tokio::spawn(async move{
+                shutdown::wait(fd).await.unwrap();
+                admission.close();
+                let _=signal_tx.send(true);
+            });
+            let (a,b)=tokio::join!(
+                async {axum::serve(listener,router.clone()).with_graceful_shutdown(async move {let _=public_rx.changed().await;}).await},
+                async {axum::serve(private,router.clone()).with_graceful_shutdown(async move {let _=private_rx.changed().await;}).await},
+            );
+            a.unwrap();b.unwrap();stop.await.unwrap();
+        }else{
+            axum::serve(listener,router).with_graceful_shutdown(async move{
+                shutdown::wait(fd).await.unwrap();admission.close();
+            }).await.unwrap();
+        }
     });
     drop(rt);for w in workers{w.join().unwrap()}
     for (w,m) in ingress.iter().enumerate(){

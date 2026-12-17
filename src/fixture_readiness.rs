@@ -8,8 +8,8 @@ use std::{
     time::{Duration,Instant},
 };
 
-const MAGIC:&[u8;8]=b"TNSEAL01";
-const FRAME:usize=82;
+const MAGIC:&[u8;8]=b"TNSEAL02";
+const FRAME:usize=86;
 const TIME:Duration=Duration::from_secs(2);
 
 fn bad(s:&'static str)->io::Error{io::Error::other(s)}
@@ -28,6 +28,7 @@ pub struct Ready {
     pub generation:u64,
     pub scope:[u8;32],
     pub code:[u8;32],
+    pub pid:u32,
 }
 impl Ready{
     pub fn bytes(&self)->[u8;FRAME]{
@@ -37,6 +38,7 @@ impl Ready{
         out[10..18].copy_from_slice(&self.generation.to_be_bytes());
         out[18..50].copy_from_slice(&self.scope);
         out[50..82].copy_from_slice(&self.code);
+        out[82..86].copy_from_slice(&self.pid.to_be_bytes());
         out
     }
     fn parse(bytes:[u8;FRAME])->io::Result<Self>{
@@ -46,8 +48,9 @@ impl Ready{
             generation:u64::from_be_bytes(bytes[10..18].try_into().unwrap()),
             scope:bytes[18..50].try_into().unwrap(),
             code:bytes[50..82].try_into().unwrap(),
+            pid:u32::from_be_bytes(bytes[82..86].try_into().unwrap()),
         };
-        if ready.port==0||ready.generation==0{return Err(bad("invalid readiness scope"))}
+        if ready.port==0||ready.generation==0||ready.pid==0||ready.pid>i32::MAX as u32{return Err(bad("invalid readiness scope"))}
         Ok(ready)
     }
     pub fn matches(&self, port:u16, generation:u64, scope:&[u8;32])->bool{
@@ -100,7 +103,7 @@ mod tests{
     #[test]
     fn single_frame_is_bound_to_scope_listener_and_generation(){
         let (send,recv)=UnixStream::pair().unwrap();
-        let r=Ready{port:8090,generation:1,scope:[1;32],code:[2;32]};
+        let r=Ready{port:8090,generation:1,scope:[1;32],code:[2;32],pid:1234};
         write(send,&r).unwrap();
         let received=read(recv).unwrap();
         assert!(received.matches(8090,1,&[1;32]));

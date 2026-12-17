@@ -49,7 +49,7 @@ ENTRYPOINT_SOURCE=r"""<?php
 
 
 @contextmanager
-def start_release(binary, root, ini, public_port, worker_port, receipt, scope, *, mismatched=False):
+def start_release(binary, root, ini, public_port, worker_port, receipt, scope, private_socket, *, mismatched=False):
     site=root/"site"
     public=site/"public"
     public.mkdir(parents=True)
@@ -84,6 +84,7 @@ echo 'classic';
                               env=dict(os.environ,TENSEKAI_CI_SNAPSHOT_BRIDGE="1",
                                        TENSEKAI_CI_SNAPSHOT_READY_FD=str(receipt.fileno()),
                                        TENSEKAI_CI_SNAPSHOT_SCOPE=scope,
+                                       TENSEKAI_CI_SNAPSHOT_SOCKET=str(private_socket),
                                        TENSEKAI_EXPERIMENTAL_INSPECTOR_PHP=str(php)))
         receipt.close()
         try:
@@ -166,8 +167,12 @@ function tensei_http_dispatch(string $method, string $uri, string $body, array $
     fds=tuple(s.fileno() for s in worker_sockets)
     launch=dict(env,TENSEI_RESET_MODE="tracked-verified",TENSEI_TRACKED_EPOCH="1")
     if fds:
+        control=root/"private"
+        control.mkdir(mode=0o700)
+        private_socket=control/"snapshot.sock"
         launch.update(TENSEI_FIXTURE_READY_FDS=",".join(map(str,fds)),TENSEI_FIXTURE_SCOPE=scope,
-                      TENSEI_FIXTURE_CODE=hashlib.sha256(ENTRYPOINT_SOURCE.encode()).hexdigest())
+                      TENSEI_FIXTURE_CODE=hashlib.sha256(ENTRYPOINT_SOURCE.encode()).hexdigest(),
+                      TENSEI_FIXTURE_DATA_SOCKET=str(private_socket))
     with positive_log.open("wb") as log:
         proc = subprocess.Popen([gateway,str(listen),str(ini),"1"], env=launch,pass_fds=fds,
                                 stdout=log, stderr=subprocess.STDOUT)
@@ -202,12 +207,12 @@ function tensei_http_dispatch(string $method, string $uri, string $body, array $
                 mismatch_root=root/"mismatched"
                 mismatch_root.mkdir()
                 reject_port=port()
-                with start_release(release,mismatch_root,ini,reject_port,listen,release_sockets[0],scope,mismatched=True) as (classic_log,_,_):
+                with start_release(release,mismatch_root,ini,reject_port,listen,release_sockets[0],scope,private_socket,mismatched=True) as (classic_log,_,_):
                     assert request(reject_port,"POST","/probe/","digest-mismatch",
                                    {"X-Runtime-Mode":"isekai"}) == (200,b"classic-discovery")
                     assert classic_log.read_text().splitlines()==["digest-mismatch"]
                 release_port=port()
-                with start_release(release,root,ini,release_port,listen,release_sockets[1],scope) as (classic_log,mode,release_log):
+                with start_release(release,root,ini,release_port,listen,release_sockets[1],scope,private_socket) as (classic_log,mode,release_log):
                     for token in ("first-live", "via-gateway-1","via-gateway-2"):
                         status,body=request(release_port,"POST","/probe/",token)
                         assert status==200 and json.loads(body)==["POST",token,1], (status,body)
@@ -218,9 +223,50 @@ function tensei_http_dispatch(string $method, string $uri, string $body, array $
                                      {"X-Runtime-Mode":"isekai"})
                     assert status==404
                     stop(proc)
-                    status,_=request(release_port,"POST","/probe/","worker-stopped")
-                    assert status==502, status
+                    private_socket.unlink()
+                    # Real replacement process binds both old addresses.
+                    # The gateway must not send any HTTP bytes to either.
+                    imposter_ready=root/"imposter-ready"
+                    imposter_reads=root/"imposter-reads"
+                    with (out/"imposter.log").open("wb") as imposter_log:
+                        imposter=subprocess.Popen([sys.executable,"-u","-c",r"""
+import pathlib, select, socket, sys
+tcp=socket.socket(socket.AF_INET,socket.SOCK_STREAM)
+tcp.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)
+tcp.bind(('127.0.0.1',int(sys.argv[1])))
+unix=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM)
+unix.bind(sys.argv[2])
+for listener in (tcp,unix): listener.listen(5)
+pathlib.Path(sys.argv[3]).touch()
+while True:
+    ready,_,_=select.select([tcp,unix],[],[])
+    for listener in ready:
+        connection,_=listener.accept()
+        with connection:
+            connection.settimeout(1)
+            try:
+                data=connection.recv(65536)
+                if data:
+                    with pathlib.Path(sys.argv[4]).open('ab') as file: file.write(data)
+                    connection.sendall(b'HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\nimposter')
+            except OSError:
+                pass
+""",str(listen),str(private_socket),str(imposter_ready),str(imposter_reads)],stdout=imposter_log,stderr=subprocess.STDOUT)
+                        try:
+                            for _ in range(120):
+                                assert imposter.poll() is None,(out/"imposter.log").read_text()
+                                if imposter_ready.exists():
+                                    break
+                                time.sleep(.025)
+                            else:
+                                raise AssertionError("replacement did not bind both addresses")
+                            status,body=request(release_port,"POST","/probe/","worker-stopped")
+                            assert status==502,(status,body)
+                            assert not imposter_reads.exists(),"request leaked to replacement"
+                        finally:
+                            stop(imposter)
                     assert classic_log.read_text().splitlines()==["unrelated-classic"]
+                    print("TENSEKAI_SNAPSHOT_REPLACEMENT_REFUSED_OK")
                     mode.unlink()
                     for _ in range(200):
                         log=release_log.read_text()

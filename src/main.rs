@@ -953,7 +953,7 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
     if args.iter().any(|x|x=="--help"||x=="-h"){
         println!("Usage: phrunner serve --config PATH (virtual hosts)\n       phrunner check-sites --config PATH\n       phrunner --config PATH\n       phrunner deploy refresh --root ABSOLUTE_DIRECTORY --socket PRIVATE_SOCKET\n       phrunner [application directory] [port] [PHP threads] [max in-flight PHP requests]\nDefault: applications/demo 8080 available CPU threads, max(128, threads*4) in-flight");return Ok(())
     }
-    let config::Config{listen:local,threads,inflight,root,public,entrypoints,ini,locked_ini,required_extensions,extensions,forward_authorization,persistent_bootstrap,persistent: inline_persistent,persistent_auto,isekai,persistent_watch_exclude,tls,reject_expired,static_policy,hosts,access,connections,requests,basic_auth,response,hotlink,bandwidth,http2_max_streams,http3,logging,proxy,private_delivery}=config::load_mode(&args[1..],public_tls,public_http,pending_tls)?;
+    let config::Config{listen:local,threads,inflight,root,public,entrypoints,ini,locked_ini,required_extensions,extensions,forward_authorization,persistent_bootstrap,persistent: inline_persistent,persistent_auto,isekai,persistent_watch_exclude,tls,reject_expired,static_policy,hosts,access,connections,requests,basic_auth,response,hotlink,bandwidth,http2_max_streams,http3,logging,proxy:mut proxy,private_delivery}=config::load_mode(&args[1..],public_tls,public_http,pending_tls)?;
     if handoff_sock.is_some()&&(http3.is_some()!=quic_relay.is_some()){return Err("HTTP/3 managed configuration and inherited relay must agree".into())}
     if handoff_sock.is_some()&&hosts.is_empty(){return Err("experimental handoff requires explicit site hosts".into())}
     let deploy_socket=std::env::var_os("TENSEKAI_DEPLOY_CONTROL_SOCKET").map(PathBuf::from);
@@ -1146,11 +1146,13 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
         let p=persistent.as_ref().ok_or("missing deployment generation")?;
         let desired=fixture_readiness::digest(&std::env::var("TENSEKAI_CI_SNAPSHOT_SCOPE")?).ok_or("invalid readiness scope")?;
         let ready_fd=std::env::var("TENSEKAI_CI_SNAPSHOT_READY_FD")?;
-        for key in ["TENSEKAI_CI_SNAPSHOT_BRIDGE","TENSEKAI_CI_SNAPSHOT_SCOPE","TENSEKAI_CI_SNAPSHOT_READY_FD"]{std::env::remove_var(key);}
+        let data_socket=PathBuf::from(std::env::var_os("TENSEKAI_CI_SNAPSHOT_SOCKET").ok_or("missing fixture data socket")?);
+        for key in ["TENSEKAI_CI_SNAPSHOT_BRIDGE","TENSEKAI_CI_SNAPSHOT_SCOPE","TENSEKAI_CI_SNAPSHOT_READY_FD","TENSEKAI_CI_SNAPSHOT_SOCKET"]{std::env::remove_var(key);}
         let receipt=fixture_readiness::read(fixture_readiness::inherited(&ready_fd)?)?;
         let port=proxy.as_ref().and_then(|p|p.fixture_worker_port()).ok_or("fixture requires exact loopback target")?;
         let qualified_generation=p.generation()?;
         if !receipt.matches(port,qualified_generation,&desired){return Err("fixture readiness scope does not match deployment or target".into())}
+        proxy.as_mut().ok_or("missing snapshot proxy")?.bind_fixture_peer(data_socket,receipt.pid)?;
         let declarations=admission_shadow.as_ref().ok_or("fixture requires background declaration observer")?.publication.clone();
         let entrypoint=Path::new(&script.filename).strip_prefix(&root)?.to_owned();
         Some(Arc::new(CiSnapshotBridge{generation:p.generation.clone(),
