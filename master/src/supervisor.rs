@@ -289,10 +289,11 @@ impl PendingOwnerInput {
 }
 // Shared control-plane path; a successful send only buffers sealed input.
 fn buffer_owner_offer(
-    channel:UnixDatagram,scope:[u8;32],source:[u8;32],
+    channel:UnixDatagram,scope:[u8;32],source:[u8;32],profile:crate::admission_scope::OwnerProfile,
     send:std::sync::mpsc::SyncSender<std::fs::File>,
 )->io::Result<()>{
     let offer=crate::managed_plan_wire::Offer::receive(channel,scope,source)?;
+    if !profile.accepts_offer(&offer.plan){return Err(io::Error::other("owner offer does not match approved profile"))}
     send.try_send(offer.seal_for_owner()?)
         .map_err(|_|io::Error::other("owner mailbox not available"))
 }
@@ -877,7 +878,7 @@ fn worker_has_tls(config:&Path)->Result<bool>{
 // launcher only reads protected admin files, never the entrypoint/dependencies
 // listed in the manifest. Their expected hashes are not execution licenses.
 fn prepare_managed_scope(site:&Site,config:&Path,catalog:&Catalog,worker:&toml::Value,
-    runtime:&Path,version:Option<&str>,extensions:&str)->Result<Option<(std::fs::File,[u8;32],[u8;32])>>{
+    runtime:&Path,version:Option<&str>,extensions:&str)->Result<Option<(std::fs::File,[u8;32],[u8;32],crate::admission_scope::OwnerProfile)>>{
     if site.deploy.is_none()||site.uid.is_none()||site.gid.is_none(){return Ok(None)}
     let manifest_path=config.with_extension("isekai-scope.toml");
     match std::fs::symlink_metadata(&manifest_path){
@@ -922,7 +923,7 @@ fn prepare_managed_scope(site:&Site,config:&Path,catalog:&Catalog,worker:&toml::
         extensions:&extension_identity,hosts:&site.hosts,
     };
     let scope=manifest.bind(&identity,launch_id);
-    Ok(Some((crate::managed_scope_wire::seal(scope,manifest_text.as_bytes())?,scope,manifest.entrypoint_digest())))
+    Ok(Some((crate::managed_scope_wire::seal(scope,manifest_text.as_bytes())?,scope,manifest.entrypoint_digest(),manifest.owner_profile())))
 }
 
 fn launch(site:&Site,config:&Path,catalog:&Catalog,stop:&AtomicBool,group:Option<&cgroup::Group>,downloads:Option<&Arc<SiteBroker>>)->Result<(Child,Arc<UnixDatagram>,Option<GenerationHandle>,Option<PendingOwnerInput>)>{
@@ -944,7 +945,7 @@ fn launch(site:&Site,config:&Path,catalog:&Catalog,stop:&AtomicBool,group:Option
         Ok(scope)=>scope,
         Err(_)=>{eprintln!("TENSEKAI_MANAGED_SCOPE_UNAVAILABLE retained=classic-admission");None}
     };
-    let admission_scope_fd=admission_scope.as_ref().map(|(f,_,_)|f.as_raw_fd());
+    let admission_scope_fd=admission_scope.as_ref().map(|(f,_,_,_)|f.as_raw_fd());
     let admission_cli=if admission_scope.is_some(){
         (||->Result<Option<std::fs::File>>{
             use std::os::unix::fs::OpenOptionsExt;
@@ -955,10 +956,12 @@ fn launch(site:&Site,config:&Path,catalog:&Catalog,stop:&AtomicBool,group:Option
         })().unwrap_or_else(|_|{eprintln!("TENSEKAI_MANAGED_PARSER_UNAVAILABLE");None})
     }else{None};
     let admission_cli_fd=admission_cli.as_ref().map(|f|f.as_raw_fd());
-    let plan_channel=admission_scope.as_ref().filter(|_|admission_cli_fd.is_some()).and_then(|(_,scope,source)|{
-        UnixDatagram::pair().ok().map(|(parent,child)|(parent,child,*scope,*source))
+    let plan_channel=admission_scope.as_ref().filter(|(_,_,_,profile)|{
+        admission_cli_fd.is_some()||*profile==crate::admission_scope::OwnerProfile::WordPressEarlyFrontend
+    }).and_then(|(_,scope,source,profile)|{
+        UnixDatagram::pair().ok().map(|(parent,child)|(parent,child,*scope,*source,*profile))
     });
-    let plan_fd=plan_channel.as_ref().map(|(_,child,_,_)|child.as_raw_fd());
+    let plan_fd=plan_channel.as_ref().map(|(_,child,_,_,_)|child.as_raw_fd());
     if site.validate_portable_ini{
         validate_portable_ini(&runtime,expected_php.as_deref().ok_or("INI guard requires exact runtime version")?,config)?;
     }
@@ -1030,11 +1033,11 @@ fn launch(site:&Site,config:&Path,catalog:&Catalog,stop:&AtomicBool,group:Option
         });}
         let mut child=cmd.spawn()?;
         drop(admission_scope);drop(admission_cli);
-        let owner_input=if let Some((parent,child_end,scope,source))=plan_channel{
+        let owner_input=if let Some((parent,child_end,scope,source,profile))=plan_channel{
             drop(child_end);
             let (send,input)=PendingOwnerInput::channel();
             std::thread::Builder::new().name("tensekai-managed-plan-offer".into()).spawn(move||{
-                if buffer_owner_offer(parent,scope,source,send).is_ok(){
+                if buffer_owner_offer(parent,scope,source,profile,send).is_ok(){
                     eprintln!("TENSEKAI_MANAGED_OWNER_INPUT_BUFFERED readiness=unverified");
                 }
             }).ok().map(|_|input)

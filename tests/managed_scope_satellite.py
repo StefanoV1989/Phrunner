@@ -96,7 +96,7 @@ def exercise(binary, cli, out, listen, replacement=False):
                         expected = f"TENSEKAI_MANAGED_FILE_PINS_{result}" + (" inputs=sealed" if result == "OK" else "")
                         plan = {"matching": "TENSEKAI_MANAGED_NEUTRAL_PLAN_OK",
                                 "dynamic": "TENSEKAI_MANAGED_NEUTRAL_PLAN_REFUSED",
-                            "profile": "TENSEKAI_MANAGED_WORDPRESS_PROFILE_PENDING"}.get(case)
+                            "profile": "TENSEKAI_MANAGED_WORDPRESS_PROFILE_OFFERED"}.get(case)
                         deadline = time.monotonic() + 12
                         while time.monotonic() < deadline:
                             assert proc.poll() is None, log_path.read_text()
@@ -107,7 +107,7 @@ def exercise(binary, cli, out, listen, replacement=False):
                         else:
                             raise AssertionError(log_path.read_text())
                         assert not marker.exists()
-                        if case == "matching":
+                        if case in ("matching","profile"):
                             receive.settimeout(2)
                             packet=receive.recv(8192)
                             assert packet[:8]==b"TNSPLAN1" and packet[8:40]==scope_id
@@ -115,8 +115,12 @@ def exercise(binary, cli, out, listen, replacement=False):
                             size=int.from_bytes(packet[72:74],"big")
                             assert len(packet)==74+size+32
                             assert hashlib.sha256(packet[:-32]).digest()==packet[-32:]
-                            assert json.loads(packet[74:-32])["state"]==expected_state
-                            accepted=packet
+                            if case=="profile":
+                                assert packet[74:-32]==b"TNSWPE1:"+early_recipe().encode("ascii")
+                                assert "TENSEKAI_MANAGED_NEUTRAL_PLAN_OK" not in log_path.read_text()
+                            else:
+                                assert json.loads(packet[74:-32])["state"]==expected_state
+                                accepted=packet
                         else:
                             receive.settimeout(.2)
                             try:
@@ -135,7 +139,7 @@ def exercise(binary, cli, out, listen, replacement=False):
         print("TENSEKAI_MANAGED_SATELLITE_PINS_OK")
         print("TENSEKAI_MANAGED_NEUTRAL_SEALED_PLAN_OK")
         print("TENSEKAI_MANAGED_PLAN_OFFER_SCOPED_OK")
-        print("TENSEKAI_MANAGED_WORDPRESS_PROFILE_STAYS_CLASSIC_OK")
+        print("TENSEKAI_MANAGED_WORDPRESS_TYPED_OFFER_OK")
         print("TENSEKAI_MANAGED_WORDPRESS_RECIPE_PIN_OK")
         assert accepted is not None
         return accepted, scope_id, source

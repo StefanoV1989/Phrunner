@@ -17,6 +17,24 @@ pub(crate) enum OwnerProfile{
     WordPressEarlyFrontend,
 }
 
+const WORDPRESS_PROFILE_OFFER_PREFIX:&[u8]=b"TNSWPE1:";
+impl OwnerProfile{
+    pub(crate) fn wordpress_offer(self)->Option<Vec<u8>>{
+        if self!=Self::WordPressEarlyFrontend{return None}
+        let mut out=WORDPRESS_PROFILE_OFFER_PREFIX.to_vec();
+        out.extend_from_slice(wordpress_early_recipe_sha256().as_bytes());
+        Some(out)
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn accepts_offer(self,offer:&[u8])->bool{
+        match self.wordpress_offer(){
+            Some(expected)=>offer==expected,
+            None=>!offer.starts_with(WORDPRESS_PROFILE_OFFER_PREFIX),
+        }
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Manifest{
@@ -192,5 +210,18 @@ mod tests{
             config_sha256:"cfg",php_version:"8.5.13",ini_sha256:"ini",extensions:"ext",hosts:&hosts};
         assert_ne!(implicit.bind(&identity,[7;32]),typed.bind(&identity,[7;32]));
         assert_eq!(implicit.bind(&identity,[7;32]),Manifest::parse(&with("literal-v1")).unwrap().bind(&identity,[7;32]));
+    }
+
+    #[test]
+    fn wordpress_offer_is_only_exact_recipe_token_not_php_plan(){
+        let wp=OwnerProfile::WordPressEarlyFrontend;
+        let literal=OwnerProfile::Literal;
+        let offer=wp.wordpress_offer().unwrap();
+        assert!(wp.accepts_offer(&offer));
+        assert!(!literal.accepts_offer(&offer));
+        assert!(!wp.accepts_offer(br#"{"schema":1,"shape":"combined-candidate","state":true}"#));
+        let mut altered=offer;
+        altered[WORDPRESS_PROFILE_OFFER_PREFIX.len()]^=1;
+        assert!(!wp.accepts_offer(&altered));
     }
 }

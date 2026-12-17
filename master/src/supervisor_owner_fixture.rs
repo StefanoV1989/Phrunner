@@ -44,7 +44,7 @@ fn launch_fixture(
     upstream.set_write_timeout(Some(Duration::from_millis(250)))?;
     let (send, pending) = PendingOwnerInput::channel();
     if upstream.send(&packet)? != packet.len() {return Err(io::Error::other("short fixture packet"))}
-    buffer_owner_offer(parent,scope,source,send)?;
+    buffer_owner_offer(parent,scope,source,crate::admission_scope::OwnerProfile::Literal,send)?;
     let input = pending._receiver.try_recv().map_err(io::Error::other)?;
     let fd = input.as_raw_fd();
     let hex = |b: [u8; 32]| b.iter().map(|n| format!("{n:02x}")).collect::<Vec<_>>().join("");

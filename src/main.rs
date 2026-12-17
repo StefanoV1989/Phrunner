@@ -999,13 +999,20 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
                     let root=std::fs::File::open(root).ok()?;
                     let inputs=admission_watch::prepare_managed_inputs(&root,&manifest)?;
                     let entry=inputs.bytes_for(manifest.entrypoint()).filter(|b|!b.is_empty())?;
-                    Some((root,inputs,entry,manifest.owner_profile()))
+                    Some((root,inputs,entry,manifest.owner_profile(),manifest.entrypoint_digest()))
                 });
-                if let Some((root,inputs,entry,profile))=prepared{
+                if let Some((root,inputs,entry,profile,source))=prepared{
                     eprintln!("TENSEKAI_MANAGED_FILE_PINS_OK inputs=sealed readiness=unverified");
-                    if profile==deployment_scope::OwnerProfile::WordPressEarlyFrontend{
+                    if let Some(token)=profile.wordpress_offer(){
                         if inputs.still_current(&root){
-                            eprintln!("TENSEKAI_MANAGED_WORDPRESS_PROFILE_PENDING retained=classic-admission");
+                            if let Some(channel)=channel{
+                                let offer=managed_plan_wire::Offer{
+                                    scope:scope.scope,source,plan:token,
+                                };
+                                if offer.send(channel).is_ok(){
+                                    eprintln!("TENSEKAI_MANAGED_WORDPRESS_PROFILE_OFFERED readiness=unverified retained=classic-admission");
+                                }
+                            }
                         }
                         return;
                     }
