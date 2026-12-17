@@ -8,6 +8,8 @@ on:
       - 'tests/deploy_refresh.py'
       - 'tests/admission_shadow.py'
       - 'tests/managed_scope_satellite.py'
+      - 'tests/unified_dispatch.py'
+      - 'tests/multi_mount_admission.py'
       - '.github/workflows/tensei-entrypoint-admission.yml'
   workflow_dispatch:
 permissions:
@@ -22,7 +24,7 @@ jobs:
         run: |
           set -euo pipefail
           rustfmt --edition 2021 --emit stdout src/main.rs >/dev/null
-          python3 -m py_compile tests/auto_registration.py tests/auto_promotion.py tests/deploy_refresh.py tests/admission_shadow.py tests/managed_scope_satellite.py
+          python3 -m py_compile tests/auto_registration.py tests/auto_promotion.py tests/deploy_refresh.py tests/admission_shadow.py tests/managed_scope_satellite.py tests/unified_dispatch.py tests/multi_mount_admission.py
       - name: Install native build dependencies
         run: |
           sudo apt-get update
@@ -44,6 +46,13 @@ jobs:
           restore-keys: entrypoint-rust-ubuntu24-${{ runner.arch }}-${{ hashFiles('Cargo.toml', 'build.rs', 'scripts/build-php.sh', 'scripts/patch-mysqlnd-handle.py', 'scripts/ci-noble-libpq.sh') }}-
       - name: Compile the production gateway once
         run: PHP_CONFIG="$PWD/.build/php/bin/php-config" cargo build --release --bin phrunner
+      - name: Verify per-application Madosho and multi-mount HTTP routing
+        run: |
+          set -euo pipefail
+          cargo test --manifest-path experiments/isekai-memory/admission-observer/Cargo.toml
+          PHP_CONFIG="$PWD/.build/php/bin/php-config" cargo test --bin phrunner routing::tests --release
+          python3 -u tests/unified_dispatch.py
+          python3 -u tests/multi_mount_admission.py
       - name: Check registration and promotion independently
         run: |
           set -u
@@ -64,4 +73,6 @@ jobs:
         if: always()
         with:
           name: tensekai-native-entrypoint-evidence
-          path: benchmark-results/auto-registration/*.log
+          path: |
+            benchmark-results/auto-registration/*.log
+            benchmark-results/sapi-compat/unified-*.log
