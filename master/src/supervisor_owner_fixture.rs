@@ -91,7 +91,7 @@ fn launch_fixture(
             fs::write(&ini,"memory_limit=128M\nmax_execution_time=0\nmax_input_time=-1\nopcache.enable=0\nopcache.enable_cli=0\nsession.auto_start=0\nvariables_order=GPCS\ndisplay_errors=0\nlog_errors=1\nrealpath_cache_size=0\n")?;
             cmd.env("TENSEI_CI_WORDPRESS_EARLY_HTTP","1")
                 .env("TENSEI_DISPATCH_SCRIPT",repo.join("experiments/isekai-memory/wordpress-early-dispatch.php"))
-                .env("TENSEI_SCRIPT_SHUTDOWN","1").env("TENSEI_TRACKED_EPOCH","16")
+                .env("TENSEI_SCRIPT_SHUTDOWN","1").env("TENSEI_TRACKED_EPOCH","1")
                 .env("TENSEI_NATIVE_COPY","block256").env("TENSEI_MAP_COPY","block256")
                 .env("TENSEI_SCAN_VEC","128");
         }
