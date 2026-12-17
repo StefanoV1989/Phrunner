@@ -168,7 +168,12 @@ jobs:
           python3 experiments/isekai-memory/global-script-patch.py "$http"
           python3 experiments/isekai-memory/script-shutdown-patch.py "$http"
           export PHP_CONFIG="$PWD/z2-build/b2/php/bin/php-config" CARGO_TARGET_DIR="$RUNNER_TEMP/tensei-target"
-          CFLAGS="-O2 -DTENSEI_ARENA_MIB=256" cargo build --locked --release --manifest-path experiments/isekai-memory/http/Cargo.toml
+          # The stock gateway build changes the system libpq search path.
+          # Reuse the exact ABI retained from this SDK's first native link.
+          ln -sf libpq.so.5 "$TENSEI_FIXTURE_LIBDIR/libpq.so"
+          nm -D "$TENSEI_FIXTURE_LIBDIR/libpq.so.5" > verified-fixture-results/early-libpq-symbols.log
+          grep -q ' PQclosePrepared' verified-fixture-results/early-libpq-symbols.log
+          RUSTFLAGS="-L native=$TENSEI_FIXTURE_LIBDIR" CFLAGS="-O2 -DTENSEI_ARENA_MIB=256" cargo build --locked --release --manifest-path experiments/isekai-memory/http/Cargo.toml
           TENSEKAI_CI_WP_HTTP_COMPARE=1 cargo test --manifest-path master/Cargo.toml --target-dir "$PWD/target/master-scope" supervisor::owner_fixture::wordpress_early_adapter_attested_before_site_boot -- --ignored --exact --nocapture | tee verified-fixture-results/rust-supervisor-wordpress-http.log
           grep -q "^TENSEKAI_MANAGED_WORDPRESS_HTTP_CLASSIC_PARITY_OK$" verified-fixture-results/rust-supervisor-wordpress-http.log
       - uses: actions/upload-artifact@v4
