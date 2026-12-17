@@ -49,6 +49,43 @@ def counters(group):
     return int(cpu["usage_usec"]), int((group / "memory.current").read_text())
 
 
+def docker_cgroup(container, *, cgroot=Path("/sys/fs/cgroup"), proc=Path("/proc"),
+                  inspect=subprocess.check_output):
+    """Resolve exactly one live container's host cgroup, never its parent.
+
+    Use a local Docker daemon on the measurement host. Reject a container that
+    restarts during discovery, a root-only scope, or a non-cgroup-v2 runner.
+    """
+    def identity():
+        row = inspect(["docker", "inspect", "--type", "container", "--format",
+                       "{{.Id}} {{.State.Pid}} {{.State.Running}}", "--", container],
+                      text=True).strip().split()
+        if (len(row) != 3 or not re.fullmatch(r"[a-f0-9]{64}", row[0])
+                or not row[1].isdigit() or int(row[1]) <= 1 or row[2] != "true"):
+            raise ValueError(f"benchmark container is not running locally: {container}")
+        return row[0], row[1]
+
+    cid, pid = identity()
+    membership = Path(proc, pid, "cgroup")
+    rows = membership.read_text().splitlines()
+    if len(rows) != 1 or not rows[0].startswith("0::/"):
+        raise ValueError("benchmark requires unified cgroup v2")
+    parts = rows[0][4:].split("/")
+    if (not parts or any(p in ("", ".", "..") for p in parts)
+            or parts[-1] not in (cid, f"docker-{cid}.scope")):
+        raise ValueError(f"no dedicated Docker cgroup for {container}")
+    root = Path(cgroot).resolve(strict=True)
+    group = root.joinpath(*parts).resolve(strict=True)
+    if root not in group.parents:
+        raise ValueError("container cgroup is outside the measurement root")
+    if pid not in (group / "cgroup.procs").read_text().split():
+        raise ValueError(f"container process is not in its measurement scope: {container}")
+    counters(group)
+    if identity() != (cid, pid) or membership.read_text().splitlines() != rows:
+        raise ValueError(f"container changed during measurement setup: {container}")
+    return group
+
+
 def parse_wrk(raw):
     m = METRIC.search(raw)
     if not m:
