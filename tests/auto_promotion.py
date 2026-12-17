@@ -24,13 +24,24 @@ if(isset($_GET['register'])){
     saker_on_request(static function() use($captured){echo json_encode(['captured'=>$captured]);},true);
 }else echo '{"mode":"classic"}';
 ''')
+    (pub/'redirect.php').write_text(r"""<?php
+saker_on_request(static function(){
+    $token=$_POST['token']??'';
+    file_put_contents(dirname(__DIR__).'/storage/logs/redirect-effects.txt',$token."\n",FILE_APPEND|LOCK_EX);
+    header('Content-Type: application/json');
+    if($token==='redirect'){
+        header('Location: /classic.php',true,302);
+    }
+    echo json_encode(['token'=>$token]);
+},true);
+""")
     cfg=base/'auto.toml'
-    cfg.write_text(f'[server]\nlisten="127.0.0.1:18135"\nphp_threads=1\nmax_inflight=16\n[application]\nroot={json.dumps(str(app))}\n[php]\nini={json.dumps(str(ROOT/"php.ini"))}\nentrypoints=["/index.php","/classic.php","/conditional.php"]\npersistent_auto=true\n')
+    cfg.write_text(f'[server]\nlisten="127.0.0.1:18135"\nphp_threads=1\nmax_inflight=16\n[application]\nroot={json.dumps(str(app))}\n[php]\nini={json.dumps(str(ROOT/"php.ini"))}\nentrypoints=["/index.php","/classic.php","/conditional.php","/redirect.php"]\npersistent_auto=true\n')
     env=dict(os.environ);env.pop('PHRUNNER_EXPERIMENTAL_PERSISTENT_BOOTSTRAP',None)
     logfile=OUT/'promotion.log'
     with logfile.open('wb') as log:
         proc=subprocess.Popen([str(ROOT/'target/release/phrunner'),'--config',str(cfg)],cwd=ROOT,env=env,stdout=log,stderr=subprocess.STDOUT)
-        def req(path,token=None,auth=None):
+        def req(path,token=None,auth=None,status=200):
             c=http.client.HTTPConnection('127.0.0.1',18135,timeout=15)
             try:
                 headers={}
@@ -38,7 +49,7 @@ if(isset($_GET['register'])){
                 if token is not None:headers['Content-Type']='application/x-www-form-urlencoded'
                 c.request('POST' if token is not None else 'GET',path,body=None if token is None else 'token='+token,headers=headers)
                 res=c.getresponse();data=res.read()
-                assert res.status==200,(res.status,data[:300])
+                assert res.status==status,(res.status,data[:300])
                 return json.loads(data)
             finally:c.close()
         def logs():return logfile.read_text(errors='replace')
@@ -76,6 +87,14 @@ if(isset($_GET['register'])){
             assert req('/index.php','ninth')['version']==2
             assert logs().count('SAKER_AUTO_PROMOTED')==3
             assert (logdir/'effects.txt').read_text().splitlines()==['first','second','third','fourth','fifth','sixth','seventh','eighth','ninth'],'missing or replayed POST'
+            promotions=logs().count('SAKER_AUTO_PROMOTED')
+            assert req('/redirect.php','redirect',status=302)=={'token':'redirect'}
+            assert req('/redirect.php','eligible')=={'token':'eligible'}
+            assert logs().count('SAKER_AUTO_PROMOTED')==promotions, 'redirect qualified for legacy reuse'
+            assert req('/redirect.php','resumed')=={'token':'resumed'}
+            assert logs().count('SAKER_AUTO_PROMOTED')==promotions+1
+            assert 'SAKER_AUTO_PROMOTED engine=legacy' in logs()
+            assert (logdir/'redirect-effects.txt').read_text().splitlines()==['redirect','eligible','resumed']
         finally:
             if proc.poll() is None:proc.send_signal(signal.SIGINT)
             try:proc.wait(timeout=20)

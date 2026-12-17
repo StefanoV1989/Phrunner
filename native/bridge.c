@@ -1004,7 +1004,10 @@ auto_classic_done:;
     res->execution_failed=failed?1:0;
     if (failed && context.streaming) res->failed=1;
     if (failed && res->status<400) res->status=500;
-    if(pr_inline_mode==2&&pr_auto_candidate&&!failed&&!res->failed&&res->status<400){
+    /* A redirect or a streamed response does not qualify this entrypoint
+     * for resident dispatch. Only a completed buffered 2xx discovery does. */
+    if(pr_inline_mode==2&&pr_auto_candidate&&!failed&&!res->failed&&
+       !context.streaming&&res->status>=200&&res->status<300){
         pr_auto_forget();
         pr_auto_path=strdup(req->script);
         if(pr_auto_path)pr_auto_eligible_generation=pr_auto_generation;
@@ -3419,7 +3422,7 @@ int pr_auto_execute(const pr_request *req,pr_response *res,uint64_t generation){
             return -1;
         }
         if(req->profile)res->startup_ns=pr_elapsed(begin,pr_now_ns());
-        fprintf(stderr,"SAKER_AUTO_PROMOTED\n");
+        fprintf(stderr,"SAKER_AUTO_PROMOTED engine=legacy\n");
     }else{
         memset(res,0,sizeof(*res));res->status=500;
         if(persistent_count==1)fprintf(stderr,"SAKER_AUTO_REUSED\n");
