@@ -12,6 +12,10 @@ Scope: production gateway integration on the experiment branch. This is a checkp
 
 `src/main.rs::execute` selects the existing legacy automatic route through `pr_auto_execute`; its resident dispatch uses `pr_native_http_execute`. The Fixed32 worker and the experimental Tensei gateway are separate. The legacy proof is not a Tensei qualification and must not be reused as one, even if the entrypoint and generation are identical. Merely including the facade or detecting native PHP functions does not admit an entrypoint.
 
+## Verified policy checkpoint
+
+[CI 49947419043](https://github.com/StefanoV1989/Phrunner/actions/runs/49947419043), source `a645e80`: three standalone Rust tests passed. Both lifecycle observation and qualified Tensei evidence must match the canonical entrypoint, application, generation, runtime and dependencies. Legacy resident evidence, missing evidence and a forced Classic policy select Classic. This is a pure pre-dispatch decision: neither the gateway nor the snapshot engine issues or consumes the new evidence yet.
+
 ## Boundary to implement next
 
 1. Model dispatch eligibility separately from execution. An explicit runtime-owned qualification belongs to a canonical entrypoint, application/security boundary, deployment generation, PHP build/configuration, and validated adapter profile. Qualify the complete dependency identity before dispatch; on a mismatch, retire the old qualification. Never use a request header or userland function name as evidence.
