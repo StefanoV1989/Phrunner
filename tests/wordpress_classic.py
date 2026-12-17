@@ -4,6 +4,7 @@ import http.client
 import json
 import os
 from pathlib import Path
+import re
 import subprocess as sp
 import sys
 import tempfile
@@ -33,7 +34,12 @@ with tempfile.TemporaryDirectory(prefix="tensekai-wordpress-classic-") as tmp:
     try:
         sp.run([sys.executable, ROOT / "experiments/isekai-memory/wordpress-fixture.py", public, php, OUT],
                check=True, timeout=250)
-        assert not (root / "Madosho").exists()
+        madosho = root / "Madosho"
+        assert not madosho.exists()
+        prepare = ROOT / "adapters/wordpress/prepare.php"
+        generation = json.loads(sp.check_output([php,"-n",prepare,public], timeout=25))
+        assert generation["adapter"] == "tensekai-wordpress" and generation["iseKaiCertified"] is False
+        assert re.fullmatch(r"[0-9a-f]{64}",generation["generation"])
         config = root / "classic.toml"
         config.write_text('[server]\nlisten="127.0.0.1:18080"\nphp_threads=2\n'
                           f'[application]\nroot={json.dumps(str(root))}\npublic="public"\n'
@@ -41,7 +47,8 @@ with tempfile.TemporaryDirectory(prefix="tensekai-wordpress-classic-") as tmp:
                           'persistent=false\npersistent_auto=false\nentrypoints=["/index.php","/wp-login.php"]\n')
         with log_path.open("wb") as log:
             cmd = [ROOT / "target/release/phrunner", "--config", config]
-            with sp.Popen(cmd, stdout=log, stderr=sp.STDOUT) as server:
+            env=dict(os.environ,TENSEKAI_EXPERIMENTAL_INSPECTOR_PHP=str(php))
+            with sp.Popen(cmd, env=env, stdout=log, stderr=sp.STDOUT) as server:
                 try:
                     for _ in range(150):
                         assert server.poll() is None, log_path.read_text()
@@ -63,6 +70,32 @@ with tempfile.TemporaryDirectory(prefix="tensekai-wordpress-classic-") as tmp:
                     assert {row["title"]["rendered"] for row in payload} == {f"TensekaiFixture {i}" for i in range(3)}
                     assert login[0:2] == (200, "text/html") and b"user_login" in login[2], login[:2]
                     assert missing[0] == 404, missing[:2]
+
+                    def observed(after=0):
+                        until=time.monotonic()+10
+                        while time.monotonic()<until:
+                            assert server.poll() is None, log_path.read_text()
+                            rows=re.findall(r"TENSEKAI_ADMISSION_SHADOW epoch=(\d+) candidates=(\d+) routes=(\d+)",log_path.read_text())
+                            if rows:
+                                epoch,count,routes=map(int,rows[-1])
+                                if epoch>after and routes==2:
+                                    assert count==0, rows[-1]
+                                    return epoch
+                            time.sleep(.04)
+                        raise AssertionError(log_path.read_text())
+
+                    epoch=observed()
+                    pending=root/"Madosho.pending"
+                    notice=b"isekai=true\n"
+                    pending.write_bytes(notice)
+                    pending.replace(madosho)
+                    epoch=observed(epoch)
+                    found=request("/?rest_route=/wp/v2/posts&per_page=3&_fields=id,title")
+                    assert found[:2]==rest[:2] and json.loads(found[2])==payload
+                    assert madosho.read_bytes()==notice
+                    madosho.unlink()
+                    observed(epoch)
+                    print("TENSEKAI_WORDPRESS_UNQUALIFIED_OPT_IN_STAYS_CLASSIC_OK")
                 finally:
                     if server.poll() is None:
                         server.terminate()
