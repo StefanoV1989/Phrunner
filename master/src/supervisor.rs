@@ -61,9 +61,12 @@ enum IsekaiOwnerProtocol{
     WordPressFrontendV1,
 }
 impl IsekaiOwnerPin{
-    fn verify(&self)->Result<()>{
+    fn verify(&self)->Result<()>{self.open_verified().map(drop)}
+    // A future launcher can retain (and exec) the exact descriptor whose
+    // digest was measured instead of opening the executable path again.
+    fn open_verified(&self)->Result<std::fs::File>{
         if !digest_valid(&self.sha256){return Err("invalid ISEKAI owner digest".into())}
-        verify_runtime_binary(&self.binary,&self.sha256)
+        open_verified_runtime_binary(&self.binary,&self.sha256)
     }
     fn scope_identity(&self)->String{
         let protocol=match self.protocol{IsekaiOwnerProtocol::WordPressFrontendV1=>"wordpress-frontend-v1"};
@@ -77,9 +80,10 @@ impl RuntimePackageManifest{
     fn cli_pin(&self,manifest:&Path)->Option<CliPin>{self.cli_sha256.as_ref().map(|sha256|CliPin{binary:manifest.with_file_name("php-cli"),sha256:sha256.clone()})}
 }
 fn digest_valid(s:&str)->bool{s.len()==64&&s.bytes().all(|b|b.is_ascii_digit()||matches!(b,b'a'..=b'f'))}
-fn verify_runtime_binary(path:&Path,digest:&str)->Result<()>{
+fn verify_runtime_binary(path:&Path,digest:&str)->Result<()>{open_verified_runtime_binary(path,digest).map(drop)}
+fn open_verified_runtime_binary(path:&Path,digest:&str)->Result<std::fs::File>{
     use sha2::{Digest,Sha256};
-    use std::io::Read;
+    use std::io::{Read,Seek,SeekFrom};
     use std::os::unix::fs::OpenOptionsExt;
     protected(path,false)?;
     let mut file=std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW|libc::O_NONBLOCK).open(path)?;
@@ -96,7 +100,8 @@ fn verify_runtime_binary(path:&Path,digest:&str)->Result<()>{
     let mut hash=Sha256::new();hash.update(header);let mut total=64usize;let mut buf=[0u8;65536];
     loop{let n=file.read(&mut buf)?;if n==0{break}total+=n;if total>512*1024*1024{return Err("runtime package binary too large".into())}hash.update(&buf[..n]);}
     if format!("{:x}",hash.finalize())!=digest{return Err("runtime package binary checksum mismatch".into())}
-    Ok(())
+    file.seek(SeekFrom::Start(0))?;
+    Ok(file)
 }
 fn read_runtime_package(pin:&RuntimePackagePin)->Result<(RuntimePackageManifest,PathBuf,PathBuf)>{
     if !pin.manifest.is_absolute()||pin.manifest.file_name().and_then(|x|x.to_str())!=Some("manifest.toml")||
@@ -962,6 +967,37 @@ fn prepare_managed_scope(site:&Site,config:&Path,catalog:&Catalog,worker:&toml::
     Ok(Some((crate::managed_scope_wire::seal(scope,manifest_text.as_bytes())?,scope,manifest.entrypoint_digest(),manifest.owner_profile())))
 }
 
+// Shared fork-side setup for site-owned processes. Install the resource
+// envelope first, then permanently drop groups/UID/GID before any exec.
+// Only async-signal-safe system calls belong in this function.
+unsafe fn constrain_site_child(attach:Option<&std::fs::File>,identity:Option<(u32,u32)>,parent:i32)->io::Result<()>{
+    // Enter the cgroup before dropping credentials and before exec.
+    // No tenant code can run before the resource limits apply.
+    if let Some(file)=attach{
+        let bytes=b"0";
+        if libc::write(file.as_raw_fd(),bytes.as_ptr().cast(),bytes.len())!=1{return Err(io::Error::last_os_error())}
+    }
+    if let Some((uid,gid))=identity{
+        // Supplementary groups must be removed BEFORE permanently dropping identity.
+        if libc::setgroups(0,std::ptr::null())!=0||libc::setresgid(gid,gid,gid)!=0||libc::setresuid(uid,uid,uid)!=0{return Err(io::Error::last_os_error())}
+        if libc::geteuid()!=uid||libc::getegid()!=gid{return Err(io::Error::from_raw_os_error(libc::EPERM))}
+    }
+    if libc::prctl(libc::PR_SET_NO_NEW_PRIVS,1,0,0,0)!=0{return Err(io::Error::last_os_error())}
+    let core=libc::rlimit{rlim_cur:0,rlim_max:0};
+    if libc::setrlimit(libc::RLIMIT_CORE,&core)!=0{return Err(io::Error::last_os_error())}
+    if identity.is_some(){
+        let mut current:libc::rlimit=std::mem::zeroed();
+        if libc::getrlimit(libc::RLIMIT_NOFILE,&mut current)!=0{return Err(io::Error::last_os_error())}
+        let limit=current.rlim_max.min(4096);
+        let files=libc::rlimit{rlim_cur:limit,rlim_max:limit};
+        if libc::setrlimit(libc::RLIMIT_NOFILE,&files)!=0{return Err(io::Error::last_os_error())}
+    }
+    // Linux clears PDEATHSIG on credential changes; set it afterwards.
+    if libc::prctl(libc::PR_SET_PDEATHSIG,libc::SIGTERM)!=0{return Err(io::Error::last_os_error())}
+    if libc::getppid()!=parent{return Err(io::Error::from_raw_os_error(libc::ESRCH))}
+    Ok(())
+}
+
 fn launch(site:&Site,config:&Path,catalog:&Catalog,stop:&AtomicBool,group:Option<&cgroup::Group>,downloads:Option<&Arc<SiteBroker>>)->Result<(Child,Arc<UnixDatagram>,Option<GenerationHandle>,Option<PendingOwnerInput>)>{
     let pending_tls=site.initial_tls&&!worker_has_tls(config)?;
     if pending_tls&&(!site.public_tls||site.secondary_http.is_none()||site.acme_webroot.is_none()){return Err("invalid initial TLS worker mode".into())}
@@ -1034,30 +1070,7 @@ fn launch(site:&Site,config:&Path,catalog:&Catalog,stop:&AtomicBool,group:Option
         if site.validate_portable_ini{cmd.env("PHRUNNER_VERIFY_LOCKED_INI","1");}
         // Only async-signal-safe system calls between fork and exec.
         unsafe{cmd.pre_exec(move||{
-            // Enter the cgroup before dropping credentials and before exec.
-            // No tenant code can run before the resource limits apply.
-            if let Some(file)=attach.as_ref(){
-                let bytes=b"0";
-                if libc::write(file.as_raw_fd(),bytes.as_ptr().cast(),bytes.len())!=1{return Err(io::Error::last_os_error())}
-            }
-            if let Some((uid,gid))=identity{
-                // Supplementary groups must be removed BEFORE permanently dropping identity.
-                if libc::setgroups(0,std::ptr::null())!=0||libc::setresgid(gid,gid,gid)!=0||libc::setresuid(uid,uid,uid)!=0{return Err(io::Error::last_os_error())}
-                if libc::geteuid()!=uid||libc::getegid()!=gid{return Err(io::Error::from_raw_os_error(libc::EPERM))}
-            }
-            if libc::prctl(libc::PR_SET_NO_NEW_PRIVS,1,0,0,0)!=0{return Err(io::Error::last_os_error())}
-            let core=libc::rlimit{rlim_cur:0,rlim_max:0};
-            if libc::setrlimit(libc::RLIMIT_CORE,&core)!=0{return Err(io::Error::last_os_error())}
-            if identity.is_some(){
-                let mut current:libc::rlimit=std::mem::zeroed();
-                if libc::getrlimit(libc::RLIMIT_NOFILE,&mut current)!=0{return Err(io::Error::last_os_error())}
-                let limit=current.rlim_max.min(4096);
-                let files=libc::rlimit{rlim_cur:limit,rlim_max:limit};
-                if libc::setrlimit(libc::RLIMIT_NOFILE,&files)!=0{return Err(io::Error::last_os_error())}
-            }
-            // Linux clears PDEATHSIG on credential changes; set it afterwards.
-            if libc::prctl(libc::PR_SET_PDEATHSIG,libc::SIGTERM)!=0{return Err(io::Error::last_os_error())}
-            if libc::getppid()!=parent{return Err(io::Error::from_raw_os_error(libc::ESRCH))}
+            constrain_site_child(attach.as_ref(),identity,parent)?;
             if libc::fcntl(fd,libc::F_SETFD,0)<0{return Err(io::Error::last_os_error())}
             if let Some(state_fd)=state_fd{if libc::fcntl(state_fd,libc::F_SETFD,0)<0{return Err(io::Error::last_os_error())}}
             if let Some(fd)=download_fd{if libc::fcntl(fd,libc::F_SETFD,0)<0{return Err(io::Error::last_os_error())}}
@@ -2549,6 +2562,37 @@ mod pending_owner_input_tests {
         let file=active._receiver.try_recv().unwrap();
         assert!(Offer::read_owner_input(&file,[1;32],[3;32]).is_err());
         assert!(Offer::read_owner_input(&file,[2;32],[3;32]).is_ok());
+    }
+
+    #[test]
+    fn fork_side_site_guard_applies_before_exec(){
+        use std::os::unix::process::CommandExt;
+        let parent=std::process::id() as i32;
+        let mut child=std::process::Command::new("/bin/sh");
+        child.args(["-c","test \"$(ulimit -c)\" = 0 && grep -Eq '^NoNewPrivs:[[:space:]]+1
+        let digest="a".repeat(64);
+        let config=format!("binary='/runtime'\nphp_version='8.5.13'\n[isekai_owner]\nbinary='/owner'\nsha256='{digest}'\nprotocol='wordpress-frontend-v1'\n");
+        let original:Runtime=toml::from_str(&config).unwrap();
+        let pin=original.isekai_owner.as_ref().unwrap();
+        assert_eq!(pin.scope_identity(),format!("pinned-isekai-owner=wordpress-frontend-v1:{digest}\n"));
+        assert!(toml::from_str::<Runtime>(&config.replace("wordpress-frontend-v1","unknown")).is_err());
+        let mut invalid=pin.clone();
+        invalid.sha256="invalid".into();
+        assert!(invalid.verify().is_err());
+        let old=Catalog::from([("php".into(),original.clone())]);
+        for changed in [None,Some(IsekaiOwnerPin{sha256:"b".repeat(64),..pin.clone()}),
+                        Some(IsekaiOwnerPin{binary:"/other-owner".into(),..pin.clone()})]{
+            let mut candidate=original.clone();
+            candidate.isekai_owner=changed;
+            assert!(!retains_catalog(&old,&Catalog::from([("php".into(),candidate)])));
+        }
+        assert!(retains_catalog(&old,&old));
+    }
+
+}
+ /proc/self/status"]);
+        unsafe{child.pre_exec(move||super::constrain_site_child(None,None,parent));}
+        assert!(child.status().unwrap().success());
     }
 
     #[test]
