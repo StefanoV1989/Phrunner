@@ -22,6 +22,22 @@ phrunner_on_request(static function(array $r) use($boot){
         'body'=>json_encode(['boot'=>$boot,'method'=>$r['method'],'body'=>$r['body'],'uri'=>$r['uri']])];
 });
 ''')
+    (app/'split-bootstrap.php').write_text(r"""<?php
+return \Tensekai\Runtime::runOnce(static fn()=>bin2hex(random_bytes(8)));
+""")
+    (app/'split-request.php').write_text(r"""<?php
+\Tensekai\Runtime::request(static function($method,$uri,$body,$headers) use($boot){
+    $token=json_decode($body,true,512,JSON_THROW_ON_ERROR)['token'];
+    file_put_contents(__DIR__.'/effects.txt',$token."\n",FILE_APPEND|LOCK_EX);
+    return [201,[['Content-Type','application/json']],json_encode([$boot,$token,$method,$uri],JSON_THROW_ON_ERROR)];
+});
+""")
+    (pub/'split.php').write_text(r"""<?php
+require dirname(__DIR__).'/Runtime.php';
+$boot=require dirname(__DIR__).'/split-bootstrap.php';
+require dirname(__DIR__).'/split-request.php';
+""")
+    (app/'Runtime.php').write_bytes((ROOT/'adapters/runtime/src/Runtime.php').read_bytes())
     (pub/'classic.php').write_text(r'''<?php
 function localCount(){static $n=0;return ++$n;}
 header('Content-Type: application/json');
@@ -39,8 +55,9 @@ try { saker_on_request(static function(){file_put_contents(dirname(__DIR__).'/ef
 catch(Error $e){http_response_code(409);echo '{"rejected":true}';}
 ''')
     cfg=pathlib.Path(tmp)/'auto.toml'
-    cfg.write_text(f'[server]\nlisten="127.0.0.1:18134"\nphp_threads=4\nmax_inflight=32\n[application]\nroot={json.dumps(str(app))}\n[php]\nini={json.dumps(str(ROOT/"php.ini"))}\nentrypoints=["/index.php","/classic.php","/value.php","/conditional.php","/duplicate.php"]\npersistent_auto=true\n')
+    cfg.write_text(f'[server]\nlisten="127.0.0.1:18134"\nphp_threads=4\nmax_inflight=32\n[application]\nroot={json.dumps(str(app))}\n[php]\nini={json.dumps(str(ROOT/"php.ini"))}\nentrypoints=["/index.php","/classic.php","/value.php","/conditional.php","/duplicate.php","/split.php"]\npersistent_auto=true\n')
     env=dict(os.environ);env.pop('PHRUNNER_EXPERIMENTAL_PERSISTENT_BOOTSTRAP',None)
+    env.pop('TENSEKAI_RUNTIME_MODE',None)
     with (OUT/'auto.log').open('wb') as log:
         proc=subprocess.Popen([str(ROOT/'target/release/phrunner'),'--config',str(cfg)],cwd=ROOT,env=env,stdout=log,stderr=subprocess.STDOUT)
         def req(path,body=None,headers=None):
@@ -69,6 +86,15 @@ catch(Error $e){http_response_code(409);echo '{"rejected":true}';}
             assert req('/conditional.php?callback=1')[2]=={'mode':'callback'}
             assert req('/conditional.php')[2]=={'mode':'classic'}
             assert req('/duplicate.php')[0]==409
+            split_boots=[]
+            for token in ('split-first','split-second'):
+                status,_,payload=req('/split.php',json.dumps({'token':token}),{
+                    'Content-Type':'application/json','X-Runtime-Mode':'isekai'})
+                assert status==201 and payload[1:]==[token,'POST','/split.php'],(status,payload)
+                split_boots.append(payload[0])
+                assert req('/classic.php')[2]=={'count':1,'auth':None}
+            assert len(set(split_boots))==2,'unqualified included facade retained bootstrap'
+
             def check(i):
                 token='t'+str(i)
                 status,_,v=req('/index.php','token='+token,{'Content-Type':'application/x-www-form-urlencoded'})
@@ -78,7 +104,7 @@ catch(Error $e){http_response_code(409);echo '{"rejected":true}';}
             with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
                 boots=list(ex.map(check,range(32)))
             assert len(set(boots+[first['boot']]))==33,'unexpected retention in checkpoint'
-            assert sorted(effects.read_text().splitlines())==sorted(['first']+['t'+str(i) for i in range(32)]),'replayed/missing request effect'
+            assert sorted(effects.read_text().splitlines())==sorted(['first','split-first','split-second']+['t'+str(i) for i in range(32)]),'replayed/missing request effect'
         finally:
             if proc.poll() is None:proc.send_signal(signal.SIGINT)
             try:proc.wait(timeout=20)

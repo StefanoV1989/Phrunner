@@ -1,0 +1,54 @@
+name: Tensekai native entrypoint admission
+on:
+  push:
+    branches: [experiment/tensei-z2]
+    paths:
+      - 'tests/auto_registration.py'
+      - 'tests/auto_promotion.py'
+      - '.github/workflows/tensei-entrypoint-admission.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  native-entrypoints:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate fixtures before compiling
+        run: python3 -m py_compile tests/auto_registration.py tests/auto_promotion.py
+      - name: Install native build dependencies
+        run: |
+          sudo apt-get update
+          bash scripts/ci-noble-libpq.sh
+          sudo apt-get install -y build-essential pkg-config autoconf bison re2c curl xz-utils libxml2-dev libssl-dev libcurl4-openssl-dev libonig-dev libicu-dev libpq-dev libzip-dev libjpeg-dev libpng-dev libfreetype6-dev libsodium-dev libsqlite3-dev zlib1g-dev
+      - uses: actions/cache@v4
+        with:
+          path: .build/php
+          key: entrypoint-php-zts-ubuntu24-${{ runner.arch }}-${{ hashFiles('scripts/build-php.sh', 'scripts/patch-mysqlnd-handle.py', 'scripts/ci-noble-libpq.sh') }}
+      - name: Prepare the pinned PHP SDK
+        run: bash scripts/build-php.sh
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target/release
+          key: entrypoint-rust-ubuntu24-${{ runner.arch }}-${{ hashFiles('Cargo.toml', 'build.rs', 'scripts/build-php.sh', 'scripts/patch-mysqlnd-handle.py', 'scripts/ci-noble-libpq.sh') }}-${{ github.sha }}
+          restore-keys: entrypoint-rust-ubuntu24-${{ runner.arch }}-${{ hashFiles('Cargo.toml', 'build.rs', 'scripts/build-php.sh', 'scripts/patch-mysqlnd-handle.py', 'scripts/ci-noble-libpq.sh') }}-
+      - name: Compile the production gateway once
+        run: PHP_CONFIG="$PWD/.build/php/bin/php-config" cargo build --release --bin phrunner
+      - name: Check registration and promotion independently
+        run: |
+          set -u
+          python3 -u tests/auto_registration.py & registration=$!
+          python3 -u tests/auto_promotion.py & promotion=$!
+          failures=0
+          wait "$registration" || failures=1
+          wait "$promotion" || failures=1
+          exit "$failures"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: tensekai-native-entrypoint-evidence
+          path: benchmark-results/auto-registration/*.log
