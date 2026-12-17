@@ -192,7 +192,7 @@ class Driver:
         self.seq = 0
 
     @contextlib.contextmanager
-    def native(self, mode, out):
+    def native(self, mode, out, *, hosting_next=False, realpath=False):
         for item in ("offer", "expected"):
             source = self.base/f"supervisor-wordpress-{item}.bin"
             shutil.copyfile(source,out/source.name)
@@ -204,6 +204,9 @@ class Driver:
         environ = {k: os.environ[k] for k in NATIVE_VARS}
         environ.update(TENSEKAI_CI_WP_HTTP_COMPARE="1", TENSEKAI_CI_WP_PERFORMANCE="1", TENSEKAI_CI_WP_BENCH_ARM=mode,
                        TENSEKAI_CI_OWNER_TEST_OUTPUT=str(out))
+        if hosting_next:
+            environ["TENSEKAI_CI_WP_HOSTING_NEXT"]="1"
+            if realpath:environ["TENSEKAI_CI_WP_BENCH_REALPATH"]="1"
         args += [f"--setenv={k}={v}" for k,v in environ.items()]
         args += [str(self.binary),"supervisor::owner_fixture::wordpress_comparison_serve_one_arm",
                  "--ignored","--exact","--nocapture"]
@@ -234,7 +237,7 @@ class Driver:
             finally:
                 (out/"stop-wordpress-bench-arm").touch()
                 try:
-                    code=proc.wait(timeout=20)
+                    code=proc.wait(timeout=65 if hosting_next else 20)
                 except sp.TimeoutExpired:
                     sp.run(["sudo","systemctl","stop",unit], timeout=15, check=False)
                     proc.kill()

@@ -12,6 +12,8 @@ on:
       - 'benchmarks/run_wordpress_comparison.py'
       - 'benchmarks/wordpress_comparison.py'
       - 'benchmarks/wordpress_metrics.py'
+      - 'benchmarks/wordpress_isekai_hotpath.py'
+      - 'experiments/isekai-memory/wp-realpath-patch.py'
   workflow_dispatch:
     inputs:
       wordpress_comparison:
@@ -141,6 +143,7 @@ jobs:
       - name: Verify approved WordPress early owner startup without site bootstrap
         env:
           RUN_WP_COMPARISON: ${{ inputs.wordpress_comparison || contains(github.event.head_commit.message, '[wp-compare]') }}
+          RUN_WP_HOSTING_NEXT: ${{ contains(github.event.head_commit.message, '[wp-hosting-next]') }}
         run: |
           set -euo pipefail
           ulimit -c 0
@@ -150,6 +153,9 @@ jobs:
           export TENSEKAI_CI_MANAGED_WORDPRESS="$RUNNER_TEMP/managed-wordpress"
           trap 'docker rm -f tensekai-wp-ci-db >/dev/null 2>&1 || true' EXIT
           python3 -u experiments/isekai-memory/wordpress-fixture.py "$TENSEKAI_CI_MANAGED_WORDPRESS" "$PWD/.build/php/bin/php" "$TENSEKAI_CI_OWNER_TEST_OUTPUT/wordpress"
+          if [[ "$RUN_WP_HOSTING_NEXT" == true ]]; then
+            "$PWD/.build/php/bin/php" -n -r '$_SERVER["HTTP_HOST"]="127.0.0.1:18080"; $_SERVER["REQUEST_URI"]="/"; require $argv[1]."/wp-load.php"; echo get_stylesheet();' "$TENSEKAI_CI_MANAGED_WORDPRESS" > "$RUNNER_TEMP/wordpress-stock-theme.txt"
+          fi
           python3 - <<'PYTHON'
           import os, pathlib, runpy, socket
           root=pathlib.Path(os.environ["TENSEKAI_CI_MANAGED_WORDPRESS"])
@@ -180,6 +186,9 @@ jobs:
           done
           python3 experiments/isekai-memory/global-script-patch.py "$http"
           python3 experiments/isekai-memory/script-shutdown-patch.py "$http"
+          if [[ "$RUN_WP_HOSTING_NEXT" == true ]]; then
+            python3 experiments/isekai-memory/wp-realpath-patch.py "$probe" "$http"
+          fi
           # Four owners are allowed only in the disposable, strictly verified private
           # WordPress timing launch. Every owner still has to attest its own baseline.
           python3 - <<'PYTHON'
@@ -195,6 +204,12 @@ jobs:
           old="        all_verified &= ready.recv_timeout(Duration::from_secs(60)).expect(\"owner boot\");"
           new='        let verified=ready.recv_timeout(Duration::from_secs(60)).expect("owner boot");\n        all_verified &= verified;\n        if strict_fixture && verified && std::env::var("TENSEI_CI_WP_BENCH_MULTI").as_deref()==Ok("1"){println!("TENSEKAI_WP_BENCH_OWNER_READY id={id}");}'
           assert src.count(old)==1
+          src=src.replace(old,new)
+          # Timing only: stock WordPress HTML exceeds the original 64 KiB
+          # fixture buffer. Keep a bounded 256 KiB response, never unbounded.
+          old='    let mut body=vec![0u8;65536];let mut headers=vec![0u8;16384];'
+          assert src.count(old)==1
+          new='    let cap=if std::env::var("TENSEI_CI_WP_BENCH_MULTI").as_deref()==Ok("1"){262144}else{65536};\n    let mut body=vec![0u8;cap];let mut headers=vec![0u8;16384];'
           path.write_text(src.replace(old,new))
           PYTHON
           export PHP_CONFIG="$PWD/z2-build/b2/php/bin/php-config" CARGO_TARGET_DIR="$RUNNER_TEMP/tensei-target"
@@ -281,6 +296,24 @@ jobs:
               raise RuntimeError("benchmark arm response parity failed; see qualification JSON")
           print("TENSEKAI_WP_BENCHMARK_NATIVE_ARMS_QUALIFIED")
           PYTHON
+          if [[ "$RUN_WP_HOSTING_NEXT" == true ]]; then
+            # The deterministic theme was used for the strict existing gates.
+            # Restore the original stock theme before the real hosting test.
+            "$PWD/.build/php/bin/php" -n -r '$_SERVER["HTTP_HOST"]="127.0.0.1:18080"; $_SERVER["REQUEST_URI"]="/"; require $argv[1]."/wp-load.php"; switch_theme(trim(file_get_contents($argv[2]))); if(get_stylesheet()!==trim(file_get_contents($argv[2]))) exit(1);' "$TENSEKAI_CI_MANAGED_WORDPRESS" "$RUNNER_TEMP/wordpress-stock-theme.txt"
+            export TENSEKAI_WP_BENCH_PHP="$PWD/.build/php/bin/php"
+            cargo test --manifest-path master/Cargo.toml --target-dir "$PWD/target/master-scope" --no-run --message-format=json > "$RUNNER_TEMP/tensekai-wp-test-binaries.jsonl"
+            TENSEKAI_WP_BENCH_TEST_BINARY="$(python3 - "$RUNNER_TEMP/tensekai-wp-test-binaries.jsonl" <<'PYTHON'
+          import json, sys
+          with open(sys.argv[1]) as stream:
+              paths = [evt["executable"] for evt in map(json.loads,stream)
+                       if evt.get("reason")=="compiler-artifact" and evt.get("profile",{}).get("test")]
+          if len(paths)!=1: raise RuntimeError(f"ambiguous test binary: {paths}")
+          print(paths[0])
+          PYTHON
+            )"
+            export TENSEKAI_WP_BENCH_TEST_BINARY
+            python3 -B -u benchmarks/wordpress_isekai_hotpath.py
+          fi
           if [[ "$RUN_WP_COMPARISON" == true ]]; then
             bash scripts/build-competitive-images.sh fpm franken native
             printf 'FROM saker-competitive-fpm\nRUN docker-php-ext-install mysqli\n' | docker build -t tensekai-wp-ref-fpm -f - .

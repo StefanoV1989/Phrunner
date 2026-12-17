@@ -100,7 +100,12 @@ fn launch_fixture(
                 .env("TENSEI_NATIVE_COPY","block256").env("TENSEI_MAP_COPY","block256")
                 .env("TENSEI_SCAN_VEC","128");
             if perf {
-                fs::write(&ini,WORDPRESS_PERF_INI)?;
+                let hosting=std::env::var("TENSEKAI_CI_WP_HOSTING_NEXT").as_deref()==Ok("1");
+                let realpath=hosting&&std::env::var("TENSEKAI_CI_WP_BENCH_REALPATH").as_deref()==Ok("1");
+                let policy=if realpath {WORDPRESS_PERF_INI.replace("realpath_cache_size=0","realpath_cache_size=4M")}else{WORDPRESS_PERF_INI.to_owned()};
+                fs::write(&ini,policy)?;
+                if hosting {cmd.env("TENSEI_CI_WP_SAMPLE_TRACE","1");}
+                if realpath {cmd.env("TENSEI_CI_WP_REALPATH","1");}
                 cmd.env("TENSEI_CI_WP_BENCH_MULTI","1")
                     .env("TENSEI_TRACKED_EPOCH","128")
                     .env("SAKER_EXPERIMENTAL_FIXED32_ACCELERATOR","1");
@@ -151,6 +156,19 @@ impl Spawned {
         let receipt=wait_for_receipt(&child.listener,&mut child.child)?;
         let owner=pinned.attest(receipt)?;
         Ok(Verified(child,owner))
+    }
+    fn stop_drained(&mut self)->io::Result<()>{
+        if self.child.try_wait()?.is_some(){return Err(io::Error::other("owner exited before drain"))}
+        if unsafe{libc::kill(self.child.id() as libc::pid_t,libc::SIGTERM)}!=0{return Err(io::Error::last_os_error())}
+        let deadline=Instant::now()+Duration::from_secs(40);
+        while Instant::now()<deadline{
+            if let Some(status)=self.child.try_wait()?{
+                return if status.success(){Ok(())}else{Err(io::Error::other(format!("owner drain failed: {status}")))};
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        self.stop()?;
+        Err(io::Error::other("owner drain timeout"))
     }
     fn stop(&mut self)->io::Result<()>{
         if self.child.try_wait()?.is_none(){self.child.kill()?;}
@@ -362,7 +380,11 @@ fn start_gateway(app:&Path,dir:&Path,outputs:&Path,worker:Option<&Verified>,benc
     let ini=dir.join("classic.ini");
     fs::write(&ini,"memory_limit=128M\nopcache.enable=0\nopcache.enable_cli=0\ndisplay_errors=0\nlog_errors=1\n")?;
     let perf=bench && std::env::var("TENSEKAI_CI_WP_PERFORMANCE").as_deref()==Ok("1");
-    if perf {fs::write(&ini,WORDPRESS_PERF_INI)?;}
+    if perf {
+        let hosting=std::env::var("TENSEKAI_CI_WP_HOSTING_NEXT").as_deref()==Ok("1");
+        let policy=if hosting&&worker.is_none(){WORDPRESS_PERF_INI.replace("realpath_cache_size=0","realpath_cache_size=4M")}else{WORDPRESS_PERF_INI.to_owned()};
+        fs::write(&ini,policy)?;
+    }
     let config=dir.join("classic.toml");
     let q=|s:&str|serde_json::json!(s).to_string();
     fs::write(&config,format!("[server]\nlisten=\"127.0.0.1:18080\"\nphp_threads={}\n[application]\nroot={}\npublic={}\n[php]\nini={}\nentrypoints=[\"/index.php\",\"/wp-login.php\",\"/wp-admin/index.php\"]\npersistent=false\npersistent_auto=false\n",
@@ -418,8 +440,9 @@ fn gateway_get(target:&str,cookie:bool)->io::Result<(u16,String,String)>{
     let headers=if cookie{"Cookie: ci_reader=1\r\n"}else{""};
     write!(socket,"GET {target} HTTP/1.1\r\nHost: 127.0.0.1:18080\r\n{headers}Connection: close\r\n\r\n")?;
     let mut response=String::new();
-    socket.take(65_537).read_to_string(&mut response)?;
-    if response.len()>65_536{return Err(io::Error::other("Classic response limit"))}
+    let cap=if std::env::var("TENSEKAI_CI_WP_HOSTING_NEXT").as_deref()==Ok("1"){262_144}else{65_536};
+    socket.take((cap+1) as u64).read_to_string(&mut response)?;
+    if response.len()>cap{return Err(io::Error::other("Classic response limit"))}
     let (head,body)=response.split_once("\r\n\r\n").ok_or_else(||io::Error::other("missing Classic response"))?;
     let status=head.split_ascii_whitespace().nth(1).and_then(|s|s.parse().ok()).ok_or_else(||io::Error::other("missing Classic status"))?;
     Ok((status,head.to_owned(),body.to_owned()))
@@ -514,5 +537,16 @@ fn wordpress_comparison_serve_one_arm(){
             assert!(owner.0.child.try_wait().unwrap().is_none(),"benchmark owner exited");
         }
         thread::sleep(Duration::from_millis(100));
+    }
+    if std::env::var("TENSEKAI_CI_WP_HOSTING_NEXT").as_deref()==Ok("1"){
+        // Stop admitting work before gracefully draining the owner. The
+        // original gates and every restore/verification remain enforced.
+        drop(gateway);
+        if let Some(owner)=owner.as_mut(){
+            owner.0.stop_drained().expect("verified WordPress timing owner drain");
+            let log=fs::read_to_string(outputs.join("wordpress-bench-owner.log")).unwrap();
+            assert_eq!(log.lines().filter(|l| l.starts_with("TENSEI_HTTP_OWNER_DRAINED ")).count(),4);
+            assert!(log.lines().any(|l|l=="TENSEI_HTTP_DRAINED owners=4"));
+        }
     }
 }
