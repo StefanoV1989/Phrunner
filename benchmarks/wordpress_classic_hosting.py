@@ -3,6 +3,7 @@
 from contextlib import contextmanager, closing
 from pathlib import Path
 import base64
+import difflib
 import hashlib
 import http.client
 import json
@@ -24,15 +25,18 @@ HOST="127.0.0.1:18080"
 IMAGE="tensekai-wp-ref-fpm"
 WORKLOADS=(("home","/"),("search","/?s=TensekaiFixture"))
 PLUGIN=r"""<?php
-add_action('init',static function(){
+add_action('template_redirect',static function(){
     if(!isset($_GET['tk_hosting_probe'])) return;
     $s=opcache_get_status(false);
+    global $wp_query;
+    $posts=array_map(static fn($p)=>[(int)$p->ID,$p->post_title,hash('sha256',$p->post_content)],$wp_query->posts);
     header('X-Tensekai-Hosting-Probe: '.base64_encode(json_encode([
         'php'=>PHP_VERSION,'zts'=>(bool)PHP_ZTS,'sapi'=>PHP_SAPI,
         'opcache'=>(bool)($s['opcache_enabled']??false),
         'jit'=>(bool)($s['jit']['on']??false),'jit_mode'=>ini_get('opcache.jit'),
         'jit_kind'=>$s['jit']['kind']??null,
         'realpath_limit'=>ini_get('realpath_cache_size'),'realpath_used'=>realpath_cache_size(),
+        'workload'=>['posts'=>$posts,'home'=>is_home(),'search'=>is_search(),'query'=>get_search_query(false),'theme'=>get_stylesheet(),'user'=>get_current_user_id()],
     ])));
 });
 add_action('wp_loaded',static function(){
@@ -64,7 +68,7 @@ def policy(cache,jit):
                   .replace("opcache.jit_buffer_size=128M","opcache.jit_buffer_size="+("0" if jit=="disable" else "128M"))
             +"mysqli.allow_persistent=0\n")
 
-def request_http(path,probe=False):
+def request_http(path,probe=False,body=False):
     if probe:path+=("&" if "?" in path else "?")+"tk_hosting_probe=1"
     with closing(http.client.HTTPConnection("127.0.0.1",18080,timeout=30)) as conn:
         conn.request("GET",path,headers={"Connection":"close"})
@@ -77,7 +81,7 @@ def request_http(path,probe=False):
             encoded=r.getheader("X-Tensekai-Hosting-Probe")
             assert encoded,"missing HTTP runtime evidence"
             return json.loads(base64.b64decode(encoded))
-        return hashlib.sha256(data).hexdigest()
+        return data if body else hashlib.sha256(data).hexdigest()
 
 def verify(mode,cache,jit):
     p=request_http("/",True)
@@ -160,7 +164,7 @@ def main():
     cpus=sorted(os.sched_getaffinity(0))[:4]
     assert len(cpus)==4
     cpuarg=",".join(map(str,cpus))
-    data={"scope":screen,"samples":[],"evidence":{},"failures":[],"cpus":cpus}
+    data={"scope":screen,"samples":[],"evidence":{},"failures":[],"cpus":cpus,"response_parity":{},"qualified_for_publication":False}
     def save():(OUT/"comparison.json").write_text(json.dumps(data,indent=2))
     with tempfile.TemporaryDirectory(prefix="tensekai-hosting-") as tmp:
         root=Path(tmp);public=root/"public"
@@ -176,6 +180,8 @@ def main():
             checked("docker","update","--cpuset-cpus",cpuarg,"--memory",str(MEM),"--memory-swap",str(MEM),DB)
             dbgroup=docker_cgroup(DB);budget(dbgroup,cpus)
             fingerprints={}
+            reference_bodies={}
+            identities={}
             arms=cases(screen)
             for repeat,order in enumerate((arms,arms[::-1])):
                 for mode,cache,jit in order:
@@ -187,9 +193,28 @@ def main():
                         with ctx as group:
                             data["evidence"][name]={"runtime":verify(mode,cache,jit),"budget":budget(group,cpus)}
                             for label,path in WORKLOADS:
-                                digest=request_http(path)
-                                assert fingerprints.setdefault(label,digest)==digest,"response parity failed"
-                                for _ in range(4):request_http(path,True)
+                                body=request_http(path,body=True)
+                                digest=hashlib.sha256(body).hexdigest()
+                                # Exact equality within a runtime arm remains mandatory.
+                                key=(mode,label)
+                                assert fingerprints.setdefault(key,digest)==digest,"same-runtime response drift"
+                                (out/f"{label}.html").write_bytes(body)
+                                proof=request_http(path,True)["workload"]
+                                assert {p[1] for p in proof["posts"] if p[1].startswith("TensekaiFixture ")}=={f"TensekaiFixture {i}" for i in range(3)} and proof["user"]==0,proof
+                                if label=="search":assert len(proof["posts"])==3,proof
+                                assert proof["search"]==(label=="search") and proof["home"]==(label=="home"),proof
+                                assert identities.setdefault(label,proof)==proof,"WordPress query/theme/identity mismatch"
+                                reference=reference_bodies.setdefault(label,body)
+                                exact=body==reference
+                                data["response_parity"][name+":"+label]={"exact":exact,"workload_identity":proof,"sha256":digest,"bytes":len(body)}
+                                if not exact:
+                                    # Do not discard valid diagnostic measurements, but never
+                                    # publish a speedup until the raw difference is reviewed.
+                                    diff="".join(difflib.unified_diff(reference.decode("utf-8","replace").splitlines(keepends=True),body.decode("utf-8","replace").splitlines(keepends=True),fromfile="reference",tofile=name))
+                                    (out/f"{label}-parity.diff").write_text(diff)
+                                    offset=next((i for i,(a,b) in enumerate(zip(reference,body)) if a!=b),min(len(reference),len(body)))
+                                    print(f"::warning::{name}/{label}: raw HTML mismatch at byte {offset}; diagnostic only. Reference {reference[max(0,offset-100):offset+200]!r}; observed {body[max(0,offset-100):offset+200]!r}",flush=True)
+                                for _ in range(3):request_http(path,True)
                                 for clients in (1,64):
                                     # Warm serially; avoid carrying outstanding load into a sample.
                                     params=dict(url=f"http://{HOST}"+path,host=HOST,marker="TensekaiFixture",status=200,
@@ -223,7 +248,9 @@ def main():
                             print(f"HOSTING {mode} cache={cache} jit={jit} {label} C{c} rps={statistics.median(r['rps'] for r in rows):.2f}",flush=True)
             assert not data["failures"],data["failures"]
             assert len(data["samples"])==len(arms)*2*len(WORKLOADS)*2
-            print("TENSEKAI_WP_HOSTING_QUALIFIED",flush=True)
+            data["qualified_for_publication"]=all(p["exact"] for p in data["response_parity"].values())
+            save()
+            print("TENSEKAI_WP_HOSTING_QUALIFIED" if data["qualified_for_publication"] else "TENSEKAI_WP_HOSTING_DIAGNOSTIC_COMPLETE_RAW_PARITY_PENDING",flush=True)
         finally:
             sp.run(["docker","rm","-f",DB],check=False,capture_output=True,timeout=20)
 
