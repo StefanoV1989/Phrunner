@@ -1,0 +1,23 @@
+# Automatic entrypoint admission: next integration gate
+
+Scope: production gateway integration on the experiment branch. This is a checkpoint and implementation contract, not an enabled feature.
+
+## Evidence to preserve
+
+- [Portable facade](https://github.com/StefanoV1989/Phrunner/actions/runs/49944678647): split and combined requests, unregistered PHP and exactly-once effects across failures.
+- [Native reference](https://github.com/StefanoV1989/Phrunner/actions/runs/49945184338): same-satellite Classic fallback for included facade, automatic legacy reuse only for the supported declaration-only shape, generation eviction, no replay.
+- [Redirect qualification](https://github.com/StefanoV1989/Phrunner/actions/runs/49946393815), source `dd56332`, [logs](https://github.com/StefanoV1989/Phrunner/actions/runs/49946393815/artifacts/17067237725): a 302 does not establish legacy eligibility; a subsequent buffered 2xx can; each POST has one recorded effect. Both fixtures passed with restored PHP SDK and Rust caches.
+
+## Two different runtime paths
+
+`src/main.rs::execute` selects the existing legacy automatic route through `pr_auto_execute`; its resident dispatch uses `pr_native_http_execute`. The Fixed32 worker and the experimental Tensei gateway are separate. The legacy proof is not a Tensei qualification and must not be reused as one, even if the entrypoint and generation are identical. Merely including the facade or detecting native PHP functions does not admit an entrypoint.
+
+## Boundary to implement next
+
+1. Model dispatch eligibility separately from execution. An explicit runtime-owned qualification belongs to a canonical entrypoint, application/security boundary, deployment generation, PHP build/configuration, and validated adapter profile. Qualify the complete dependency identity before dispatch; on a mismatch, retire the old qualification. Never use a request header or userland function name as evidence.
+2. Capture opt-in from actual lifecycle registration during normal Classic execution. That request gets exactly one handler invocation. Record lifecycle intent only, not live request globals, request-created closures, or PHP heap pointers. An unsupported or conditional registration should remain Classic.
+3. Create a separate neutral bootstrap only from a validated, side-effect-safe plan, tied to the current qualification. Do not re-run an arbitrary first request or replay userland bootstrap to find out whether it is safe. Keep mutable dependency and first-use state within its qualified owner; activation requires the real snapshot/restore engine, not legacy resident dispatch.
+4. At the dispatch boundary, decline before side effects if no current qualified plan exists. If a handler has already been dispatched, do not fall back by replaying it. On uncertain cleanup retire the context and report the failure.
+5. Prove isolation and parity before timing: interleave two registering entrypoints and an ordinary script in one satellite; cover split includes, dependency replacement, conditional registration and a barrier around generation change. Assert actual selected mode, boot identity, one external effect per successful POST, no unexpected write on failure and no cross-entrypoint state. A test that only sees a 2xx or a legacy marker does not qualify ISEKAI.
+
+Keep the existing guard and public defaults unchanged until the independent gate passes. This progression does not require per-entrypoint Madosho flags for the final user-facing contract.
