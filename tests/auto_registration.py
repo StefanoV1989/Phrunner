@@ -88,7 +88,7 @@ catch(Error $e){http_response_code(409);echo '{"rejected":true}';}
             assert req('/duplicate.php')[0]==409
             split_boots=[]
             log_path=OUT/'auto.log'
-            markers=log_path.read_text().count('TENSEKAI_CLASSIC_LIFECYCLE_OBSERVED')
+            markers=log_path.read_text().count('TENSEKAI_CLASSIC_LIFECYCLE_OBSERVED source=gateway')
             for token in ('split-first','split-second'):
                 status,_,payload=req('/split.php',json.dumps({'token':token}),{
                     'Content-Type':'application/json','X-Runtime-Mode':'isekai'})
@@ -96,7 +96,7 @@ catch(Error $e){http_response_code(409);echo '{"rejected":true}';}
                 split_boots.append(payload[0])
                 assert req('/classic.php')[2]=={'count':1,'auth':None}
             assert len(set(split_boots))==2,'unqualified included facade retained bootstrap'
-            assert log_path.read_text().count('TENSEKAI_CLASSIC_LIFECYCLE_OBSERVED')==markers+2, 'both split POSTs must be observed by the native lifecycle'
+            assert log_path.read_text().count('TENSEKAI_CLASSIC_LIFECYCLE_OBSERVED source=gateway')==markers+2, 'both split POSTs must be observed by the native lifecycle'
             assert 'SAKER_AUTO_PROMOTED' not in log_path.read_text(), 'facade observation is not legacy or ISEKAI admission'
 
             def check(i):

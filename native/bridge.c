@@ -947,7 +947,8 @@ static void pr_phase_dump(void){
     pr_phase_enabled=0;
 }
 #endif
-int pr_execute(const pr_request *req, pr_response *res) {
+static int pr_execute_classic(const pr_request *req,pr_response *res,int *lifecycle_observed) {
+    if(lifecycle_observed)*lifecycle_observed=0;
     pr_context context={req,res,0,0,0};
     pr_auto_once_completed=0;pr_auto_dispatched=0;
     volatile int started=0, failed=0;
@@ -1020,9 +1021,9 @@ auto_classic_done:;
     res->execution_failed=failed?1:0;
     if (failed && context.streaming) res->failed=1;
     if (failed && res->status<400) res->status=500;
-    if(pr_inline_mode==2&&pr_auto_once_completed==1&&pr_auto_dispatched&&
+    if(lifecycle_observed&&pr_inline_mode==2&&pr_auto_once_completed==1&&pr_auto_dispatched&&
        !failed&&!res->failed&&!context.streaming&&res->status>=200&&res->status<300)
-        fprintf(stderr,"TENSEKAI_CLASSIC_LIFECYCLE_OBSERVED\n");
+        *lifecycle_observed=1;
     pr_auto_once_completed=0;pr_auto_dispatched=0;
     /* A redirect or a streamed response does not qualify this entrypoint
      * for resident dispatch. Only a completed buffered 2xx discovery does. */
@@ -1034,6 +1035,9 @@ auto_classic_done:;
     }
     pr_auto_candidate=0;
     return res->failed ? -1 : 0;
+}
+int pr_execute(const pr_request *req,pr_response *res) {
+    return pr_execute_classic(req,res,NULL);
 }
 void pr_free(pr_response *res) {
     free(res->body); free(res->headers);
@@ -3415,7 +3419,8 @@ int pr_persistent_execute(const pr_request *req,pr_response *res,const char *boo
  * entrypoints evict before executing, never share a live Zend context.
  * The first real request runs fully classic; only a proven declaration
  * can be initialized in the resident phase of a subsequent real request. */
-int pr_auto_execute(const pr_request *req,pr_response *res,uint64_t generation){
+int pr_auto_execute(const pr_request *req,pr_response *res,uint64_t generation,int *lifecycle_observed){
+    if(lifecycle_observed)*lifecycle_observed=0;
     pr_auto_generation=generation;
     pr_auto_candidate=0;
     int eligible=pr_auto_path&&pr_auto_eligible_generation==generation&&!strcmp(pr_auto_path,req->script);
@@ -3425,7 +3430,7 @@ int pr_auto_execute(const pr_request *req,pr_response *res,uint64_t generation){
     }
     if(!eligible){
         pr_auto_forget();
-        return pr_execute(req,res);
+        return pr_execute_classic(req,res,lifecycle_observed);
     }
     if(!persistent_started){
         memset(res,0,sizeof(*res));res->status=500;
@@ -3437,7 +3442,7 @@ int pr_auto_execute(const pr_request *req,pr_response *res,uint64_t generation){
             pr_auto_forget();
             // Only pre-execution declaration rejection may fall back.
             // No PHP handler was executed, so no application replay.
-            if(rejected)return pr_execute(req,res);
+            if(rejected)return pr_execute_classic(req,res,lifecycle_observed);
             res->failed=1;res->execution_failed=1;
             return -1;
         }

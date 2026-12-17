@@ -87,7 +87,7 @@ extern "C" {
     fn pr_execute(req: *const NativeRequest, res: *mut NativeResponse) -> c_int;
     fn pr_free(res: *mut NativeResponse);
     fn pr_persistent_execute(req:*const NativeRequest,res:*mut NativeResponse,bootstrap:*const c_char,generation:u64)->c_int;
-    fn pr_auto_execute(req:*const NativeRequest,res:*mut NativeResponse,generation:u64)->c_int;
+    fn pr_auto_execute(req:*const NativeRequest,res:*mut NativeResponse,generation:u64,lifecycle_observed:*mut c_int)->c_int;
     fn pr_persistent_shutdown();
 }
 struct Job {
@@ -149,7 +149,17 @@ fn execute(job:&Job, stream:&mut streaming::State, profile:Option<&mut sapi_prof
     let entered=profile.as_ref().map(|_|Instant::now());
     let rc=if let Some(p)=persistent {
         let generation=match p.generation(){Ok(g)=>g,Err(_)=>{scratch.bytes.fill(0);if let Some((log,id))=&job.telemetry{log.runtime("persistent_generation_unavailable",Some(id));}return plain(StatusCode::SERVICE_UNAVAILABLE,"Persistent generation unavailable")}};
-        unsafe {if p.auto{pr_auto_execute(&req,&mut out,generation)}else{pr_persistent_execute(&req,&mut out,p.bootstrap.as_ptr(),generation)}}
+        if p.auto {
+            let mut observed:c_int=0;
+            let rc=unsafe{pr_auto_execute(&req,&mut out,generation,&mut observed)};
+            // Consume Classic lifecycle evidence only while the exact
+            // deployment generation is still current. No snapshot proof
+            // is made here, and this signal never selects a runtime.
+            if observed==1&&rc==0&&p.generation().ok()==Some(generation){
+                let _=std::io::Write::write_all(&mut std::io::stderr().lock(),b"TENSEKAI_CLASSIC_LIFECYCLE_OBSERVED source=gateway\n");
+            }
+            rc
+        }else{unsafe{pr_persistent_execute(&req,&mut out,p.bootstrap.as_ptr(),generation)}}
     }else{unsafe{pr_execute(&req,&mut out)}};
     let returned=profile.as_ref().map(|_|Instant::now());
     // No request credentials remain in the live reusable arena after FFI.

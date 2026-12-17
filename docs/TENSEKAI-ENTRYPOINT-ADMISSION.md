@@ -16,6 +16,10 @@ Scope: production gateway integration on the experiment branch. This is a checkp
 
 [CI 49947419043](https://github.com/StefanoV1989/Phrunner/actions/runs/49947419043), source `a645e80`: three standalone Rust tests passed. Both lifecycle observation and qualified Tensei evidence must match the canonical entrypoint, application, generation, runtime and dependencies. Legacy resident evidence, missing evidence and a forced Classic policy select Classic. This is a pure pre-dispatch decision: neither the gateway nor the snapshot engine issues or consumes the new evidence yet.
 
+## Verified Classic discovery checkpoint
+
+[Native gate 49947875899](https://github.com/StefanoV1989/Phrunner/actions/runs/49947875899) and [portable gate 49947875910](https://github.com/StefanoV1989/Phrunner/actions/runs/49947875910) passed on source `2be0d1c`. When the pre-existing experimental Classic discovery context is active, the facade uses the real native two-call boundary without promoting the entrypoint. The mixed fixture saw two split observations, two different boot identities, and exactly one effect per POST. A userland-disguised probe was ignored in ordinary PHP. The next candidate carries just the observation result over FFI to the owning gateway and discards it if the generation changed during dispatch. It does not retain live PHP state, prove a neutral baseline, or select ISEKAI.
+
 ## Boundary to implement next
 
 1. Model dispatch eligibility separately from execution. An explicit runtime-owned qualification belongs to a canonical entrypoint, application/security boundary, deployment generation, PHP build/configuration, and validated adapter profile. Qualify the complete dependency identity before dispatch; on a mismatch, retire the old qualification. Never use a request header or userland function name as evidence.
