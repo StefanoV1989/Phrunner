@@ -2461,3 +2461,7 @@ mod systemd_notify_tests{
         assert!(send_systemd_ready(std::ffi::OsStr::new("relative")).is_err());
     }
 }
+
+#[cfg(test)]
+#[path="supervisor_owner_fixture.rs"]
+mod owner_fixture;

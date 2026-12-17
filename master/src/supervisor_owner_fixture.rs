@@ -1,0 +1,128 @@
+//! This test-only launcher is compiled inside the real supervisor module.
+//! It owns a known CI Zend child, never reads site PHP and never routes traffic.
+use crate::{fixture_readiness::{self, ExpectedOwner}, managed_plan_wire::Offer};
+use std::{
+    fs::{self, DirBuilder, File},
+    io,
+    net::TcpListener,
+    os::{fd::AsRawFd, unix::{fs::{DirBuilderExt, MetadataExt}, net::UnixListener, process::CommandExt}},
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
+    thread,
+    time::{Duration, Instant},
+};
+
+struct Scratch(PathBuf);
+impl Drop for Scratch {
+    fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); }
+}
+
+fn supervise_fixture(
+    binary: &Path, libraries: &Path, dir: &Path, output: &Path,
+) -> io::Result<u32> {
+    let ini = dir.join("php.ini");
+    fs::write(&ini, "opcache.enable=0\nopcache.enable_cli=0\nsession.auto_start=0\ndisplay_errors=0\n")?;
+    let endpoint = dir.join("ready.sock");
+    let listener = UnixListener::bind(&endpoint)?;
+    listener.set_nonblocking(true)?;
+    let reserved = TcpListener::bind(("127.0.0.1", 0))?;
+    let port = reserved.local_addr()?.port();
+    let source = [25; 32];
+    let scope = [41; 32];
+    let input = Offer {
+        scope, source,
+        plan: br#"{"schema":1,"shape":"combined-candidate","state":["supervised",9]}"#.to_vec(),
+    }.seal_for_owner()?;
+    let fd = input.as_raw_fd();
+    let hex = |b: [u8; 32]| b.iter().map(|n| format!("{n:02x}")).collect::<Vec<_>>().join("");
+    let log = File::create(output)?;
+    let parent = std::process::id() as libc::pid_t;
+    let mut cmd = Command::new(binary);
+    cmd.arg(port.to_string()).arg(&ini).arg("1")
+        .env_clear().current_dir(dir)
+        .env("PHP_INI_SCAN_DIR", "").env("USE_ZEND_ALLOC", "1")
+        .env("LD_LIBRARY_PATH", libraries)
+        .env("TENSEI_REQUIRE_VERIFIED_FIXTURE", "1")
+        .env("TENSEI_RESET_MODE", "tracked-verified").env("TENSEI_TRACKED_EPOCH", "1")
+        .env("TENSEI_CI_MANAGED_PLAN_FRAME", "1").env("TENSEI_CI_NEUTRAL_PLAN_FD", fd.to_string())
+        .env("TENSEI_FIXTURE_SCOPE", hex(scope)).env("TENSEI_FIXTURE_CODE", hex(source))
+        .env("TENSEI_FIXTURE_READY_SOCKET", &endpoint)
+        .env("TENSEI_BOOTSTRAP", dir.join("must-not-be-read.php"))
+        .stdin(Stdio::null()).stdout(log.try_clone()?).stderr(log);
+    unsafe {
+        cmd.pre_exec(move || {
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if libc::getppid() != parent {
+                return Err(io::Error::from_raw_os_error(libc::ESRCH));
+            }
+            if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    drop(reserved);
+    let mut child = cmd.spawn()?;
+    drop(input);
+
+    let expect = ExpectedOwner {
+        pid: child.id(), uid: unsafe { libc::geteuid() }, gid: unsafe { libc::getegid() },
+        port, generation: 1, scope, code: source,
+    };
+    let result = wait_for_receipt(&listener, &mut child, &expect);
+    // Neither a successful receipt nor a failure can leave a fixture serving.
+    if child.try_wait()?.is_none() {
+        let _ = child.kill();
+    }
+    let _ = child.wait()?;
+    result.map(|()| expect.pid)
+}
+
+fn wait_for_receipt(listener: &UnixListener, child: &mut Child, expect: &ExpectedOwner) -> io::Result<()> {
+    let limit = Instant::now() + Duration::from_secs(25);
+    while Instant::now() < limit {
+        if child.try_wait()?.is_some() {
+            return Err(io::Error::other("native owner exited before readiness"));
+        }
+        match listener.accept() {
+            Ok((peer, _)) => {
+                fixture_readiness::read_from_owner(peer, expect)?;
+                if child.try_wait()?.is_some() {
+                    return Err(io::Error::other("native owner exited during readiness"));
+                }
+                return Ok(());
+            }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => thread::sleep(Duration::from_millis(20)),
+            Err(e) => return Err(e),
+        }
+    }
+    Err(io::ErrorKind::TimedOut.into())
+}
+
+#[test]
+#[ignore = "needs the pinned native SDK build in the snapshot CI job"]
+fn native_owner_started_and_attested_by_supervisor() {
+    assert_eq!(std::env::var("GITHUB_ACTIONS").as_deref(), Ok("true"));
+    let binary = fs::canonicalize(std::env::var_os("TENSEKAI_CI_VERIFIED_OWNER_BINARY").unwrap()).unwrap();
+    let libraries = fs::canonicalize(std::env::var_os("TENSEI_FIXTURE_LIBDIR").unwrap()).unwrap();
+    let outputs = fs::canonicalize(std::env::var_os("TENSEKAI_CI_OWNER_TEST_OUTPUT").unwrap()).unwrap();
+    let metadata = binary.metadata().unwrap();
+    assert!(metadata.is_file() && metadata.mode() & 0o6022 == 0);
+    assert!(metadata.uid() == unsafe { libc::geteuid() });
+    assert_ne!(unsafe { libc::geteuid() }, 0, "fixture must never allow a root child");
+    let mut entropy = [0u8; 16];
+    getrandom::getrandom(&mut entropy).unwrap();
+    let salt = entropy.iter().map(|n| format!("{n:02x}")).collect::<Vec<_>>().join("");
+    let dir = PathBuf::from(format!("/tmp/tk-owner-{salt}"));
+    DirBuilder::new().mode(0o700).create(&dir).unwrap();
+    let _scratch = Scratch(dir.clone());
+    let log = outputs.join("rust-supervisor-owner.log");
+    let result = supervise_fixture(&binary, &libraries, &dir, &log);
+    let evidence = fs::read_to_string(&log).unwrap_or_default();
+    assert!(result.is_ok(), "owner launch failed: {result:?}\n{evidence}");
+    assert!(evidence.contains("TENSEI_LITERAL_STATE_SEEDED owner=0"));
+    assert!(evidence.contains("TENSEI_VERIFIED_FIXTURE_READY owner=0"));
+    println!("TENSEKAI_SUPERVISOR_NATIVE_OWNER_READINESS_OK");
+}

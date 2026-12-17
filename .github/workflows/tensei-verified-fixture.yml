@@ -6,6 +6,7 @@ on:
       - 'experiments/isekai-memory/verified-fixture-gate.py'
       - 'tests/managed_scope_satellite.py'
       - '.github/workflows/tensei-verified-fixture.yml'
+      - 'master/src/supervisor_owner_fixture.rs'
   workflow_dispatch:
 permissions:
   contents: read
@@ -115,6 +116,15 @@ jobs:
           ulimit -c 0
           sudo install -D -m 0755 "$PWD/.build/php/bin/php" /opt/tensekai-ci/php-cli
           TENSEI_FIXTURE_LIBDIR="$RUNNER_TEMP/tensei-fixture-libs" python3 -u experiments/isekai-memory/verified-fixture-gate.py "$RUNNER_TEMP/tensei-target/release/tensei-http-probe" verified-fixture-results "$PWD/target/release/phrunner"
+      - name: Launch and attest the native owner from the supervisor test
+        run: |
+          set -euo pipefail
+          ulimit -c 0
+          export TENSEKAI_CI_VERIFIED_OWNER_BINARY="$RUNNER_TEMP/tensei-target/release/tensei-http-probe"
+          export TENSEI_FIXTURE_LIBDIR="$RUNNER_TEMP/tensei-fixture-libs"
+          export TENSEKAI_CI_OWNER_TEST_OUTPUT="$PWD/verified-fixture-results"
+          cargo test --manifest-path master/Cargo.toml --target-dir target/master-scope supervisor::owner_fixture::native_owner_started_and_attested_by_supervisor -- --ignored --exact --nocapture | tee verified-fixture-results/rust-supervisor-test.log
+          grep -q "^TENSEKAI_SUPERVISOR_NATIVE_OWNER_READINESS_OK$" verified-fixture-results/rust-supervisor-test.log
       - uses: actions/upload-artifact@v4
         if: always()
         with:
