@@ -6,6 +6,7 @@ on:
       - 'experiments/isekai-memory/entrypoint-admission.rs'
       - 'experiments/isekai-memory/admission-observer/**'
       - 'src/persistent_watch.rs'
+      - 'src/deploy_control.rs'
       - 'src/http_cache.rs'
       - 'src/routing.rs'
       - '.github/workflows/tensei-admission-policy.yml'

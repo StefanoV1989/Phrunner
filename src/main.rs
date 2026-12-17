@@ -15,6 +15,7 @@ mod libpq_pool;
 mod config;
 mod sapi_profile;
 mod persistent_watch;
+mod deploy_control;
 mod routing;
 mod static_http;
 mod access;
@@ -749,6 +750,9 @@ impl Persistent{
 }
 fn main()->Result<(),Box<dyn std::error::Error>>{
     let mut args:Vec<String>=std::env::args().collect();
+    if args.get(1).map(String::as_str)==Some("deploy"){
+        return Ok(deploy_control::cli(&args[2..])?)
+    }
     let php_version=unsafe{std::ffi::CStr::from_ptr(pr_php_version())}.to_str()?;
     // Validate a bounded portable subset at actual Zend module startup.
     // Input via stdin, never an arbitrary path, application or extension.
@@ -918,11 +922,14 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
         return Ok(())
     }
     if args.iter().any(|x|x=="--help"||x=="-h"){
-        println!("Usage: phrunner serve --config PATH (virtual hosts)\n       phrunner check-sites --config PATH\n       phrunner --config PATH\n       phrunner [application directory] [port] [PHP threads] [max in-flight PHP requests]\nDefault: applications/demo 8080 available CPU threads, max(128, threads*4) in-flight");return Ok(())
+        println!("Usage: phrunner serve --config PATH (virtual hosts)\n       phrunner check-sites --config PATH\n       phrunner --config PATH\n       phrunner deploy refresh --root ABSOLUTE_DIRECTORY --socket PRIVATE_SOCKET\n       phrunner [application directory] [port] [PHP threads] [max in-flight PHP requests]\nDefault: applications/demo 8080 available CPU threads, max(128, threads*4) in-flight");return Ok(())
     }
     let config::Config{listen:local,threads,inflight,root,public,entrypoints,ini,locked_ini,required_extensions,extensions,forward_authorization,persistent_bootstrap,persistent: inline_persistent,persistent_auto,isekai,persistent_watch_exclude,tls,reject_expired,static_policy,hosts,access,connections,requests,basic_auth,response,hotlink,bandwidth,http2_max_streams,http3,logging,proxy,private_delivery}=config::load_mode(&args[1..],public_tls,public_http,pending_tls)?;
     if handoff_sock.is_some()&&(http3.is_some()!=quic_relay.is_some()){return Err("HTTP/3 managed configuration and inherited relay must agree".into())}
     if handoff_sock.is_some()&&hosts.is_empty(){return Err("experimental handoff requires explicit site hosts".into())}
+    let deploy_socket=std::env::var_os("TENSEKAI_DEPLOY_CONTROL_SOCKET").map(PathBuf::from);
+    std::env::remove_var("TENSEKAI_DEPLOY_CONTROL_SOCKET");
+    if deploy_socket.is_some()&&handoff_sock.is_some(){return Err("standalone deploy control is not a managed supervisor endpoint".into())}
     let handoff_hosts=hosts.clone();
     let public_fd=Arc::new(std::fs::File::open(&public)?);
     if !public_fd.metadata()?.is_dir(){return Err("public root must be directory".into())}
@@ -1081,7 +1088,15 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
         ghost_delivery::install(policy.clone())?;
     }
     let rules=sakerfile_live::Watcher::start(&root,handoff_sock.is_some(),cache.clone())?;
-    let persistent_watcher=persistent.as_ref().map(|p|persistent_watch::Watcher::start(root.clone(),persistent_watch_exclude,p.generation.clone(),cache.clone(),!p.auto)).transpose()?;
+    let persistent_watcher=match (persistent.as_ref(),deploy_socket.as_ref()){
+        (Some(p),_)=>Some(Arc::new(persistent_watch::Watcher::start(root.clone(),persistent_watch_exclude,p.generation.clone(),cache.clone(),!p.auto)?)),
+        (None,Some(_))=>Some(Arc::new(persistent_watch::Watcher::start(root.clone(),persistent_watch_exclude,Arc::new(AtomicU64::new(0)),cache.clone(),false)?)),
+        (None,None)=>None,
+    };
+    let deploy_control=match (&deploy_socket,&persistent_watcher){
+        (Some(socket),Some(watcher))=>Some(deploy_control::Control::start(socket,root.clone(),watcher.clone())?),
+        _=>None,
+    };
     #[cfg(feature="experimental-ci-snapshot-bridge")]
     let ci_snapshot_bridge=if std::env::var_os("TENSEKAI_CI_SNAPSHOT_BRIDGE").is_some(){
         if std::env::var("TENSEKAI_CI_SNAPSHOT_BRIDGE").as_deref()!=Ok("1")||
@@ -1287,7 +1302,7 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
     });
     drop(rules);drop(rt);drop(tx);
     for w in workers { if w.join().is_err()&&experimental_fixed32{std::process::abort();} }
-    drop(persistent_watcher);
+    drop(deploy_control);drop(persistent_watcher);
     if let Some(log)=shutdown_log{log.runtime("worker_stopped",None);drop(log);}
     if let Some(writer)=log_writer{let _=writer.join();}
     if php_enabled{unsafe{pr_shutdown()};phrunner::mysql_wire::stop_native();libpq_pool::shutdown();}

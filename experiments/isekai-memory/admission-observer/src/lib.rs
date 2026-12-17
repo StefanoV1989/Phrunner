@@ -216,6 +216,10 @@ mod routing;
 #[cfg(test)]
 #[path = "../../../../src/persistent_watch.rs"]
 mod persistent_watch;
+#[cfg(test)]
+#[allow(dead_code)]
+#[path = "../../../../src/deploy_control.rs"]
+mod deploy_control;
 
 #[cfg(test)]
 mod tests {
