@@ -8,7 +8,7 @@ use std::{
     io::{self, Read},
     os::{fd::{AsRawFd, FromRawFd}, unix::{ffi::OsStrExt, fs::MetadataExt}},
     path::{Component, Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}},
 };
 
 const MODE_MAX: usize = 4096;
@@ -118,9 +118,40 @@ impl Snapshot {
     }
 }
 
-struct State { desired: u64, active: Option<Arc<Snapshot>> }
+/// Read-only live decision for one attested startup generation. Dispatch sees
+/// only the flag, never the publisher's mutex or the file identity inputs.
+#[derive(Clone)]
+pub struct RoutePermit(Arc<AtomicBool>);
+impl RoutePermit {
+    #[allow(dead_code)]
+    #[inline]
+    pub fn allowed(&self)->bool{self.0.load(Ordering::Acquire)}
+}
+struct Binding { epoch:u64, file:PathBuf, code:[u8;32], permit:RoutePermit }
+
+struct State {
+    desired:u64,
+    active:Option<Arc<Snapshot>>,
+    binding:Option<Binding>,
+}
 impl Default for State {
-    fn default() -> Self { Self { desired: 1, active: None } }
+    fn default()->Self{Self{desired:1,active:None,binding:None}}
+}
+impl State {
+    fn fence(&mut self)->u64{
+        if let Some(binding)=&self.binding{binding.permit.0.store(false,Ordering::Release);}
+        self.active=None;
+        self.desired=self.desired.checked_add(1).expect("deployment epoch exhausted");
+        self.desired
+    }
+    fn publish_permit(&self){
+        if let Some(b)=&self.binding{
+            let allowed=self.active.as_ref().is_some_and(|s|{
+                s.epoch==b.epoch&&s.requested_isekai&&s.candidates_digest.get(&b.file)==Some(&b.code)
+            });
+            b.permit.0.store(allowed,Ordering::Release);
+        }
+    }
 }
 
 #[derive(Clone, Default)]
@@ -128,23 +159,34 @@ pub struct Publication(Arc<Mutex<State>>);
 impl Publication {
     // Called independently of the filesystem worker. It must not wait for a
     // scan or parser. A queued or running old pass cannot publish afterward.
-    pub fn refresh(&self) -> u64 {
-        let mut state = self.0.lock().unwrap();
-        state.active = None;
-        state.desired = state.desired.checked_add(1).expect("deployment epoch exhausted");
-        state.desired
-    }
+    #[allow(dead_code)]
+    pub fn refresh(&self)->u64{self.0.lock().unwrap().fence()}
 
-    fn epoch(&self) -> u64 { self.0.lock().unwrap().desired }
+    fn epoch(&self)->u64{self.0.lock().unwrap().desired}
 
-    fn publish(&self, snapshot: Snapshot) -> bool {
-        let mut state = self.0.lock().unwrap();
-        if state.desired != snapshot.epoch { return false; }
-        state.active = Some(Arc::new(snapshot));
+    fn publish(&self,snapshot:Snapshot)->bool{
+        let mut state=self.0.lock().unwrap();
+        if state.desired!=snapshot.epoch{return false}
+        state.active=Some(Arc::new(snapshot));
+        state.publish_permit();
         true
     }
 
-    pub fn snapshot(&self) -> Option<Arc<Snapshot>> { self.0.lock().unwrap().active.clone() }
+    pub fn snapshot(&self)->Option<Arc<Snapshot>>{self.0.lock().unwrap().active.clone()}
+
+    // The caller has already authenticated a worker for this scope. Observing
+    // source never creates a permit on its own. A second bind needs a fresh
+    // owner, rather than recycling an obsolete capability.
+    #[allow(dead_code)]
+    pub fn bind_startup(&self,file:PathBuf,code:[u8;32])->io::Result<RoutePermit>{
+        check_path(&file)?;
+        let mut state=self.0.lock().map_err(|_|io::Error::other("observer unavailable"))?;
+        if state.desired!=1||state.binding.is_some(){return Err(io::Error::other("startup binding unavailable"))}
+        let permit=RoutePermit(Arc::new(AtomicBool::new(false)));
+        state.binding=Some(Binding{epoch:1,file,code,permit:permit.clone()});
+        state.publish_permit();
+        Ok(permit)
+    }
 }
 
 type Stamps = Vec<Option<Identity>>;
@@ -197,9 +239,7 @@ impl Observer {
         let epoch = if forced { start } else {
             let mut state = self.publication.0.lock().unwrap();
             if state.desired != start { return false; }
-            state.active = None;
-            state.desired = state.desired.checked_add(1).expect("deployment epoch exhausted");
-            state.desired
+            state.fence()
         };
         let mut snapshot = Snapshot { epoch, requested_isekai:opted, ..Snapshot::default() };
         for (i, route) in self.routes.iter().enumerate() {
@@ -363,6 +403,27 @@ mod tests {
         assert!(Arc::ptr_eq(&other, &pb.snapshot().unwrap()));
         assert!(oa.reconcile(|bytes| { assert_eq!(bytes, b"new"); Candidate::Split }));
         assert_eq!(result(&pa, "index.php"), Candidate::Split);
+    }
+
+    #[test]
+    fn request_permit_is_revoked_before_reparse_and_never_reused(){
+        let a=App::new();
+        let p=Publication::default();
+        let original=b"entry code";
+        a.put("index.php",std::str::from_utf8(original).unwrap());
+        a.put("Madosho","isekai=true");
+        let mut o=a.watch(&[("index.php",&[])],&p);
+        let gate=p.bind_startup("index.php".into(),Sha256::digest(original).into()).unwrap();
+        assert!(!gate.allowed());
+        assert!(o.reconcile(|_|Candidate::Combined));
+        assert!(gate.allowed());
+        a.put("index.php","replacement");
+        assert!(o.reconcile(|_|{assert!(!gate.allowed());Candidate::Combined}));
+        assert!(!gate.allowed());
+        a.put("index.php",std::str::from_utf8(original).unwrap());
+        assert!(o.reconcile(|_|Candidate::Combined));
+        assert!(!gate.allowed(),"restoring equal bytes must not reuse an old worker");
+        assert!(p.bind_startup("index.php".into(),Sha256::digest(original).into()).is_err());
     }
 
     #[test]

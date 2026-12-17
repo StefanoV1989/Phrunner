@@ -755,9 +755,7 @@ struct Persistent{
 struct CiSnapshotBridge{
     generation:Arc<AtomicU64>,
     qualified_generation:u64,
-    entrypoint:PathBuf,
-    expected_code:[u8;32],
-    declarations:admission_watch::Publication,
+    permit:admission_watch::RoutePermit,
 }
 #[cfg(feature="experimental-ci-snapshot-bridge")]
 impl CiSnapshotBridge{
@@ -765,9 +763,7 @@ impl CiSnapshotBridge{
         // The harness starts a sealed worker and attests exactly one
         // startup generation. A later deployment is never re-admitted
         // to that worker. No request can supply or trigger attestation.
-        self.declarations.snapshot().is_some_and(|view| {
-            view.epoch==1&&view.candidates_digest.get(&self.entrypoint)==Some(&self.expected_code)
-        })&&self.generation.load(Ordering::Acquire)==self.qualified_generation
+        self.permit.allowed()&&self.generation.load(Ordering::Acquire)==self.qualified_generation
     }
 }
 impl Persistent{
@@ -1155,8 +1151,8 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
         proxy.as_mut().ok_or("missing snapshot proxy")?.bind_fixture_peer(data_socket,receipt.pid)?;
         let declarations=admission_shadow.as_ref().ok_or("fixture requires background declaration observer")?.publication.clone();
         let entrypoint=Path::new(&script.filename).strip_prefix(&root)?.to_owned();
-        Some(Arc::new(CiSnapshotBridge{generation:p.generation.clone(),
-            qualified_generation,entrypoint,expected_code:receipt.code,declarations}))
+        let permit=declarations.bind_startup(entrypoint,receipt.code)?;
+        Some(Arc::new(CiSnapshotBridge{generation:p.generation.clone(),qualified_generation,permit}))
     }else{None};
     let deploy_gate=if deploy_control.is_some(){
         persistent_watcher.as_ref().map(|w|Arc::new(deploy_control::OpcodeGate::new(w.clone())))
