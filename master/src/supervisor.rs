@@ -303,11 +303,14 @@ fn site_endpoint(site:&Site,listen:SocketAddr,tls:bool,http_listen:Option<Socket
 // attempts). It is control-plane only and cannot publish an HTTP route.
 struct PendingOwnerInput {
     _receiver: std::sync::mpsc::Receiver<std::fs::File>,
+    // The launch owns the exact verified file, not a path to reopen. Drops
+    // with the per-launch mailbox on failure, replacement or retirement.
+    _owner_binary: Option<std::fs::File>,
 }
 impl PendingOwnerInput {
     fn channel() -> (std::sync::mpsc::SyncSender<std::fs::File>, Self) {
         let (sender, receiver) = std::sync::mpsc::sync_channel(1);
-        (sender, Self { _receiver: receiver })
+        (sender, Self { _receiver: receiver, _owner_binary: None })
     }
 }
 // Shared control-plane path; a successful send only buffers sealed input.
@@ -913,8 +916,16 @@ fn worker_has_tls(config:&Path)->Result<bool>{
 // Scope preparation is optional and out of the request path. The privileged
 // launcher only reads protected admin files, never the entrypoint/dependencies
 // listed in the manifest. Their expected hashes are not execution licenses.
+struct PreparedManagedScope {
+    descriptor: std::fs::File,
+    scope: [u8;32],
+    source: [u8;32],
+    profile: crate::admission_scope::OwnerProfile,
+    owner_binary: Option<std::fs::File>,
+}
+
 fn prepare_managed_scope(site:&Site,config:&Path,catalog:&Catalog,worker:&toml::Value,
-    runtime:&Path,version:Option<&str>,extensions:&str)->Result<Option<(std::fs::File,[u8;32],[u8;32],crate::admission_scope::OwnerProfile)>>{
+    runtime:&Path,version:Option<&str>,extensions:&str)->Result<Option<PreparedManagedScope>>{
     if site.deploy.is_none()||site.uid.is_none()||site.gid.is_none(){return Ok(None)}
     let manifest_path=config.with_extension("isekai-scope.toml");
     match std::fs::symlink_metadata(&manifest_path){
@@ -941,11 +952,13 @@ fn prepare_managed_scope(site:&Site,config:&Path,catalog:&Catalog,worker:&toml::
         .ok_or("managed admission requires catalog runtime")?;
     let selected=catalog.get(runtime_id).ok_or("missing scoped runtime")?;
     let mut extension_identity=extensions.to_owned();
-    if manifest.owner_profile()==crate::admission_scope::OwnerProfile::WordPressEarlyFrontend{
+    let profile=manifest.owner_profile();
+    let owner_binary=if profile==crate::admission_scope::OwnerProfile::WordPressEarlyFrontend{
         let Some(owner)=selected.isekai_owner.as_ref() else{return Ok(None)};
-        owner.verify()?;
+        let executable=owner.open_verified()?;
         extension_identity.push_str(&owner.scope_identity());
-    }
+        Some(executable)
+    }else{None};
     if let Some(cli)=&selected.cli {
         extension_identity.push_str("pinned-cli=");
         extension_identity.push_str(&cli.sha256);
@@ -964,7 +977,10 @@ fn prepare_managed_scope(site:&Site,config:&Path,catalog:&Catalog,worker:&toml::
         extensions:&extension_identity,hosts:&site.hosts,
     };
     let scope=manifest.bind(&identity,launch_id);
-    Ok(Some((crate::managed_scope_wire::seal(scope,manifest_text.as_bytes())?,scope,manifest.entrypoint_digest(),manifest.owner_profile())))
+    Ok(Some(PreparedManagedScope{
+        descriptor:crate::managed_scope_wire::seal(scope,manifest_text.as_bytes())?,
+        scope,source:manifest.entrypoint_digest(),profile,owner_binary,
+    }))
 }
 
 // Shared fork-side setup for site-owned processes. Install the resource
@@ -1017,7 +1033,7 @@ fn launch(site:&Site,config:&Path,catalog:&Catalog,stop:&AtomicBool,group:Option
         Ok(scope)=>scope,
         Err(_)=>{eprintln!("TENSEKAI_MANAGED_SCOPE_UNAVAILABLE retained=classic-admission");None}
     };
-    let admission_scope_fd=admission_scope.as_ref().map(|(f,_,_,_)|f.as_raw_fd());
+    let admission_scope_fd=admission_scope.as_ref().map(|scope|scope.descriptor.as_raw_fd());
     let admission_cli=if admission_scope.is_some(){
         (||->Result<Option<std::fs::File>>{
             use std::os::unix::fs::OpenOptionsExt;
@@ -1028,10 +1044,10 @@ fn launch(site:&Site,config:&Path,catalog:&Catalog,stop:&AtomicBool,group:Option
         })().unwrap_or_else(|_|{eprintln!("TENSEKAI_MANAGED_PARSER_UNAVAILABLE");None})
     }else{None};
     let admission_cli_fd=admission_cli.as_ref().map(|f|f.as_raw_fd());
-    let plan_channel=admission_scope.as_ref().filter(|(_,_,_,profile)|{
-        admission_cli_fd.is_some()||*profile==crate::admission_scope::OwnerProfile::WordPressEarlyFrontend
-    }).and_then(|(_,scope,source,profile)|{
-        UnixDatagram::pair().ok().map(|(parent,child)|(parent,child,*scope,*source,*profile))
+    let plan_channel=admission_scope.as_ref().filter(|scope|{
+        scope.owner_binary.is_some()||admission_cli_fd.is_some()
+    }).and_then(|scope|{
+        UnixDatagram::pair().ok().map(|(parent,child)|(parent,child,scope.scope,scope.source,scope.profile))
     });
     let plan_fd=plan_channel.as_ref().map(|(_,child,_,_,_)|child.as_raw_fd());
     if site.validate_portable_ini{
@@ -1081,10 +1097,12 @@ fn launch(site:&Site,config:&Path,catalog:&Catalog,stop:&AtomicBool,group:Option
             Ok(())
         });}
         let mut child=cmd.spawn()?;
-        drop(admission_scope);drop(admission_cli);
+        let owner_binary=admission_scope.and_then(|scope|scope.owner_binary);
+        drop(admission_cli);
         let owner_input=if let Some((parent,child_end,scope,source,profile))=plan_channel{
             drop(child_end);
-            let (send,input)=PendingOwnerInput::channel();
+            let (send,mut input)=PendingOwnerInput::channel();
+            input._owner_binary=owner_binary;
             std::thread::Builder::new().name("tensekai-managed-plan-offer".into()).spawn(move||{
                 if buffer_owner_offer(parent,scope,source,profile,send).is_ok(){
                     eprintln!("TENSEKAI_MANAGED_OWNER_INPUT_BUFFERED readiness=unverified");
