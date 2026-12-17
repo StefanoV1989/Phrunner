@@ -27,6 +27,7 @@ pub fn normalize(raw:&str)->Option<Cow<'_,str>>{
         if segment.starts_with('.') || segment.eq_ignore_ascii_case("vendor") ||
             segment.eq_ignore_ascii_case("PHrunnerFile") ||
             segment.eq_ignore_ascii_case("PHrunnerFile.errors.log") ||
+            segment.eq_ignore_ascii_case("Madosho") ||
             segment.eq_ignore_ascii_case("SakerFile") ||
             segment.eq_ignore_ascii_case("SakerFile.errors.log") ||
             segment.eq_ignore_ascii_case("composer.json") ||

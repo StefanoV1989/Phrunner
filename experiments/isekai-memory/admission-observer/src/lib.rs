@@ -203,6 +203,20 @@ impl Observer {
     }
 }
 
+// Test the satellite's actual modules against their real cache without
+// linking the PHP SDK. These are not a stub implementation of the fence.
+#[cfg(test)]
+#[allow(dead_code)]
+#[path = "../../../../src/http_cache.rs"]
+mod http_cache;
+#[cfg(test)]
+#[allow(dead_code)]
+#[path = "../../../../src/routing.rs"]
+mod routing;
+#[cfg(test)]
+#[path = "../../../../src/persistent_watch.rs"]
+mod persistent_watch;
+
 #[cfg(test)]
 mod tests {
     use super::*;

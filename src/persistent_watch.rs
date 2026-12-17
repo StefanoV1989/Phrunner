@@ -1,7 +1,7 @@
 //! Bounded tenant-local deployment watcher. Never open application content or
 //! traverse symlinks; only background metadata reconciliation. The HTTP path
 //! reads an atomic generation and never accesses the filesystem.
-use std::{collections::BTreeMap,ffi::CString,fs::{self,File},io::{self,Read},os::{fd::{AsRawFd,FromRawFd},unix::{ffi::OsStrExt,fs::MetadataExt}},path::{Path,PathBuf},sync::{Arc,atomic::{AtomicBool,AtomicU64,Ordering}},thread::{self,JoinHandle},time::{Duration,Instant}};
+use std::{collections::BTreeMap,ffi::CString,fs::{self,File},io::{self,Read},os::{fd::{AsRawFd,FromRawFd},unix::{ffi::OsStrExt,fs::MetadataExt}},path::{Path,PathBuf},sync::{Arc,Mutex,atomic::{AtomicBool,AtomicU64,Ordering}},thread::{self,JoinHandle},time::{Duration,Instant}};
 const MAX_ENTRIES:usize=100_000;
 const MAX_DIRS:usize=8192;
 const MAX_DEPTH:usize=64;
@@ -48,18 +48,20 @@ fn watch(fd:&File,path:&Path)->io::Result<()>{
 // Build a fresh watch set while scanning: changes to already visited
 // directories are queued in the new FD. Every scan is bounded. The root
 // belongs to this unprivileged satellite, not to the privileged master.
-fn scan(root:&Path,excludes:&[PathBuf],require_marker:bool)->io::Result<(Snapshot,Option<File>)>{
+fn scan(root:&Path,excludes:&[PathBuf],require_marker:bool,stale:impl Fn()->bool)->io::Result<(Snapshot,Option<File>)>{
     let mut fd=inotify().ok();
     let mut snapshot=Snapshot::new();
     let mut pending=vec![(PathBuf::new(),0usize)];
     let mut dirs=0usize;let mut entries=0usize;let mut bytes=0usize;
     while let Some((relative,depth))=pending.pop(){
+        if stale(){return Err(io::ErrorKind::Interrupted.into())}
         dirs+=1;
         if depth>MAX_DEPTH||dirs>MAX_DIRS{return Err(error("persistent watch directory limit exceeded"))}
         let path=root.join(&relative);
         if !fs::symlink_metadata(&path)?.is_dir(){return Err(error("persistent watch directory changed"))}
         if fd.as_ref().is_some_and(|f|watch(f,&path).is_err()){fd=None;}
         for entry in fs::read_dir(&path)?{
+            if stale(){return Err(io::ErrorKind::Interrupted.into())}
             let entry=entry?;
             entries+=1;
             if entries>MAX_ENTRIES{return Err(error("persistent watch entry limit exceeded"))}
@@ -95,47 +97,101 @@ fn drain(fd:&mut File)->bool{
     }
     dirty
 }
-pub struct Watcher{stop:Arc<AtomicBool>,thread:Option<JoinHandle<()>>}
+// Serializes generation publication against an explicit fence; filesystem
+// operations are never performed under this lock.
+struct RefreshFence {
+    wanted:AtomicU64,
+    publish:Mutex<()>,
+    generation:Arc<AtomicU64>,
+    cache:Arc<crate::http_cache::Cache>,
+}
+impl RefreshFence {
+    fn version(&self)->u64{self.wanted.load(Ordering::Acquire)}
+    fn fence(&self)->bool{
+        self.generation.store(0,Ordering::Release);
+        self.cache.clear()
+    }
+    #[allow(dead_code)] // Wired by the future authenticated admin channel.
+    fn request(&self)->io::Result<u64>{
+        let _lock=self.publish.lock().map_err(|_|error("deployment fence poisoned"))?;
+        let next=self.version().checked_add(1).ok_or_else(||error("deployment refresh overflow"))?;
+        self.wanted.store(next,Ordering::Release);
+        if !self.fence(){return Err(error("deployment cache fence failed"))}
+        Ok(next)
+    }
+    fn complete(&self,ticket:u64,epoch:u64)->bool{
+        let Ok(_lock)=self.publish.lock()else{return false};
+        if self.version()!=ticket||!self.fence(){return false}
+        self.generation.store(epoch,Ordering::Release);
+        true
+    }
+    fn failed(&self,ticket:u64,clear:bool)->bool{
+        let Ok(_lock)=self.publish.lock()else{return false};
+        if self.version()!=ticket{return false}
+        self.generation.store(0,Ordering::Release);
+        if clear{let _=self.cache.clear();}
+        true
+    }
+}
+
+pub struct Watcher{
+    stop:Arc<AtomicBool>,
+    thread:Option<JoinHandle<()>>,
+    #[allow(dead_code)]
+    refresh:Arc<RefreshFence>,
+}
 impl Watcher{
     pub fn start(root:PathBuf,excludes:Vec<PathBuf>,generation:Arc<AtomicU64>,cache:Arc<crate::http_cache::Cache>,require_marker:bool)->io::Result<Self>{
         validate_excludes(&excludes)?;
-        let (mut current,mut fd)=scan(&root,&excludes,require_marker)?;
+        let (mut current,mut fd)=scan(&root,&excludes,require_marker,||false)?;
         if fd.is_none(){eprintln!("SAKER_PERSISTENT_WATCH_POLL_FALLBACK");}
         generation.store(1,Ordering::Release);
+        let refresh=Arc::new(RefreshFence{wanted:AtomicU64::new(0),publish:Mutex::new(()),generation,cache});
+        let fence=refresh.clone();
         let stop=Arc::new(AtomicBool::new(false));let signal=stop.clone();
         let thread=thread::Builder::new().name("saker-bootstrap-watch".into()).spawn(move||{
-            let mut epoch=1u64;let mut valid=true;let mut last=Instant::now();
+            let mut epoch=1u64;let mut valid=true;let mut last=Instant::now();let mut handled=0u64;
             while !signal.load(Ordering::Acquire){
-                thread::park_timeout(TICK);
+                if fence.version()==handled{thread::park_timeout(TICK);}
                 if signal.load(Ordering::Acquire){break}
+                let ticket=fence.version();
+                let forced=ticket!=handled;
                 let dirty=fd.as_mut().is_some_and(drain);
                 let interval=if fd.is_some()&&valid{RECONCILE}else{Duration::from_secs(1)};
-                if !dirty&&last.elapsed()<interval{continue}
+                if !forced&&!dirty&&last.elapsed()<interval{continue}
                 last=Instant::now();
-                match scan(&root,&excludes,require_marker){
+                let result=scan(&root,&excludes,require_marker,||signal.load(Ordering::Relaxed)||fence.version()!=ticket);
+                if signal.load(Ordering::Acquire){break}
+                if fence.version()!=ticket{continue}
+                match result{
                     Ok((next,newfd))=>{
-                        fd=newfd;
-                        if !valid||next!=current{
-                            // Fence stale cached responses before publishing
-                            // the new generation. Old cache tickets are invalid.
-                            generation.store(0,Ordering::Release);
-                            if !cache.clear(){valid=false;continue}
+                        if forced||!valid||next!=current{
                             let Some(next_epoch)=epoch.checked_add(1)else{return};
+                            if !fence.complete(ticket,next_epoch){valid=false;handled=ticket;continue}
                             epoch=next_epoch;
                             current=next;valid=true;
-                            generation.store(epoch,Ordering::Release);
                             eprintln!("SAKER_PERSISTENT_GENERATION epoch={epoch}");
                         }
+                        fd=newfd;
                     }
                     Err(_)=>{
-                        generation.store(0,Ordering::Release);
-                        if valid{let _=cache.clear();eprintln!("SAKER_PERSISTENT_WATCH_UNAVAILABLE");}
+                        if fence.failed(ticket,valid)&&valid{eprintln!("SAKER_PERSISTENT_WATCH_UNAVAILABLE");}
                         valid=false;
                     }
                 }
+                handled=ticket;
             }
         })?;
-        Ok(Self{stop,thread:Some(thread)})
+        Ok(Self{stop,thread:Some(thread),refresh})
+    }
+
+    // In-process only. Passing a directory and authenticating the caller
+    // belongs to the supervisor, not to this tenant-local object.
+    #[allow(dead_code)]
+    pub(crate) fn request_refresh(&self)->io::Result<u64>{
+        let ticket=self.refresh.request()?;
+        if let Some(t)=&self.thread{t.thread().unpark();}
+        Ok(ticket)
     }
 }
 impl Drop for Watcher{
@@ -144,6 +200,49 @@ impl Drop for Watcher{
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]
+    fn explicit_fence_rejects_stale_completion() {
+        let generation=Arc::new(AtomicU64::new(1));
+        let cache=Arc::new(crate::http_cache::Cache::new(4096,4,512));
+        let fence=RefreshFence{wanted:AtomicU64::new(0),publish:Mutex::new(()),generation:generation.clone(),cache};
+        let first=fence.version();
+        let second=fence.request().unwrap();
+        assert_eq!(generation.load(Ordering::Acquire),0);
+        assert!(!fence.complete(first,2));
+        let third=fence.request().unwrap();
+        assert!(!fence.complete(second,2));
+        assert!(fence.complete(third,2));
+        assert_eq!(generation.load(Ordering::Acquire),2);
+    }
+    #[test]
+    fn real_watcher_refresh_reconciles_even_without_file_changes(){
+        let root=std::env::temp_dir().join(format!("tensekai-watcher-test-{}",std::process::id()));
+        fs::create_dir(&root).unwrap();
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup{fn drop(&mut self){let _=fs::remove_dir_all(&self.0);}}
+        let _cleanup=Cleanup(root.clone());
+        let generation=Arc::new(AtomicU64::new(0));
+        let cache=Arc::new(crate::http_cache::Cache::new(4096,4,512));
+        let key=crate::http_cache::Key::new("a.test","/index.php","/index.php",None).unwrap();
+        let now=Instant::now();
+        let old=cache.epoch().unwrap();
+        assert!(cache.insert(key.clone(),old,Default::default(),Arc::from(&b"old release"[..]),Duration::from_secs(30),now));
+        let watcher=Watcher::start(root,vec![],generation.clone(),cache.clone(),false).unwrap();
+        assert_eq!(generation.load(Ordering::Acquire),1);
+        assert_eq!(watcher.request_refresh().unwrap(),1);
+        assert!(cache.get(&key,old,now).is_none());
+        assert!(!cache.insert(key,old,Default::default(),Arc::from(&b"late fill"[..]),Duration::from_secs(30),now));
+        let start=Instant::now();
+        while generation.load(Ordering::Acquire)!=2{
+            assert!(start.elapsed()<Duration::from_secs(5),"refresh never reconciled");
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+    #[test]
+    fn madosho_not_public(){
+        assert!(crate::routing::normalize("/nested/Madosho").is_none());
+        assert!(crate::routing::normalize("/%4Dadosho").is_none());
+    }
     #[test]
     fn exclusions_are_relative_and_cannot_hide_marker_or_index(){
         for p in ["../escape","/tmp","public",".phrunner-generation","public/index.php"]{

@@ -5,3 +5,7 @@ edition = "2021"
 
 [dependencies]
 libc = "0.2"
+
+[dev-dependencies]
+axum = { version = "0.8", default-features = false }
+regex = "1"
