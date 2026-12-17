@@ -864,7 +864,8 @@ fn prepare_managed_scope(site:&Site,config:&Path,catalog:&Catalog,worker:&toml::
         Ok(_)=>{}
     }
     protected(&manifest_path,true)?;
-    let manifest=crate::admission_scope::Manifest::parse(&read_toml(&manifest_path)?)?;
+    let manifest_text=read_toml(&manifest_path)?;
+    let manifest=crate::admission_scope::Manifest::parse(&manifest_text)?;
     verify_runtime_binary(runtime,manifest.runtime_digest())?;
     let version=version.ok_or("managed admission scope requires exact catalog PHP identity")?;
     let application=worker.get("application").ok_or("missing managed application")?;
@@ -893,7 +894,7 @@ fn prepare_managed_scope(site:&Site,config:&Path,catalog:&Catalog,worker:&toml::
         config_sha256:&config_sha256,php_version:version,ini_sha256:&ini_sha256,
         extensions:&extension_identity,hosts:&site.hosts,
     };
-    Ok(Some(crate::managed_scope_wire::seal(manifest.bind(&identity,launch_id))?))
+    Ok(Some(crate::managed_scope_wire::seal(manifest.bind(&identity,launch_id),manifest_text.as_bytes())?))
 }
 
 fn launch(site:&Site,config:&Path,catalog:&Catalog,stop:&AtomicBool,group:Option<&cgroup::Group>,downloads:Option<&Arc<SiteBroker>>)->Result<(Child,Arc<UnixDatagram>,Option<GenerationHandle>)>{

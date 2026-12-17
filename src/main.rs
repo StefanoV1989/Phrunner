@@ -19,6 +19,8 @@ mod deploy_control;
 mod admission_watch;
 mod admission_shadow;
 mod managed_scope_wire;
+#[allow(dead_code)]
+mod deployment_scope;
 #[cfg(feature="experimental-ci-snapshot-bridge")]
 #[allow(dead_code)]
 mod fixture_readiness;
@@ -876,14 +878,15 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
         args.drain(1..3);
         Some(sock)
     }else{None};
-    if let Some(value)=std::env::var_os("TENSEKAI_MANAGED_SCOPE_FD"){
+    let managed_scope=if let Some(value)=std::env::var_os("TENSEKAI_MANAGED_SCOPE_FD"){
         std::env::remove_var("TENSEKAI_MANAGED_SCOPE_FD");
         let scope=handoff_sock.as_ref().zip(value.to_str()).and_then(|(handoff,value)|
             managed_scope_wire::consume_inherited(value,std::os::fd::AsRawFd::as_raw_fd(handoff)).ok()
         );
         if scope.is_some(){eprintln!("TENSEKAI_MANAGED_SCOPE_RECEIVED readiness=unverified");}
         else{eprintln!("TENSEKAI_MANAGED_SCOPE_REFUSED retained=classic-admission");}
-    }
+        scope
+    }else{None};
     let public_tls=match std::env::var_os("PHRUNNER_PUBLIC_TLS_HANDOFF"){
         None=>false,
         Some(flag) if flag=="1"&&handoff_sock.is_some()&&std::env::var("PHRUNNER_HANDOFF_READY_ACK").as_deref()==Ok("1")=>true,
@@ -973,6 +976,23 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
     let inspector_php=std::env::var_os("TENSEKAI_EXPERIMENTAL_INSPECTOR_PHP").map(PathBuf::from);
     std::env::remove_var("TENSEKAI_EXPERIMENTAL_INSPECTOR_PHP");
     if inspector_php.is_some()&&handoff_sock.is_some(){return Err("admission observer shadow is standalone only".into())}
+    if let Some(scope)=managed_scope{
+        let root=root.clone();
+        // Diagnostic only. No HTTP probes and nothing in this thread can
+        // publish live routing or claim that bootstrap isolation is safe.
+        if unsafe{libc::geteuid()}!=0{
+            let spawned=std::thread::Builder::new().name("tensekai-managed-file-proof".into()).spawn(move||{
+                let _launch_identity=scope.scope;
+                let configured=deployment_scope::Manifest::parse(&scope.manifest).ok().zip(std::fs::File::open(root).ok());
+                let files_match=configured.is_some_and(|(manifest,root)|
+                    admission_watch::matching_managed_files(&root,&manifest)
+                );
+                if files_match{eprintln!("TENSEKAI_MANAGED_FILE_PINS_OK readiness=unverified");}
+                else{eprintln!("TENSEKAI_MANAGED_FILE_PINS_REFUSED retained=classic-admission");}
+            });
+            if spawned.is_err(){eprintln!("TENSEKAI_MANAGED_FILE_PINS_UNAVAILABLE retained=classic-admission");}
+        }
+    }
     let handoff_hosts=hosts.clone();
     let public_fd=Arc::new(std::fs::File::open(&public)?);
     if !public_fd.metadata()?.is_dir(){return Err("public root must be directory".into())}

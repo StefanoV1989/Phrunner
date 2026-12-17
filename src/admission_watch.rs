@@ -86,6 +86,28 @@ fn requested(bytes: &[u8]) -> bool {
     })
 }
 
+/// Match only the approved bounded list, as the satellite identity. No
+/// parser or PHP entrypoint is invoked. The result is intentionally a
+/// point-in-time observation, not proof of a safe immutable snapshot.
+pub(crate) fn matching_managed_files(root:&File,manifest:&crate::deployment_scope::Manifest)->bool{
+    const FILE_LIMIT:usize=2*1024*1024;
+    const TOTAL_LIMIT:usize=16*1024*1024;
+    let mode=Path::new("Madosho");
+    let Some(mode_id)=stamp(root,mode)else{return false};
+    if !read_current(root,mode,mode_id,MODE_MAX).is_some_and(|b|requested(&b)){return false}
+    let mut seen=Vec::new();
+    let mut remaining=TOTAL_LIMIT;
+    for (path,digest) in manifest.pins(){
+        let Some(id)=stamp(root,path)else{return false};
+        let limit=remaining.min(if path==manifest.entrypoint(){SOURCE_MAX}else{FILE_LIMIT});
+        let Some(bytes)=read_current(root,path,id,limit)else{return false};
+        remaining-=bytes.len();
+        if format!("{:x}",Sha256::digest(bytes))!=digest{return false}
+        seen.push((path,id));
+    }
+    stamp(root,mode)==Some(mode_id)&&seen.into_iter().all(|(path,id)|stamp(root,path)==Some(id))
+}
+
 #[derive(Clone, Debug)]
 pub struct Entrypoint {
     pub file: PathBuf,
@@ -424,6 +446,37 @@ mod tests {
         assert!(o.reconcile(|_|Candidate::Combined));
         assert!(!gate.allowed(),"restoring equal bytes must not reuse an old worker");
         assert!(p.bind_startup("index.php".into(),Sha256::digest(original).into()).is_err());
+    }
+
+    #[test]
+    fn managed_manifest_rejects_substitutions_without_executing_php(){
+        let app=App::new();
+        let code="<?php file_put_contents('must-not-run','x');";
+        let dep="<?php echo 'dependency';";
+        std::fs::create_dir(app.0.join("public")).unwrap();
+        app.put("public/index.php",code);
+        app.put("helper.php",dep);
+        let d="a".repeat(64);
+        let manifest=crate::deployment_scope::Manifest::parse(&format!(
+          "schema=1\nrelease_sha256='{d}'\nruntime_sha256='{d}'\nentrypoint='public/index.php'\nentrypoint_sha256='{:x}'\n[dependencies]\n'helper.php'='{:x}'\n",
+          Sha256::digest(code.as_bytes()),Sha256::digest(dep.as_bytes())
+        )).unwrap();
+        let pinned=File::open(&app.0).unwrap();
+        assert!(!matching_managed_files(&pinned,&manifest));
+        app.put("Madosho","isekai=true");
+        assert!(matching_managed_files(&pinned,&manifest));
+        assert!(!app.0.join("must-not-run").exists());
+        app.put("helper.php","changed");
+        assert!(!matching_managed_files(&pinned,&manifest));
+        let other=App::new();
+        other.put("helper.php",dep);
+        std::fs::remove_file(app.0.join("helper.php")).unwrap();
+        std::os::unix::fs::symlink(other.0.join("helper.php"),app.0.join("helper.php")).unwrap();
+        assert!(!matching_managed_files(&pinned,&manifest));
+        std::fs::remove_file(app.0.join("helper.php")).unwrap();
+        app.put("helper.php",dep);
+        app.put("Madosho","isekai=false");
+        assert!(!matching_managed_files(&pinned,&manifest));
     }
 
     #[test]

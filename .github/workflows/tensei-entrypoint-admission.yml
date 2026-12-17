@@ -7,6 +7,7 @@ on:
       - 'tests/auto_promotion.py'
       - 'tests/deploy_refresh.py'
       - 'tests/admission_shadow.py'
+      - 'tests/managed_scope_satellite.py'
       - '.github/workflows/tensei-entrypoint-admission.yml'
   workflow_dispatch:
 permissions:
@@ -18,7 +19,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Validate fixtures before compiling
-        run: python3 -m py_compile tests/auto_registration.py tests/auto_promotion.py tests/deploy_refresh.py tests/admission_shadow.py
+        run: python3 -m py_compile tests/auto_registration.py tests/auto_promotion.py tests/deploy_refresh.py tests/admission_shadow.py tests/managed_scope_satellite.py
       - name: Install native build dependencies
         run: |
           sudo apt-get update
@@ -47,11 +48,13 @@ jobs:
           python3 -u tests/auto_promotion.py & promotion=$!
           python3 -u tests/deploy_refresh.py & refresh=$!
           python3 -u tests/admission_shadow.py & shadow=$!
+          python3 -u tests/managed_scope_satellite.py & managed=$!
           failures=0
           wait "$registration" || failures=1
           wait "$promotion" || failures=1
           wait "$refresh" || failures=1
           wait "$shadow" || failures=1
+          wait "$managed" || failures=1
           exit "$failures"
       - uses: actions/upload-artifact@v4
         if: always()

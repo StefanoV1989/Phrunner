@@ -3,6 +3,7 @@
 #[path = "../../src/handoff.rs"]
 mod handoff;
 mod supervisor;
+#[path="../../src/deployment_scope.rs"]
 mod admission_scope;
 #[path="../../src/managed_scope_wire.rs"]
 mod managed_scope_wire;

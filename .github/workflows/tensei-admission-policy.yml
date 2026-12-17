@@ -10,7 +10,7 @@ on:
       - 'src/admission_watch.rs'
       - 'src/fixture_readiness.rs'
       - 'src/managed_scope_wire.rs'
-      - 'master/src/admission_scope.rs'
+      - 'src/deployment_scope.rs'
       - 'master/src/supervisor.rs'
       - 'src/admission_shadow.rs'
       - 'src/http_cache.rs'

@@ -1,3 +1,6 @@
+#[allow(dead_code)]
+#[path = "../../../../src/deployment_scope.rs"]
+mod deployment_scope;
 #[path = "../../../../src/admission_watch.rs"]
 pub mod admission_watch;
 

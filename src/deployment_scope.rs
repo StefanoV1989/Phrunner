@@ -5,7 +5,7 @@ use serde::Deserialize;
 use sha2::{Digest,Sha256};
 use std::{collections::BTreeMap,io,path::{Component,Path,PathBuf}};
 
-const MAX:usize=32*1024;
+pub(crate) const MAX:usize=32*1024;
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Manifest{
@@ -39,6 +39,13 @@ impl Manifest{
         }
         Ok(m)
     }
+    pub(crate) fn entrypoint(&self)->&Path{&self.entrypoint}
+
+    pub(crate) fn pins(&self)->impl Iterator<Item=(&Path,&str)>{
+        std::iter::once((self.entrypoint.as_path(),self.entrypoint_sha256.as_str()))
+            .chain(self.dependencies.iter().map(|(p,d)|(p.as_path(),d.as_str())))
+    }
+
     pub(crate) fn runtime_digest(&self)->&str{&self.runtime_sha256}
 
     pub(crate) fn verify_route<'a>(&self,public:&Path,urls:impl IntoIterator<Item=&'a str>)->io::Result<()>{
