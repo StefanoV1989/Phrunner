@@ -12,22 +12,44 @@ final class EntrypointInspector
     public const MAX_BYTES = 131072;
 
     private int $at = 0;
+    private mixed $neutralState = null;
+    private int $literalNodes = 0;
     private function __construct(private readonly array $tokens) {}
 
     /** @return 'classic'|'combined-candidate'|'split-candidate' */
     public static function inspect(string $source): string
     {
+        return self::fromSource($source)?->entrypoint(false) ?? 'classic';
+    }
+
+    /**
+     * Compile a narrow, side-effect-free bootstrap value as data. This is
+     * not a PHP execution plan or authorization to run the request handler.
+     *
+     * @return null|array{schema:int,shape:string,state:mixed}
+     */
+    public static function neutralPlan(string $source): ?array
+    {
+        $parser = self::fromSource($source);
+        if ($parser === null || ($shape = $parser->entrypoint(true)) === 'classic') {
+            return null;
+        }
+        return ['schema'=>1, 'shape'=>$shape, 'state'=>$parser->neutralState];
+    }
+
+    private static function fromSource(string $source): ?self
+    {
         if (strlen($source) > self::MAX_BYTES || !function_exists('token_get_all')) {
-            return 'classic';
+            return null;
         }
         try {
             $tokens = token_get_all($source, TOKEN_PARSE);
         } catch (\ParseError) {
-            return 'classic';
+            return null;
         }
         $tokens = array_values(array_filter($tokens, static fn ($t) =>
             !is_array($t) || !in_array($t[0], [T_WHITESPACE,T_COMMENT,T_DOC_COMMENT], true)));
-        return (new self($tokens))->entrypoint();
+        return new self($tokens);
     }
 
     private function take(int|string $expected, ?string $text = null): bool
@@ -83,7 +105,85 @@ final class EntrypointInspector
         return $this->balanced('{', '}');
     }
 
-    private function entrypoint(): string
+    private function bootstrap(bool $neutral): bool
+    {
+        if (!$neutral) {
+            return $this->closure();
+        }
+        if (!($this->take(T_STATIC) && $this->take(T_FUNCTION)
+            && $this->take('(') && $this->take(')'))) {
+            return false;
+        }
+        $typed = $this->take(':');
+        if (($typed && !$this->take(T_ARRAY)) || !$this->take('{') || !$this->take(T_RETURN)) {
+            return false;
+        }
+        [$ok, $value] = $this->literal(0);
+        if (!$ok || ($typed && !is_array($value)) || !$this->take(';') || !$this->take('}')) {
+            return false;
+        }
+        $this->neutralState = $value;
+        return true;
+    }
+
+    /** Only explicitly supported PHP literals with exact interchange semantics. */
+    private function literal(int $depth): array
+    {
+        if ($depth > 6 || ++$this->literalNodes > 128) {
+            return [false, null];
+        }
+        if ($this->take('[')) {
+            $items = [];
+            if ($this->take(']')) {
+                return [true, $items];
+            }
+            do {
+                [$ok, $item] = $this->literal($depth + 1);
+                if (!$ok) {
+                    return [false, null];
+                }
+                $items[] = $item;
+                if ($this->take(']')) {
+                    return [true, $items];
+                }
+                if (!$this->take(',')) {
+                    return [false, null];
+                }
+            } while (!$this->take(']'));
+            return [true, $items];
+        }
+        $token = $this->tokens[$this->at] ?? null;
+        if (!is_array($token)) {
+            return [false, null];
+        }
+        [$kind, $raw] = $token;
+        if ($kind === T_STRING && in_array($raw, ['null','true','false'], true)) {
+            ++$this->at;
+            return [true, match ($raw) {'null'=>null, 'true'=>true, 'false'=>false}];
+        }
+        if ($kind === T_LNUMBER && strlen($raw) <= 9
+            && strspn($raw, '0123456789') === strlen($raw)
+            && ($raw === '0' || $raw[0] !== '0')) {
+            ++$this->at;
+            return [true, (int) $raw];
+        }
+        // Avoid quoting, escape, interpolation and encoding ambiguities.
+        if ($kind === T_CONSTANT_ENCAPSED_STRING && strlen($raw) <= 258
+            && str_starts_with($raw,"'") && str_ends_with($raw,"'")) {
+            $value = substr($raw, 1, -1);
+            for ($i = 0, $len = strlen($value); $i < $len; ++$i) {
+                $byte = ord($value[$i]);
+                if ($byte < 32 || $byte > 126 || $byte === 39 || $byte === 92) {
+                    return [false, null];
+                }
+            }
+            ++$this->at;
+            return [true, $value];
+        }
+        return [false, null];
+    }
+
+    private function entrypoint(bool $neutral): string
     {
         if (!$this->take(T_OPEN_TAG)) {
             return 'classic';
@@ -97,13 +197,13 @@ final class EntrypointInspector
         if (is_array($token) && $token[0] === T_VARIABLE) {
             $capture = $token[1];
             ++$this->at;
-            return $this->take('=') && $this->runtimeCall('runOnce') && $this->closure()
+            return $this->take('=') && $this->runtimeCall('runOnce') && $this->bootstrap($neutral)
                 && $this->take(')') && $this->take(';') && $this->runtimeCall('request')
                 && $this->closure($capture) && $this->take(')') && $this->take(';')
                 && $this->at === count($this->tokens) ? 'split-candidate' : 'classic';
         }
 
-        return $this->runtimeCall('run') && $this->closure() && $this->take(',')
+        return $this->runtimeCall('run') && $this->bootstrap($neutral) && $this->take(',')
             && $this->closure() && $this->take(')') && $this->take(';')
             && $this->at === count($this->tokens) ? 'combined-candidate' : 'classic';
     }

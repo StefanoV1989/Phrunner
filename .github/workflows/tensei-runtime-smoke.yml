@@ -42,4 +42,6 @@ jobs:
           php -l adapters/runtime/tools/EntrypointInspector.php
           php -l adapters/runtime/tools/inspect-entrypoint.php
           php adapters/runtime/tests/entrypoint-inspector.php
+          php adapters/runtime/tests/neutral-plan.php
+          test "$(printf '<?php echo "not a registration";' | php adapters/runtime/tools/inspect-entrypoint.php --neutral-plan)" = null
           test "$(printf '<?php echo "not a registration";' | php adapters/runtime/tools/inspect-entrypoint.php)" = classic
