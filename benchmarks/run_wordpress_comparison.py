@@ -210,12 +210,21 @@ class Driver:
                     if proc.poll() is not None:
                         raise RuntimeError(f"{mode} stopped during startup; see {out}/service.log")
                     return ready.is_file() and ready.read_text().strip() == mode and is_listening()
-                wait_ready(live, wait_seconds=260)
+                try:
+                    wait_ready(live, wait_seconds=260)
+                except Exception:
+                    for filename in ("service.log", "wordpress-bench-owner.log", "rust-supervisor-wordpress-gateway.log"):
+                        path = out / filename
+                        if path.is_file():
+                            print(f"--- {filename} ---\n{path.read_text(errors='replace')[-12000:]}", flush=True)
+                    raise
                 control = checked("systemctl","show","-p","ControlGroup","--value",unit)
                 manifest = {"php_cli_version":self.php_version,
                             "classic_gateway_sha256":hash_file(environ["TENSEKAI_CI_CLASSIC_GATEWAY"]),
                             "native_owner_sha256":hash_file(environ["TENSEKAI_CI_VERIFIED_OWNER_BINARY"]) if mode=="isekai" else None,
-                            "deployment":"CI-only attested Unix owner" if mode=="isekai" else "Classic embedded gateway"}
+                            "deployment":"CI-only attested Unix owner" if mode=="isekai" else "Classic embedded gateway",
+                            "classic_gateway_threads":1 if mode=="isekai" else 4,
+                            "isekai_owner_threads":4 if mode=="isekai" else 0}
                 yield group_path(control), manifest
             finally:
                 (out/"stop-wordpress-bench-arm").touch()

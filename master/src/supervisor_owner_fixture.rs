@@ -366,7 +366,9 @@ fn start_gateway(app:&Path,dir:&Path,outputs:&Path,worker:Option<&Verified>,benc
     let config=dir.join("classic.toml");
     let q=|s:&str|serde_json::json!(s).to_string();
     fs::write(&config,format!("[server]\nlisten=\"127.0.0.1:18080\"\nphp_threads={}\n[application]\nroot={}\npublic={}\n[php]\nini={}\nentrypoints=[\"/index.php\",\"/wp-login.php\",\"/wp-admin/index.php\"]\npersistent=false\npersistent_auto=false\n",
-        if perf {4}else{1},q(&app_root.to_string_lossy()),q(&public),q(&ini.to_string_lossy())))?;
+        // The private snapshot bridge admits exactly one Classic fallback thread.
+        // Isekai serves the timed routes through its four separately attested owners.
+        if perf && worker.is_none() {4}else{1},q(&app_root.to_string_lossy()),q(&public),q(&ini.to_string_lossy())))?;
     if bench && !perf{
         fs::OpenOptions::new().append(true).open(&ini)?.write_all(
             b"max_execution_time=0\nmax_input_time=-1\nvariables_order=GPCS\nrealpath_cache_size=0\nsession.auto_start=0\n")?;
