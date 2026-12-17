@@ -4,6 +4,9 @@ on:
     branches: [experiment/tensei-z2]
     paths:
       - '.github/workflows/tensei-wordpress.yml'
+      - 'adapters/wordpress/**'
+      - 'experiments/isekai-memory/wordpress*.py'
+      - 'experiments/isekai-memory/wordpress.php'
   workflow_dispatch:
 permissions:
   contents: read
