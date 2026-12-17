@@ -16,6 +16,8 @@ mod config;
 mod sapi_profile;
 mod persistent_watch;
 mod deploy_control;
+mod admission_watch;
+mod admission_shadow;
 mod routing;
 mod static_http;
 mod access;
@@ -958,6 +960,9 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
     let deploy_socket=std::env::var_os("TENSEKAI_DEPLOY_CONTROL_SOCKET").map(PathBuf::from);
     std::env::remove_var("TENSEKAI_DEPLOY_CONTROL_SOCKET");
     if deploy_socket.is_some()&&handoff_sock.is_some(){return Err("standalone deploy control is not a managed supervisor endpoint".into())}
+    let inspector_php=std::env::var_os("TENSEKAI_EXPERIMENTAL_INSPECTOR_PHP").map(PathBuf::from);
+    std::env::remove_var("TENSEKAI_EXPERIMENTAL_INSPECTOR_PHP");
+    if inspector_php.is_some()&&handoff_sock.is_some(){return Err("admission observer shadow is standalone only".into())}
     let handoff_hosts=hosts.clone();
     let public_fd=Arc::new(std::fs::File::open(&public)?);
     if !public_fd.metadata()?.is_dir(){return Err("public root must be directory".into())}
@@ -1142,6 +1147,13 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
         let bridge=Arc::new(CiSnapshotBridge{generation:p.generation.clone(),
             qualified_generation:p.generation()?,observed:AtomicU64::new(0),script:script.filename.clone()});
         p.ci_snapshot_bridge=Some(bridge.clone());Some(bridge)
+    }else{None};
+    let admission_shadow=if let Some(php)=inspector_php{
+        let routes=scripts.values().map(|script|{
+            let file=Path::new(&script.filename).strip_prefix(&root)?.to_owned();
+            Ok::<_,std::path::StripPrefixError>(admission_watch::Entrypoint{file,dependencies:Vec::new()})
+        }).collect::<Result<Vec<_>,_>>()?;
+        Some(admission_shadow::Shadow::start(php,&root,routes)?)
     }else{None};
     let deploy_gate=if deploy_control.is_some(){
         persistent_watcher.as_ref().map(|w|Arc::new(deploy_control::OpcodeGate::new(w.clone())))
@@ -1335,7 +1347,7 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
     });
     drop(rules);drop(rt);drop(tx);
     for w in workers { if w.join().is_err()&&experimental_fixed32{std::process::abort();} }
-    drop(deploy_control);drop(persistent_watcher);
+    drop(admission_shadow);drop(deploy_control);drop(persistent_watcher);
     if let Some(log)=shutdown_log{log.runtime("worker_stopped",None);drop(log);}
     if let Some(writer)=log_writer{let _=writer.join();}
     if php_enabled{unsafe{pr_shutdown()};phrunner::mysql_wire::stop_native();libpq_pool::shutdown();}
