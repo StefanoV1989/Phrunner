@@ -41,9 +41,12 @@ with tempfile.TemporaryDirectory(prefix="tensekai-managed-pins-") as temp:
     )
     # Tests use the same sealed binary format and handoff startup as the
     # master, but do not require a privileged/root process or cgroup here.
-    for case, result in (("matching", "OK"), ("changed", "REFUSED")):
+    for case, result in (("matching", "OK"), ("changed", "REFUSED"), ("disabled", "REFUSED")):
         if case == "changed":
             helper.write_text("<?php echo 'changed';")
+        if case == "disabled":
+            helper.write_text("<?php echo 'dependency';")
+            (app / "Madosho").write_text("isekai=false")
         fd = os.memfd_create("managed-scope", os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING)
         with os.fdopen(fd, "w+b") as scope:
             scope.write(b"TNSCOPE2" + b"A" * 32 + manifest.encode())

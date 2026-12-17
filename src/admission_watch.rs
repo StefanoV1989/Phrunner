@@ -66,7 +66,7 @@ fn read_current(root: &File, path: &Path, expected: Identity, max: usize) -> Opt
     let mut f = File::open(format!("/proc/self/fd/{}", pinned.as_raw_fd())).ok()?;
     if identity(&f).ok()? != expected { return None; }
     let mut bytes = Vec::new();
-    f.by_ref().take(max as u64 + 1).read_to_end(&mut bytes).ok()?;
+    Read::by_ref(&mut f).take(max as u64 + 1).read_to_end(&mut bytes).ok()?;
     if bytes.len() > max || identity(&f).ok()? != expected || stamp(root, path)? != expected {
         return None;
     }
