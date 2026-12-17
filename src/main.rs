@@ -171,10 +171,6 @@ fn execute(job:&Job, stream:&mut streaming::State, profile:Option<&mut sapi_prof
             // deployment generation is still current. No snapshot proof
             // is made here, and this signal never selects a runtime.
             if observed==1&&rc==0&&p.generation().ok()==Some(generation){
-                #[cfg(feature="experimental-ci-snapshot-bridge")]
-                if let Some(bridge)=&p.ci_snapshot_bridge {
-                    bridge.observe(job,generation);
-                }
                 let _=std::io::Write::write_all(&mut std::io::stderr().lock(),b"TENSEKAI_CLASSIC_LIFECYCLE_OBSERVED source=gateway\n");
             }
             rc
@@ -749,27 +745,38 @@ async fn handle_routed(app:Arc<App>,peer:SocketAddr,local:SocketAddr,tls:bool,ef
 // Experimental opt-in application callback, confined to the private root.
 struct Persistent{
     bootstrap:CString,generation:Arc<AtomicU64>,auto:bool,
-    #[cfg(feature="experimental-ci-snapshot-bridge")]
-    ci_snapshot_bridge:Option<Arc<CiSnapshotBridge>>,
 }
 // The CI harness owns the single neutral, verified snapshot worker and
 // declares its fixed loopback mount. This is not a production trust path.
 #[cfg(feature="experimental-ci-snapshot-bridge")]
 struct CiSnapshotBridge{
-    generation:Arc<AtomicU64>, qualified_generation:u64, observed:AtomicU64, script:String
+    generation:Arc<AtomicU64>,
+    qualified_generation:u64,
+    entrypoint:PathBuf,
+    expected_code:[u8;32],
+    declarations:admission_watch::Publication,
 }
 #[cfg(feature="experimental-ci-snapshot-bridge")]
 impl CiSnapshotBridge{
-    fn observe(&self,job:&Job,generation:u64){
-        if generation==self.qualified_generation&&job.script.filename==self.script&&
-           job.uri=="/probe/"&&job.method=="POST"{
-            self.observed.store(generation,Ordering::Release);
-        }
-    }
     fn may_route(&self)->bool{
-        self.observed.load(Ordering::Acquire)==self.qualified_generation&&
-            self.generation.load(Ordering::Acquire)==self.qualified_generation
+        // The harness starts a sealed worker and attests exactly one
+        // startup generation. A later deployment is never re-admitted
+        // to that worker. No request can supply or trigger attestation.
+        self.declarations.snapshot().is_some_and(|view| {
+            view.epoch==1&&view.candidates_digest.get(&self.entrypoint)==Some(&self.expected_code)
+        })&&self.generation.load(Ordering::Acquire)==self.qualified_generation
     }
+}
+#[cfg(feature="experimental-ci-snapshot-bridge")]
+fn fixture_digest(value:&str)->Option<[u8;32]>{
+    if value.len()!=64{return None}
+    let mut out=[0u8;32];
+    for (i,pair) in value.as_bytes().chunks_exact(2).enumerate(){
+        let hi=(pair[0] as char).to_digit(16)?;
+        let lo=(pair[1] as char).to_digit(16)?;
+        out[i]=((hi<<4)|lo) as u8;
+    }
+    Some(out)
 }
 impl Persistent{
     #[inline]
@@ -982,8 +989,7 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
     if inline_persistent && legacy_path.is_some(){
         return Err("php.persistent cannot be combined with a legacy separate bootstrap".into())
     }
-    #[allow(unused_mut)]
-    let mut persistent=if inline_persistent || legacy_path.is_some() {
+    let persistent=if inline_persistent || legacy_path.is_some() {
         if scripts.len()!=1 || default_script.is_none(){return Err("persistent mode requires exactly one /index.php entrypoint".into())}
         let path=if inline_persistent {
             PathBuf::from(&default_script.as_ref().unwrap().filename)
@@ -993,9 +999,7 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
             path
         };
         if !std::fs::symlink_metadata(root.join(".phrunner-generation"))?.is_file(){return Err("invalid persistent generation marker".into())}
-        let p=Persistent{bootstrap:c(path.to_str().ok_or("invalid bootstrap path")?),generation:Arc::new(AtomicU64::new(0)),auto:false,
-            #[cfg(feature="experimental-ci-snapshot-bridge")]
-            ci_snapshot_bridge:None};
+        let p=Persistent{bootstrap:c(path.to_str().ok_or("invalid bootstrap path")?),generation:Arc::new(AtomicU64::new(0)),auto:false};
         println!("PHRUNNER_PERSISTENT_EXPERIMENTAL mode={}, recycle=10000",if inline_persistent{"index"}else{"legacy"});
         Some(Arc::new(p))
     }else if persistent_auto{
@@ -1003,9 +1007,7 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
             let relative=Path::new(&script.filename).strip_prefix(&root)?;
             if persistent_watch_exclude.iter().any(|p|relative.starts_with(p)){return Err("automatic registration entrypoint cannot be excluded from observer".into())}
         }
-        Some(Arc::new(Persistent{bootstrap:c(""),generation:Arc::new(AtomicU64::new(0)),auto:true,
-            #[cfg(feature="experimental-ci-snapshot-bridge")]
-            ci_snapshot_bridge:None}))
+        Some(Arc::new(Persistent{bootstrap:c(""),generation:Arc::new(AtomicU64::new(0)),auto:true}))
     }else{None};
     if deploy_socket.is_some()&&persistent.is_some(){return Err("standalone deploy control currently requires Classic".into())}
     let manifest=std::env::var("PHRUNNER_MANAGED_EXTENSIONS").unwrap_or_default();
@@ -1132,8 +1134,17 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
         (Some(socket),Some(watcher))=>Some(deploy_control::Control::start(socket,root.clone(),watcher.clone())?),
         _=>None,
     };
+    let admission_shadow=if let Some(php)=inspector_php{
+        let routes=scripts.values().map(|script|{
+            let file=Path::new(&script.filename).strip_prefix(&root)?.to_owned();
+            Ok::<_,std::path::StripPrefixError>(admission_watch::Entrypoint{file,dependencies:Vec::new()})
+        }).collect::<Result<Vec<_>,_>>()?;
+        Some(admission_shadow::Shadow::start(php,&root,routes)?)
+    }else{None};
     #[cfg(feature="experimental-ci-snapshot-bridge")]
-    let ci_snapshot_bridge=if std::env::var_os("TENSEKAI_CI_SNAPSHOT_BRIDGE").is_some(){
+    let ci_snapshot_bridge=if std::env::var_os("TENSEKAI_CI_SNAPSHOT_BRIDGE").is_some()||std::env::var_os("TENSEKAI_CI_SNAPSHOT_ENTRY_SHA256").is_some(){
+        let attestation=std::env::var("TENSEKAI_CI_SNAPSHOT_ENTRY_SHA256")?;
+        std::env::remove_var("TENSEKAI_CI_SNAPSHOT_ENTRY_SHA256");
         if std::env::var("TENSEKAI_CI_SNAPSHOT_BRIDGE").as_deref()!=Ok("1")||
            std::env::var("GITHUB_ACTIONS").as_deref()!=Ok("true")||
            local.ip()!=std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)||
@@ -1143,17 +1154,13 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
             return Err("CI snapshot bridge requires an isolated loopback fixture".into())
         }
         let script=default_script.as_ref().ok_or("missing Classic fixture entrypoint")?;
-        let p=persistent.as_mut().and_then(Arc::get_mut).ok_or("missing Classic observation state")?;
-        let bridge=Arc::new(CiSnapshotBridge{generation:p.generation.clone(),
-            qualified_generation:p.generation()?,observed:AtomicU64::new(0),script:script.filename.clone()});
-        p.ci_snapshot_bridge=Some(bridge.clone());Some(bridge)
-    }else{None};
-    let admission_shadow=if let Some(php)=inspector_php{
-        let routes=scripts.values().map(|script|{
-            let file=Path::new(&script.filename).strip_prefix(&root)?.to_owned();
-            Ok::<_,std::path::StripPrefixError>(admission_watch::Entrypoint{file,dependencies:Vec::new()})
-        }).collect::<Result<Vec<_>,_>>()?;
-        Some(admission_shadow::Shadow::start(php,&root,routes)?)
+        let p=persistent.as_ref().ok_or("missing deployment generation")?;
+        let expected_code=fixture_digest(&attestation).ok_or("invalid verified fixture digest")?;
+        std::env::remove_var("TENSEKAI_CI_SNAPSHOT_BRIDGE");
+        let declarations=admission_shadow.as_ref().ok_or("fixture requires background declaration observer")?.publication.clone();
+        let entrypoint=Path::new(&script.filename).strip_prefix(&root)?.to_owned();
+        Some(Arc::new(CiSnapshotBridge{generation:p.generation.clone(),
+            qualified_generation:p.generation()?,entrypoint,expected_code,declarations}))
     }else{None};
     let deploy_gate=if deploy_control.is_some(){
         persistent_watcher.as_ref().map(|w|Arc::new(deploy_control::OpcodeGate::new(w.clone())))

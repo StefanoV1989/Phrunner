@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Exercise the real snapshot gateway, without loading a framework or benchmarking."""
 from contextlib import contextmanager
+import hashlib
 import http.client
 import json
 import os
@@ -39,7 +40,7 @@ def stop(proc, signum=signal.SIGTERM):
 
 
 @contextmanager
-def start_release(binary, root, ini, public_port, worker_port):
+def start_release(binary, root, ini, public_port, worker_port, *, mismatched=False):
     site=root/"site"
     public=site/"public"
     public.mkdir(parents=True)
@@ -53,14 +54,21 @@ echo 'classic';
     (public/"classic.php").write_text(classic)
     index=public/"index.php"
     index.write_text(r"""<?php
-$boot=phrunner_run_once(static fn()=>true);
-phrunner_on_request(static function() use($boot){
-    if (!$boot) throw new LogicException('boot not observed');
-    file_put_contents(dirname(__DIR__,2).'/classic.log',file_get_contents('php://input')."\n",FILE_APPEND|LOCK_EX);
-    header('Content-Type: text/plain');
-    echo 'classic-discovery';
-},true);
+\Tensekai\Runtime::run(static function(){ return true; }, static function($app,$method,$uri,$body,$headers){
+    if (!$app) throw new LogicException('boot not observed');
+    file_put_contents(dirname(__DIR__,2).'/classic.log',$body."\n",FILE_APPEND|LOCK_EX);
+    return [200,[['Content-Type','text/plain']],'classic-discovery'];
+});
 """)
+    runtime=(Path(__file__).resolve().parents[2]/"adapters/runtime/src/Runtime.php").resolve()
+    mode=site/"Madosho"
+    mode.write_text("mode=isekai\n")
+    # Only the CI process that already witnessed strict neutral readiness
+    # passes this expected source identity. No user request authorizes it.
+    expected=hashlib.sha256(index.read_bytes()).hexdigest() if not mismatched else "0"*64
+    php=(Path(__file__).resolve().parents[2]/".build/php/bin/php").resolve()
+    ini=root/"release.ini"
+    ini.write_text(f'opcache.enable=0\nopcache.enable_cli=0\nauto_prepend_file="{runtime}"\n')
     cfg=root/"gateway.toml"
     cfg.write_text(
         f'[server]\nlisten="127.0.0.1:{public_port}"\nphp_threads=1\nmax_inflight=8\n'
@@ -69,21 +77,25 @@ phrunner_on_request(static function() use($boot){
         f'[proxy]\nmax_inflight=4\nconnect_timeout_ms=800\ntimeout_ms=2500\npool_idle_per_route=0\n'
         f'[[proxy.routes]]\nprefix="/probe/"\naddress="127.0.0.1:{worker_port}"\nhost="fixture.test"\n'
     )
-    log_path=out/"release-gateway.log"
+    log_path=out/("release-mismatch.log" if mismatched else "release-gateway.log")
     with log_path.open("wb") as log:
         proc=subprocess.Popen([binary,"--config",str(cfg)],stdout=log,stderr=subprocess.STDOUT,
-                              env=dict(os.environ,TENSEKAI_CI_SNAPSHOT_BRIDGE="1"))
+                              env=dict(os.environ,TENSEKAI_CI_SNAPSHOT_BRIDGE="1",
+                                       TENSEKAI_CI_SNAPSHOT_ENTRY_SHA256=expected,
+                                       TENSEKAI_EXPERIMENTAL_INSPECTOR_PHP=str(php)))
         try:
             for _ in range(180):
                 assert proc.poll() is None, log_path.read_text()
-                try:
-                    assert request(public_port,"GET","/classic.php")== (200,b"classic")
-                    break
-                except ConnectionRefusedError:
-                    time.sleep(.05)
+                if "TENSEKAI_ADMISSION_SHADOW epoch=1 candidates=1" in log_path.read_text():
+                    try:
+                        with socket.create_connection(("127.0.0.1",public_port),timeout=.1):
+                            break
+                    except OSError:
+                        pass
+                time.sleep(.05)
             else:
                 raise AssertionError("release gateway not ready")
-            yield root/"classic.log",index,log_path
+            yield root/"classic.log",mode,log_path
         finally:
             stop(proc,signal.SIGINT)
         assert proc.returncode==0, log_path.read_text()
@@ -144,7 +156,8 @@ function tensei_http_dispatch(string $method, string $uri, string $body, array $
         try:
             for _ in range(200):
                 assert proc.poll() is None, positive_log.read_text()
-                if "TENSEI_HTTP_READY" in positive_log.read_text():
+                ready=positive_log.read_text()
+                if "TENSEI_HTTP_READY" in ready and "TENSEI_VERIFIED_FIXTURE_READY owner=0" in ready:
                     break
                 time.sleep(.05)
             else:
@@ -163,34 +176,41 @@ function tensei_http_dispatch(string $method, string $uri, string $body, array $
                 status,body=request(listen,"POST","/probe/",token)
                 assert status==200 and json.loads(body)==["POST",token,1], (status,body)
             if release:
-                release_port=port()
-                with start_release(release,root,ini,release_port,listen) as (classic_log,index,release_log):
-                    assert request(release_port,"POST","/probe/","first-classic",
+                # An exact registration shape without matching readiness is
+                # still Classic, even if an HTTP client claims otherwise.
+                mismatch_root=root/"mismatched"
+                mismatch_root.mkdir()
+                reject_port=port()
+                with start_release(release,mismatch_root,ini,reject_port,listen,mismatched=True) as (classic_log,_,_):
+                    assert request(reject_port,"POST","/probe/","digest-mismatch",
                                    {"X-Runtime-Mode":"isekai"}) == (200,b"classic-discovery")
-                    for token in ("via-gateway-1","via-gateway-2"):
+                    assert classic_log.read_text().splitlines()==["digest-mismatch"]
+                release_port=port()
+                with start_release(release,root,ini,release_port,listen) as (classic_log,mode,release_log):
+                    for token in ("first-live", "via-gateway-1","via-gateway-2"):
                         status,body=request(release_port,"POST","/probe/",token)
                         assert status==200 and json.loads(body)==["POST",token,1], (status,body)
                         effects.append(token)
-                        assert request(release_port,"POST","/classic.php",token)==(200,b"classic")
+                    assert not classic_log.exists(), "discovery ran the Classic handler"
+                    assert request(release_port,"POST","/classic.php","unrelated-classic")== (200,b"classic")
                     status,_=request(release_port,"POST","/probe/wrong","unadmitted",
                                      {"X-Runtime-Mode":"isekai"})
                     assert status==404
                     stop(proc)
                     status,_=request(release_port,"POST","/probe/","worker-stopped")
                     assert status==502, status
-                    assert classic_log.read_text().splitlines()==["first-classic","via-gateway-1","via-gateway-2"]
-                    with index.open("a") as file:
-                        file.write("\n// new fixture generation\n")
+                    assert classic_log.read_text().splitlines()==["unrelated-classic"]
+                    mode.unlink()
                     for _ in range(200):
-                        if "SAKER_PERSISTENT_GENERATION epoch=2" in release_log.read_text():
+                        log=release_log.read_text()
+                        if "SAKER_PERSISTENT_GENERATION epoch=2" in log and "candidates=0" in log:
                             break
                         time.sleep(.05)
                     else:
-                        raise AssertionError("deployment observer did not invalidate the fixture generation")
+                        raise AssertionError("Madosho removal did not invalidate the fixture generation")
                     assert request(release_port,"POST","/probe/","new-generation") == (200,b"classic-discovery")
-                    assert classic_log.read_text().splitlines()==[
-                        "first-classic","via-gateway-1","via-gateway-2","new-generation"
-                    ]
+                    assert classic_log.read_text().splitlines()==["unrelated-classic","new-generation"]
+                    print("TENSEKAI_OBSERVER_FIRST_LIVE_ISEKAI_OK")
         finally:
             stop(proc)
         assert proc.returncode==0, positive_log.read_text()
@@ -202,4 +222,4 @@ function tensei_http_dispatch(string $method, string $uri, string $body, array $
 print("TENSEI_VERIFIED_FIXTURE_OK: sealed baseline used, state restored, one effect per POST")
 
 if release:
-    print("TENSEKAI_RELEASE_BRIDGE_OK: first POST Classic, qualified POSTs snapshot, stale deployment Classic, no replay on worker loss")
+    print("TENSEKAI_RELEASE_BRIDGE_OK: matched first POST snapshot, mismatch and stale deployment Classic, no replay on worker loss")

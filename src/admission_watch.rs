@@ -1,5 +1,6 @@
 //! Background observer for configured entrypoints. A declaration candidate is
 //! not a qualified worker, and this module does not select the HTTP backend.
+use sha2::{Digest,Sha256};
 use std::{
     collections::BTreeMap,
     ffi::CString,
@@ -93,6 +94,7 @@ pub struct Entrypoint {
 pub struct Snapshot {
     pub epoch: u64,
     pub candidates: BTreeMap<PathBuf, Candidate>,
+    pub candidates_digest: BTreeMap<PathBuf, [u8;32]>,
 }
 
 struct State { desired: u64, active: Option<Arc<Snapshot>> }
@@ -178,14 +180,25 @@ impl Observer {
             state.desired = state.desired.checked_add(1).expect("deployment epoch exhausted");
             state.desired
         };
-        let mut snapshot = Snapshot { epoch, candidates: BTreeMap::new() };
+        let mut snapshot = Snapshot { epoch, ..Snapshot::default() };
         for (i, route) in self.routes.iter().enumerate() {
             let result = if !opted { Candidate::Classic }
             else if !forced && !mode_changed && self.seen.get(i) == seen.get(i) {
-                self.last.as_ref().and_then(|s| s.candidates.get(&route.file)).copied().unwrap_or(Candidate::Classic)
+                if let Some(last)=&self.last {
+                    if let Some(digest)=last.candidates_digest.get(&route.file){
+                        snapshot.candidates_digest.insert(route.file.clone(),*digest);
+                    }
+                    last.candidates.get(&route.file).copied().unwrap_or(Candidate::Classic)
+                }else{Candidate::Classic}
             } else if seen[i].iter().all(Option::is_some) {
                 read_current(&self.root, &route.file, seen[i][0].unwrap(), SOURCE_MAX)
-                    .map(|b| inspect(&b)).unwrap_or(Candidate::Classic)
+                    .map(|b| {
+                        let candidate=inspect(&b);
+                        if candidate!=Candidate::Classic {
+                            snapshot.candidates_digest.insert(route.file.clone(),Sha256::digest(&b).into());
+                        }
+                        candidate
+                    }).unwrap_or(Candidate::Classic)
             } else { Candidate::Classic };
             snapshot.candidates.insert(route.file.clone(), result);
         }

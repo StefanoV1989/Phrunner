@@ -5,6 +5,7 @@ edition = "2021"
 
 [dependencies]
 libc = "0.2"
+sha2 = "0.10"
 
 [dev-dependencies]
 axum = { version = "0.8", default-features = false }

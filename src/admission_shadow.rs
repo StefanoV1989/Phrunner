@@ -53,7 +53,10 @@ echo \is_string($source) ? EntrypointInspector::inspect($source) : 'classic';
     }
 }
 
-pub(crate) struct Shadow{stop:Arc<AtomicBool>,worker:Option<JoinHandle<()>>}
+pub(crate) struct Shadow{stop:Arc<AtomicBool>,worker:Option<JoinHandle<()>>,
+    #[cfg(feature="experimental-ci-snapshot-bridge")]
+    pub(crate) publication:Publication,
+}
 impl Shadow{
     pub(crate) fn start(php:PathBuf,root:&Path,routes:Vec<Entrypoint>)->io::Result<Self>{
         // Operator-supplied tool path, never from a tenant file. The shadow
@@ -69,6 +72,8 @@ impl Shadow{
         let publication=Publication::default();
         let mut observer=Observer::new(File::open(root)?,routes,publication.clone())?;
         let stop=Arc::new(AtomicBool::new(false));let signal=stop.clone();
+        #[cfg(feature="experimental-ci-snapshot-bridge")]
+        let bridge_publication=publication.clone();
         let worker=thread::Builder::new().name("tensekai-admission-observer".into()).spawn(move||{
             while !signal.load(Ordering::Acquire){
                 let deadline=Instant::now()+PASS_TIME;
@@ -82,7 +87,10 @@ impl Shadow{
                 thread::park_timeout(POLL);
             }
         })?;
-        Ok(Self{stop,worker:Some(worker)})
+        Ok(Self{stop,worker:Some(worker),
+            #[cfg(feature="experimental-ci-snapshot-bridge")]
+            publication:bridge_publication,
+        })
     }
 }
 impl Drop for Shadow{
