@@ -6,6 +6,17 @@ use sha2::{Digest,Sha256};
 use std::{collections::BTreeMap,io,path::{Component,Path,PathBuf}};
 
 pub(crate) const MAX:usize=32*1024;
+// An administrator may name a reviewed profile, never a command or path.
+// A recognized profile is not a readiness receipt or a routing capability.
+#[derive(Clone,Copy,Debug,Default,Deserialize,PartialEq,Eq)]
+pub(crate) enum OwnerProfile{
+    #[default]
+    #[serde(rename="literal-v1")]
+    Literal,
+    #[serde(rename="wordpress-early-frontend-v1")]
+    WordPressEarlyFrontend,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Manifest{
@@ -14,6 +25,8 @@ pub(crate) struct Manifest{
     runtime_sha256:String,
     entrypoint:PathBuf,
     entrypoint_sha256:String,
+    #[serde(default)]
+    owner_profile:OwnerProfile,
     #[serde(default)]
     dependencies:BTreeMap<PathBuf,String>,
 }
@@ -33,12 +46,15 @@ impl Manifest{
         let m:Self=toml::from_str(bytes).map_err(|_|invalid())?;
         if m.schema!=1||!relative(&m.entrypoint)||m.entrypoint.extension().and_then(|v|v.to_str())!=Some("php")||
             !valid_digest(&m.release_sha256)||!valid_digest(&m.runtime_sha256)||!valid_digest(&m.entrypoint_sha256)||
+            (m.owner_profile==OwnerProfile::WordPressEarlyFrontend&&m.entrypoint.file_name().and_then(|v|v.to_str())!=Some("index.php"))||
             m.dependencies.len()>64||
             m.dependencies.iter().any(|(p,d)|p==&m.entrypoint||!relative(p)||!valid_digest(d)){
             return Err(invalid())
         }
         Ok(m)
     }
+    pub(crate) fn owner_profile(&self)->OwnerProfile{self.owner_profile}
+
     pub(crate) fn entrypoint(&self)->&Path{&self.entrypoint}
 
     pub(crate) fn pins(&self)->impl Iterator<Item=(&Path,&str)>{
@@ -78,6 +94,9 @@ impl Manifest{
         field(&mut h,site.extensions.as_bytes());
         field(&mut h,&(site.hosts.len() as u64).to_be_bytes());
         for name in site.hosts{field(&mut h,name.as_bytes());}
+        if self.owner_profile==OwnerProfile::WordPressEarlyFrontend{
+            field(&mut h,b"tensekai.owner-profile.wordpress-early-frontend-v1");
+        }
         field(&mut h,self.release_sha256.as_bytes());
         field(&mut h,self.runtime_sha256.as_bytes());
         field(&mut h,self.entrypoint.as_os_str().as_encoded_bytes());
@@ -129,5 +148,22 @@ mod tests{
         s.ini_sha256="ini2";assert_ne!(before,m.bind(&s,[1;32]));s.ini_sha256="ini";
         s.uid=1002;assert_ne!(before,m.bind(&s,[1;32]));s.uid=1001;
         s.revision=Path::new("/revisions/b.toml");assert_ne!(before,m.bind(&s,[1;32]));
+    }
+
+    #[test]
+    fn explicit_wordpress_profile_is_bound_and_not_a_path(){
+        let implicit=Manifest::parse(&manifest()).unwrap();
+        let with=|profile:&str|manifest().replace("[dependencies]",&format!("owner_profile='{profile}'\n[dependencies]"));
+        let typed=Manifest::parse(&with("wordpress-early-frontend-v1")).unwrap();
+        assert_eq!(implicit.owner_profile(),OwnerProfile::Literal);
+        assert_eq!(typed.owner_profile(),OwnerProfile::WordPressEarlyFrontend);
+        assert!(Manifest::parse(&with("./wp-load.php")).is_err());
+        assert!(Manifest::parse(&with("wordpress-early-frontend-v2")).is_err());
+        assert!(Manifest::parse(&with("wordpress-early-frontend-v1").replace("public/index.php","public/wp-login.php")).is_err());
+        let hosts=vec!["example.invalid".into()];
+        let identity=SiteIdentity{uid:1001,gid:1001,root:Path::new("/site"),revision:Path::new("/rev"),
+            config_sha256:"cfg",php_version:"8.5.13",ini_sha256:"ini",extensions:"ext",hosts:&hosts};
+        assert_ne!(implicit.bind(&identity,[7;32]),typed.bind(&identity,[7;32]));
+        assert_eq!(implicit.bind(&identity,[7;32]),Manifest::parse(&with("literal-v1")).unwrap().bind(&identity,[7;32]));
     }
 }

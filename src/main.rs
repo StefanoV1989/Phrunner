@@ -999,10 +999,16 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
                     let root=std::fs::File::open(root).ok()?;
                     let inputs=admission_watch::prepare_managed_inputs(&root,&manifest)?;
                     let entry=inputs.bytes_for(manifest.entrypoint()).filter(|b|!b.is_empty())?;
-                    Some((root,inputs,entry))
+                    Some((root,inputs,entry,manifest.owner_profile()))
                 });
-                if let Some((root,inputs,entry))=prepared{
+                if let Some((root,inputs,entry,profile))=prepared{
                     eprintln!("TENSEKAI_MANAGED_FILE_PINS_OK inputs=sealed readiness=unverified");
+                    if profile==deployment_scope::OwnerProfile::WordPressEarlyFrontend{
+                        if inputs.still_current(&root){
+                            eprintln!("TENSEKAI_MANAGED_WORDPRESS_PROFILE_PENDING retained=classic-admission");
+                        }
+                        return;
+                    }
                     if let Some(cli)=cli{
                         let plan=admission_shadow::bind_neutral_plan(&cli,&version,&entry,scope.scope);
                         if let Some(plan)=plan.filter(|_|inputs.still_current(&root)){

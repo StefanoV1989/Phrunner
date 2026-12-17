@@ -44,14 +44,16 @@ def exercise(binary, cli, out, listen, replacement=False):
         scope_id=os.urandom(32)
         source=hashlib.sha256(valid.encode()).digest()
         accepted=None
-        for case, result in (("matching", "OK"), ("changed", "REFUSED"), ("disabled", "REFUSED"), ("dynamic", "OK")):
+        for case, result in (("matching", "OK"), ("changed", "REFUSED"), ("disabled", "REFUSED"), ("dynamic", "OK"), ("profile", "OK")):
             helper.write_text("<?php echo 'dependency';")
             entry.write_text(dynamic if case == "dynamic" else valid)
             (app / "Madosho").write_text("isekai=false" if case == "disabled" else "isekai=true")
+            profile = 'owner_profile="wordpress-early-frontend-v1"\n' if case=="profile" else ""
             manifest = (
                 f'schema=1\nrelease_sha256="{hex_id}"\nruntime_sha256="{hex_id}"\n'
                 'entrypoint="public/index.php"\n'
                 f'entrypoint_sha256="{hashlib.sha256(entry.read_bytes()).hexdigest()}"\n'
+                f'{profile}'
                 f'[dependencies]\n"dependency.php"="{hashlib.sha256(helper.read_bytes()).hexdigest()}"\n'
             )
             if case == "changed":
@@ -74,7 +76,8 @@ def exercise(binary, cli, out, listen, replacement=False):
                     try:
                         expected = f"TENSEKAI_MANAGED_FILE_PINS_{result}" + (" inputs=sealed" if result == "OK" else "")
                         plan = {"matching": "TENSEKAI_MANAGED_NEUTRAL_PLAN_OK",
-                                "dynamic": "TENSEKAI_MANAGED_NEUTRAL_PLAN_REFUSED"}.get(case)
+                                "dynamic": "TENSEKAI_MANAGED_NEUTRAL_PLAN_REFUSED",
+                            "profile": "TENSEKAI_MANAGED_WORDPRESS_PROFILE_PENDING"}.get(case)
                         deadline = time.monotonic() + 12
                         while time.monotonic() < deadline:
                             assert proc.poll() is None, log_path.read_text()
@@ -113,6 +116,7 @@ def exercise(binary, cli, out, listen, replacement=False):
         print("TENSEKAI_MANAGED_SATELLITE_PINS_OK")
         print("TENSEKAI_MANAGED_NEUTRAL_SEALED_PLAN_OK")
         print("TENSEKAI_MANAGED_PLAN_OFFER_SCOPED_OK")
+        print("TENSEKAI_MANAGED_WORDPRESS_PROFILE_STAYS_CLASSIC_OK")
         assert accepted is not None
         return accepted, scope_id, source
 
