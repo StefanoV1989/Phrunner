@@ -275,9 +275,21 @@ fn site_endpoint(site:&Site,listen:SocketAddr,tls:bool,http_listen:Option<Socket
         _=>Err("explicit http, https or both site transport required only in dual-listener mode".into())
     }
 }
+// Each satellite launch owns its own single-use mailbox. It follows the
+// active child, not the deployment sequence (which also counts failed
+// attempts). It is control-plane only and cannot publish an HTTP route.
+struct PendingOwnerInput {
+    _receiver: std::sync::mpsc::Receiver<std::fs::File>,
+}
+impl PendingOwnerInput {
+    fn channel() -> (std::sync::mpsc::SyncSender<std::fs::File>, Self) {
+        let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+        (sender, Self { _receiver: receiver })
+    }
+}
 struct Managed {
     site:Site, slot:handoff::RouteSlot, child:Option<Child>,generation:Option<cgroup::Group>,retired:Option<Retired>,group:Option<cgroup::Group>,watch:Option<observer::Observer>,sequence:u64,
-    quic:Option<GenerationHandle>,started:Instant, retry_at:Instant, attempts:u32, downloads:Option<Arc<SiteBroker>>, download_cleanup:Instant,
+    owner_input:Option<PendingOwnerInput>,quic:Option<GenerationHandle>,started:Instant, retry_at:Instant, attempts:u32, downloads:Option<Arc<SiteBroker>>, download_cleanup:Instant,
 }
 struct Retired{child:Child,group:Option<cgroup::Group>,deadline:Instant,_quic:Option<GenerationHandle>}
 impl Drop for Retired{fn drop(&mut self){terminate(&mut self.child);self.group.take();}}
@@ -294,6 +306,7 @@ fn terminate(child:&mut Child){
 impl Drop for Managed {
     fn drop(&mut self){
         if let Ok(mut slot)=self.slot.write(){*slot=None;}
+        self.owner_input.take();
         if let Some(mut child)=self.child.take(){terminate(&mut child);}
         self.retired.take();self.generation.take();
     }
@@ -617,7 +630,7 @@ fn serve_inner(path:&Path,notify:bool)->Result<()>{
             Some(parent.generation(0,d.generation_memory_mib,d.generation_pids_max)?)
         }else{None};
         let downloads=if site.shared_downloads{Some(SiteBroker::new(256).map_err(|_|"download broker initialization")?)}else{None};
-        let (mut child,channel,quic)=launch(&site,&site.config,&runtimes,&stop,generation.as_ref().or(group.as_ref()),downloads.as_ref())?;
+        let (mut child,channel,quic,owner_input)=launch(&site,&site.config,&runtimes,&stop,generation.as_ref().or(group.as_ref()),downloads.as_ref())?;
         if let Some(w)=watch.as_ref(){
             if let Err(e)=w.commit(&site.config){terminate(&mut child);return Err(e.into())}
         }
@@ -627,7 +640,7 @@ fn serve_inner(path:&Path,notify:bool)->Result<()>{
         for h in &site.hosts{table.insert(h.clone(),slot.clone());}
         if site.secondary_http.is_some(){for h in &site.hosts{http_routes.insert(h.clone(),slot.clone());}}
         if let Some(a)=&audit_sink{a.emit("worker_started",Some(&site.hosts[0]),Some(child.id()),Some(0),Some(true));}
-        managed.push(Managed{site,slot,child:Some(child),generation,retired:None,group,watch,sequence:0,quic,started:Instant::now(),retry_at:Instant::now(),attempts:0,downloads,download_cleanup:Instant::now()});
+        managed.push(Managed{site,slot,child:Some(child),generation,retired:None,group,watch,sequence:0,owner_input,quic,started:Instant::now(),retry_at:Instant::now(),attempts:0,downloads,download_cleanup:Instant::now()});
     }
     println!("PHRUNNER_MASTER_WORKERS_READY count={}",managed.len());
     let rt=tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
@@ -685,7 +698,7 @@ fn serve_inner(path:&Path,notify:bool)->Result<()>{
                             if let Some(a)=&monitor_audit{a.emit("worker_exit",Some(&m.site.hosts[0]),Some(child.id()),Some(m.sequence),None);}
                             eprintln!("PHRUNNER_WORKER_EXIT pid={} (other sites remain active)",child.id());
                             if let Ok(mut slot)=m.slot.write(){*slot=None;}
-                            m.child.take();m.quic.take();
+                            m.child.take();m.quic.take();m.owner_input.take();
                             if let Some(g)=m.generation.as_ref().or(m.group.as_ref()){
                                 if let Err(e)=g.clear(){eprintln!("PHRUNNER_CGROUP_CLEAR_FAILED: {e}");}
                             }
@@ -698,8 +711,8 @@ fn serve_inner(path:&Path,notify:bool)->Result<()>{
                 if !restart||m.attempts>=5||Instant::now()<m.retry_at{continue}
                 m.attempts+=1;
                 match launch(&m.site,&m.site.config,&runtimes,&stop_worker,m.generation.as_ref().or(m.group.as_ref()),m.downloads.as_ref()){
-                    Ok((child,channel,quic))=>{
-                        let pid=child.id();m.child=Some(child);m.started=Instant::now();
+                    Ok((child,channel,quic,owner_input))=>{
+                        let pid=child.id();m.child=Some(child);m.owner_input=owner_input;m.started=Instant::now();
                         if let Ok(mut slot)=m.slot.write(){*slot=Some(channel);}
                          if let Some(q)=&quic{q.publish();}m.quic=quic;
                         if let Some(a)=&monitor_audit{a.emit("worker_restarted",Some(&m.site.hosts[0]),Some(pid),Some(m.sequence),Some(true));}
@@ -903,7 +916,7 @@ fn prepare_managed_scope(site:&Site,config:&Path,catalog:&Catalog,worker:&toml::
     Ok(Some((crate::managed_scope_wire::seal(scope,manifest_text.as_bytes())?,scope,manifest.entrypoint_digest())))
 }
 
-fn launch(site:&Site,config:&Path,catalog:&Catalog,stop:&AtomicBool,group:Option<&cgroup::Group>,downloads:Option<&Arc<SiteBroker>>)->Result<(Child,Arc<UnixDatagram>,Option<GenerationHandle>)>{
+fn launch(site:&Site,config:&Path,catalog:&Catalog,stop:&AtomicBool,group:Option<&cgroup::Group>,downloads:Option<&Arc<SiteBroker>>)->Result<(Child,Arc<UnixDatagram>,Option<GenerationHandle>,Option<PendingOwnerInput>)>{
     let pending_tls=site.initial_tls&&!worker_has_tls(config)?;
     if pending_tls&&(!site.public_tls||site.secondary_http.is_none()||site.acme_webroot.is_none()){return Err("invalid initial TLS worker mode".into())}
     let worker:toml::Value=toml::from_str(&read_toml(config)?)?;
@@ -1008,17 +1021,18 @@ fn launch(site:&Site,config:&Path,catalog:&Catalog,stop:&AtomicBool,group:Option
         });}
         let mut child=cmd.spawn()?;
         drop(admission_scope);drop(admission_cli);
-        if let Some((parent,child_end,scope,source))=plan_channel{
+        let owner_input=if let Some((parent,child_end,scope,source))=plan_channel{
             drop(child_end);
-            let _=std::thread::Builder::new().name("tensekai-managed-plan-offer".into()).spawn(move||{
+            let (send,input)=PendingOwnerInput::channel();
+            std::thread::Builder::new().name("tensekai-managed-plan-offer".into()).spawn(move||{
                 if let Ok(offer)=crate::managed_plan_wire::Offer::receive(parent,scope,source){
                     match offer.seal_for_owner(){
-                        Ok(_input)=>eprintln!("TENSEKAI_MANAGED_OWNER_INPUT_SEALED readiness=unverified"),
+                        Ok(file)=>{if send.try_send(file).is_ok(){eprintln!("TENSEKAI_MANAGED_OWNER_INPUT_BUFFERED readiness=unverified");}},
                         Err(_)=>eprintln!("TENSEKAI_MANAGED_OWNER_INPUT_UNAVAILABLE readiness=unverified"),
                     }
                 }
-            });
-        }
+            }).ok().map(|_|input)
+        }else{None};
          let quic=quic.map(|(handle,client)|{drop(client);handle});
         if let Some((server,client))=download_channel{
             drop(client);
@@ -1059,7 +1073,7 @@ fn launch(site:&Site,config:&Path,catalog:&Catalog,stop:&AtomicBool,group:Option
         master.set_nonblocking(true)?;
         Ok(())})();
         if let Err(e)=ready{terminate(&mut child);if let Some(g)=group{g.clear()?;}return Err(e)}
-    Ok((child,Arc::new(master),quic))
+    Ok((child,Arc::new(master),quic,owner_input))
 }
 
 // Opt-in management guard, before spawning a new generation, never on dispatch.
@@ -2208,7 +2222,7 @@ fn deploy(m:&mut Managed,next:PathBuf,catalog:&Catalog,stop:&AtomicBool,listen:S
     let parent=m.group.as_ref().ok_or("missing site cgroup")?;
     m.sequence=m.sequence.checked_add(1).ok_or("generation overflow")?;
     let leaf=parent.generation(m.sequence,d.generation_memory_mib,d.generation_pids_max)?;
-    let (mut child,channel,quic)=launch(&m.site,&next,catalog,stop,Some(&leaf),m.downloads.as_ref())?;
+    let (mut child,channel,quic,owner_input)=launch(&m.site,&next,catalog,stop,Some(&leaf),m.downloads.as_ref())?;
     if stop.load(Ordering::Acquire)||!matches!(child.try_wait(),Ok(None)){terminate(&mut child);return Err("candidate exited or shutdown".into())}
     let pid=child.id();
     if let Some(w)=m.watch.as_ref(){
@@ -2223,6 +2237,7 @@ fn deploy(m:&mut Managed,next:PathBuf,catalog:&Catalog,stop:&AtomicBool,listen:S
     if let Some(q)=&quic{q.publish();}else if let Some(relay)=&m.site.quic_relay{relay.deactivate(m.site.quic_site);}
     let old_quic=std::mem::replace(&mut m.quic,quic);
     let old=m.child.replace(child).ok_or("missing previous worker")?;
+    m.owner_input=owner_input;
     let old_group=m.generation.replace(leaf);
     m.site.config=next;
     m.started=Instant::now();m.attempts=0;
@@ -2465,3 +2480,29 @@ mod systemd_notify_tests{
 #[cfg(test)]
 #[path="supervisor_owner_fixture.rs"]
 mod owner_fixture;
+
+#[cfg(test)]
+mod pending_owner_input_tests {
+    use super::PendingOwnerInput;
+    use crate::managed_plan_wire::Offer;
+    #[test]
+    fn replacing_launch_drops_old_mailbox_and_refuses_late_input() {
+        let (old_send, mut active) = PendingOwnerInput::channel();
+        let (new_send, replacement) = PendingOwnerInput::channel();
+        let plan = |n| Offer { scope: [n;32], source: [3;32], plan: vec![n] }.seal_for_owner().unwrap();
+        old_send.try_send(plan(1)).unwrap();
+        assert!(old_send.try_send(plan(1)).is_err(), "only one pending plan");
+        // A rejected launch drops only its own mailbox. The live one survives.
+        let (rejected, candidate) = PendingOwnerInput::channel();
+        drop(candidate);
+        assert!(rejected.try_send(plan(2)).is_err());
+        assert!(Offer::read_owner_input(&active._receiver.try_recv().unwrap(), [1;32], [3;32]).is_ok());
+        active = replacement;
+        assert!(old_send.try_send(plan(1)).is_err(), "late retired launch");
+        assert!(active._receiver.try_recv().is_err(), "replacement starts empty");
+        new_send.try_send(plan(2)).unwrap();
+        let file=active._receiver.try_recv().unwrap();
+        assert!(Offer::read_owner_input(&file,[1;32],[3;32]).is_err());
+        assert!(Offer::read_owner_input(&file,[2;32],[3;32]).is_ok());
+    }
+}
