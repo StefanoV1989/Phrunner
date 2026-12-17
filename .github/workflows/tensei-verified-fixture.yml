@@ -82,10 +82,28 @@ jobs:
           cp pinned-z27-inputs/Cargo.lock experiments/isekai-memory/http/Cargo.lock
           export PHP_CONFIG="$PWD/z2-build/b2/php/bin/php-config" CARGO_TARGET_DIR="$RUNNER_TEMP/tensei-target"
           cargo build --locked --release --manifest-path experiments/isekai-memory/http/Cargo.toml
-      - name: Test sealed snapshot, negative modes and exactly-once POST
+      - uses: actions/cache/restore@v4
+        with:
+          path: .build/php
+          key: entrypoint-php-zts-ubuntu24-${{ runner.arch }}-${{ hashFiles('scripts/build-php.sh', 'scripts/patch-mysqlnd-handle.py', 'scripts/ci-noble-libpq.sh') }}
+      - uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target/release
+          key: entrypoint-rust-ubuntu24-${{ runner.arch }}-${{ hashFiles('Cargo.toml', 'build.rs', 'scripts/build-php.sh', 'scripts/patch-mysqlnd-handle.py', 'scripts/ci-noble-libpq.sh') }}-${{ github.sha }}
+          restore-keys: entrypoint-rust-ubuntu24-${{ runner.arch }}-${{ hashFiles('Cargo.toml', 'build.rs', 'scripts/build-php.sh', 'scripts/patch-mysqlnd-handle.py', 'scripts/ci-noble-libpq.sh') }}-
+      - name: Build the unmodified release gateway for the bridge check
+        run: |
+          set -euo pipefail
+          bash scripts/ci-noble-libpq.sh
+          bash scripts/build-php.sh
+          PHP_CONFIG="$PWD/.build/php/bin/php-config" cargo build --release --bin phrunner
+      - name: Test sealed snapshot, Classic coexistence and exactly-once POST
         run: |
           ulimit -c 0
-          python3 -u experiments/isekai-memory/verified-fixture-gate.py "$RUNNER_TEMP/tensei-target/release/tensei-http-probe" verified-fixture-results
+          python3 -u experiments/isekai-memory/verified-fixture-gate.py "$RUNNER_TEMP/tensei-target/release/tensei-http-probe" verified-fixture-results "$PWD/target/release/phrunner"
       - uses: actions/upload-artifact@v4
         if: always()
         with:

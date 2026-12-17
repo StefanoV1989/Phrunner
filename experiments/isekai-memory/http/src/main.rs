@@ -31,7 +31,7 @@ struct App{tx:crossbeam_channel::Sender<Job>,admission:Arc<Semaphore>,ingress:Ar
 struct VerifiedMount;
 impl VerifiedMount {
     fn admits(self,req:&Request)->bool {
-        req.method()==axum::http::Method::POST&&req.uri().path()=="/probe"&&req.uri().query().is_none()
+        req.method()==axum::http::Method::POST&&req.uri().path()=="/probe/"&&req.uri().query().is_none()
     }
 }
 fn plain(code:StatusCode,s:&'static str)->Response{Response::builder().status(code).body(Body::from(s)).unwrap()}

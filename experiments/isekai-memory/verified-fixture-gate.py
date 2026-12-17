@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Exercise the real snapshot gateway, without loading a framework or benchmarking."""
+from contextlib import contextmanager
 import http.client
 import json
 import os
@@ -12,8 +13,72 @@ import tempfile
 import time
 
 gateway = str(Path(sys.argv[1]).resolve())
+release = str(Path(sys.argv[3]).resolve()) if len(sys.argv)==4 else None
 out = Path(sys.argv[2]).resolve()
 out.mkdir(parents=True, exist_ok=True)
+
+def request(port, method, path, payload=None, headers=None):
+    connection = http.client.HTTPConnection("127.0.0.1",port,timeout=10)
+    try:
+        connection.request(method,path,payload,headers or {})
+        reply=connection.getresponse()
+        return reply.status,reply.read()
+    finally:
+        connection.close()
+
+
+def stop(proc, signum=signal.SIGTERM):
+    if proc.poll() is None:
+        proc.send_signal(signum)
+    try:
+        proc.wait(timeout=20)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait()
+        raise
+
+
+@contextmanager
+def start_release(binary, root, ini, public_port, worker_port):
+    site=root/"site"
+    public=site/"public"
+    public.mkdir(parents=True)
+    classic=r"""<?php
+if($_SERVER['REQUEST_METHOD']==='POST'){
+    file_put_contents(dirname(__DIR__).'/classic.log',file_get_contents('php://input')."\n",FILE_APPEND|LOCK_EX);
+}
+header('Content-Type: text/plain');
+echo 'classic';
+"""
+    for name in ("classic.php","index.php"):
+        (public/name).write_text(classic)
+    cfg=root/"gateway.toml"
+    cfg.write_text(
+        f'[server]\nlisten="127.0.0.1:{public_port}"\nphp_threads=1\nmax_inflight=8\n'
+        f'[application]\nroot={json.dumps(str(site))}\n'
+        f'[php]\nini={json.dumps(str(ini))}\nentrypoints=["/index.php","/classic.php"]\n'
+        f'[proxy]\nmax_inflight=4\nconnect_timeout_ms=800\ntimeout_ms=2500\npool_idle_per_route=0\n'
+        f'[[proxy.routes]]\nprefix="/probe/"\naddress="127.0.0.1:{worker_port}"\nhost="fixture.test"\n'
+    )
+    log_path=out/"release-gateway.log"
+    with log_path.open("wb") as log:
+        proc=subprocess.Popen([binary,"--config",str(cfg)],stdout=log,stderr=subprocess.STDOUT)
+        try:
+            for _ in range(180):
+                assert proc.poll() is None, log_path.read_text()
+                try:
+                    assert request(public_port,"GET","/classic.php")== (200,b"classic")
+                    break
+                except ConnectionRefusedError:
+                    time.sleep(.05)
+            else:
+                raise AssertionError("release gateway not ready")
+            yield site/"classic.log"
+        finally:
+            stop(proc,signal.SIGINT)
+        assert proc.returncode==0, log_path.read_text()
+
+
 with tempfile.TemporaryDirectory(prefix="tensei-verified-fixture-") as temp:
     root = Path(temp)
     bootstrap = root / "bootstrap.php"
@@ -64,8 +129,8 @@ function tensei_http_dispatch(string $method, string $uri, string $body, array $
                 time.sleep(.05)
             else:
                 raise AssertionError(f"Gateway not ready: {positive_log.read_text()}")
-            for method, path in (("POST","/probe-unregistered"), ("POST","/__sandbox/unregistered"),
-                                 ("POST","/probe?other=1"), ("GET","/probe")):
+            for method, path in (("POST","/probe/other"), ("POST","/__sandbox/unregistered"),
+                                 ("POST","/probe/?other=1"), ("GET","/probe/")):
                 conn = http.client.HTTPConnection("127.0.0.1",listen,timeout=10)
                 try:
                     conn.request(method,path,"not-admitted",{"X-Runtime-Mode":"isekai"})
@@ -75,22 +140,25 @@ function tensei_http_dispatch(string $method, string $uri, string $body, array $
                     conn.close()
             assert not (root/"effects.log").exists(), "nonmatching request reached snapshot handler"
             for token in effects:
-                conn = http.client.HTTPConnection("127.0.0.1",listen,timeout=10)
-                try:
-                    conn.request("POST","/probe",token)
-                    reply=conn.getresponse()
-                    body=reply.read()
-                    assert reply.status==200 and json.loads(body)==["POST",token,1], (reply.status,body)
-                finally:
-                    conn.close()
+                status,body=request(listen,"POST","/probe/",token)
+                assert status==200 and json.loads(body)==["POST",token,1], (status,body)
+            if release:
+                release_port=port()
+                with start_release(release,root,ini,release_port,listen) as classic_log:
+                    for token in ("via-gateway-1","via-gateway-2"):
+                        status,body=request(release_port,"POST","/probe/",token)
+                        assert status==200 and json.loads(body)==["POST",token,1], (status,body)
+                        effects.append(token)
+                        assert request(release_port,"POST","/classic.php",token)==(200,b"classic")
+                    status,_=request(release_port,"POST","/probe/wrong","unadmitted",
+                                     {"X-Runtime-Mode":"isekai"})
+                    assert status==404
+                    stop(proc)
+                    status,_=request(release_port,"POST","/probe/","worker-stopped")
+                    assert status==502, status
+                    assert classic_log.read_text().splitlines()==["via-gateway-1","via-gateway-2"]
         finally:
-            if proc.poll() is None:
-                proc.send_signal(signal.SIGTERM)
-            try:
-                proc.wait(timeout=20)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait()
+            stop(proc)
         assert proc.returncode==0, positive_log.read_text()
     text=positive_log.read_text()
     assert "TENSEI_VERIFIED_FIXTURE_READY owner=0" in text
@@ -98,3 +166,6 @@ function tensei_http_dispatch(string $method, string $uri, string $body, array $
     assert (root/"bootstrap.log").read_text().splitlines()==["boot"]
     assert (root/"effects.log").read_text().splitlines()==effects
 print("TENSEI_VERIFIED_FIXTURE_OK: sealed baseline used, state restored, one effect per POST")
+
+if release:
+    print("TENSEKAI_RELEASE_BRIDGE_OK: Classic and snapshot coexist; unavailable worker does not replay into Classic")
