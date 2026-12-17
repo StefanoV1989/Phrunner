@@ -5,7 +5,7 @@ use super::{buffer_owner_offer, PendingOwnerInput};
 use std::{
     fs::{self, DirBuilder, File},
     io::{self, Read, Write},
-    net::TcpListener,
+    net::{TcpListener,TcpStream},
     os::{fd::AsRawFd, unix::{fs::{DirBuilderExt, MetadataExt}, net::{UnixDatagram, UnixListener, UnixStream}, process::CommandExt}},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
@@ -272,6 +272,9 @@ fn wordpress_early_adapter_attested_before_site_boot(){
         compare_wordpress_http(&owner,&outputs).unwrap_or_else(|e|panic!("WordPress HTTP comparison failed: {e}\n{}",fs::read_to_string(&log).unwrap_or_default()));
         assert!(app.join("unexpected-managed-wordpress-bootstrap").exists());
         println!("TENSEKAI_MANAGED_WORDPRESS_HTTP_CLASSIC_PARITY_OK");
+        mixed_wordpress(&mut owner,&app,&root,&outputs)
+            .unwrap_or_else(|e|panic!("mixed WordPress dispatch failed: {e}"));
+        println!("TENSEKAI_MANAGED_WORDPRESS_MIXED_CLASSIC_ISEKAI_OK");
     }
     owner.0.stop().unwrap();
     println!("TENSEKAI_MANAGED_WORDPRESS_EARLY_OWNER_READY_NO_SITE_BOOT_OK");
@@ -332,5 +335,97 @@ fn compare_wordpress_http(worker:&Verified,outputs:&Path)->io::Result<()>{
     let got:BTreeMap<_,_>=audit.lines().filter_map(|line|line.split_once('\t')).collect();
     let expected:BTreeMap<_,_>=stock.keys().map(|uri|(uri.as_str(),"2")).collect();
     if got!=expected{return Err(io::Error::other(format!("WordPress shutdown count mismatch: {got:?}")))}
+    Ok(())
+}
+
+#[path="../../src/wordpress_early_http.rs"]
+mod early_http_policy;
+
+struct ClassicFixture(Child);
+impl Drop for ClassicFixture{
+    fn drop(&mut self){
+        if matches!(self.0.try_wait(),Ok(None)){let _=self.0.kill();}
+        let _=self.0.wait();
+    }
+}
+
+fn start_classic(app:&Path,dir:&Path,outputs:&Path)->io::Result<ClassicFixture>{
+    let bin=fs::canonicalize(std::env::var_os("TENSEKAI_CI_CLASSIC_GATEWAY")
+        .ok_or_else(||io::Error::other("missing Classic binary"))?)?;
+    let app_root=app.parent().unwrap();
+    let public=app.file_name().unwrap().to_string_lossy();
+    let ini=dir.join("classic.ini");
+    fs::write(&ini,"memory_limit=128M\nopcache.enable=0\nopcache.enable_cli=0\ndisplay_errors=0\nlog_errors=1\n")?;
+    let config=dir.join("classic.toml");
+    let q=|s:&str|serde_json::json!(s).to_string();
+    fs::write(&config,format!("[server]\nlisten=\"127.0.0.1:18080\"\nphp_threads=1\n[application]\nroot={}\npublic={}\n[php]\nini={}\nentrypoints=[\"/index.php\",\"/wp-login.php\",\"/wp-admin/index.php\"]\npersistent=false\npersistent_auto=false\n",
+        q(&app_root.to_string_lossy()),q(&public),q(&ini.to_string_lossy())))?;
+    let log=File::create(outputs.join("rust-supervisor-wordpress-classic.log"))?;
+    let mut child=ClassicFixture(Command::new(bin).arg("--config").arg(config).env_clear()
+        .current_dir(dir).stdin(Stdio::null()).stdout(log.try_clone()?).stderr(log).spawn()?);
+    let limit=Instant::now()+Duration::from_secs(12);
+    while Instant::now()<limit{
+        if child.0.try_wait()?.is_some(){return Err(io::Error::other("Classic gateway exited"))}
+        if TcpStream::connect(("127.0.0.1",18080)).is_ok(){return Ok(child)}
+        thread::sleep(Duration::from_millis(25));
+    }
+    Err(io::ErrorKind::TimedOut.into())
+}
+
+fn chosen_get(worker:&Verified,target:&str,cookie:bool)->io::Result<(u16,String,String)>{
+    let (path,query)=target.split_once('?').map_or((target,None),|(p,q)|(p,Some(q)));
+    if early_http_policy::eligible("GET",path,query,cookie){
+        let mount=match query{Some(q)=>format!("/__sandbox/frontend?{q}"),None=>"/__sandbox/frontend".to_owned()};
+        // Returning directly precludes a Classic replay after attempted dispatch.
+        return wp_http(worker,&mount,"");
+    }
+    let mut socket=TcpStream::connect(("127.0.0.1",18080))?;
+    socket.set_read_timeout(Some(Duration::from_secs(10)))?;
+    socket.set_write_timeout(Some(Duration::from_secs(5)))?;
+    let headers=if cookie{"Cookie: ci_reader=1\r\n"}else{""};
+    write!(socket,"GET {target} HTTP/1.1\r\nHost: 127.0.0.1:18080\r\n{headers}Connection: close\r\n\r\n")?;
+    let mut response=String::new();
+    socket.take(65_537).read_to_string(&mut response)?;
+    if response.len()>65_536{return Err(io::Error::other("Classic response limit"))}
+    let (head,body)=response.split_once("\r\n\r\n").ok_or_else(||io::Error::other("missing Classic response"))?;
+    let status=head.split_ascii_whitespace().nth(1).and_then(|s|s.parse().ok()).ok_or_else(||io::Error::other("missing Classic status"))?;
+    Ok((status,head.to_owned(),body.to_owned()))
+}
+
+fn shutdown_total()->io::Result<u64>{
+    let sql=Command::new("docker").args(["exec","tensekai-wp-ci-db","mysql","-h127.0.0.1","-P13306",
+        "-uwordpress","-ptensekai-ci-fixture-only","wordpress","-N","-e","SELECT COUNT(*) FROM tensekai_wp_shutdown"]).output()?;
+    if !sql.status.success(){return Err(io::Error::other("shutdown audit unavailable"))}
+    String::from_utf8_lossy(&sql.stdout).trim().parse().map_err(io::Error::other)
+}
+
+fn mixed_wordpress(worker:&mut Verified,app:&Path,dir:&Path,outputs:&Path)->io::Result<()>{
+    let _classic=start_classic(app,dir,outputs)?;
+    let marker=|head:&str|head.lines().any(|s|s.to_ascii_lowercase().starts_with("x-tensekai-boot:"));
+    for (target,cookie,want) in [
+        ("/wp-login.php",false,"user_login"),
+        ("/?rest_route=/wp/v2/posts&per_page=3&_fields=id,title",false,"TensekaiFixture"),
+        ("/?s=TensekaiFixture",true,"TensekaiFixture"),
+    ]{
+        let (status,head,body)=chosen_get(worker,target,cookie)?;
+        if status!=200||marker(&head)||!body.contains(want){
+            return Err(io::Error::other(format!("wrong Classic result for {target}: {status}")));
+        }
+    }
+    let (status,head,_)=chosen_get(worker,"/wp-admin/index.php",false)?;
+    if !matches!(status,301|302|303|307|308)||marker(&head)||!head.contains("wp-login.php"){
+        return Err(io::Error::other(format!("Classic admin did not redirect to login: {status}")));
+    }
+    let (status,head,body)=chosen_get(worker,"/?s=TensekaiFixture",false)?;
+    if status!=200||!marker(&head)||!body.contains("TensekaiFixture"){
+        return Err(io::Error::other("supported anonymous request did not reach Isekai"));
+    }
+    let before=shutdown_total()?;
+    worker.0.stop()?;
+    if chosen_get(worker,"/",false).is_ok()||shutdown_total()?!=before{
+        return Err(io::Error::other("retired Isekai dispatch was retried or produced an effect"));
+    }
+    let (status,head,_)=chosen_get(worker,"/wp-login.php",false)?;
+    if status!=200||marker(&head){return Err(io::Error::other("Classic depended on retired owner"))}
     Ok(())
 }
