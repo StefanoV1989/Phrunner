@@ -42,7 +42,7 @@ impl Ready{
         out[82..86].copy_from_slice(&self.pid.to_be_bytes());
         out
     }
-    fn parse(bytes:[u8;FRAME])->io::Result<Self>{
+    fn parse(bytes:[u8;FRAME],private_only:bool)->io::Result<Self>{
         if &bytes[..8]!=MAGIC{return Err(bad("unknown readiness frame"))}
         let ready=Self{
             port:u16::from_be_bytes(bytes[8..10].try_into().unwrap()),
@@ -51,7 +51,7 @@ impl Ready{
             code:bytes[50..82].try_into().unwrap(),
             pid:u32::from_be_bytes(bytes[82..86].try_into().unwrap()),
         };
-        if ready.port==0||ready.generation==0||ready.pid==0||ready.pid>i32::MAX as u32{return Err(bad("invalid readiness scope"))}
+        if (ready.port==0)!=private_only||ready.generation==0||ready.pid==0||ready.pid>i32::MAX as u32{return Err(bad("invalid readiness scope"))}
         Ok(ready)
     }
     pub fn matches(&self, port:u16, generation:u64, scope:&[u8;32])->bool{
@@ -74,7 +74,9 @@ pub fn inherited(value:&str)->io::Result<UnixStream>{
     Ok(socket)
 }
 
-pub fn read(mut socket:UnixStream)->io::Result<Ready>{
+pub fn read(socket:UnixStream)->io::Result<Ready>{read_mode(socket,false)}
+pub fn read_private(socket:UnixStream)->io::Result<Ready>{read_mode(socket,true)}
+fn read_mode(mut socket:UnixStream,private_only:bool)->io::Result<Ready>{
     let mut bytes=[0;FRAME+1];
     let deadline=Instant::now()+TIME;
     let mut used=0;
@@ -83,7 +85,7 @@ pub fn read(mut socket:UnixStream)->io::Result<Ready>{
         if time.is_zero(){return Err(io::ErrorKind::TimedOut.into())}
         socket.set_read_timeout(Some(time))?;
         match socket.read(&mut bytes[used..]){
-            Ok(0) if used==FRAME=>return Ready::parse(bytes[..FRAME].try_into().unwrap()),
+            Ok(0) if used==FRAME=>return Ready::parse(bytes[..FRAME].try_into().unwrap(),private_only),
             Ok(0)=>return Err(bad("truncated readiness frame")),
             Ok(n)=>{used+=n;if used>FRAME{return Err(bad("oversized readiness frame"))}}
             Err(e) if e.kind()==io::ErrorKind::Interrupted=>{},
@@ -127,7 +129,7 @@ pub fn require_owner_peer(socket: &UnixStream, expected: &ExpectedOwner) -> io::
 
 pub fn read_from_owner(socket: UnixStream, expected: &ExpectedOwner) -> io::Result<Ready> {
     require_owner_peer(&socket,expected)?;
-    let receipt = read(socket)?;
+    let receipt = if expected.port==0{read_private(socket)?}else{read(socket)?};
     if receipt.pid != expected.pid || receipt.code != expected.code
         || !receipt.matches(expected.port, expected.generation, &expected.scope)
     {

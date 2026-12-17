@@ -86,7 +86,8 @@ fn launch_fixture(
                 return Err(io::Error::other("fixture adapter differs from its compiled recipe"));
             }
         }
-        cmd.env("TENSEI_APP",root).env("TENSEI_BOOTSTRAP",repo.join("experiments/isekai-memory/wordpress-early-bootstrap.php"));
+        cmd.env("TENSEI_CI_PRIVATE_ONLY","1")
+            .env("TENSEI_APP",root).env("TENSEI_BOOTSTRAP",repo.join("experiments/isekai-memory/wordpress-early-bootstrap.php"));
         if std::env::var("TENSEKAI_CI_WP_HTTP_COMPARE").as_deref()==Ok("1"){
             fs::write(&ini,"memory_limit=128M\nmax_execution_time=0\nmax_input_time=-1\nopcache.enable=0\nopcache.enable_cli=0\nsession.auto_start=0\nvariables_order=GPCS\ndisplay_errors=0\nlog_errors=1\nrealpath_cache_size=0\n")?;
             cmd.env("TENSEI_CI_WORDPRESS_EARLY_HTTP","1")
@@ -116,19 +117,22 @@ fn launch_fixture(
             Ok(())
         });
     }
-    drop(reserved);
+    // WordPress must not bind TCP. Holding this reservation makes an
+    // accidental bind fail before the native worker can attest.
+    let tcp_reservation=if wordpress.is_some(){Some(reserved)}else{drop(reserved);None};
     let child = cmd.spawn()?;
     drop(input);
 
     let expect = ExpectedOwner {
         pid: child.id(), uid: unsafe { libc::geteuid() }, gid: unsafe { libc::getegid() },
-        port, generation, scope, code: source,
+        port:if wordpress.is_some(){0}else{port}, generation, scope, code: source,
     };
-    Ok(Spawned{child,listener,data,expect})
+    Ok(Spawned{child,listener,data,expect,_tcp_reservation:tcp_reservation,fixture_port:port})
 }
 
 struct Spawned {
     child:Child, listener:UnixListener, data:PathBuf, expect:ExpectedOwner,
+    _tcp_reservation:Option<TcpListener>,fixture_port:u16,
 }
 impl Spawned {
     fn verify(self)->io::Result<Verified>{
@@ -351,7 +355,7 @@ fn start_gateway(app:&Path,dir:&Path,outputs:&Path,worker:&Verified)->io::Result
     let q=|s:&str|serde_json::json!(s).to_string();
     fs::write(&config,format!("[server]\nlisten=\"127.0.0.1:18080\"\nphp_threads=1\n[application]\nroot={}\npublic={}\n[php]\nini={}\nentrypoints=[\"/index.php\",\"/wp-login.php\",\"/wp-admin/index.php\"]\npersistent=false\npersistent_auto=false\n",
         q(&app_root.to_string_lossy()),q(&public),q(&ini.to_string_lossy())))?;
-    let port=worker.0.expect.port;
+    let port=worker.0.fixture_port;
     let extra=format!("[proxy]\nmax_inflight=32\nconnect_timeout_ms=800\ntimeout_ms=5000\npool_idle_per_route=0\n[[proxy.routes]]\nprefix=\"/__sandbox/\"\naddress=\"127.0.0.1:{port}\"\nhost=\"fixture.test\"\n");
     fs::OpenOptions::new().append(true).open(&config)?.write_all(extra.as_bytes())?;
     let (tx,rx)=UnixStream::pair()?;

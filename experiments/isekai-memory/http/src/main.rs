@@ -145,12 +145,16 @@ fn main(){
     assert!(!strict_fixture||all_verified,"verified fixture owner missing");
     let wordpress_http=std::env::var("TENSEI_CI_WORDPRESS_EARLY_HTTP").as_deref()==Ok("1");
     assert!(!wordpress_http||(strict_fixture&&all_verified&&owners==1),"WordPress route is fixture-only");
+    let private_only=std::env::var("TENSEI_CI_PRIVATE_ONLY").as_deref()==Ok("1");
+    assert!(!private_only||(strict_fixture&&all_verified&&owners==1&&
+        std::env::var_os("TENSEI_FIXTURE_DATA_SOCKET").is_some()&&
+        std::env::var_os("TENSEI_FIXTURE_READY_SOCKET").is_some()),"private-only requires a verified fixture launch");
     let verified_mount=strict_fixture.then_some(if wordpress_http{VerifiedMount::WordPressEarly}else{VerifiedMount::Literal});
     let app=App{tx,admission:admission.clone(),ingress:ingress.clone(),verified_mount};
     let rt=tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
     rt.block_on(async move{
         let fd=tokio::io::unix::AsyncFd::new(signal).unwrap();
-        let listener=tokio::net::TcpListener::bind(("127.0.0.1",port)).await.unwrap();
+        let listener=if private_only{None}else{Some(tokio::net::TcpListener::bind(("127.0.0.1",port)).await.unwrap())};
         let router=Router::new().fallback(route).with_state(app);
         let private=std::env::var_os("TENSEI_FIXTURE_DATA_SOCKET").map(|path|{
             assert!(strict_fixture&&all_verified&&owners==1,"private transport is fixture-only");
@@ -165,7 +169,7 @@ fn main(){
             let code=fixture_readiness::digest(&std::env::var("TENSEI_FIXTURE_CODE").unwrap()).expect("receipt code");
             let generation=std::env::var("TENSEI_FIXTURE_GENERATION").unwrap_or_else(|_|"1".into()).parse::<u64>().expect("receipt generation");
             assert!(generation>0);
-            let ready=fixture_readiness::Ready{port:listener.local_addr().unwrap().port(),generation,scope,code,pid:std::process::id()};
+            let ready=fixture_readiness::Ready{port:listener.as_ref().map_or(0,|l|l.local_addr().unwrap().port()),generation,scope,code,pid:std::process::id()};
             if let Some(path)=receipt_socket{
                 // A fresh connection lets the test supervisor obtain the
                 // actual child credentials, not the socketpair creator's.
@@ -180,7 +184,12 @@ fn main(){
             }
         }
         println!("TENSEI_HTTP_READY owners={owners}");
-        if let Some(private)=private{
+        if private_only{
+            axum::serve(private.expect("private-only dispatch socket"),router).with_graceful_shutdown(async move{
+                shutdown::wait(fd).await.unwrap();admission.close();
+            }).await.unwrap();
+        }else if let Some(private)=private{
+            let listener=listener.expect("verified dual fixture listener");
             let (signal_tx,mut public_rx)=tokio::sync::watch::channel(false);
             let mut private_rx=public_rx.clone();
             let stop=tokio::spawn(async move{
@@ -194,7 +203,7 @@ fn main(){
             );
             a.unwrap();b.unwrap();stop.await.unwrap();
         }else{
-            axum::serve(listener,router).with_graceful_shutdown(async move{
+            axum::serve(listener.expect("TCP fixture listener"),router).with_graceful_shutdown(async move{
                 shutdown::wait(fd).await.unwrap();admission.close();
             }).await.unwrap();
         }

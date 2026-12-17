@@ -1254,13 +1254,14 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
         let ready_fd=std::env::var("TENSEKAI_CI_SNAPSHOT_READY_FD")?;
         let data_socket=PathBuf::from(std::env::var_os("TENSEKAI_CI_SNAPSHOT_SOCKET").ok_or("missing fixture data socket")?);
         for key in ["TENSEKAI_CI_SNAPSHOT_BRIDGE","TENSEKAI_CI_SNAPSHOT_SCOPE","TENSEKAI_CI_SNAPSHOT_READY_FD","TENSEKAI_CI_SNAPSHOT_SOCKET"]{std::env::remove_var(key);}
-        let receipt=fixture_readiness::read(fixture_readiness::inherited(&ready_fd)?)?;
+        let ready_channel=fixture_readiness::inherited(&ready_fd)?;
+        let receipt=if wordpress{fixture_readiness::read_private(ready_channel)?}else{fixture_readiness::read(ready_channel)?};
         let prefix=if wordpress{"/__sandbox/"}else{"/probe/"};
         let port=proxy.as_ref().and_then(|p|p.fixture_worker_port(prefix)).ok_or("fixture requires exact loopback target")?;
         if wordpress{
             use sha2::{Digest,Sha256};
             let code:[u8;32]=Sha256::digest(std::fs::read(&script.filename)?).into();
-            if !receipt.matches(port,1,&desired)||receipt.code!=code{
+            if !receipt.matches(0,1,&desired)||receipt.code!=code{
                 return Err("WordPress fixture readiness does not match the configured front controller".into())
             }
             proxy.as_mut().ok_or("missing WordPress fixture proxy")?.bind_fixture_peer(data_socket,receipt.pid,prefix)?;
