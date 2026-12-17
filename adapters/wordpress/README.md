@@ -2,6 +2,12 @@
 
 The server is framework-agnostic. All WordPress knowledge stays in this independent adapter and its laboratory fixtures. No modifications to WordPress core, no forced replacement of `index.php`, no overriding `db.php`, `object-cache.php` or `advanced-cache.php`.
 
+## WordPress admin stays Classic
+
+`/wp-admin/` and its admin endpoints, including `admin-ajax.php` and `admin-post.php`, are intentionally outside this adapter's ISEKAI scope. Route them through Classic from the start, even on a site that enables ISEKAI for eligible public frontend requests. Core, theme and plugin administration stays on the normal WordPress path. This is a supported split, not an unfinished admin feature. The routing decision is made before dispatch, with no re-execution after attempting ISEKAI.
+
+This decision does not rule out qualifying authenticated frontend or API requests later. Those would require separate compatibility and isolation evidence; they are not part of the first anonymous-frontend gate.
+
 ## Deployment design
 
 Classic remains the default for all installations until explicit qualification. The eventual integration uses a private, operator-selected bootstrap entrypoint and generic server generation/admission interface, not a WordPress-specific server implementation. For normal PHP servers WordPress runs its original front controller unmodified. The optional MU plugin is a lifecycle notification bridge only: it never switches modes, runs the engine, trusts a request header or grants access to an administrative action.
@@ -17,7 +23,7 @@ The first CI uses real WordPress 7.2 with MySQL, real posts, actual signed-cooki
 ## Remaining work before an adapter is eligible
 
 - Preserve actual WordPress global-scope include, request superglobal/SAPI input, headers/cookies/status/output, exit/bailout and shutdown semantics, and all per-request lifecycle hooks. Full neutral `wp-load.php` boot may capture `init`, `wp_loaded`, user- or option-dependent behavior. Do not promote it without semantic equivalence. Investigate a code-only/early neutral boundary if full boot is not reusable; never edit core or skip mandatory hooks to get a benchmark score.
-- Compare real front-page, post, search, REST and 404 with stock Classic using the same theme/database and plugins; test auth/nonces, admin, direct scripts, ajax, cron, uploads, sessions, writes, external resources, exact-once effects, long-run and update/deploy generations. Route unsupported requests to original Classic **before** dispatch (or refuse unsupported sites), not after an attempted ISEKAI request. No public production routes are enabled by this tranche.
+- Compare real front-page, post, search, REST and 404 with stock Classic using the same theme/database and plugins; test auth/nonces, direct scripts, cron, uploads, sessions, writes, external resources, exact-once effects, long-run and update/deploy generations. Verify that admin and admin AJAX remain Classic, not candidates for ISEKAI. Route unsupported requests to original Classic **before** dispatch (or refuse unsupported sites), not after an attempted ISEKAI request. No public production routes are enabled by this tranche.
 - Certify supported exact PHP/WP/plugin/theme combinations; separately test broader versions, persistent DB pool semantics, update invalidation and security. Full release benchmark comes after production integration and security hardening.
 
 The experimental gateway and fixtures stay independent of the eventual production adapter API. No framework-specific changes to Rust or C in this tranche.
