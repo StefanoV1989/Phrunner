@@ -20,7 +20,8 @@
 | application.public | path, "public" | Resolved from app root; strict child directory |
 | php | table, optional | |
 | php.ini | path, "php.ini" | Required existing file outside app root when entrypoints exist |
-| php.entrypoints | optional string array | Default /index.php if present, else []; up to 128 explicit normalized existing .php paths |
+| php.entrypoints | optional string array | Default /index.php if present, else []; up to 128 explicit normalized existing .php paths. Nested index.php files also mount their directory as a front controller. |
+| php.application_roots | optional table | Map a nested URL mount to a distinct private root relative to application.root. Requires its approved index.php and rejects roots in the public directory. |
 | php.forward_authorization | bool, true | Admin forwarding policy |
 | php.runtime_id | optional string | Managed deploy revision runtime override; not runtime installer in standalone |
 | php.extensions | string array, [] | Catalog module selection, max 128 unique lowercase names; managed only |
@@ -213,7 +214,7 @@ Optional top-level `[tls_notifications]` table (absent disables). `directory` re
 | static.precompressed | boolean, true | Prefer eligible fresh sibling .gz/.br for enabled encodings |
 | static.index_files | string array, ["index.html"] | 0–16 unique safe HTML basenames (.html/.htm), ordered; empty disables static index |
 | static.directory_redirect | boolean, false | GET/HEAD slash redirect for real directories, not rewritten requests |
-| static.directory_listing_prefixes | string array, [] | Up to 32 unique canonical ASCII slash-terminated URL prefixes; PHP-free sites only |
+| static.directory_listing_prefixes | string array, [] | Up to 32 unique canonical ASCII slash-terminated URL prefixes; SPA fallback also works outside mounted PHP applications when there is no root PHP front controller |
 | static.spa_prefixes | string array, [] | Up to 32 unique canonical ASCII slash-terminated URL prefixes; PHP-free sites only |
 | static.spa_index | string, "/index.html" | Canonical public HTML path |
 | static.mime_types | table, {} | Up to 64 new extensions (lowercase alphanumeric, 1–24 characters), lowercase type/subtype <=127 characters; no parameters or built-in overrides |
@@ -383,3 +384,18 @@ See the [indexed configuration example and PDO contract](php-databases.md#indexe
 ## Optional native Process Manager (verified)
 
 Master top-level process_state_dir: absent disables; absolute canonical root-owned 0700 existing directory, isolated root master and dedicated cgroup v2 parent required. runtimes.ID.cli: optional table, binary and sha256 required, checksum-pinned protected native CLI companion. sites.processes: array of tables, default empty; command and limits required; auto_start defaults false. See [Process Manager](process-manager.md) for complete declarative TOML, health/log/restart policy ranges and defaults, CLI and limitations.
+
+### Mixed frontend and independent PHP mounts
+
+```toml
+[application]
+root = "/srv/site"
+public = "public"
+[php]
+entrypoints = ["/api/index.php", "/api2/index.php", "/api/admin/index.php"]
+application_roots = { "/api" = "apps/api", "/api2" = "apps/api2", "/api/admin" = "apps/admin" }
+[static]
+spa_prefixes = ["/"]
+```
+
+The longest approved mount prefix at a segment boundary handles non-file dynamic URLs. Real public static assets and explicit routing rules retain precedence; unapproved PHP filenames are never executed. The original URI, query, SCRIPT_NAME and PHP_SELF remain available to the selected app. With a private root mapping, the native Classic SAPI supplies `TENSEKAI_APPLICATION_ROOT` as trusted CGI metadata (not an HTTP header). Madosho lives at that private root; otherwise a nested mount uses its own public controller directory's Madosho. Missing or false mode does not inherit the parent's opt-in. Each scope has its own background declaration publication and generation. The observer and administrator-pinned preparation are not proof of ISEKAI readiness; actual native worker qualification and live selection remain separate. Same-satellite applications share the satellite trust boundary, not OS-level tenant isolation.

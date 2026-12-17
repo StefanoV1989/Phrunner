@@ -45,6 +45,28 @@ pub fn normalize(raw:&str)->Option<Cow<'_,str>>{
     }
     Some(decoded)
 }
+
+// Explicitly configured nested index.php files define independent URL mounts.
+// Longest segment-boundary prefix wins. Compile once; the HTTP path does not
+// allocate, probe the filesystem or mistake /api2 for a child of /api.
+pub struct MountTable<T>{entries:Vec<(String,T)>}
+impl<T> MountTable<T>{
+    pub fn from_entrypoints(entries:impl IntoIterator<Item=(String,T)>)->Self{
+        let mut entries:Vec<_>=entries.into_iter().filter_map(|(name,value)|{
+            let prefix=name.strip_suffix("/index.php")?;
+            if prefix.is_empty(){return None}
+            Some((prefix.to_owned(),value))
+        }).collect();
+        entries.sort_unstable_by(|a,b|b.0.len().cmp(&a.0.len()));
+        Self{entries}
+    }
+    pub fn resolve(&self,path:&str)->Option<&T>{
+        self.entries.iter().find(|(prefix,_)|path==prefix.as_str()||
+            path.strip_prefix(prefix.as_str()).is_some_and(|tail|tail.starts_with('/')))
+            .map(|(_,value)|value)
+    }
+}
+
 pub fn mime(p:&Path)->Option<&'static str>{
     match p.extension()?.to_str()?.to_ascii_lowercase().as_str(){
         "html"|"htm"=>Some("text/html; charset=utf-8"),"css"=>Some("text/css"),"js"|"mjs"=>Some("text/javascript"),
@@ -125,6 +147,20 @@ pub fn read_static(root:&File,path:&str,head:bool)->io::Result<(u64,Vec<u8>)>{
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]fn independent_nested_front_controllers(){
+        let mounts=MountTable::from_entrypoints([
+            ("/index.php".into(),"root"),("/api/index.php".into(),"api"),
+            ("/api2/index.php".into(),"api2"),("/api/admin/index.php".into(),"admin"),
+            ("/api/tool.php".into(),"tool"),
+        ]);
+        for (path,want) in [("/api",Some("api")),("/api/",Some("api")),
+            ("/api/v1/users",Some("api")),("/api2/v1",Some("api2")),
+            ("/api/admin/x",Some("admin")),("/api/admin2",Some("api")),
+            ("/apix",None),("/",None),("/front/profile",None)]{
+            assert_eq!(mounts.resolve(path).copied(),want,"{path}");
+        }
+    }
+
     #[test]fn canonical_path_policy(){
         for path in ["/../x","/%2e%2e/x","/%252e%252e/x","/a%2fb","/a%5cb","/a%00b","/a%0ab","/a%ff","/a%","//host/x","/x//y","/a%23b","/a%3fb","/.env","/%76endor/x","/PHrunnerFile","/phrunnerfile.ERRORS.LOG","/SakerFile","/sakerfile.ERRORS.LOG","/x.php.css","/INDEX.PHP","/x.php/path","/composer.lock"]{
             assert!(normalize(path).is_none(),"{path}");

@@ -45,8 +45,8 @@ impl IsekaiConfig{
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Php { #[serde(default)] isekai:Option<IsekaiConfig>, #[serde(default)] extensions:Vec<String>, #[serde(default)] required_extensions:Vec<String>, #[serde(default,rename="runtime_id")] _runtime_id:Option<String>, #[serde(default)] locked_ini:Vec<String>, #[serde(default="default_ini")] ini:PathBuf, #[serde(default)] entrypoints:Option<Vec<String>>, #[serde(default="default_true")] forward_authorization:bool, #[serde(default)] persistent_bootstrap:Option<PathBuf>, #[serde(default)] persistent:bool, #[serde(default)] persistent_auto:bool, #[serde(default="crate::persistent_watch::default_excludes")] persistent_watch_exclude:Vec<PathBuf> }
-impl Default for Php { fn default()->Self { Self { isekai:None,extensions:Vec::new(),required_extensions:Vec::new(),_runtime_id:None,locked_ini:Vec::new(),ini:default_ini(),entrypoints:None,forward_authorization:true,persistent_bootstrap:None,persistent:false,persistent_auto:false,persistent_watch_exclude:crate::persistent_watch::default_excludes() } } }
+struct Php { #[serde(default)] isekai:Option<IsekaiConfig>, #[serde(default)] extensions:Vec<String>, #[serde(default)] required_extensions:Vec<String>, #[serde(default,rename="runtime_id")] _runtime_id:Option<String>, #[serde(default)] locked_ini:Vec<String>, #[serde(default="default_ini")] ini:PathBuf, #[serde(default)] entrypoints:Option<Vec<String>>, #[serde(default)] application_roots:std::collections::BTreeMap<String,PathBuf>, #[serde(default="default_true")] forward_authorization:bool, #[serde(default)] persistent_bootstrap:Option<PathBuf>, #[serde(default)] persistent:bool, #[serde(default)] persistent_auto:bool, #[serde(default="crate::persistent_watch::default_excludes")] persistent_watch_exclude:Vec<PathBuf> }
+impl Default for Php { fn default()->Self { Self { isekai:None,extensions:Vec::new(),required_extensions:Vec::new(),_runtime_id:None,locked_ini:Vec::new(),ini:default_ini(),entrypoints:None,application_roots:Default::default(),forward_authorization:true,persistent_bootstrap:None,persistent:false,persistent_auto:false,persistent_watch_exclude:crate::persistent_watch::default_excludes() } } }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct FileConfig {
@@ -67,6 +67,7 @@ pub struct Config {
     pub root:PathBuf,
     pub public:PathBuf,
     pub entrypoints:Vec<(String,PathBuf)>,
+    pub application_roots:std::collections::BTreeMap<String,PathBuf>,
     pub ini:Option<PathBuf>,
     pub forward_authorization:bool,
     pub locked_ini:Vec<String>,
@@ -156,6 +157,29 @@ fn finish(base:&Path, raw:FileConfig, public_tls:bool,public_http:bool,pending_t
         if script.to_str().is_none(){return Err("non-UTF8 script path".into())}
         scripts.push((name,script));
     }
+    // Optional private application roots for explicitly approved nested front
+    // controllers. No inherited Madosho and no user-controlled path discovery.
+    let mut application_roots=std::collections::BTreeMap::new();
+    let mut distinct_roots=std::collections::HashSet::new();
+    let root_fd=std::fs::File::open(&root)?;
+    for (mount,relative) in raw.php.application_roots{
+        if mount=="/"||mount.ends_with('/')||mount.contains('%')||
+            crate::routing::normalize(&mount).as_deref()!=Some(mount.as_str())||
+            !scripts.iter().any(|(name,_)|name==&format!("{mount}/index.php")){
+            return Err("application_roots requires an approved nested index.php mount".into())
+        }
+        if relative.as_os_str().is_empty()||
+            !relative.components().all(|part|matches!(part,std::path::Component::Normal(_))){
+            return Err("application_roots must be relative private directories".into())
+        }
+        let relative_text=relative.to_str().ok_or("non-UTF8 application root")?;
+        crate::routing::open_directory(&root_fd,&format!("/{relative_text}"))?;
+        let app_root=root.join(&relative);
+        if app_root.starts_with(&public)||public.starts_with(&app_root)||!distinct_roots.insert(app_root.clone()){
+            return Err("application roots must be distinct and outside the public directory".into())
+        }
+        application_roots.insert(mount,app_root);
+    }
     let mut names=std::collections::HashSet::new();
     if raw.php.locked_ini.len()>128||raw.php.locked_ini.iter().any(|name|name.is_empty()||name.len()>128||!name.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'_'|b'.'))||!names.insert(name)){
         return Err("invalid or duplicate locked_ini directive".into())
@@ -201,7 +225,7 @@ fn finish(base:&Path, raw:FileConfig, public_tls:bool,public_http:bool,pending_t
     let proxy=raw.proxy.map(|c|c.compile(base,&root,listen)).transpose()?;
     let private_delivery=raw.private_delivery.map(|c|c.compile(&root,&public)).transpose()?;
     if bandwidth.is_some()&&proxy.as_ref().is_some_and(|p|p.has_websocket()){return Err("WebSocket routes cannot use HTTP response bandwidth policy".into())}
-    Ok(Config{listen,threads,inflight,root,public,entrypoints:scripts,ini,locked_ini:raw.php.locked_ini,required_extensions:raw.php.required_extensions,extensions:raw.php.extensions,forward_authorization:raw.php.forward_authorization,persistent_bootstrap:raw.php.persistent_bootstrap,persistent:raw.php.persistent,persistent_auto:raw.php.persistent_auto,isekai:raw.php.isekai,persistent_watch_exclude:raw.php.persistent_watch_exclude,tls,reject_expired,static_policy:raw.static_policy,hosts,access,connections,requests,basic_auth,response,hotlink,bandwidth,http2_max_streams,http3,logging,proxy,private_delivery})
+    Ok(Config{listen,threads,inflight,root,public,entrypoints:scripts,application_roots,ini,locked_ini:raw.php.locked_ini,required_extensions:raw.php.required_extensions,extensions:raw.php.extensions,forward_authorization:raw.php.forward_authorization,persistent_bootstrap:raw.php.persistent_bootstrap,persistent:raw.php.persistent,persistent_auto:raw.php.persistent_auto,isekai:raw.php.isekai,persistent_watch_exclude:raw.php.persistent_watch_exclude,tls,reject_expired,static_policy:raw.static_policy,hosts,access,connections,requests,basic_auth,response,hotlink,bandwidth,http2_max_streams,http3,logging,proxy,private_delivery})
 }
 pub fn load(args:&[String])->Result<Config> {load_mode(args,false,false,false)}
 pub fn load_mode(args:&[String],public_tls:bool,public_http:bool,pending_tls:bool)->Result<Config> {

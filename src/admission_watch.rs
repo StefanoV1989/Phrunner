@@ -93,11 +93,12 @@ pub(crate) struct VerifiedInputs {
     offsets:BTreeMap<PathBuf,(u64,usize)>,
     observed:Vec<(PathBuf,Identity)>,
     mode:Identity,
+    mode_path:PathBuf,
 }
 impl VerifiedInputs {
     // For use only by the background preparation owner, not by dispatch.
     pub(crate) fn still_current(&self,root:&File)->bool{
-        stamp(root,Path::new("Madosho"))==Some(self.mode)&&
+        stamp(root,&self.mode_path)==Some(self.mode)&&
             self.observed.iter().all(|(path,id)|stamp(root,path)==Some(*id))
     }
     pub(crate) fn bytes_for(&self,path:&Path)->Option<Vec<u8>>{
@@ -112,15 +113,19 @@ impl VerifiedInputs {
 /// pinned source is never reopened by path after this step. No parser/app
 /// executes here. Execution lanes must additionally bind deployment identity
 /// and prove the bootstrap contract, including dependencies' actual use.
+#[cfg(test)]
 pub(crate) fn prepare_managed_inputs(root:&File,manifest:&crate::deployment_scope::Manifest)->Option<VerifiedInputs>{
+    prepare_managed_inputs_at(root,manifest,Path::new("Madosho"))
+}
+pub(crate) fn prepare_managed_inputs_at(root:&File,manifest:&crate::deployment_scope::Manifest,mode_path:&Path)->Option<VerifiedInputs>{
     const FILE_LIMIT:usize=2*1024*1024;
     const TOTAL_LIMIT:usize=16*1024*1024;
-    let mode_path=Path::new("Madosho");
+    if mode_path.file_name().and_then(|name|name.to_str())!=Some("Madosho"){return None}
     let mode=stamp(root,mode_path)?;
     if !read_current(root,mode_path,mode,MODE_MAX).is_some_and(|b|requested(&b)){return None}
     let fd=unsafe{libc::memfd_create(c"tensekai-approved-inputs".as_ptr(),libc::MFD_CLOEXEC|libc::MFD_ALLOW_SEALING)};
     if fd<0{return None}
-    let mut bundle=VerifiedInputs{bytes:unsafe{File::from_raw_fd(fd)},offsets:BTreeMap::new(),observed:Vec::new(),mode};
+    let mut bundle=VerifiedInputs{bytes:unsafe{File::from_raw_fd(fd)},offsets:BTreeMap::new(),observed:Vec::new(),mode,mode_path:mode_path.to_owned()};
     let mut offset=0usize;
     for (path,digest) in manifest.pins(){
         let id=stamp(root,path)?;
@@ -246,6 +251,7 @@ type Stamps = Vec<Option<Identity>>;
 
 pub struct Observer {
     root: File,
+    mode_path: PathBuf,
     routes: Vec<Entrypoint>,
     mode: Option<Identity>,
     opted: bool,
@@ -255,7 +261,16 @@ pub struct Observer {
 }
 
 impl Observer {
+    #[cfg(test)]
     pub fn new(root: File, routes: Vec<Entrypoint>, publication: Publication) -> io::Result<Self> {
+        Self::new_at(root,PathBuf::from("Madosho"),routes,publication)
+    }
+
+    pub fn new_at(root: File, mode_path: PathBuf, routes: Vec<Entrypoint>, publication: Publication) -> io::Result<Self> {
+        check_path(&mode_path)?;
+        if mode_path.file_name().and_then(|name|name.to_str())!=Some("Madosho"){
+            return Err(io::Error::other("invalid local Madosho path"))
+        }
         if !root.metadata()?.is_dir() || routes.is_empty() || routes.len() > MAX_PATHS {
             return Err(io::Error::other("invalid application observer scope"));
         }
@@ -267,14 +282,14 @@ impl Observer {
             if !unique.insert(&route.file) { return Err(io::Error::other("duplicate entrypoint")); }
             for file in std::iter::once(&route.file).chain(&route.dependencies) { check_path(file)?; }
         }
-        Ok(Self { root, routes, mode: None, opted: false, seen: Vec::new(), publication, last: None })
+        Ok(Self { root, mode_path, routes, mode: None, opted: false, seen: Vec::new(), publication, last: None })
     }
 
     // This owner-side pass is suitable for startup, a targeted filesystem
     // event or reconciliation of these bounded paths. There is no tree walk.
     pub fn reconcile(&mut self, mut inspect: impl FnMut(&[u8]) -> Candidate) -> bool {
         let start = self.publication.epoch();
-        let mode_path = Path::new("Madosho");
+        let mode_path = self.mode_path.as_path();
         let mode = stamp(&self.root, mode_path);
         let forced = self.last.as_ref().is_none_or(|s| s.epoch != start);
         let mode_changed = mode != self.mode;
@@ -459,6 +474,40 @@ mod tests {
     }
 
     #[test]
+    fn independently_scoped_madosho_in_one_satellite(){
+        let app=App::new();
+        for dir in ["api","api2"] {fs::create_dir(app.0.join(dir)).unwrap();}
+        app.put("Madosho","isekai=true");
+        app.put("api/Madosho","isekai=false");
+        app.put("api2/Madosho","isekai=true");
+        app.put("api/index.php","one");
+        app.put("api2/index.php","two");
+        let pa=Publication::default();
+        let pb=Publication::default();
+        let mut a=Observer::new_at(File::open(&app.0).unwrap(),"api/Madosho".into(),
+            vec![Entrypoint{file:"api/index.php".into(),dependencies:vec![]}],pa.clone()).unwrap();
+        let mut b=Observer::new_at(File::open(&app.0).unwrap(),"api2/Madosho".into(),
+            vec![Entrypoint{file:"api2/index.php".into(),dependencies:vec![]}],pb.clone()).unwrap();
+        let permit=pb.bind_startup("api2/index.php".into(),Sha256::digest(b"two").into()).unwrap();
+        assert!(a.reconcile(classic_only));
+        assert!(b.reconcile(|_|Candidate::Split));
+        assert!(permit.allowed());
+        let before=pb.snapshot().unwrap();
+        app.put("api/Madosho","isekai=true");
+        assert!(a.reconcile(|_|Candidate::Combined));
+        assert!(!b.reconcile(classic_only));
+        assert!(Arc::ptr_eq(&before,&pb.snapshot().unwrap()));
+        assert!(permit.allowed());
+        fs::remove_file(app.0.join("api/Madosho")).unwrap();
+        assert!(a.reconcile(classic_only),"root opt-in must not be inherited");
+        assert_eq!(result(&pa,"api/index.php"),Candidate::Classic);
+        assert!(permit.allowed());
+        app.put("api2/Madosho","isekai=false");
+        assert!(b.reconcile(classic_only));
+        assert!(!permit.allowed());
+    }
+
+    #[test]
     fn request_permit_is_revoked_before_reparse_and_never_reused(){
         let a=App::new();
         let p=Publication::default();
@@ -516,6 +565,31 @@ mod tests {
         assert!(prepare_managed_inputs(&pinned,&manifest).is_some());
         app.put("Madosho","isekai=false");
         assert!(prepare_managed_inputs(&pinned,&manifest).is_none());
+    }
+
+    #[test]
+    fn managed_input_mode_is_local_to_approved_mount(){
+        let app=App::new();
+        fs::create_dir_all(app.0.join("public/api")).unwrap();
+        fs::create_dir(app.0.join("private-api")).unwrap();
+        app.put("public/api/index.php","fixture");
+        app.put("Madosho","isekai=true");
+        app.put("private-api/Madosho","isekai=false");
+        let digest="a".repeat(64);
+        let manifest=crate::deployment_scope::Manifest::parse(&format!(
+            "schema=1\nrelease_sha256='{digest}'\nruntime_sha256='{digest}'\nentrypoint='public/api/index.php'\nentrypoint_sha256='{:x}'\n",
+            Sha256::digest(b"fixture")
+        )).unwrap();
+        let root=File::open(&app.0).unwrap();
+        let mode=Path::new("private-api/Madosho");
+        assert!(prepare_managed_inputs_at(&root,&manifest,mode).is_none());
+        app.put("private-api/Madosho","isekai=true");
+        let inputs=prepare_managed_inputs_at(&root,&manifest,mode).unwrap();
+        app.put("Madosho","isekai=false");
+        assert!(inputs.still_current(&root));
+        app.put("private-api/Madosho","isekai=false");
+        assert!(!inputs.still_current(&root));
+        assert!(prepare_managed_inputs_at(&root,&manifest,mode).is_none());
     }
 
     #[test]

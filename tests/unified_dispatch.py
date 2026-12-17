@@ -40,6 +40,13 @@ with tempfile.TemporaryDirectory() as td:
     d=pathlib.Path(td)
     root=d/'site';public=root/'public'
     (public/'api').mkdir(parents=True)
+    (public/'api2').mkdir()
+    (public/'api'/'admin').mkdir()
+    (root/'backend-one').mkdir()
+    (root/'backend-two').mkdir()
+    (root/'backend-one'/'Madosho').write_text('isekai=true\n')
+    (root/'backend-two'/'Madosho').write_text('isekai=false\n')
+    (public/'api'/'admin'/'Madosho').write_text('isekai=false\n')
     (public/'index.html').write_text('static home')
     (public/'ciao.html').write_text('ciao')
     (public/'app.js').write_text('console.log(1)')
@@ -72,11 +79,15 @@ with tempfile.TemporaryDirectory() as td:
     (public/'api'/'index.php').write_text("""<?php header('Content-Type: application/json');
 echo json_encode(['script'=>$_SERVER['SCRIPT_NAME'],'filename'=>$_SERVER['SCRIPT_FILENAME'],
 'self'=>$_SERVER['PHP_SELF'],'uri'=>$_SERVER['REQUEST_URI'],'query'=>$_GET,
+'root'=>$_SERVER['TENSEKAI_APPLICATION_ROOT']??null,
 'auth'=>$_SERVER['HTTP_AUTHORIZATION']??null,'user'=>$_SERVER['PHP_AUTH_USER']??null,
 'pw'=>$_SERVER['PHP_AUTH_PW']??null,'private'=>require dirname(__DIR__,2).'/secret.php']);
 """)
+    (public/'api2'/'index.php').write_text((public/'api'/'index.php').read_text())
+    (public/'api'/'admin'/'index.php').write_text("<?php echo json_encode(['script'=>$_SERVER['SCRIPT_NAME'],'root'=>$_SERVER['TENSEKAI_APPLICATION_ROOT']??null]);")
+    (public/'api'/'upload.php').write_text('<?php echo "must not execute";')
     (public/'upload.php').write_text('<?php echo "must not execute";')
-    mixed=base+'[php]\nentrypoints=["/api/index.php"]\nini="php.ini"\n'
+    mixed=base+'[static]\nspa_prefixes=["/"]\n[php]\nentrypoints=["/api/index.php","/api2/index.php","/api/admin/index.php"]\nini="php.ini"\napplication_roots={"/api"="backend-one","/api2"="backend-two"}\n'
     for enabled in (True,False):
         cfg.write_text(mixed+('' if enabled else 'forward_authorization=false\n'))
         with (OUT/f'unified-mixed-{enabled}.log').open('wb') as log:
@@ -97,6 +108,22 @@ echo json_encode(['script'=>$_SERVER['SCRIPT_NAME'],'filename'=>$_SERVER['SCRIPT
                 v=json.loads(req(18090,'/api/index.php')[2])
                 assert v['auth'] in (None,'') and v['user'] is None and v['pw'] is None,v
                 assert req(18090,'/api/')[0]==200
+                for url,name,private in [
+                    ('/api/v1/users?x=2','/api/index.php',root/'backend-one'),
+                    ('/api2/v1/users','/api2/index.php',root/'backend-two'),
+                    ('/api/admin/settings','/api/admin/index.php',None),
+                    ('/api/administrator','/api/index.php',root/'backend-one'),
+                ]:
+                    code,_,body=req(18090,url,headers=(('Accept','text/html'),('Tensekai-Application-Root','/spoofed')))
+                    assert code==200,(url,code,body)
+                    data=json.loads(body)
+                    assert data['script']==name and data['root']==(str(private) if private else None),(url,data)
+                    if 'uri' in data:assert data['uri']==url,data
+                assert req(18090,'/frontend/profile',headers=(('Accept','text/html'),))[2]==b'static home'
+                assert req(18090,'/api20/v1',headers=(('Accept','text/html'),))[2]==b'static home'
+                assert req(18090,'/api/upload.php')[0]==404
+                assert req(18090,'/api/admin/Madosho')[0]==404
+                assert req(18090,'/api/v1/users','POST')[0]==200
                 # A replaced entrypoint must still be confined; no source/target disclosure.
                 script=public/'api'/'index.php'
                 script.rename(script.with_suffix('.saved'))

@@ -117,7 +117,7 @@ pub(crate) struct Shadow{stop:Arc<AtomicBool>,worker:Option<JoinHandle<()>>,
     pub(crate) publication:Publication,
 }
 impl Shadow{
-    pub(crate) fn start(php:PathBuf,root:&Path,routes:Vec<Entrypoint>)->io::Result<Self>{
+    pub(crate) fn start(php:PathBuf,root:&Path,groups:std::collections::BTreeMap<PathBuf,Vec<Entrypoint>>)->io::Result<Self>{
         // Operator-supplied tool path, never from a tenant file. The shadow
         // experimental path is standalone and unprivileged only.
         let uid=unsafe{libc::geteuid()};
@@ -128,13 +128,22 @@ impl Shadow{
         if !m.is_file()||!matches!(m.uid(),0)&&m.uid()!=uid||m.permissions().mode()&0o022!=0{
             return Err(io::Error::other("unsafe inspector PHP CLI"))
         }
-        let publication=Publication::default();
-        let mut observer=Observer::new(File::open(root)?,routes,publication.clone())?;
+        if groups.is_empty()||groups.len()>32{return Err(io::Error::other("invalid observer scope count"))}
+        let root_fd=File::open(root)?;
+        // Each application has its own generation and publication, even when
+        // sharing a satellite. The legacy root fixture can only bind root.
+        let bridge_publication=Publication::default();
+        let mut observers=Vec::with_capacity(groups.len());
+        for (mode_path,routes) in groups{
+            let publication=if mode_path.as_path()==Path::new("Madosho"){bridge_publication.clone()}else{Publication::default()};
+            let observer=Observer::new_at(root_fd.try_clone()?,mode_path.clone(),routes,publication.clone())?;
+            observers.push((mode_path,publication,observer));
+        }
         let stop=Arc::new(AtomicBool::new(false));let signal=stop.clone();
-        #[cfg(feature="experimental-ci-snapshot-bridge")]
-        let bridge_publication=publication.clone();
         let worker=thread::Builder::new().name("tensekai-admission-observer".into()).spawn(move||{
             while !signal.load(Ordering::Acquire){
+                for (mode_path,publication,observer) in &mut observers{
+                if signal.load(Ordering::Acquire){break}
                 let deadline=Instant::now()+PASS_TIME;
                 let changed=observer.reconcile(|bytes|run(&php,bytes,&signal,deadline).unwrap_or(Candidate::Classic));
                 if changed{
@@ -142,9 +151,10 @@ impl Shadow{
                         let candidates=snapshot.candidates.values().filter(|v|**v!=Candidate::Classic).count();
                         let classic_no_split=snapshot.candidates.keys().filter(|script|
                             snapshot.disposition(script)==Disposition::ClassicNoSupportedSplit).count();
-                        eprintln!("TENSEKAI_ADMISSION_SHADOW epoch={} candidates={} routes={} requested_isekai={} classic_no_supported_split={}",
-                            snapshot.epoch,candidates,snapshot.candidates.len(),snapshot.requested_isekai,classic_no_split);
+                        eprintln!("TENSEKAI_ADMISSION_SHADOW epoch={} candidates={} routes={} requested_isekai={} classic_no_supported_split={} scope={:?}",
+                            snapshot.epoch,candidates,snapshot.candidates.len(),snapshot.requested_isekai,classic_no_split,mode_path);
                     }
+                }
                 }
                 thread::park_timeout(POLL);
             }

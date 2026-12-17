@@ -113,13 +113,13 @@ struct Job {
     // Hold admission until the job completes or is discarded, even if HTTP times out.
     _admission: Arc<OwnedSemaphorePermit>,
 }
-struct Script { name:String, filename:String, native:CString }
+struct Script { name:String, filename:String, native:CString, application_root:Option<String>, mode_path:PathBuf }
 struct App {
     #[cfg(feature="experimental-ci-snapshot-bridge")]
     ci_snapshot_bridge:Option<Arc<CiSnapshotBridge>>,
     #[cfg(feature="experimental-ci-snapshot-bridge")]
     ci_wordpress_fixture:bool,
-    persistent_php:bool, cache:Arc<http_cache::Cache>,rules:sakerfile_live::Snapshot, tx: crossbeam_channel::Sender<Job>, admission: Arc<Semaphore>, public: PathBuf, public_fd: Arc<std::fs::File>, static_policy:Arc<static_http::Policy>, access:Option<access::Policy>, requests:Option<Arc<connection_limit::Limit>>, basic_auth:Option<basic_auth::Policy>, response:Option<Arc<response_policy::Policy>>, hotlink:Option<hotlink::Policy>, bandwidth:Option<u64>, logging:Option<Arc<telemetry::Log>>, proxy:Option<reverse_proxy::Policy>, private_delivery:Option<Arc<private_delivery::Policy>>, scripts:HashMap<String,Arc<Script>>, default_script:Option<Arc<Script>>, forward_authorization:bool, local: SocketAddr, profile:bool, tls:bool, hosts:Vec<String> }
+    persistent_php:bool, cache:Arc<http_cache::Cache>,rules:sakerfile_live::Snapshot, tx: crossbeam_channel::Sender<Job>, admission: Arc<Semaphore>, public: PathBuf, public_fd: Arc<std::fs::File>, static_policy:Arc<static_http::Policy>, access:Option<access::Policy>, requests:Option<Arc<connection_limit::Limit>>, basic_auth:Option<basic_auth::Policy>, response:Option<Arc<response_policy::Policy>>, hotlink:Option<hotlink::Policy>, bandwidth:Option<u64>, logging:Option<Arc<telemetry::Log>>, proxy:Option<reverse_proxy::Policy>, private_delivery:Option<Arc<private_delivery::Policy>>, scripts:HashMap<String,Arc<Script>>, mounts:routing::MountTable<Arc<Script>>, default_script:Option<Arc<Script>>, forward_authorization:bool, local: SocketAddr, profile:bool, tls:bool, hosts:Vec<String> }
 fn plain(status: StatusCode, msg: &'static str) -> Reply {
     Response::builder().status(status).header(header::CONTENT_TYPE,"text/plain; charset=utf-8")
         .body(Body::from(msg)).unwrap()
@@ -578,11 +578,12 @@ async fn handle_routed(app:Arc<App>,peer:SocketAddr,local:SocketAddr,tls:bool,ef
         }
     }
     // No optional filesystem probes on the disabled PHP route.
+    let mounted=app.mounts.resolve(&path);
     let index_candidate=path.ends_with('/');
     let head=req.method()==Method::HEAD;
     let static_method=req.method()==Method::GET||head;
     let directory_redirect=app.static_policy.directory_redirect&&static_method&&!index_candidate&&!rewritten_path;
-    let spa=static_method&&!rewritten_path&&app.scripts.is_empty()&&app.static_policy.spa_matches(&path)&&static_http::accepts_html(req.headers());
+    let spa=static_method&&!rewritten_path&&mounted.is_none()&&app.default_script.is_none()&&app.static_policy.spa_matches(&path)&&static_http::accepts_html(req.headers());
     let listing=index_candidate&&app.scripts.is_empty()&&app.static_policy.directory_listing_prefixes.iter().any(|prefix|path.starts_with(prefix));
     if index_candidate||app.static_policy.mime(&path).is_some()||directory_redirect||spa{
         let permit=match app.admission.clone().try_acquire_owned(){
@@ -611,10 +612,8 @@ async fn handle_routed(app:Arc<App>,peer:SocketAddr,local:SocketAddr,tls:bool,ef
     }
     let script=if path.ends_with(".php"){
         app.scripts.get(path.as_ref()).cloned()
-    }else if index_candidate{
-        app.scripts.get(&format!("{path}index.php")).cloned().or_else(||app.default_script.clone())
     }else{
-        app.default_script.clone()
+        mounted.cloned().or_else(||app.default_script.clone())
     };
     let Some(script)=script else {return plain(StatusCode::NOT_FOUND,"Not found");};
     #[cfg(feature="experimental-ci-snapshot-bridge")]
@@ -722,6 +721,7 @@ async fn handle_routed(app:Arc<App>,peer:SocketAddr,local:SocketAddr,tls:bool,ef
         ("HTTP_COOKIE".into(),cookie.clone()),
     ];
     // These CGI values are generated locally, never taken from client headers.
+    if let Some(root)=&script.application_root{vars.push(("TENSEKAI_APPLICATION_ROOT".into(),root.clone()));}
     vars.push(("SERVER_PRIVATE_DELIVERY".into(), String::from(if app.private_delivery.as_ref().is_some_and(|p|p.allow_php) {"1"}else{"0"})));
     vars.push(("SERVER_GHOST_DOWNLOADS".into(), String::from(if app.private_delivery.as_ref().is_some_and(|p|p.ghosts_enabled())&&effective_tls {"1"}else{"0"})));
     if effective_tls{vars.push(("HTTPS".into(),"on".into()));}
@@ -1005,7 +1005,7 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
     if args.iter().any(|x|x=="--help"||x=="-h"){
         println!("Usage: phrunner serve --config PATH (virtual hosts)\n       phrunner check-sites --config PATH\n       phrunner --config PATH\n       phrunner deploy refresh --root ABSOLUTE_DIRECTORY --socket PRIVATE_SOCKET\n       phrunner [application directory] [port] [PHP threads] [max in-flight PHP requests]\nDefault: applications/demo 8080 available CPU threads, max(128, threads*4) in-flight");return Ok(())
     }
-    let config::Config{listen:local,threads,inflight,root,public,entrypoints,ini,locked_ini,required_extensions,extensions,forward_authorization,persistent_bootstrap,persistent: inline_persistent,persistent_auto,isekai,persistent_watch_exclude,tls,reject_expired,static_policy,hosts,access,connections,requests,basic_auth,response,hotlink,bandwidth,http2_max_streams,http3,logging,proxy:mut proxy,private_delivery}=config::load_mode(&args[1..],public_tls,public_http,pending_tls)?;
+    let config::Config{listen:local,threads,inflight,root,public,entrypoints,application_roots,ini,locked_ini,required_extensions,extensions,forward_authorization,persistent_bootstrap,persistent: inline_persistent,persistent_auto,isekai,persistent_watch_exclude,tls,reject_expired,static_policy,hosts,access,connections,requests,basic_auth,response,hotlink,bandwidth,http2_max_streams,http3,logging,proxy:mut proxy,private_delivery}=config::load_mode(&args[1..],public_tls,public_http,pending_tls)?;
     if handoff_sock.is_some()&&(http3.is_some()!=quic_relay.is_some()){return Err("HTTP/3 managed configuration and inherited relay must agree".into())}
     if handoff_sock.is_some()&&hosts.is_empty(){return Err("experimental handoff requires explicit site hosts".into())}
     let deploy_socket=std::env::var_os("TENSEKAI_DEPLOY_CONTROL_SOCKET").map(PathBuf::from);
@@ -1014,7 +1014,24 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
     let inspector_php=std::env::var_os("TENSEKAI_EXPERIMENTAL_INSPECTOR_PHP").map(PathBuf::from);
     std::env::remove_var("TENSEKAI_EXPERIMENTAL_INSPECTOR_PHP");
     if inspector_php.is_some()&&handoff_sock.is_some(){return Err("admission observer shadow is standalone only".into())}
+    let public_relative=public.strip_prefix(&root)?;
+    let mount_scopes=routing::MountTable::from_entrypoints(entrypoints.iter().map(|(name,_)|{
+        let prefix=name.strip_suffix("/index.php").filter(|prefix|!prefix.is_empty());
+        let private=prefix.and_then(|prefix|application_roots.get(prefix));
+        let mode=if let Some(path)=private{
+            path.strip_prefix(&root).expect("validated application root").join("Madosho")
+        }else{
+            prefix.map(|prefix|public_relative.join(prefix.trim_start_matches('/')).join("Madosho"))
+                .unwrap_or_else(||PathBuf::from("Madosho"))
+        };
+        let private=private.map(|path|path.to_str().expect("validated UTF-8").to_owned());
+        (name.clone(),(mode,private))
+    }));
     if let Some((scope,cli,channel))=managed_scope{
+        let approved_modes:HashMap<_,_>=entrypoints.iter().map(|(name,path)|{
+            let mode=mount_scopes.resolve(name).map(|(mode,_)|mode.clone()).unwrap_or_else(||"Madosho".into());
+            (path.strip_prefix(&root).expect("approved relative script").to_owned(),mode)
+        }).collect();
         let wordpress_front = entrypoints.iter().find(|(url,_)|url=="/index.php")
             .and_then(|(_,path)|path.strip_prefix(&root).ok()).map(Path::to_owned);
         let root=root.clone();
@@ -1029,7 +1046,8 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
                         return None;
                     }
                     let root=std::fs::File::open(root).ok()?;
-                    let inputs=admission_watch::prepare_managed_inputs(&root,&manifest)?;
+                    let mode_path=approved_modes.get(manifest.entrypoint())?;
+                    let inputs=admission_watch::prepare_managed_inputs_at(&root,&manifest,mode_path)?;
                     let entry=inputs.bytes_for(manifest.entrypoint()).filter(|b|!b.is_empty())?;
                     Some((root,inputs,entry,manifest.owner_profile(),manifest.entrypoint_digest()))
                 });
@@ -1071,9 +1089,12 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
     if !public_fd.metadata()?.is_dir(){return Err("public root must be directory".into())}
     let scripts:HashMap<_,_>=entrypoints.into_iter().map(|(name,path)|{
         let filename=path.to_str().expect("validated UTF-8").to_owned();
-        (name.clone(),Arc::new(Script{name, native:c(&filename), filename}))
+        let (mode_path,application_root)=mount_scopes.resolve(&name).cloned()
+            .unwrap_or_else(||("Madosho".into(),None));
+        (name.clone(),Arc::new(Script{name, native:c(&filename), filename,application_root,mode_path}))
     }).collect();
     let default_script=scripts.get("/index.php").cloned();
+    let mounts=routing::MountTable::from_entrypoints(scripts.iter().map(|(name,script)|(name.clone(),script.clone())));
     let legacy_persistent=std::env::var_os("PHRUNNER_EXPERIMENTAL_PERSISTENT_BOOTSTRAP").map(PathBuf::from);
     if persistent_bootstrap.is_some() && legacy_persistent.is_some(){
         return Err("set either php.persistent_bootstrap or the legacy environment variable, not both".into())
@@ -1231,11 +1252,12 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
         _=>None,
     };
     let admission_shadow=if let Some(php)=inspector_php{
-        let routes=scripts.values().map(|script|{
+        let mut groups=std::collections::BTreeMap::<PathBuf,Vec<admission_watch::Entrypoint>>::new();
+        for script in scripts.values(){
             let file=Path::new(&script.filename).strip_prefix(&root)?.to_owned();
-            Ok::<_,std::path::StripPrefixError>(admission_watch::Entrypoint{file,dependencies:Vec::new()})
-        }).collect::<Result<Vec<_>,_>>()?;
-        Some(admission_shadow::Shadow::start(php,&root,routes)?)
+            groups.entry(script.mode_path.clone()).or_default().push(admission_watch::Entrypoint{file,dependencies:Vec::new()});
+        }
+        Some(admission_shadow::Shadow::start(php,&root,groups)?)
     }else{None};
     #[cfg(feature="experimental-ci-snapshot-bridge")]
     let (ci_snapshot_bridge,ci_wordpress_fixture)=if std::env::var_os("TENSEKAI_CI_SNAPSHOT_BRIDGE").is_some()||std::env::var_os("TENSEKAI_CI_SNAPSHOT_READY_FD").is_some(){
@@ -1374,7 +1396,7 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
         ci_snapshot_bridge,
         #[cfg(feature="experimental-ci-snapshot-bridge")]
         ci_wordpress_fixture,
-        persistent_php:persistent.is_some()||persistent_auto||experimental_fixed32,cache,rules:rules.snapshot.clone(),tx:tx.clone(),admission,public_fd,public,static_policy:Arc::new(static_policy),access,requests,basic_auth,response,hotlink,bandwidth,logging,proxy,private_delivery,scripts,default_script,forward_authorization,local,profile,tls:tls.is_some(),hosts});
+        persistent_php:persistent.is_some()||persistent_auto||experimental_fixed32,cache,rules:rules.snapshot.clone(),tx:tx.clone(),admission,public_fd,public,static_policy:Arc::new(static_policy),access,requests,basic_auth,response,hotlink,bandwidth,logging,proxy,private_delivery,scripts,mounts,default_script,forward_authorization,local,profile,tls:tls.is_some(),hosts});
     let result=rt.block_on(async move{
         if let Some(proxy)=&app.proxy{proxy.start_reaper();}
         if let (Some(endpoint),Some(log))=(metrics_endpoint,app.logging.as_ref()){
