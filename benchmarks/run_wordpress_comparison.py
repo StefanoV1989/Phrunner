@@ -23,9 +23,13 @@ MEM = 2 * 1024**3
 IMAGES = {"nginx-fpm": "tensekai-wp-ref-fpm", "frankenphp-classic": "tensekai-wp-ref-franken",
           "apache-fpm": "tensekai-wp-ref-apache", "cairo-classic": "saker-competitive-native"}
 MODES = (*REQUIRED, "apache-fpm", "cairo-classic")
-POLICY = """opcache.enable=0
-opcache.enable_cli=0
-opcache.jit_buffer_size=0
+POLICY = """opcache.enable=1
+opcache.enable_cli=1
+opcache.validate_timestamps=0
+opcache.file_update_protection=0
+opcache.memory_consumption=128
+opcache.jit=tracing
+opcache.jit_buffer_size=128M
 memory_limit=128M
 max_execution_time=0
 max_input_time=-1
@@ -33,10 +37,11 @@ display_errors=0
 log_errors=1
 variables_order=GPCS
 realpath_cache_size=0
+session.auto_start=0
 date.timezone=UTC
 """
 NGINX = r"""user www-data;
-worker_processes 1;
+worker_processes 4;
 error_log stderr warn;
 pid /tmp/nginx-wp.pid;
 events { worker_connections 1024; }
@@ -75,7 +80,7 @@ APACHE = r"""<VirtualHost 127.0.0.1:18080>
 FPM = """[www]
 listen=127.0.0.1:19000
 pm=static
-pm.max_children=1
+pm.max_children=4
 pm.max_requests=0
 clear_env=no
 catch_workers_output=yes
@@ -85,8 +90,8 @@ CADDY = """{
   auto_https off
   admin off
   frankenphp {
-    num_threads 1
-    max_threads 1
+    num_threads 4
+    max_threads 4
   }
 }
 http://127.0.0.1:18080 {
@@ -120,6 +125,9 @@ def prove(workload):
         ctype = r.getheader("Content-Type", "").lower().replace(" ", "")
         if not ctype.startswith("text/html"):
             raise ValueError(f"invalid MIME type for {workload.name}: {ctype}")
+        accel = r.getheader("X-Tensekai-Bench-Accel")
+        if accel != "1:1:5":
+            raise ValueError(f"{workload.name}: expected live OPcache and tracing JIT (1:1:5), got {accel!r}")
         route = "isekai" if r.getheader("X-Tensekai-Boot") is not None else "classic"
         return hashlib.sha256(ctype.encode() + b"\0" + data).hexdigest(), route
 
@@ -164,9 +172,10 @@ def budget(group, cpus):
 
 
 class Driver:
-    def __init__(self, base, app, php, binary, cpus):
+    def __init__(self, base, app, php, binary, cpus, clients):
         self.base, self.app, self.php, self.binary, self.cpus = base, app, php, binary, cpus
         self.cpuarg = ",".join(map(str, cpus))
+        self.clients = clients
         self.db_group = docker_cgroup(DB)
         self.db_limits = budget(self.db_group, self.cpus)
         self.db_image = checked("docker", "inspect", "-f", "{{.Image}}", DB)
@@ -188,7 +197,7 @@ class Driver:
                 "--working-directory",os.getcwd(),"-p",f"AllowedCPUs={self.cpuarg}",
                 "-p",f"MemoryMax={MEM}","-p","MemorySwapMax=0","-p","KillMode=control-group"]
         environ = {k: os.environ[k] for k in NATIVE_VARS}
-        environ.update(TENSEKAI_CI_WP_HTTP_COMPARE="1", TENSEKAI_CI_WP_BENCH_ARM=mode,
+        environ.update(TENSEKAI_CI_WP_HTTP_COMPARE="1", TENSEKAI_CI_WP_PERFORMANCE="1", TENSEKAI_CI_WP_BENCH_ARM=mode,
                        TENSEKAI_CI_OWNER_TEST_OUTPUT=str(out))
         args += [f"--setenv={k}={v}" for k,v in environ.items()]
         args += [str(self.binary),"supervisor::owner_fixture::wordpress_comparison_serve_one_arm",
@@ -201,7 +210,7 @@ class Driver:
                     if proc.poll() is not None:
                         raise RuntimeError(f"{mode} stopped during startup; see {out}/service.log")
                     return ready.is_file() and ready.read_text().strip() == mode and is_listening()
-                wait_ready(live)
+                wait_ready(live, wait_seconds=260)
                 control = checked("systemctl","show","-p","ControlGroup","--value",unit)
                 manifest = {"php_cli_version":self.php_version,
                             "classic_gateway_sha256":hash_file(environ["TENSEKAI_CI_CLASSIC_GATEWAY"]),
@@ -238,7 +247,7 @@ class Driver:
         elif mode == "cairo-classic":
             cairo = Path(os.environ["TENSEKAI_WP_CAIRO_BINARY"]).resolve(strict=True)
             extras = {}
-            command = ["/opt/cairo","serve","/wp","--listen","127.0.0.1:18080","--threads","1",
+            command = ["/opt/cairo","serve","/wp","--listen","127.0.0.1:18080","--threads","4",
                        "--php-ini","/usr/local/etc/php/conf.d/zzzz-tensekai.ini"]
         else:
             configs["Caddyfile"] = CADDY
@@ -291,7 +300,9 @@ class Driver:
                             database_image=self.db_image, database_version_and_durability=self.db_version,
                             wp_archive_sha256=self.stock_sha, wp_config_sha256=self.fixture_sha,
                             wp_identical_marker_sha256=self.marker_sha,
-                            opcache="off",jit="off",php_slots_per_arm=1)
+                            opcache="enabled (HTTP verified)",jit="tracing (HTTP verified)",php_slots_per_arm=4,
+                            isekai_verified_epoch=128 if mode=="tensekai-isekai" else None,
+                            load_cpus=self.clients, shared_load_cpu=bool(set(self.cpus)&set(self.clients)))
             yield SimpleNamespace(origin="http://"+HOST, host=HOST, runtime_groups=(group,),
                                   db_group=self.db_group, prove=prove, manifest=manifest)
         if is_listening():
@@ -306,19 +317,20 @@ def main():
     binary = Path(os.environ["TENSEKAI_WP_BENCH_TEST_BINARY"]).resolve(strict=True)
     cpus = sorted(os.sched_getaffinity(0))
     if len(cpus)<4:
-        raise RuntimeError("requires at least four logical CPUs to separate client and server")
-    server, clients = cpus[:2], cpus[2:]
+        raise RuntimeError("requires at least four logical CPUs for matched server budget")
+    server = cpus[:4]
+    clients = cpus[4:] or server  # same-runner load shares the four CPUs when no extras exist
     checked("docker","update","--cpuset-cpus",",".join(map(str,server)),
             "--memory",str(MEM),"--memory-swap",str(MEM),DB)
     stock=json.loads((base/"wordpress-stock/native-reference.json").read_text())
     post=next(uri for uri,record in stock.items() if uri.startswith("/?p=") and record["status"]==200)
     workloads=tuple(Workload(name,path,"TensekaiFixture")
                     for name,path in (("home","/"),("post",post),("search","/?s=TensekaiFixture")))
-    driver=Driver(base,app,php,binary,server)
+    driver=Driver(base,app,php,binary,server,clients)
     result=compare(launcher=driver.arm,modes=MODES,workloads=workloads,output=base/"comparison",
         not_applicable={"frankenphp-worker":"No qualified stock WordPress persistent worker adapter; do not relabel Classic.",
                         "roadrunner":"No qualified stock WordPress HTTP worker adapter; do not benchmark a synthetic callback."},
-        load_cpus=",".join(map(str,clients)),repeats=2,concurrency=(1,25,64),seconds=15)
+        load_cpus=",".join(map(str,clients)),repeats=2,concurrency=(1,25,64),seconds=10)
     if len(result)!=len(MODES)*len(workloads)*3:
         raise RuntimeError(f"unexpected matrix shape: {len(result)}")
     print("TENSEKAI_WP_MATCHED_MATRIX_COMPLETE",flush=True)

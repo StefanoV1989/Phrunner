@@ -177,6 +177,23 @@ jobs:
           done
           python3 experiments/isekai-memory/global-script-patch.py "$http"
           python3 experiments/isekai-memory/script-shutdown-patch.py "$http"
+          # Four owners are allowed only in the disposable, strictly verified private
+          # WordPress timing launch. Every owner still has to attest its own baseline.
+          python3 - <<'PYTHON'
+          from pathlib import Path
+          path=Path("experiments/isekai-memory/http/src/main.rs")
+          src=path.read_text()
+          old='    assert!(!wordpress_http||(strict_fixture&&all_verified&&owners==1),"WordPress route is fixture-only");\n    let private_only=std::env::var("TENSEI_CI_PRIVATE_ONLY").as_deref()==Ok("1");'
+          new='    let private_only=std::env::var("TENSEI_CI_PRIVATE_ONLY").as_deref()==Ok("1");\n    let bench_multi=wordpress_http && private_only && owners==4 && std::env::var("TENSEI_CI_WP_BENCH_MULTI").as_deref()==Ok("1");\n    let admitted_owners=owners==1||bench_multi;\n    assert!(!wordpress_http||(strict_fixture&&all_verified&&owners==1),"WordPress route is fixture-only");'
+          assert src.count(old)==1
+          src=src.replace(old,new)
+          assert src.count("strict_fixture&&all_verified&&owners==1")==4
+          src=src.replace("strict_fixture&&all_verified&&owners==1","strict_fixture&&all_verified&&admitted_owners")
+          old="        all_verified &= ready.recv_timeout(Duration::from_secs(60)).expect(\"owner boot\");"
+          new='        let verified=ready.recv_timeout(Duration::from_secs(60)).expect("owner boot");\n        all_verified &= verified;\n        if strict_fixture && verified && std::env::var("TENSEI_CI_WP_BENCH_MULTI").as_deref()==Ok("1"){println!("TENSEKAI_WP_BENCH_OWNER_READY id={id}");}'
+          assert src.count(old)==1
+          path.write_text(src.replace(old,new))
+          PYTHON
           export PHP_CONFIG="$PWD/z2-build/b2/php/bin/php-config" CARGO_TARGET_DIR="$RUNNER_TEMP/tensei-target"
           # The stock gateway build changes the system libpq search path.
           # Reuse the exact ABI retained from this SDK's first native link.
@@ -197,6 +214,9 @@ jobs:
           <?php
           add_action('init',static function(){
               $GLOBALS['tensekai_init_request']=(string)$_SERVER['REQUEST_URI'];
+              $accel = function_exists('opcache_get_status') ? opcache_get_status(false) : false;
+              $jit = is_array($accel) ? ($accel['jit'] ?? []) : [];
+              header('X-Tensekai-Bench-Accel: '.(int)($accel['opcache_enabled'] ?? false).':'.(int)($jit['on'] ?? false).':'.(int)($jit['kind'] ?? -1));
           });
           PHP
           python3 - <<'PYTHON'

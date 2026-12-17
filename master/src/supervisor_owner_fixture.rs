@@ -18,6 +18,9 @@ impl Drop for Scratch {
     fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); }
 }
 
+// Matched timing profile only; qualification remains single-owner and unaccelerated.
+const WORDPRESS_PERF_INI: &str = "opcache.enable=1\nopcache.enable_cli=1\nopcache.validate_timestamps=0\nopcache.file_update_protection=0\nopcache.memory_consumption=128\nopcache.jit=tracing\nopcache.jit_buffer_size=128M\nmemory_limit=128M\nmax_execution_time=0\nmax_input_time=-1\ndisplay_errors=0\nlog_errors=1\nvariables_order=GPCS\nrealpath_cache_size=0\nsession.auto_start=0\ndate.timezone=UTC\n";
+
 fn launch_fixture(
     binary: &Path, libraries: &Path, dir: &Path, output: &Path, tag: &str, generation:u64,
     wordpress:Option<&Path>,
@@ -54,7 +57,8 @@ fn launch_fixture(
     let log = File::create(output)?;
     let parent = std::process::id() as libc::pid_t;
     let mut cmd = Command::new(binary);
-    cmd.arg(port.to_string()).arg(&ini).arg("1")
+    let perf=wordpress.is_some() && std::env::var("TENSEKAI_CI_WP_PERFORMANCE").as_deref()==Ok("1");
+    cmd.arg(port.to_string()).arg(&ini).arg(if perf {"4"}else{"1"})
         .env_clear().current_dir(dir)
         // Native fixture independently refuses to start outside CI. The test
         // entry point verifies this before constructing the cleared child env.
@@ -95,6 +99,12 @@ fn launch_fixture(
                 .env("TENSEI_SCRIPT_SHUTDOWN","1").env("TENSEI_TRACKED_EPOCH","1")
                 .env("TENSEI_NATIVE_COPY","block256").env("TENSEI_MAP_COPY","block256")
                 .env("TENSEI_SCAN_VEC","128");
+            if perf {
+                fs::write(&ini,WORDPRESS_PERF_INI)?;
+                cmd.env("TENSEI_CI_WP_BENCH_MULTI","1")
+                    .env("TENSEI_TRACKED_EPOCH","128")
+                    .env("SAKER_EXPERIMENTAL_FIXED32_ACCELERATOR","1");
+            }
         }
     }else if let Some(fd)=fd{
         cmd.env("TENSEI_CI_MANAGED_PLAN_FRAME","1").env("TENSEI_CI_NEUTRAL_PLAN_FD",fd.to_string())
@@ -177,7 +187,7 @@ fn fixture_post(mut stream: UnixStream, body: &str, state:serde_json::Value) -> 
 }
 
 fn wait_for_receipt(listener: &UnixListener, child: &mut Child) -> io::Result<UnixStream> {
-    let limit = Instant::now() + Duration::from_secs(25);
+    let limit = Instant::now() + Duration::from_secs(if std::env::var("TENSEKAI_CI_WP_PERFORMANCE").as_deref()==Ok("1"){240}else{25});
     while Instant::now() < limit {
         if child.try_wait()?.is_some() {
             return Err(io::Error::other("native owner exited before readiness"));
@@ -351,11 +361,13 @@ fn start_gateway(app:&Path,dir:&Path,outputs:&Path,worker:Option<&Verified>,benc
     let public=app.file_name().unwrap().to_string_lossy();
     let ini=dir.join("classic.ini");
     fs::write(&ini,"memory_limit=128M\nopcache.enable=0\nopcache.enable_cli=0\ndisplay_errors=0\nlog_errors=1\n")?;
+    let perf=bench && std::env::var("TENSEKAI_CI_WP_PERFORMANCE").as_deref()==Ok("1");
+    if perf {fs::write(&ini,WORDPRESS_PERF_INI)?;}
     let config=dir.join("classic.toml");
     let q=|s:&str|serde_json::json!(s).to_string();
-    fs::write(&config,format!("[server]\nlisten=\"127.0.0.1:18080\"\nphp_threads=1\n[application]\nroot={}\npublic={}\n[php]\nini={}\nentrypoints=[\"/index.php\",\"/wp-login.php\",\"/wp-admin/index.php\"]\npersistent=false\npersistent_auto=false\n",
-        q(&app_root.to_string_lossy()),q(&public),q(&ini.to_string_lossy())))?;
-    if bench{
+    fs::write(&config,format!("[server]\nlisten=\"127.0.0.1:18080\"\nphp_threads={}\n[application]\nroot={}\npublic={}\n[php]\nini={}\nentrypoints=[\"/index.php\",\"/wp-login.php\",\"/wp-admin/index.php\"]\npersistent=false\npersistent_auto=false\n",
+        if perf {4}else{1},q(&app_root.to_string_lossy()),q(&public),q(&ini.to_string_lossy())))?;
+    if bench && !perf{
         fs::OpenOptions::new().append(true).open(&ini)?.write_all(
             b"max_execution_time=0\nmax_input_time=-1\nvariables_order=GPCS\nrealpath_cache_size=0\nsession.auto_start=0\n")?;
     }
@@ -367,7 +379,7 @@ fn start_gateway(app:&Path,dir:&Path,outputs:&Path,worker:Option<&Verified>,benc
     let ready=if let Some(worker)=worker{
         let port=worker.0.fixture_port;
         let inflight=if bench {128}else{32};
-        // The disposable single-owner timing arm gets a larger queue deadline.
+        // The disposable timing arm gets a larger queue deadline.
         // Qualification and deployed gateway settings remain unchanged.
         let timeout_ms=if bench {60000}else{5000};
         let extra=format!("[proxy]\nmax_inflight={inflight}\nconnect_timeout_ms=800\ntimeout_ms={timeout_ms}\npool_idle_per_route=0\n[[proxy.routes]]\nprefix=\"/__sandbox/\"\naddress=\"127.0.0.1:{port}\"\nhost=\"fixture.test\"\n");
@@ -482,6 +494,10 @@ fn wordpress_comparison_serve_one_arm(){
             &outputs.join("wordpress-bench-owner.log"),"wordpress",1,Some(&app))
             .and_then(Spawned::verify).expect("benchmark owner could not be attested"))
     }else{None};
+    if owner.is_some() && std::env::var("TENSEKAI_CI_WP_PERFORMANCE").as_deref()==Ok("1") {
+        let log=fs::read_to_string(outputs.join("wordpress-bench-owner.log")).unwrap();
+        for id in 0..4 {let expected=format!("TENSEKAI_WP_BENCH_OWNER_READY id={id}"); assert!(log.lines().any(|line|line==expected.as_str()),"owner {id} was not independently verified");}
+    }
     let mut gateway=start_gateway(&app,&root,&outputs,owner.as_ref(),true).unwrap();
     let (status,head,body)=gateway_get("/?s=TensekaiFixture",false).unwrap();
     let marked=head.lines().any(|s|s.to_ascii_lowercase().starts_with("x-tensekai-boot:"));
