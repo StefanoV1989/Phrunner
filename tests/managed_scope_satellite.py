@@ -58,7 +58,7 @@ with tempfile.TemporaryDirectory(prefix="tensekai-managed-pins-") as temp:
                     env=env, pass_fds=(fd, satellite.fileno()), stdout=log, stderr=subprocess.STDOUT,
                 )
                 try:
-                    expected = f"TENSEKAI_MANAGED_FILE_PINS_{result}"
+                    expected = f"TENSEKAI_MANAGED_FILE_PINS_{result}" + (" inputs=sealed" if case == "matching" else "")
                     deadline = time.monotonic() + 12
                     while time.monotonic() < deadline:
                         assert proc.poll() is None, log_path.read_text()

@@ -5,8 +5,8 @@ use std::{
     collections::BTreeMap,
     ffi::CString,
     fs::File,
-    io::{self, Read},
-    os::{fd::{AsRawFd, FromRawFd}, unix::{ffi::OsStrExt, fs::MetadataExt}},
+    io::{self, Read, Write},
+    os::{fd::{AsRawFd, FromRawFd}, unix::{ffi::OsStrExt, fs::{FileExt,MetadataExt}}},
     path::{Component, Path, PathBuf},
     sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}},
 };
@@ -86,26 +86,57 @@ fn requested(bytes: &[u8]) -> bool {
     })
 }
 
-/// Match only the approved bounded list, as the satellite identity. No
-/// parser or PHP entrypoint is invoked. The result is intentionally a
-/// point-in-time observation, not proof of a safe immutable snapshot.
-pub(crate) fn matching_managed_files(root:&File,manifest:&crate::deployment_scope::Manifest)->bool{
+// Approval only supplies expected identities. This is an immutable input
+// bundle, never a readiness proof or permission to execute its contents.
+pub(crate) struct VerifiedInputs {
+    bytes:File,
+    offsets:BTreeMap<PathBuf,(u64,usize)>,
+    observed:Vec<(PathBuf,Identity)>,
+    mode:Identity,
+}
+impl VerifiedInputs {
+    // For use only by the background preparation owner, not by dispatch.
+    pub(crate) fn still_current(&self,root:&File)->bool{
+        stamp(root,Path::new("Madosho"))==Some(self.mode)&&
+            self.observed.iter().all(|(path,id)|stamp(root,path)==Some(*id))
+    }
+    pub(crate) fn bytes_for(&self,path:&Path)->Option<Vec<u8>>{
+        let (offset,len)=*self.offsets.get(path)?;
+        let mut bytes=vec![0;len];
+        self.bytes.read_exact_at(&mut bytes,offset).ok()?;
+        Some(bytes)
+    }
+}
+
+/// Copy only the approved bounded list, under the satellite identity. The
+/// pinned source is never reopened by path after this step. No parser/app
+/// executes here. Execution lanes must additionally bind deployment identity
+/// and prove the bootstrap contract, including dependencies' actual use.
+pub(crate) fn prepare_managed_inputs(root:&File,manifest:&crate::deployment_scope::Manifest)->Option<VerifiedInputs>{
     const FILE_LIMIT:usize=2*1024*1024;
     const TOTAL_LIMIT:usize=16*1024*1024;
-    let mode=Path::new("Madosho");
-    let Some(mode_id)=stamp(root,mode)else{return false};
-    if !read_current(root,mode,mode_id,MODE_MAX).is_some_and(|b|requested(&b)){return false}
-    let mut seen=Vec::new();
-    let mut remaining=TOTAL_LIMIT;
+    let mode_path=Path::new("Madosho");
+    let mode=stamp(root,mode_path)?;
+    if !read_current(root,mode_path,mode,MODE_MAX).is_some_and(|b|requested(&b)){return None}
+    let fd=unsafe{libc::memfd_create(c"tensekai-approved-inputs".as_ptr(),libc::MFD_CLOEXEC|libc::MFD_ALLOW_SEALING)};
+    if fd<0{return None}
+    let mut bundle=VerifiedInputs{bytes:unsafe{File::from_raw_fd(fd)},offsets:BTreeMap::new(),observed:Vec::new(),mode};
+    let mut offset=0usize;
     for (path,digest) in manifest.pins(){
-        let Some(id)=stamp(root,path)else{return false};
-        let limit=remaining.min(if path==manifest.entrypoint(){SOURCE_MAX}else{FILE_LIMIT});
-        let Some(bytes)=read_current(root,path,id,limit)else{return false};
-        remaining-=bytes.len();
-        if format!("{:x}",Sha256::digest(bytes))!=digest{return false}
-        seen.push((path,id));
+        let id=stamp(root,path)?;
+        let limit=(TOTAL_LIMIT-offset).min(if path==manifest.entrypoint(){SOURCE_MAX}else{FILE_LIMIT});
+        let bytes=read_current(root,path,id,limit)?;
+        if format!("{:x}",Sha256::digest(&bytes))!=digest{return None}
+        bundle.bytes.write_all(&bytes).ok()?;
+        bundle.offsets.insert(path.to_owned(),(offset as u64,bytes.len()));
+        bundle.observed.push((path.to_owned(),id));
+        offset+=bytes.len();
     }
-    stamp(root,mode)==Some(mode_id)&&seen.into_iter().all(|(path,id)|stamp(root,path)==Some(id))
+    let seals=libc::F_SEAL_WRITE|libc::F_SEAL_GROW|libc::F_SEAL_SHRINK|libc::F_SEAL_SEAL;
+    if unsafe{libc::fcntl(bundle.bytes.as_raw_fd(),libc::F_ADD_SEALS,seals)}!=0||!bundle.still_current(root){
+        return None;
+    }
+    Some(bundle)
 }
 
 #[derive(Clone, Debug)]
@@ -462,21 +493,29 @@ mod tests {
           Sha256::digest(code.as_bytes()),Sha256::digest(dep.as_bytes())
         )).unwrap();
         let pinned=File::open(&app.0).unwrap();
-        assert!(!matching_managed_files(&pinned,&manifest));
+        assert!(prepare_managed_inputs(&pinned,&manifest).is_none());
         app.put("Madosho","isekai=true");
-        assert!(matching_managed_files(&pinned,&manifest));
+        let immutable=prepare_managed_inputs(&pinned,&manifest).unwrap();
+        assert!(immutable.still_current(&pinned));
+        assert_eq!(immutable.bytes_for(Path::new("public/index.php")).unwrap(),code.as_bytes());
+        assert!(immutable.bytes_for(Path::new("unlisted.php")).is_none());
+        assert!(immutable.bytes.try_clone().unwrap().write_all(b"overwrite").is_err());
         assert!(!app.0.join("must-not-run").exists());
         app.put("helper.php","changed");
-        assert!(!matching_managed_files(&pinned,&manifest));
+        assert!(!immutable.still_current(&pinned));
+        assert_eq!(immutable.bytes_for(Path::new("helper.php")).unwrap(),dep.as_bytes());
+        assert!(prepare_managed_inputs(&pinned,&manifest).is_none());
         let other=App::new();
         other.put("helper.php",dep);
         std::fs::remove_file(app.0.join("helper.php")).unwrap();
         std::os::unix::fs::symlink(other.0.join("helper.php"),app.0.join("helper.php")).unwrap();
-        assert!(!matching_managed_files(&pinned,&manifest));
+        assert!(prepare_managed_inputs(&pinned,&manifest).is_none());
         std::fs::remove_file(app.0.join("helper.php")).unwrap();
         app.put("helper.php",dep);
+        assert!(!immutable.still_current(&pinned),"equal bytes in a new inode do not revive the old proof");
+        assert!(prepare_managed_inputs(&pinned,&manifest).is_some());
         app.put("Madosho","isekai=false");
-        assert!(!matching_managed_files(&pinned,&manifest));
+        assert!(prepare_managed_inputs(&pinned,&manifest).is_none());
     }
 
     #[test]

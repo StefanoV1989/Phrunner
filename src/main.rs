@@ -984,10 +984,13 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
             let spawned=std::thread::Builder::new().name("tensekai-managed-file-proof".into()).spawn(move||{
                 let _launch_identity=scope.scope;
                 let configured=deployment_scope::Manifest::parse(&scope.manifest).ok().zip(std::fs::File::open(root).ok());
-                let files_match=configured.is_some_and(|(manifest,root)|
-                    admission_watch::matching_managed_files(&root,&manifest)
-                );
-                if files_match{eprintln!("TENSEKAI_MANAGED_FILE_PINS_OK readiness=unverified");}
+                let files_match=configured.is_some_and(|(manifest,root)|{
+                    let Some(inputs)=admission_watch::prepare_managed_inputs(&root,&manifest)else{return false};
+                    // This diagnostic copies and seals admitted input bytes;
+                    // it does not launch a worker or retain an executable plan.
+                    inputs.bytes_for(manifest.entrypoint()).is_some_and(|b|!b.is_empty())
+                });
+                if files_match{eprintln!("TENSEKAI_MANAGED_FILE_PINS_OK inputs=sealed readiness=unverified");}
                 else{eprintln!("TENSEKAI_MANAGED_FILE_PINS_REFUSED retained=classic-admission");}
             });
             if spawned.is_err(){eprintln!("TENSEKAI_MANAGED_FILE_PINS_UNAVAILABLE retained=classic-admission");}
