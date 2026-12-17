@@ -31,3 +31,15 @@ jobs:
           set -euo pipefail
           php -n -l adapters/runtime/tests/http-router.php
           python3 adapters/runtime/tests/http_smoke.py
+  inspect-entrypoint:
+    name: Parse registration without executing application code
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Inspect supported shapes and refusals
+        run: |
+          set -euo pipefail
+          php -l adapters/runtime/tools/EntrypointInspector.php
+          php -l adapters/runtime/tools/inspect-entrypoint.php
+          php adapters/runtime/tests/entrypoint-inspector.php
+          test "$(printf '<?php echo "not a registration";' | php adapters/runtime/tools/inspect-entrypoint.php)" = classic
