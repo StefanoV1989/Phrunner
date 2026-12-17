@@ -1,6 +1,6 @@
 //! This test-only launcher is compiled inside the real supervisor module.
 //! It owns a known CI Zend child, never reads site PHP and never routes traffic.
-use crate::fixture_readiness::{AttestedOwner, ExpectedOwner, PinnedOwner};
+use crate::fixture_readiness::{self, AttestedOwner, ExpectedOwner, PinnedOwner};
 use super::{buffer_owner_offer, PendingOwnerInput};
 use std::{
     fs::{self, DirBuilder, File},
@@ -22,7 +22,7 @@ fn launch_fixture(
     binary: &Path, libraries: &Path, dir: &Path, output: &Path, tag: &str, generation:u64,
     wordpress:Option<&Path>,
 ) -> io::Result<Spawned> {
-    fs::create_dir(dir)?;
+    DirBuilder::new().mode(0o700).create(dir)?;
     let ini = dir.join("php.ini");
     fs::write(&ini, "opcache.enable=0\nopcache.enable_cli=0\nsession.auto_start=0\ndisplay_errors=0\n")?;
     let endpoint = dir.join("ready.sock");
@@ -269,6 +269,7 @@ fn wordpress_early_adapter_attested_before_site_boot(){
         mixed_wordpress(&mut owner,&app,&root,&outputs)
             .unwrap_or_else(|e|panic!("mixed WordPress dispatch failed: {e}"));
         println!("TENSEKAI_MANAGED_WORDPRESS_MIXED_CLASSIC_ISEKAI_OK");
+        println!("TENSEKAI_WORDPRESS_REAL_GATEWAY_CI_ONLY_OK");
     }
     owner.0.stop().unwrap();
     println!("TENSEKAI_MANAGED_WORDPRESS_EARLY_OWNER_READY_NO_SITE_BOOT_OK");
@@ -331,9 +332,6 @@ fn compare_wordpress_http(worker:&Verified,outputs:&Path)->io::Result<()>{
     Ok(())
 }
 
-#[path="../../src/wordpress_early_http.rs"]
-mod early_http_policy;
-
 struct ClassicFixture(Child);
 impl Drop for ClassicFixture{
     fn drop(&mut self){
@@ -342,7 +340,7 @@ impl Drop for ClassicFixture{
     }
 }
 
-fn start_classic(app:&Path,dir:&Path,outputs:&Path)->io::Result<ClassicFixture>{
+fn start_gateway(app:&Path,dir:&Path,outputs:&Path,worker:&Verified)->io::Result<ClassicFixture>{
     let bin=fs::canonicalize(std::env::var_os("TENSEKAI_CI_CLASSIC_GATEWAY")
         .ok_or_else(||io::Error::other("missing Classic binary"))?)?;
     let app_root=app.parent().unwrap();
@@ -353,9 +351,28 @@ fn start_classic(app:&Path,dir:&Path,outputs:&Path)->io::Result<ClassicFixture>{
     let q=|s:&str|serde_json::json!(s).to_string();
     fs::write(&config,format!("[server]\nlisten=\"127.0.0.1:18080\"\nphp_threads=1\n[application]\nroot={}\npublic={}\n[php]\nini={}\nentrypoints=[\"/index.php\",\"/wp-login.php\",\"/wp-admin/index.php\"]\npersistent=false\npersistent_auto=false\n",
         q(&app_root.to_string_lossy()),q(&public),q(&ini.to_string_lossy())))?;
-    let log=File::create(outputs.join("rust-supervisor-wordpress-classic.log"))?;
-    let mut child=ClassicFixture(Command::new(bin).arg("--config").arg(config).env_clear()
-        .current_dir(dir).stdin(Stdio::null()).stdout(log.try_clone()?).stderr(log).spawn()?);
+    let port=worker.0.expect.port;
+    let extra=format!("[proxy]\nmax_inflight=32\nconnect_timeout_ms=800\ntimeout_ms=5000\npool_idle_per_route=0\n[[proxy.routes]]\nprefix=\"/__sandbox/\"\naddress=\"127.0.0.1:{port}\"\nhost=\"fixture.test\"\n");
+    fs::OpenOptions::new().append(true).open(&config)?.write_all(extra.as_bytes())?;
+    let (tx,rx)=UnixStream::pair()?;
+    fixture_readiness::write(tx,worker.1.receipt())?;
+    let fd=rx.as_raw_fd();
+    let scope=worker.0.expect.scope.iter().map(|n|format!("{n:02x}")).collect::<String>();
+    let log=File::create(outputs.join("rust-supervisor-wordpress-gateway.log"))?;
+    let mut cmd=Command::new(bin);
+    cmd.arg("--config").arg(config).env_clear()
+        .env("GITHUB_ACTIONS","true")
+        .env("TENSEKAI_CI_SNAPSHOT_BRIDGE","wordpress")
+        .env("TENSEKAI_CI_SNAPSHOT_READY_FD",fd.to_string())
+        .env("TENSEKAI_CI_SNAPSHOT_SCOPE",scope)
+        .env("TENSEKAI_CI_SNAPSHOT_SOCKET",&worker.0.data)
+        .current_dir(dir).stdin(Stdio::null()).stdout(log.try_clone()?).stderr(log);
+    unsafe{cmd.pre_exec(move||{
+        if libc::fcntl(fd,libc::F_SETFD,0)<0{return Err(io::Error::last_os_error())}
+        Ok(())
+    });}
+    let mut child=ClassicFixture(cmd.spawn()?);
+    drop(rx);
     let limit=Instant::now()+Duration::from_secs(12);
     while Instant::now()<limit{
         if child.0.try_wait()?.is_some(){return Err(io::Error::other("Classic gateway exited"))}
@@ -365,13 +382,7 @@ fn start_classic(app:&Path,dir:&Path,outputs:&Path)->io::Result<ClassicFixture>{
     Err(io::ErrorKind::TimedOut.into())
 }
 
-fn chosen_get(worker:&Verified,target:&str,cookie:bool)->io::Result<(u16,String,String)>{
-    let (path,query)=target.split_once('?').map_or((target,None),|(p,q)|(p,Some(q)));
-    if early_http_policy::eligible("GET",path,query,cookie){
-        let mount=match query{Some(q)=>format!("/__sandbox/frontend?{q}"),None=>"/__sandbox/frontend".to_owned()};
-        // Returning directly precludes a Classic replay after attempted dispatch.
-        return wp_http(worker,&mount,"");
-    }
+fn gateway_get(target:&str,cookie:bool)->io::Result<(u16,String,String)>{
     let mut socket=TcpStream::connect(("127.0.0.1",18080))?;
     socket.set_read_timeout(Some(Duration::from_secs(10)))?;
     socket.set_write_timeout(Some(Duration::from_secs(5)))?;
@@ -393,33 +404,35 @@ fn shutdown_total()->io::Result<u64>{
 }
 
 fn mixed_wordpress(worker:&mut Verified,app:&Path,dir:&Path,outputs:&Path)->io::Result<()>{
-    let _classic=start_classic(app,dir,outputs)?;
+    let _gateway=start_gateway(app,dir,outputs,worker)?;
     let marker=|head:&str|head.lines().any(|s|s.to_ascii_lowercase().starts_with("x-tensekai-boot:"));
     for (target,cookie,want) in [
         ("/wp-login.php",false,"user_login"),
         ("/?rest_route=/wp/v2/posts&per_page=3&_fields=id,title",false,"TensekaiFixture"),
         ("/?s=TensekaiFixture",true,"TensekaiFixture"),
     ]{
-        let (status,head,body)=chosen_get(worker,target,cookie)?;
+        let (status,head,body)=gateway_get(target,cookie)?;
         if status!=200||marker(&head)||!body.contains(want){
             return Err(io::Error::other(format!("wrong Classic result for {target}: {status}")));
         }
     }
-    let (status,head,_)=chosen_get(worker,"/wp-admin/index.php",false)?;
+    let (status,head,_)=gateway_get("/wp-admin/index.php",false)?;
     if !matches!(status,301|302|303|307|308)||marker(&head)||!head.contains("wp-login.php"){
         return Err(io::Error::other(format!("Classic admin did not redirect to login: {status}")));
     }
-    let (status,head,body)=chosen_get(worker,"/?s=TensekaiFixture",false)?;
+    let (status,head,body)=gateway_get("/?s=TensekaiFixture",false)?;
     if status!=200||!marker(&head)||!body.contains("TensekaiFixture"){
         return Err(io::Error::other("supported anonymous request did not reach Isekai"));
     }
     let before=shutdown_total()?;
+    if gateway_get("/__sandbox/frontend",false)?.0!=404||shutdown_total()?!=before{
+        return Err(io::Error::other("private fixture route was directly addressable"));
+    }
     worker.0.stop()?;
-    let failure=chosen_get(worker,"/",false).err().ok_or_else(||io::Error::other("retired Isekai owner accepted traffic"))?;
-    if failure.to_string()!="native owner is no longer live"||shutdown_total()?!=before{
+    if !matches!(gateway_get("/",false)?.0,502|503|504)||shutdown_total()?!=before{
         return Err(io::Error::other("retired Isekai dispatch was retried or produced an effect"));
     }
-    let (status,head,_)=chosen_get(worker,"/wp-login.php",false)?;
+    let (status,head,_)=gateway_get("/wp-login.php",false)?;
     if status!=200||marker(&head){return Err(io::Error::other("Classic depended on retired owner"))}
     Ok(())
 }

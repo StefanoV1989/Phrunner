@@ -165,17 +165,20 @@ impl PinnedOwner {
 
     pub fn attest(self, receipt: UnixStream) -> io::Result<AttestedOwner> {
         self.require_live()?;
-        read_from_owner(receipt, &self.expected)?;
+        let receipt = read_from_owner(receipt, &self.expected)?;
         self.require_live()?;
-        Ok(AttestedOwner(self))
+        Ok(AttestedOwner(self, receipt))
     }
 }
 
 /// Unlike a pending offer or a raw socket path, this value proves that a
 /// specific live child returned the expected generation-bound receipt.
-pub struct AttestedOwner(PinnedOwner);
+pub struct AttestedOwner(PinnedOwner, Ready);
 
 impl AttestedOwner {
+    // Relay the original worker receipt to the separate CI gateway.
+    pub fn receipt(&self) -> &Ready { &self.1 }
+
     pub fn connect(&self) -> io::Result<UnixStream> {
         self.0.require_live()?;
         let stream = UnixStream::connect(&self.0.socket)?;

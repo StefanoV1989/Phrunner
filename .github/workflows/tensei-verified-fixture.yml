@@ -178,6 +178,7 @@ jobs:
           TENSEKAI_CI_WP_HTTP_COMPARE=1 cargo test --manifest-path master/Cargo.toml --target-dir "$PWD/target/master-scope" supervisor::owner_fixture::wordpress_early_adapter_attested_before_site_boot -- --ignored --exact --nocapture | tee verified-fixture-results/rust-supervisor-wordpress-http.log
           grep -q "^TENSEKAI_MANAGED_WORDPRESS_HTTP_CLASSIC_PARITY_OK$" verified-fixture-results/rust-supervisor-wordpress-http.log
           grep -q "^TENSEKAI_MANAGED_WORDPRESS_MIXED_CLASSIC_ISEKAI_OK$" verified-fixture-results/rust-supervisor-wordpress-http.log
+          grep -q "^TENSEKAI_WORDPRESS_REAL_GATEWAY_CI_ONLY_OK$" verified-fixture-results/rust-supervisor-wordpress-http.log
       - uses: actions/upload-artifact@v4
         if: always()
         with:

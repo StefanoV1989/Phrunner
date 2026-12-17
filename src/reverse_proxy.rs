@@ -59,7 +59,7 @@ struct Route{
 }
 #[cfg(feature="experimental-ci-snapshot-bridge")]
 struct FixturePeer{
-    path:PathBuf,pid:i32,uid:u32,life:std::os::fd::OwnedFd,
+    path:PathBuf,pid:i32,uid:u32,gid:u32,life:std::os::fd::OwnedFd,
 }
 #[cfg(feature="experimental-ci-snapshot-bridge")]
 impl FixturePeer{
@@ -72,7 +72,7 @@ impl FixturePeer{
         if !self.alive(){return Err(io::Error::other("snapshot peer retired"))}
         let stream=tokio::net::UnixStream::connect(&self.path).await?;
         let peer=stream.peer_cred()?;
-        if peer.pid()!=Some(self.pid)||peer.uid()!=self.uid||!self.alive(){
+        if peer.pid()!=Some(self.pid)||peer.uid()!=self.uid||peer.gid()!=self.gid||!self.alive(){
             return Err(io::Error::other("snapshot peer identity changed"))
         }
         // No HTTP handshake or body has been handed to this socket yet.
@@ -486,17 +486,17 @@ impl Policy{
     }
     pub fn has_websocket(&self)->bool{self.routes.iter().any(|g|g.members[0].websocket.is_some())}
     #[cfg(feature="experimental-ci-snapshot-bridge")]
-    pub(crate) fn fixture_worker_port(&self)->Option<u16>{
+    pub(crate) fn fixture_worker_port(&self,prefix:&str)->Option<u16>{
         let [group]=self.routes.as_slice() else{return None};
         let [member]=group.members.as_slice() else{return None};
-        (group.prefix=="/probe/"&&group.balance.is_none()&&
+        (matches!(prefix,"/probe/"|"/__sandbox/")&&group.prefix==prefix&&group.balance.is_none()&&member.pool.max==0&&
          member.address.ip()==std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)&&
          member.tls.is_none()&&member.websocket.is_none()).then_some(member.address.port())
     }
     #[cfg(feature="experimental-ci-snapshot-bridge")]
-    pub(crate) fn bind_fixture_peer(&mut self,path:PathBuf,pid:u32)->io::Result<()>{
+    pub(crate) fn bind_fixture_peer(&mut self,path:PathBuf,pid:u32,prefix:&str)->io::Result<()>{
         use std::os::{fd::{FromRawFd,OwnedFd},unix::fs::{FileTypeExt,MetadataExt}};
-        if self.fixture_worker_port().is_none(){return Err(io::Error::other("missing fixed fixture route"))}
+        if self.fixture_worker_port(prefix).is_none(){return Err(io::Error::other("missing fixed fixture route"))}
         let parent=path.parent().filter(|p|p.is_absolute()).ok_or_else(||io::Error::other("invalid fixture socket path"))?;
         let uid=unsafe{libc::geteuid()};
         let m=std::fs::symlink_metadata(parent)?;
@@ -509,7 +509,7 @@ impl Policy{
         let fd=unsafe{libc::syscall(libc::SYS_pidfd_open,pid,0)};
         if fd<0{return Err(io::Error::last_os_error())}
         let life=unsafe{OwnedFd::from_raw_fd(fd as std::os::fd::RawFd)};
-        self.routes[0].members[0].fixture_peer=Some(FixturePeer{path,pid,uid,life});
+        self.routes[0].members[0].fixture_peer=Some(FixturePeer{path,pid,uid,gid:unsafe{libc::getegid()},life});
         Ok(())
     }
     pub fn matches(&self,path:&str)->bool{self.routes.iter().any(|r|path.starts_with(&r.prefix))}

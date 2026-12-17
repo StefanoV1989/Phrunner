@@ -25,6 +25,8 @@ mod deployment_scope;
 #[cfg(feature="experimental-ci-snapshot-bridge")]
 #[allow(dead_code)]
 mod fixture_readiness;
+#[cfg(feature="experimental-ci-snapshot-bridge")]
+mod wordpress_early_http;
 mod routing;
 mod static_http;
 mod access;
@@ -115,6 +117,8 @@ struct Script { name:String, filename:String, native:CString }
 struct App {
     #[cfg(feature="experimental-ci-snapshot-bridge")]
     ci_snapshot_bridge:Option<Arc<CiSnapshotBridge>>,
+    #[cfg(feature="experimental-ci-snapshot-bridge")]
+    ci_wordpress_fixture:bool,
     persistent_php:bool, cache:Arc<http_cache::Cache>,rules:sakerfile_live::Snapshot, tx: crossbeam_channel::Sender<Job>, admission: Arc<Semaphore>, public: PathBuf, public_fd: Arc<std::fs::File>, static_policy:Arc<static_http::Policy>, access:Option<access::Policy>, requests:Option<Arc<connection_limit::Limit>>, basic_auth:Option<basic_auth::Policy>, response:Option<Arc<response_policy::Policy>>, hotlink:Option<hotlink::Policy>, bandwidth:Option<u64>, logging:Option<Arc<telemetry::Log>>, proxy:Option<reverse_proxy::Policy>, private_delivery:Option<Arc<private_delivery::Policy>>, scripts:HashMap<String,Arc<Script>>, default_script:Option<Arc<Script>>, forward_authorization:bool, local: SocketAddr, profile:bool, tls:bool, hosts:Vec<String> }
 fn plain(status: StatusCode, msg: &'static str) -> Reply {
     Response::builder().status(status).header(header::CONTENT_TYPE,"text/plain; charset=utf-8")
@@ -539,6 +543,10 @@ async fn handle_routed(app:Arc<App>,peer:SocketAddr,local:SocketAddr,tls:bool,ef
     if rewritten_path&&ghost_delivery::reserved(&path){return private_delivery::reject(StatusCode::NOT_FOUND)}
     if rewritten_path&&app.hotlink.as_ref().is_some_and(|p|!p.permits(&path,req.headers())){return hotlink_denial()}
     if rewritten_path{restricted|=app.hotlink.as_ref().is_some_and(|p|p.matches(&path));}
+    #[cfg(feature="experimental-ci-snapshot-bridge")]
+    if app.ci_wordpress_fixture&&path.starts_with("/__sandbox/"){
+        return plain(StatusCode::NOT_FOUND,"Not found");
+    }
     if let Some(proxy)=&app.proxy{
         let matched=proxy.matches(&path);
         #[cfg(feature="experimental-ci-snapshot-bridge")]
@@ -609,6 +617,24 @@ async fn handle_routed(app:Arc<App>,peer:SocketAddr,local:SocketAddr,tls:bool,ef
         app.default_script.clone()
     };
     let Some(script)=script else {return plain(StatusCode::NOT_FOUND,"Not found");};
+    #[cfg(feature="experimental-ci-snapshot-bridge")]
+    if app.ci_wordpress_fixture&&!rewritten_path&&script.name=="/index.php"{
+        use axum::body::HttpBody as _;
+        let h=req.headers();
+        let classic=!req.body().is_end_stream()||app.basic_auth.is_some()||[
+            header::COOKIE,header::AUTHORIZATION,header::PROXY_AUTHORIZATION,header::RANGE,
+            header::IF_RANGE,header::IF_MATCH,header::IF_NONE_MATCH,header::IF_MODIFIED_SINCE,
+            header::IF_UNMODIFIED_SINCE,header::UPGRADE,header::EXPECT,header::TRANSFER_ENCODING,
+        ].iter().any(|name|h.contains_key(name));
+        if wordpress_early_http::eligible(req.method().as_str(),req.uri().path(),req.uri().query(),classic){
+            let target=if let Some(q)=req.uri().query(){format!("/__sandbox/frontend?{q}")}else{"/__sandbox/frontend".to_owned()};
+            let id=req.extensions().get::<telemetry::Context>().map(|c|c.id.clone());
+            let proxy=app.proxy.as_ref().expect("verified CI WordPress proxy");
+            let mut reply=proxy.forward("/__sandbox/frontend",&target,req,identity.ip,effective_tls,id.as_deref(),false).await;
+            if restricted{reply.extensions_mut().insert(hotlink::Restricted);}
+            return reply;
+        }
+    }
     // A configured nested entrypoint is verified again before dispatch.
     // As in the existing root controller, Zend executes the approved filename
     // (OPcache/__FILE__ semantics). Trusted deploy tree required until
@@ -1212,25 +1238,38 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
         Some(admission_shadow::Shadow::start(php,&root,routes)?)
     }else{None};
     #[cfg(feature="experimental-ci-snapshot-bridge")]
-    let ci_snapshot_bridge=if std::env::var_os("TENSEKAI_CI_SNAPSHOT_BRIDGE").is_some()||std::env::var_os("TENSEKAI_CI_SNAPSHOT_READY_FD").is_some(){
-        if std::env::var("TENSEKAI_CI_SNAPSHOT_BRIDGE").as_deref()!=Ok("1")||
+    let (ci_snapshot_bridge,ci_wordpress_fixture)=if std::env::var_os("TENSEKAI_CI_SNAPSHOT_BRIDGE").is_some()||std::env::var_os("TENSEKAI_CI_SNAPSHOT_READY_FD").is_some(){
+        let flag=std::env::var("TENSEKAI_CI_SNAPSHOT_BRIDGE")?;
+        let wordpress=flag=="wordpress";
+        if !(flag=="1"||wordpress)||
            std::env::var("GITHUB_ACTIONS").as_deref()!=Ok("true")||
            local.ip()!=std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)||
-           tls.is_some()||handoff_sock.is_some()||!persistent_auto||threads!=1||
+           tls.is_some()||handoff_sock.is_some()||(!wordpress&&!persistent_auto)||
+           (wordpress&&(persistent.is_some()||persistent_auto||experimental_fixed32))||threads!=1||
            scripts.contains_key("/probe/index.php"){
             return Err("CI snapshot bridge requires an isolated loopback fixture".into())
         }
         let script=default_script.as_ref().ok_or("missing Classic fixture entrypoint")?;
-        let p=persistent.as_ref().ok_or("missing deployment generation")?;
         let desired=fixture_readiness::digest(&std::env::var("TENSEKAI_CI_SNAPSHOT_SCOPE")?).ok_or("invalid readiness scope")?;
         let ready_fd=std::env::var("TENSEKAI_CI_SNAPSHOT_READY_FD")?;
         let data_socket=PathBuf::from(std::env::var_os("TENSEKAI_CI_SNAPSHOT_SOCKET").ok_or("missing fixture data socket")?);
         for key in ["TENSEKAI_CI_SNAPSHOT_BRIDGE","TENSEKAI_CI_SNAPSHOT_SCOPE","TENSEKAI_CI_SNAPSHOT_READY_FD","TENSEKAI_CI_SNAPSHOT_SOCKET"]{std::env::remove_var(key);}
         let receipt=fixture_readiness::read(fixture_readiness::inherited(&ready_fd)?)?;
-        let port=proxy.as_ref().and_then(|p|p.fixture_worker_port()).ok_or("fixture requires exact loopback target")?;
+        let prefix=if wordpress{"/__sandbox/"}else{"/probe/"};
+        let port=proxy.as_ref().and_then(|p|p.fixture_worker_port(prefix)).ok_or("fixture requires exact loopback target")?;
+        if wordpress{
+            use sha2::{Digest,Sha256};
+            let code:[u8;32]=Sha256::digest(std::fs::read(&script.filename)?).into();
+            if !receipt.matches(port,1,&desired)||receipt.code!=code{
+                return Err("WordPress fixture readiness does not match the configured front controller".into())
+            }
+            proxy.as_mut().ok_or("missing WordPress fixture proxy")?.bind_fixture_peer(data_socket,receipt.pid,prefix)?;
+            (None,true)
+        }else{
+        let p=persistent.as_ref().ok_or("missing deployment generation")?;
         let qualified_generation=p.generation()?;
         if !receipt.matches(port,qualified_generation,&desired){return Err("fixture readiness scope does not match deployment or target".into())}
-        proxy.as_mut().ok_or("missing snapshot proxy")?.bind_fixture_peer(data_socket,receipt.pid)?;
+        proxy.as_mut().ok_or("missing snapshot proxy")?.bind_fixture_peer(data_socket,receipt.pid,prefix)?;
         let declarations=admission_shadow.as_ref().ok_or("fixture requires background declaration observer")?.publication.clone();
         let entrypoint=Path::new(&script.filename).strip_prefix(&root)?.to_owned();
         let comparator=std::env::var_os("TENSEKAI_CI_ADMISSION_LOCK_CONTROL");
@@ -1241,8 +1280,9 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
             Some(_)=>return Err("invalid CI admission benchmark control".into()),
         };
         let permit=declarations.bind_startup(entrypoint,receipt.code)?;
-        Some(Arc::new(CiSnapshotBridge{generation:p.generation.clone(),qualified_generation,permit,benchmark_lock_control}))
-    }else{None};
+        (Some(Arc::new(CiSnapshotBridge{generation:p.generation.clone(),qualified_generation,permit,benchmark_lock_control})),false)
+        }
+    }else{(None,false)};
     let deploy_gate=if deploy_control.is_some(){
         persistent_watcher.as_ref().map(|w|Arc::new(deploy_control::OpcodeGate::new(w.clone())))
     }else{None};
@@ -1331,6 +1371,8 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
     let app=Arc::new(App{
         #[cfg(feature="experimental-ci-snapshot-bridge")]
         ci_snapshot_bridge,
+        #[cfg(feature="experimental-ci-snapshot-bridge")]
+        ci_wordpress_fixture,
         persistent_php:persistent.is_some()||persistent_auto||experimental_fixed32,cache,rules:rules.snapshot.clone(),tx:tx.clone(),admission,public_fd,public,static_policy:Arc::new(static_policy),access,requests,basic_auth,response,hotlink,bandwidth,logging,proxy,private_delivery,scripts,default_script,forward_authorization,local,profile,tls:tls.is_some(),hosts});
     let result=rt.block_on(async move{
         if let Some(proxy)=&app.proxy{proxy.start_reaper();}
