@@ -4,6 +4,8 @@ on:
     branches: [experiment/tensei-z2]
     paths:
       - 'experiments/isekai-memory/verified-fixture-gate.py'
+      - 'adapters/wordpress/src/Frontend.php'
+      - 'experiments/isekai-memory/wordpress-early-dispatch.php'
       - 'tests/managed_scope_satellite.py'
       - '.github/workflows/tensei-verified-fixture.yml'
       - 'master/src/supervisor_owner_fixture.rs'

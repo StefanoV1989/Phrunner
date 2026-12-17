@@ -13,6 +13,8 @@ on:
       - 'src/managed_plan_wire.rs'
       - 'src/deployment_scope.rs'
       - 'src/wordpress_early_http.rs'
+      - 'adapters/wordpress/src/Frontend.php'
+      - 'adapters/wordpress/tests/early-request.php'
       - 'master/src/supervisor.rs'
       - 'src/admission_shadow.rs'
       - 'src/http_cache.rs'
@@ -44,6 +46,7 @@ jobs:
         run: |
           set -euo pipefail
           php -r 'exit(function_exists("token_get_all") ? 0 : 1);'
+          php adapters/wordpress/tests/early-request.php
           cargo test --manifest-path experiments/isekai-memory/admission-observer/Cargo.toml
 
   supervisor:
