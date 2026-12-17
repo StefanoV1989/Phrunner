@@ -11,6 +11,7 @@ fn main() {
     println!("cargo:rerun-if-changed=native/mysqlnd_handle_pool.c");
     println!("cargo:rerun-if-changed=native/libpq_probe.c");
     println!("cargo:rerun-if-env-changed=PHP_CONFIG");
+    println!("cargo:rerun-if-env-changed=TENSEKAI_PGO_GCOV");
     let cfg = PathBuf::from(env::var("PHP_CONFIG").expect("set PHP_CONFIG to the ZTS embed php-config"));
     let mut builder = cc::Build::new();
     builder.file("native/bridge.c").file("native/mysqlnd_bridge.c").file("native/mysqlnd_handle_pool.c").file("native/libpq_probe.c").define("_GNU_SOURCE",None).debug(true).flag("-std=gnu11").flag("-Werror=implicit-function-declaration");
@@ -40,6 +41,12 @@ fn main() {
     println!("cargo:rustc-link-arg-bin=phrunner={}", lib.display());
     for flag in config(&cfg, "--ldflags").split_whitespace().chain(config(&cfg, "--libs").split_whitespace()) {
         println!("cargo:rustc-link-arg-bin=phrunner={flag}");
+    }
+    // Only the instrumented PHP training build links the GCC profile runtime.
+    if let Some(gcov) = env::var_os("TENSEKAI_PGO_GCOV") {
+        let gcov = PathBuf::from(gcov);
+        assert!(gcov.is_absolute() && gcov.is_file(), "invalid PGO runtime archive");
+        println!("cargo:rustc-link-arg-bin=phrunner={}", gcov.display());
     }
     println!("cargo:rustc-link-arg-bin=phrunner=-Wl,--end-group");
 }
