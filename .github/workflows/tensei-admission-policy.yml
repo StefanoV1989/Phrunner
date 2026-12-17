@@ -1,0 +1,20 @@
+name: Tensekai admission policy
+on:
+  push:
+    branches: [experiment/tensei-z2]
+    paths:
+      - 'experiments/isekai-memory/entrypoint-admission.rs'
+      - '.github/workflows/tensei-admission-policy.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  policy:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test pre-dispatch scope without PHP SDK
+        run: |
+          rustc --edition=2021 --test -D warnings experiments/isekai-memory/entrypoint-admission.rs -o "$RUNNER_TEMP/entrypoint-admission-tests"
+          "$RUNNER_TEMP/entrypoint-admission-tests"
