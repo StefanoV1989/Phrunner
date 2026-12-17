@@ -96,6 +96,15 @@ function tensei_http_dispatch(string $method, string $uri, string $body, array $
     env = dict(os.environ, PHP_INI_SCAN_DIR="", USE_ZEND_ALLOC="1",
                TENSEI_BOOTSTRAP=str(bootstrap), TENSEI_REQUIRE_VERIFIED_FIXTURE="1",
                TENSEI_PHASE_TELEMETRY="0")
+    worker_libs = os.environ.get("TENSEI_FIXTURE_LIBDIR")
+    if worker_libs:
+        # The experimental SDK is linked on a different runner ABI from
+        # the stock Ubuntu 24.04 release gate. Never set this globally:
+        # the release subprocess below must use the distribution ABI.
+        libdir = Path(worker_libs).resolve(strict=True)
+        assert (libdir/"libpq.so.5").is_file()
+        env["LD_LIBRARY_PATH"] = str(libdir)
+        env["LD_BIND_NOW"] = "1"
     for name in ("TENSEI_TRACKED_EPOCH", "TENSEI_Z2_PRIME", "TENSEI_DETAIL"):
         env.pop(name, None)
 
@@ -111,7 +120,8 @@ function tensei_http_dispatch(string $method, string $uri, string $body, array $
             args = [gateway, str(port()), str(ini), "1"]
             deny = subprocess.run(args, env=dict(env,TENSEI_RESET_MODE=mode), stdout=log, stderr=subprocess.STDOUT, timeout=20)
         assert deny.returncode != 0
-        assert "verified fixture requires tracked-verified epoch" in (out / f"refused-{mode}.log").read_text()
+        rejection=(out / f"refused-{mode}.log").read_text()
+        assert "verified fixture requires tracked-verified epoch" in rejection, rejection
         assert not (root/"bootstrap.log").exists()
 
     listen = port()

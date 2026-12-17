@@ -94,6 +94,14 @@ jobs:
             target/release
           key: entrypoint-rust-ubuntu24-${{ runner.arch }}-${{ hashFiles('Cargo.toml', 'build.rs', 'scripts/build-php.sh', 'scripts/patch-mysqlnd-handle.py', 'scripts/ci-noble-libpq.sh') }}-${{ github.sha }}
           restore-keys: entrypoint-rust-ubuntu24-${{ runner.arch }}-${{ hashFiles('Cargo.toml', 'build.rs', 'scripts/build-php.sh', 'scripts/patch-mysqlnd-handle.py', 'scripts/ci-noble-libpq.sh') }}-
+      - name: Retain the experimental worker's linked PostgreSQL ABI
+        run: |
+          set -euo pipefail
+          binary="$RUNNER_TEMP/tensei-target/release/tensei-http-probe"
+          libpq="$(ldd "$binary" | awk '$1=="libpq.so.5" && $2=="=>" && substr($3,1,1)=="/" {print $3}')"
+          test -n "$libpq" && test -f "$libpq"
+          install -Dm0644 "$libpq" "$RUNNER_TEMP/tensei-fixture-libs/libpq.so.5"
+          sha256sum "$RUNNER_TEMP/tensei-fixture-libs/libpq.so.5"
       - name: Build the unmodified release gateway for the bridge check
         run: |
           set -euo pipefail
@@ -103,7 +111,7 @@ jobs:
       - name: Test sealed snapshot, Classic coexistence and exactly-once POST
         run: |
           ulimit -c 0
-          python3 -u experiments/isekai-memory/verified-fixture-gate.py "$RUNNER_TEMP/tensei-target/release/tensei-http-probe" verified-fixture-results "$PWD/target/release/phrunner"
+          TENSEI_FIXTURE_LIBDIR="$RUNNER_TEMP/tensei-fixture-libs" python3 -u experiments/isekai-memory/verified-fixture-gate.py "$RUNNER_TEMP/tensei-target/release/tensei-http-probe" verified-fixture-results "$PWD/target/release/phrunner"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
