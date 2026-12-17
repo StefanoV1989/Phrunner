@@ -21,3 +21,11 @@ The first CI uses real WordPress 7.2 with MySQL, real posts, actual signed-cooki
 - Certify supported exact PHP/WP/plugin/theme combinations; separately test broader versions, persistent DB pool semantics, update invalidation and security. Full release benchmark comes after production integration and security hardening.
 
 The experimental gateway and fixtures stay independent of the eventual production adapter API. No framework-specific changes to Rust or C in this tranche.
+
+## Managed-integration starting point
+
+The [early WordPress lifecycle experiment](https://github.com/StefanoV1989/Phrunner/actions/runs/49917688876) already passed five stock front-end comparisons and an external exactly-once shutdown audit for the scoped anonymous GET fixture, under tracked verified reset with JIT tracing and with JIT off. It preloads adapter definitions only; the stock WordPress front controller and request-dependent bootstrap still run with the real request. This is an experimental, independently built gateway, not a grant to use the adapter in the managed owner. Do not conflate it with the neutral literal-plan fixture.
+
+The [early benchmark](https://github.com/StefanoV1989/Phrunner/actions/runs/49919108630) used a fresh-bootstrap control, not PHP-FPM or FrankenPHP. At C64, reported median RPS was 136.15 fresh versus 131.78 early; p99 was 874.69 ms fresh versus 990.21 ms early. Those are arm medians, not medians of paired ratios. Do not make the early route a default or a performance claim from this screen. The existing [Classic HTTP identity baseline](https://github.com/StefanoV1989/Phrunner/actions/runs/49983978690) supplies additional cases to retain as Classic fallback, not as eligible early routes.
+
+The next managed gate must use a reviewed built-in adapter profile tied to an approved immutable release and exact runtime, not accept executable bootstrap text from Madosho or a literal data frame. It must perform the same early semantic comparison within the managed launch contract. No core modifications, bootstrap execution merely for discovery, per-request filesystem checks, or replay after an attempted dispatch. Unsupported WordPress features keep Classic. Repeat the matched functional and performance comparison before considering activation.
