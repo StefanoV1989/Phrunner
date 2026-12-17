@@ -4,6 +4,7 @@ on:
     branches: [experiment/tensei-z2]
     paths:
       - 'experiments/isekai-memory/entrypoint-admission.rs'
+      - 'experiments/isekai-memory/admission-observer/**'
       - '.github/workflows/tensei-admission-policy.yml'
   workflow_dispatch:
 permissions:
@@ -18,3 +19,15 @@ jobs:
         run: |
           rustc --edition=2021 --test -D warnings experiments/isekai-memory/entrypoint-admission.rs -o "$RUNNER_TEMP/entrypoint-admission-tests"
           "$RUNNER_TEMP/entrypoint-admission-tests"
+
+  observer:
+    name: Targeted Madosho observer and stale deploy fence
+    runs-on: ubuntu-24.04
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test without a server or PHP SDK
+        run: |
+          set -euo pipefail
+          php -r 'exit(function_exists("token_get_all") ? 0 : 1);'
+          cargo test --manifest-path experiments/isekai-memory/admission-observer/Cargo.toml
