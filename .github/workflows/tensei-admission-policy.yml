@@ -8,6 +8,7 @@ on:
       - 'src/persistent_watch.rs'
       - 'src/deploy_control.rs'
       - 'src/admission_watch.rs'
+      - 'src/fixture_readiness.rs'
       - 'src/admission_shadow.rs'
       - 'src/http_cache.rs'
       - 'src/routing.rs'

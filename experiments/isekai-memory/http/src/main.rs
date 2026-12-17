@@ -4,6 +4,9 @@ use std::{ffi::{CString,c_char},sync::{Arc,mpsc,atomic::{AtomicU64,Ordering}},ti
 use tokio::sync::{Semaphore,OwnedSemaphorePermit,oneshot};
 #[path="../../../../src/shutdown.rs"]
 mod shutdown;
+#[path="../../../../src/fixture_readiness.rs"]
+#[allow(dead_code)]
+mod fixture_readiness;
 const CAP:usize=128;
 #[repr(C)]
 #[derive(Clone,Copy)]
@@ -135,6 +138,17 @@ fn main(){
         let fd=tokio::io::unix::AsyncFd::new(signal).unwrap();
         let listener=tokio::net::TcpListener::bind(("127.0.0.1",port)).await.unwrap();
         let router=Router::new().fallback(route).with_state(app);
+        if let Ok(fds)=std::env::var("TENSEI_FIXTURE_READY_FDS"){
+            assert!(strict_fixture&&all_verified&&owners==1,"receipt requires the strict sealed fixture");
+            let scope=fixture_readiness::digest(&std::env::var("TENSEI_FIXTURE_SCOPE").unwrap()).expect("receipt scope");
+            let code=fixture_readiness::digest(&std::env::var("TENSEI_FIXTURE_CODE").unwrap()).expect("receipt code");
+            let ready=fixture_readiness::Ready{port:listener.local_addr().unwrap().port(),generation:1,scope,code};
+            let fds:Vec<_>=fds.split(',').collect();
+            assert!((1..=2).contains(&fds.len())&&(fds.len()==1||fds[0]!=fds[1]),"invalid receipt descriptor list");
+            for fd in fds{
+                fixture_readiness::write(fixture_readiness::inherited(fd).expect("readiness socket"),&ready).expect("send readiness receipt");
+            }
+        }
         println!("TENSEI_HTTP_READY owners={owners}");
         axum::serve(listener,router).with_graceful_shutdown(async move{
             shutdown::wait(fd).await.unwrap();admission.close();

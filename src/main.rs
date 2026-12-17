@@ -18,6 +18,9 @@ mod persistent_watch;
 mod deploy_control;
 mod admission_watch;
 mod admission_shadow;
+#[cfg(feature="experimental-ci-snapshot-bridge")]
+#[allow(dead_code)]
+mod fixture_readiness;
 mod routing;
 mod static_http;
 mod access;
@@ -767,17 +770,6 @@ impl CiSnapshotBridge{
         })&&self.generation.load(Ordering::Acquire)==self.qualified_generation
     }
 }
-#[cfg(feature="experimental-ci-snapshot-bridge")]
-fn fixture_digest(value:&str)->Option<[u8;32]>{
-    if value.len()!=64{return None}
-    let mut out=[0u8;32];
-    for (i,pair) in value.as_bytes().chunks_exact(2).enumerate(){
-        let hi=(pair[0] as char).to_digit(16)?;
-        let lo=(pair[1] as char).to_digit(16)?;
-        out[i]=((hi<<4)|lo) as u8;
-    }
-    Some(out)
-}
 impl Persistent{
     #[inline]
     fn generation(&self)->std::io::Result<u64>{
@@ -1142,25 +1134,27 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
         Some(admission_shadow::Shadow::start(php,&root,routes)?)
     }else{None};
     #[cfg(feature="experimental-ci-snapshot-bridge")]
-    let ci_snapshot_bridge=if std::env::var_os("TENSEKAI_CI_SNAPSHOT_BRIDGE").is_some()||std::env::var_os("TENSEKAI_CI_SNAPSHOT_ENTRY_SHA256").is_some(){
-        let attestation=std::env::var("TENSEKAI_CI_SNAPSHOT_ENTRY_SHA256")?;
-        std::env::remove_var("TENSEKAI_CI_SNAPSHOT_ENTRY_SHA256");
+    let ci_snapshot_bridge=if std::env::var_os("TENSEKAI_CI_SNAPSHOT_BRIDGE").is_some()||std::env::var_os("TENSEKAI_CI_SNAPSHOT_READY_FD").is_some(){
         if std::env::var("TENSEKAI_CI_SNAPSHOT_BRIDGE").as_deref()!=Ok("1")||
            std::env::var("GITHUB_ACTIONS").as_deref()!=Ok("true")||
            local.ip()!=std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)||
            tls.is_some()||handoff_sock.is_some()||!persistent_auto||threads!=1||
-           !proxy.as_ref().is_some_and(|p|p.matches("/probe/"))||
            scripts.contains_key("/probe/index.php"){
             return Err("CI snapshot bridge requires an isolated loopback fixture".into())
         }
         let script=default_script.as_ref().ok_or("missing Classic fixture entrypoint")?;
         let p=persistent.as_ref().ok_or("missing deployment generation")?;
-        let expected_code=fixture_digest(&attestation).ok_or("invalid verified fixture digest")?;
-        std::env::remove_var("TENSEKAI_CI_SNAPSHOT_BRIDGE");
+        let desired=fixture_readiness::digest(&std::env::var("TENSEKAI_CI_SNAPSHOT_SCOPE")?).ok_or("invalid readiness scope")?;
+        let ready_fd=std::env::var("TENSEKAI_CI_SNAPSHOT_READY_FD")?;
+        for key in ["TENSEKAI_CI_SNAPSHOT_BRIDGE","TENSEKAI_CI_SNAPSHOT_SCOPE","TENSEKAI_CI_SNAPSHOT_READY_FD"]{std::env::remove_var(key);}
+        let receipt=fixture_readiness::read(fixture_readiness::inherited(&ready_fd)?)?;
+        let port=proxy.as_ref().and_then(|p|p.fixture_worker_port()).ok_or("fixture requires exact loopback target")?;
+        let qualified_generation=p.generation()?;
+        if !receipt.matches(port,qualified_generation,&desired){return Err("fixture readiness scope does not match deployment or target".into())}
         let declarations=admission_shadow.as_ref().ok_or("fixture requires background declaration observer")?.publication.clone();
         let entrypoint=Path::new(&script.filename).strip_prefix(&root)?.to_owned();
         Some(Arc::new(CiSnapshotBridge{generation:p.generation.clone(),
-            qualified_generation:p.generation()?,entrypoint,expected_code,declarations}))
+            qualified_generation,entrypoint,expected_code:receipt.code,declarations}))
     }else{None};
     let deploy_gate=if deploy_control.is_some(){
         persistent_watcher.as_ref().map(|w|Arc::new(deploy_control::OpcodeGate::new(w.clone())))

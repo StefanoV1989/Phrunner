@@ -456,6 +456,14 @@ impl Policy{
         }});
     }
     pub fn has_websocket(&self)->bool{self.routes.iter().any(|g|g.members[0].websocket.is_some())}
+    #[cfg(feature="experimental-ci-snapshot-bridge")]
+    pub(crate) fn fixture_worker_port(&self)->Option<u16>{
+        let [group]=self.routes.as_slice() else{return None};
+        let [member]=group.members.as_slice() else{return None};
+        (group.prefix=="/probe/"&&group.balance.is_none()&&
+         member.address.ip()==std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)&&
+         member.tls.is_none()&&member.websocket.is_none()).then_some(member.address.port())
+    }
     pub fn matches(&self,path:&str)->bool{self.routes.iter().any(|r|path.starts_with(&r.prefix))}
     // Keep the opt-in proxy's substantial async state (TLS, upload, pooling,
     // upgrade) out of the common router future. Allocation happens only after

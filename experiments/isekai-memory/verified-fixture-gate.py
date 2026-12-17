@@ -39,8 +39,17 @@ def stop(proc, signum=signal.SIGTERM):
         raise
 
 
+ENTRYPOINT_SOURCE=r"""<?php
+\Tensekai\Runtime::run(static function(){ return true; }, static function($app,$method,$uri,$body,$headers){
+    if (!$app) throw new LogicException('boot not observed');
+    file_put_contents(dirname(__DIR__,2).'/classic.log',$body."\n",FILE_APPEND|LOCK_EX);
+    return [200,[['Content-Type','text/plain']],'classic-discovery'];
+});
+"""
+
+
 @contextmanager
-def start_release(binary, root, ini, public_port, worker_port, *, mismatched=False):
+def start_release(binary, root, ini, public_port, worker_port, receipt, scope, *, mismatched=False):
     site=root/"site"
     public=site/"public"
     public.mkdir(parents=True)
@@ -53,19 +62,10 @@ echo 'classic';
 """
     (public/"classic.php").write_text(classic)
     index=public/"index.php"
-    index.write_text(r"""<?php
-\Tensekai\Runtime::run(static function(){ return true; }, static function($app,$method,$uri,$body,$headers){
-    if (!$app) throw new LogicException('boot not observed');
-    file_put_contents(dirname(__DIR__,2).'/classic.log',$body."\n",FILE_APPEND|LOCK_EX);
-    return [200,[['Content-Type','text/plain']],'classic-discovery'];
-});
-""")
+    index.write_text(ENTRYPOINT_SOURCE + ("\n// different code identity\n" if mismatched else ""))
     runtime=(Path(__file__).resolve().parents[2]/"adapters/runtime/src/Runtime.php").resolve()
     mode=site/"Madosho"
     mode.write_text("mode=isekai\n")
-    # Only the CI process that already witnessed strict neutral readiness
-    # passes this expected source identity. No user request authorizes it.
-    expected=hashlib.sha256(index.read_bytes()).hexdigest() if not mismatched else "0"*64
     php=(Path(__file__).resolve().parents[2]/".build/php/bin/php").resolve()
     ini=root/"release.ini"
     ini.write_text(f'opcache.enable=0\nopcache.enable_cli=0\nauto_prepend_file="{runtime}"\n')
@@ -80,9 +80,12 @@ echo 'classic';
     log_path=out/("release-mismatch.log" if mismatched else "release-gateway.log")
     with log_path.open("wb") as log:
         proc=subprocess.Popen([binary,"--config",str(cfg)],stdout=log,stderr=subprocess.STDOUT,
+                              pass_fds=(receipt.fileno(),),
                               env=dict(os.environ,TENSEKAI_CI_SNAPSHOT_BRIDGE="1",
-                                       TENSEKAI_CI_SNAPSHOT_ENTRY_SHA256=expected,
+                                       TENSEKAI_CI_SNAPSHOT_READY_FD=str(receipt.fileno()),
+                                       TENSEKAI_CI_SNAPSHOT_SCOPE=scope,
                                        TENSEKAI_EXPERIMENTAL_INSPECTOR_PHP=str(php)))
+        receipt.close()
         try:
             for _ in range(180):
                 assert proc.poll() is None, log_path.read_text()
@@ -148,10 +151,28 @@ function tensei_http_dispatch(string $method, string $uri, string $body, array $
 
     listen = port()
     positive_log = out / "admitted.log"
+    scope_hash=hashlib.sha256(os.urandom(32))
+    for bound in (ENTRYPOINT_SOURCE.encode(),bootstrap.read_bytes(),ini.read_bytes(),Path(gateway).read_bytes()):
+        scope_hash.update(len(bound).to_bytes(8,"big"))
+        scope_hash.update(bound)
+    scope=scope_hash.hexdigest()
+    worker_sockets=[]
+    release_sockets=[]
+    if release:
+        for _ in range(2):
+            worker_side,release_side=socket.socketpair()
+            worker_sockets.append(worker_side)
+            release_sockets.append(release_side)
+    fds=tuple(s.fileno() for s in worker_sockets)
+    launch=dict(env,TENSEI_RESET_MODE="tracked-verified",TENSEI_TRACKED_EPOCH="1")
+    if fds:
+        launch.update(TENSEI_FIXTURE_READY_FDS=",".join(map(str,fds)),TENSEI_FIXTURE_SCOPE=scope,
+                      TENSEI_FIXTURE_CODE=hashlib.sha256(ENTRYPOINT_SOURCE.encode()).hexdigest())
     with positive_log.open("wb") as log:
-        proc = subprocess.Popen([gateway,str(listen),str(ini),"1"],
-                                env=dict(env, TENSEI_RESET_MODE="tracked-verified",TENSEI_TRACKED_EPOCH="1"),
+        proc = subprocess.Popen([gateway,str(listen),str(ini),"1"], env=launch,pass_fds=fds,
                                 stdout=log, stderr=subprocess.STDOUT)
+        for side in worker_sockets:
+            side.close()
         effects = ["first", "second", "third"]
         try:
             for _ in range(200):
@@ -181,12 +202,12 @@ function tensei_http_dispatch(string $method, string $uri, string $body, array $
                 mismatch_root=root/"mismatched"
                 mismatch_root.mkdir()
                 reject_port=port()
-                with start_release(release,mismatch_root,ini,reject_port,listen,mismatched=True) as (classic_log,_,_):
+                with start_release(release,mismatch_root,ini,reject_port,listen,release_sockets[0],scope,mismatched=True) as (classic_log,_,_):
                     assert request(reject_port,"POST","/probe/","digest-mismatch",
                                    {"X-Runtime-Mode":"isekai"}) == (200,b"classic-discovery")
                     assert classic_log.read_text().splitlines()==["digest-mismatch"]
                 release_port=port()
-                with start_release(release,root,ini,release_port,listen) as (classic_log,mode,release_log):
+                with start_release(release,root,ini,release_port,listen,release_sockets[1],scope) as (classic_log,mode,release_log):
                     for token in ("first-live", "via-gateway-1","via-gateway-2"):
                         status,body=request(release_port,"POST","/probe/",token)
                         assert status==200 and json.loads(body)==["POST",token,1], (status,body)
@@ -212,6 +233,8 @@ function tensei_http_dispatch(string $method, string $uri, string $body, array $
                     assert classic_log.read_text().splitlines()==["unrelated-classic","new-generation"]
                     print("TENSEKAI_OBSERVER_FIRST_LIVE_ISEKAI_OK")
         finally:
+            for side in release_sockets:
+                side.close()
             stop(proc)
         assert proc.returncode==0, positive_log.read_text()
     text=positive_log.read_text()

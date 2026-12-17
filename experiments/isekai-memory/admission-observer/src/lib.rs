@@ -18,3 +18,8 @@ mod persistent_watch;
 #[allow(dead_code)]
 #[path = "../../../../src/deploy_control.rs"]
 mod deploy_control;
+
+#[cfg(test)]
+#[allow(dead_code)]
+#[path = "../../../../src/fixture_readiness.rs"]
+mod fixture_readiness;

@@ -1,0 +1,118 @@
+//! Single-use readiness frame on a private inherited Unix socket.
+//! Both endpoints are owned by the CI launcher. This is not a production
+//! identity protocol and cannot be supplied by HTTP or a site file.
+use std::{
+    io::{self, Read, Write},
+    net::Shutdown,
+    os::{fd::{FromRawFd, RawFd},unix::net::UnixStream},
+    time::{Duration,Instant},
+};
+
+const MAGIC:&[u8;8]=b"TNSEAL01";
+const FRAME:usize=82;
+const TIME:Duration=Duration::from_secs(2);
+
+fn bad(s:&'static str)->io::Error{io::Error::other(s)}
+
+pub fn digest(value:&str)->Option<[u8;32]>{
+    if value.len()!=64{return None}
+    let mut out=[0u8;32];
+    for (i,pair) in value.as_bytes().chunks_exact(2).enumerate(){
+        out[i]=(((pair[0] as char).to_digit(16)?<<4)|(pair[1] as char).to_digit(16)?) as u8;
+    }
+    Some(out)
+}
+
+pub struct Ready {
+    pub port:u16,
+    pub generation:u64,
+    pub scope:[u8;32],
+    pub code:[u8;32],
+}
+impl Ready{
+    pub fn bytes(&self)->[u8;FRAME]{
+        let mut out=[0u8;FRAME];
+        out[..8].copy_from_slice(MAGIC);
+        out[8..10].copy_from_slice(&self.port.to_be_bytes());
+        out[10..18].copy_from_slice(&self.generation.to_be_bytes());
+        out[18..50].copy_from_slice(&self.scope);
+        out[50..82].copy_from_slice(&self.code);
+        out
+    }
+    fn parse(bytes:[u8;FRAME])->io::Result<Self>{
+        if &bytes[..8]!=MAGIC{return Err(bad("unknown readiness frame"))}
+        let ready=Self{
+            port:u16::from_be_bytes(bytes[8..10].try_into().unwrap()),
+            generation:u64::from_be_bytes(bytes[10..18].try_into().unwrap()),
+            scope:bytes[18..50].try_into().unwrap(),
+            code:bytes[50..82].try_into().unwrap(),
+        };
+        if ready.port==0||ready.generation==0{return Err(bad("invalid readiness scope"))}
+        Ok(ready)
+    }
+    pub fn matches(&self, port:u16, generation:u64, scope:&[u8;32])->bool{
+        self.port==port&&self.generation==generation&&&self.scope==scope
+    }
+}
+
+pub fn inherited(value:&str)->io::Result<UnixStream>{
+    let fd:RawFd=value.parse().ok().filter(|n|*n>=3).ok_or_else(||bad("invalid readiness descriptor"))?;
+    for (option,expected) in [(libc::SO_DOMAIN,libc::AF_UNIX),(libc::SO_TYPE,libc::SOCK_STREAM)]{
+        let mut actual:libc::c_int=0;
+        let mut size=std::mem::size_of_val(&actual) as libc::socklen_t;
+        if unsafe{libc::getsockopt(fd,libc::SOL_SOCKET,option,(&mut actual as *mut libc::c_int).cast(),&mut size)}!=0||actual!=expected{
+            return Err(bad("readiness channel must be an inherited Unix stream"))
+        }
+    }
+    if unsafe{libc::fcntl(fd,libc::F_SETFD,libc::FD_CLOEXEC)}!=0{return Err(io::Error::last_os_error())}
+    let socket=unsafe{UnixStream::from_raw_fd(fd)};
+    socket.peer_addr()?;
+    Ok(socket)
+}
+
+pub fn read(mut socket:UnixStream)->io::Result<Ready>{
+    let mut bytes=[0;FRAME+1];
+    let deadline=Instant::now()+TIME;
+    let mut used=0;
+    loop{
+        let time=deadline.saturating_duration_since(Instant::now());
+        if time.is_zero(){return Err(io::ErrorKind::TimedOut.into())}
+        socket.set_read_timeout(Some(time))?;
+        match socket.read(&mut bytes[used..]){
+            Ok(0) if used==FRAME=>return Ready::parse(bytes[..FRAME].try_into().unwrap()),
+            Ok(0)=>return Err(bad("truncated readiness frame")),
+            Ok(n)=>{used+=n;if used>FRAME{return Err(bad("oversized readiness frame"))}}
+            Err(e) if e.kind()==io::ErrorKind::Interrupted=>{},
+            Err(e)=>return Err(e),
+        }
+    }
+}
+
+pub fn write(mut socket:UnixStream,ready:&Ready)->io::Result<()>{
+    socket.set_write_timeout(Some(TIME))?;
+    socket.write_all(&ready.bytes())?;
+    socket.shutdown(Shutdown::Write)
+}
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    #[test]
+    fn single_frame_is_bound_to_scope_listener_and_generation(){
+        let (send,recv)=UnixStream::pair().unwrap();
+        let r=Ready{port:8090,generation:1,scope:[1;32],code:[2;32]};
+        write(send,&r).unwrap();
+        let received=read(recv).unwrap();
+        assert!(received.matches(8090,1,&[1;32]));
+        assert!(!received.matches(8091,1,&[1;32]));
+        assert!(!received.matches(8090,2,&[1;32]));
+        assert!(!received.matches(8090,1,&[3;32]));
+        assert_eq!(received.code,[2;32]);
+        for bad in [r.bytes()[..5].to_vec(),[r.bytes().as_slice(),&[0]].concat()]{
+            let (mut send,recv)=UnixStream::pair().unwrap();
+            send.write_all(&bad).unwrap();
+            send.shutdown(Shutdown::Write).unwrap();
+            assert!(read(recv).is_err());
+        }
+    }
+}
