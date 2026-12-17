@@ -215,3 +215,7 @@ See [TLS rotation](docs/TLS-ROTATION.md) for the administrative `sakerserver tls
 ### Native database multi-pool (automated verification complete)
 
 Indexed per-satellite profiles now support multiple MySQL and PostgreSQL pools in the same PHP process, lazy physical connections and bounded aggregate configured capacity. See the [database manual](docs/manual/php-databases.md). Full functional regression and the unchanged fixed-baseline benchmark retry passed; operational acceptance remains pending. See [STATUS](docs/STATUS.md) for both performance outcomes.
+
+### WordPress support
+
+WordPress runs in Classic mode as an ordinary PHP application; no Tensekai WordPress adapter is required or supported. Earlier ISEKAI adapter experiments are retired and are not a deployment recommendation.

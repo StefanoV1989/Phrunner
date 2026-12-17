@@ -1,7 +1,7 @@
 <?php
 declare(strict_types=1);
 use Tensekai\WordPress\Rest;
-require_once __DIR__.'/../../adapters/wordpress/src/Rest.php';
+require_once __DIR__.'/../../experiments/isekai-memory/retired-wordpress-adapter/src/Rest.php';
 use Tensekai\WordPress\ResidentLifecycle;
 if(getenv('GITHUB_ACTIONS')!=='true'||!isset($tensei_script_input))throw new RuntimeException('CI only');
 [$tensekai_method,$tensekai_uri,$tensekai_body,$tensekai_headers]=$tensei_script_input;

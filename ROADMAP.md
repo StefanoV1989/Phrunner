@@ -1,5 +1,12 @@
 # Tensekai — roadmap and architectural decisions
 
+## Decision 2026-12-18: WordPress Classic only; next framework candidate
+
+The WordPress ISEKAI adapter is retired from the supported adapter directory and its dedicated ISEKAI CI workflows are archived. Stock WordPress continues via Classic, without a plugin or adapter. Classic hosting checks remain. Archived source and the typed CI-only profile are historical research, not a supported installation or production qualification. Do not include WordPress ISEKAI in the final framework comparison. Historical logs and measured results below are retained for reproducibility.
+
+The next privately managed framework candidate uses a local Madosho with `isekai=false` by default; qualification, equivalent lifecycle and measured performance (without response caching) are required before enabling native reuse. Keep private code and benchmarks outside this public repository.
+
+
 Status: experimental, not production ready. Updated 2026-12-16. This is the durable handoff for future chats. Read this file, README, git log and latest Actions results before changing code. Do not restart the design or assume pending features are implemented.
 
 ## Runtime handoff checkpoint (2026-12-17, branch experiment/tensei-z2)

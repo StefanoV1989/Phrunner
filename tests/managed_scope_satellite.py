@@ -21,7 +21,7 @@ def early_recipe():
         h.update(b)
     field(b"tensekai.wordpress.early.recipe.v1")
     for path in (
-        "adapters/wordpress/src/Frontend.php",
+        "experiments/isekai-memory/retired-wordpress-adapter/src/Frontend.php",
         "experiments/isekai-memory/wordpress-early-bootstrap.php",
         "experiments/isekai-memory/wordpress-early-dispatch.php",
     ):

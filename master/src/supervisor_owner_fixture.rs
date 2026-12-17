@@ -82,7 +82,7 @@ fn launch_fixture(
         // Literal-plan descriptors are not passed to this executor. Choose
         // only repository-owned bootstrap code matching the checked recipe.
         for (relative,built) in [
-            ("adapters/wordpress/src/Frontend.php",include_bytes!("../../adapters/wordpress/src/Frontend.php").as_slice()),
+            ("experiments/isekai-memory/retired-wordpress-adapter/src/Frontend.php",include_bytes!("../../experiments/isekai-memory/retired-wordpress-adapter/src/Frontend.php").as_slice()),
             ("experiments/isekai-memory/wordpress-early-bootstrap.php",include_bytes!("../../experiments/isekai-memory/wordpress-early-bootstrap.php").as_slice()),
             ("experiments/isekai-memory/wordpress-early-dispatch.php",include_bytes!("../../experiments/isekai-memory/wordpress-early-dispatch.php").as_slice()),
         ]{

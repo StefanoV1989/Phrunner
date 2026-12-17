@@ -56,10 +56,7 @@ add_action('template_redirect', static function(){
 """)
         madosho = root / "Madosho"
         assert not madosho.exists()
-        prepare = ROOT / "adapters/wordpress/prepare.php"
-        generation = json.loads(sp.check_output([php,"-n",prepare,public], timeout=25))
-        assert generation["adapter"] == "tensekai-wordpress" and generation["iseKaiCertified"] is False
-        assert re.fullmatch(r"[0-9a-f]{64}",generation["generation"])
+        # Stock WordPress: no Tensekai plugin or adapter preparation.
         config = root / "classic.toml"
         config.write_text('[server]\nlisten="127.0.0.1:18080"\nphp_threads=2\n'
                           f'[application]\nroot={json.dumps(str(root))}\npublic="public"\n'

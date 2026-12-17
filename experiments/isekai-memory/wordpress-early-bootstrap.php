@@ -3,7 +3,7 @@ declare(strict_types=1);
 if(getenv('GITHUB_ACTIONS')!=='true')throw new RuntimeException('CI only');
 // Snapshot only generic PHP adapter definitions, before WordPress loads any
 // site config, plugins, themes, user data, options, or external resources.
-require __DIR__.'/../../adapters/wordpress/src/Frontend.php';
+require __DIR__.'/../../experiments/isekai-memory/retired-wordpress-adapter/src/Frontend.php';
 $GLOBALS['tensekai_early_boot']=bin2hex(random_bytes(12));
 function tensei_http_dispatch():array{throw new LogicException('Use script dispatch');}
 function tensei_script_finalize():void{

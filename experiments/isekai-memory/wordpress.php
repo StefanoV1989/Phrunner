@@ -6,7 +6,7 @@ define('TENSEKAI_WORDPRESS_EXPERIMENT',true);
 $_SERVER=['REQUEST_METHOD'=>'GET','REQUEST_URI'=>'/','HTTP_HOST'=>'127.0.0.1:18080','SERVER_NAME'=>'127.0.0.1','SERVER_PORT'=>18080,'SERVER_PROTOCOL'=>'HTTP/1.1','REMOTE_ADDR'=>'127.0.0.1','SCRIPT_NAME'=>'/index.php','PHP_SELF'=>'/index.php','REQUEST_TIME'=>time(),'REQUEST_TIME_FLOAT'=>microtime(true)];
 $_GET=$_POST=$_COOKIE=$_FILES=$_REQUEST=[];
 require getenv('TENSEI_APP').'/wp-load.php';
-require __DIR__.'/../../adapters/wordpress/src/ResidentLifecycle.php';
+require __DIR__.'/../../experiments/isekai-memory/retired-wordpress-adapter/src/ResidentLifecycle.php';
 $GLOBALS['tensekai_wp_boot']=bin2hex(random_bytes(12));
 ResidentLifecycle::seal();
 function tensei_http_dispatch(string $method,string $uri,string $body,array $headers):array{
