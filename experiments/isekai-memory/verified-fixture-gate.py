@@ -1,0 +1,90 @@
+#!/usr/bin/env python3
+"""Exercise the real snapshot gateway, without loading a framework or benchmarking."""
+import http.client
+import json
+import os
+from pathlib import Path
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+
+gateway = str(Path(sys.argv[1]).resolve())
+out = Path(sys.argv[2]).resolve()
+out.mkdir(parents=True, exist_ok=True)
+with tempfile.TemporaryDirectory(prefix="tensei-verified-fixture-") as temp:
+    root = Path(temp)
+    bootstrap = root / "bootstrap.php"
+    bootstrap.write_text(r"""<?php
+file_put_contents(__DIR__.'/bootstrap.log', "boot\n", FILE_APPEND);
+function tensei_http_dispatch(string $method, string $uri, string $body, array $headers): array {
+    static $count = 0;
+    ++$count;
+    file_put_contents(__DIR__.'/effects.log', $body."\n", FILE_APPEND | LOCK_EX);
+    return [200, [['Content-Type','application/json']], json_encode([$method,$body,$count],JSON_THROW_ON_ERROR)];
+}
+""")
+    ini = root / "fixture.ini"
+    ini.write_text("opcache.enable=0\nopcache.enable_cli=0\nsession.auto_start=0\ndisplay_errors=0\nlog_errors=1\n")
+    env = dict(os.environ, PHP_INI_SCAN_DIR="", USE_ZEND_ALLOC="1",
+               TENSEI_BOOTSTRAP=str(bootstrap), TENSEI_REQUIRE_VERIFIED_FIXTURE="1",
+               TENSEI_PHASE_TELEMETRY="0")
+    for name in ("TENSEI_TRACKED_EPOCH", "TENSEI_Z2_PRIME", "TENSEI_DETAIL"):
+        env.pop(name, None)
+
+    def port():
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            return listener.getsockname()[1]
+
+    for mode in ("warm-diagnostic", "disposable", "tracked"):
+        # Legacy/no-reset, fresh and unverified tracked state must not even
+        # execute the fixture bootstrap in this strict run.
+        with (out / f"refused-{mode}.log").open("wb") as log:
+            args = [gateway, str(port()), str(ini), "1"]
+            deny = subprocess.run(args, env=dict(env,TENSEI_RESET_MODE=mode), stdout=log, stderr=subprocess.STDOUT, timeout=20)
+        assert deny.returncode != 0
+        assert "verified fixture requires tracked-verified epoch" in (out / f"refused-{mode}.log").read_text()
+        assert not (root/"bootstrap.log").exists()
+
+    listen = port()
+    positive_log = out / "admitted.log"
+    with positive_log.open("wb") as log:
+        proc = subprocess.Popen([gateway,str(listen),str(ini),"1"],
+                                env=dict(env, TENSEI_RESET_MODE="tracked-verified",TENSEI_TRACKED_EPOCH="1"),
+                                stdout=log, stderr=subprocess.STDOUT)
+        effects = ["first", "second", "third"]
+        try:
+            for _ in range(200):
+                assert proc.poll() is None, positive_log.read_text()
+                if "TENSEI_HTTP_READY" in positive_log.read_text():
+                    break
+                time.sleep(.05)
+            else:
+                raise AssertionError(f"Gateway not ready: {positive_log.read_text()}")
+            for token in effects:
+                conn = http.client.HTTPConnection("127.0.0.1",listen,timeout=10)
+                try:
+                    conn.request("POST","/probe",token)
+                    reply=conn.getresponse()
+                    body=reply.read()
+                    assert reply.status==200 and json.loads(body)==["POST",token,1], (reply.status,body)
+                finally:
+                    conn.close()
+        finally:
+            if proc.poll() is None:
+                proc.send_signal(signal.SIGTERM)
+            try:
+                proc.wait(timeout=20)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+        assert proc.returncode==0, positive_log.read_text()
+    text=positive_log.read_text()
+    assert "TENSEI_VERIFIED_FIXTURE_READY owner=0" in text
+    assert "TENSEI_EPOCH_SELFTEST_OK" in text and "TENSEI_HTTP_DRAINED owners=1" in text
+    assert (root/"bootstrap.log").read_text().splitlines()==["boot"]
+    assert (root/"effects.log").read_text().splitlines()==effects
+print("TENSEI_VERIFIED_FIXTURE_OK: sealed baseline used, state restored, one effect per POST")

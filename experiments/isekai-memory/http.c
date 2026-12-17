@@ -12,7 +12,7 @@ typedef struct {
 static _Thread_local uint64_t http_requests,http_dispatch,http_reset;
 static _Thread_local uint64_t http_prepare,http_execute,http_marshal;
 static _Thread_local uint64_t fault_samples,dispatch_minor,dispatch_major,reset_minor,reset_major;
-static _Thread_local bool warm_diagnostic,disposable;
+static _Thread_local bool warm_diagnostic,disposable,verified_fixture_required,verified_fixture_ready;
 static _Thread_local int diag_cost=-1;
 static _Thread_local arena diag_shadow;
 static _Thread_local unsigned char *diag_src,*diag_dst;
@@ -84,7 +84,15 @@ int tensei_owner_init(uint32_t owner){
     light_verify=(block_reset||bulk_reset)&&getenv("TENSEI_GATE_ONLY")&&!strcmp(getenv("TENSEI_GATE_ONLY"),"1");
     tracked_reset=mode&&(!strcmp(mode,"tracked")||!strcmp(mode,"tracked-verified"));
     tracked_verify=mode&&!strcmp(mode,"tracked-verified");
+    const char *require_verified=getenv("TENSEI_REQUIRE_VERIFIED_FIXTURE");
+    CHECK(!require_verified||!strcmp(require_verified,"1"),"invalid verified fixture setting");
+    verified_fixture_required=require_verified!=NULL;
+    verified_fixture_ready=false;
     epoch_config();
+    /* Reject unsupported modes before any application bootstrap. This
+     * integration gate is CI-only, not a user-facing activation flag. */
+    if(verified_fixture_required)
+        CHECK(tracked_verify&&epoch_k,"verified fixture requires tracked-verified epoch");
     if(phase_enabled&&epoch_k){phases=calloc(64*epoch_k,sizeof(*phases));CHECK(phases,"phase telemetry allocation");}
     resident_reset=tracked_reset||block_reset||bulk_reset||(mode&&!strcmp(mode,"resident"));
     warm_diagnostic=mode&&!strcmp(mode,"warm-diagnostic");
@@ -103,6 +111,16 @@ int tensei_owner_init(uint32_t owner){
         SG(options)|=SAPI_OPTION_NO_CHDIR;
         CHECK(php_request_startup()==SUCCESS,"HTTP owner root startup");
         create_with_boot(0,"require getenv('TENSEI_BOOTSTRAP');","tensei_http_dispatch");
+    }
+    if(verified_fixture_required){
+        const arena *a=&worlds[0];
+        const int required=F_SEAL_WRITE|F_SEAL_GROW|F_SEAL_SHRINK|F_SEAL_SEAL;
+        const int seals=fcntl(a->fd,F_GET_SEALS);
+        CHECK(seals>=0&&(seals&required)==required&&a->resident_image&&a->image_len&&
+              a->tsrm_image&&a->gc_image&&a->uffd>=0&&a->pagemap>=0&&
+              a->epoch_seen&&a->epoch_now&&a->epoch_words,"verified fixture snapshot not ready");
+        verified_fixture_ready=true;
+        fprintf(stderr,"TENSEI_VERIFIED_FIXTURE_READY owner=%u\n",owner);
     }
     if(diag_cost>=0){
         arena *a=&worlds[0];
@@ -132,6 +150,7 @@ int tensei_owner_init(uint32_t owner){
 }
 static void span_string(zval *z,span s){ZVAL_STRINGL(z,(const char*)s.ptr,s.len);}
 int tensei_http_request(span method,span uri,span body,const http_header *headers,size_t n,http_reply *out,uint32_t window){
+    CHECK(!verified_fixture_required||verified_fixture_ready,"verified fixture not admitted");
     CHECK(window<64,"window bounds");window_metrics *wm=&windows[window];
     arena *a=&worlds[0];
     zval fresh_callable;
