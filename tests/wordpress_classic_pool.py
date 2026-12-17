@@ -191,7 +191,11 @@ def run_pool_screen(root,public,identities,out):
     before="require_once ABSPATH.'wp-settings.php';"
     assert original.count(before)==1
     config_php.write_text(original.replace(before,"if(isset($_GET['tk_wp_profile'])) { $GLOBALS['tk_wp_profile_start']=hrtime(true); define('SAVEQUERIES',true); }\n"+before))
-    ini=root/"pool-screen.ini";ini.write_text(POLICY)
+    # The normal gateway rejects PHP INI files inside the application root.
+    ini=(dest/"pool-screen.ini").resolve()
+    assert not ini.is_relative_to(root.resolve())
+    ini.write_text(POLICY)
+    ini.chmod(0o600)
     config=root/"pool-screen.toml"
     config.write_text('[server]\nlisten="127.0.0.1:18080"\nphp_threads=4\n'
                        f'[application]\nroot={json.dumps(str(root))}\npublic="public"\n'
