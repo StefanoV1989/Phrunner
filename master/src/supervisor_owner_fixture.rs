@@ -1,6 +1,6 @@
 //! This test-only launcher is compiled inside the real supervisor module.
 //! It owns a known CI Zend child, never reads site PHP and never routes traffic.
-use crate::fixture_readiness::{self, ExpectedOwner};
+use crate::fixture_readiness::{AttestedOwner, ExpectedOwner, PinnedOwner};
 use super::{buffer_owner_offer, PendingOwnerInput};
 use std::{
     fs::{self, DirBuilder, File},
@@ -133,8 +133,10 @@ struct Spawned {
 impl Spawned {
     fn verify(self)->io::Result<Verified>{
         let mut child=self;
-        wait_for_receipt(&child.listener,&mut child.child,&child.expect)?;
-        Ok(Verified(child))
+        let pinned=PinnedOwner::pin(child.expect,child.data.clone())?;
+        let receipt=wait_for_receipt(&child.listener,&mut child.child)?;
+        let owner=pinned.attest(receipt)?;
+        Ok(Verified(child,owner))
     }
     fn stop(&mut self)->io::Result<()>{
         if self.child.try_wait()?.is_none(){self.child.kill()?;}
@@ -145,16 +147,14 @@ impl Spawned {
 impl Drop for Spawned{
     fn drop(&mut self){let _=self.stop();}
 }
-struct Verified(Spawned);
+struct Verified(Spawned,AttestedOwner);
 impl Verified{
     fn post(&self,body:&str,state:serde_json::Value)->io::Result<()>{
-        fixture_post(&self.0.data,&self.0.expect,body,state)
+        fixture_post(self.1.connect()?,body,state)
     }
 }
 
-fn fixture_post(path: &Path, owner: &ExpectedOwner, body: &str, state:serde_json::Value) -> io::Result<()> {
-    let mut stream = UnixStream::connect(path)?;
-    fixture_readiness::require_owner_peer(&stream, owner)?;
+fn fixture_post(mut stream: UnixStream, body: &str, state:serde_json::Value) -> io::Result<()> {
     stream.set_read_timeout(Some(Duration::from_secs(2)))?;
     stream.set_write_timeout(Some(Duration::from_secs(2)))?;
     write!(stream, "POST /probe/ HTTP/1.1\r\nHost: fixture.test\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body)?;
@@ -172,20 +172,14 @@ fn fixture_post(path: &Path, owner: &ExpectedOwner, body: &str, state:serde_json
     Ok(())
 }
 
-fn wait_for_receipt(listener: &UnixListener, child: &mut Child, expect: &ExpectedOwner) -> io::Result<()> {
+fn wait_for_receipt(listener: &UnixListener, child: &mut Child) -> io::Result<UnixStream> {
     let limit = Instant::now() + Duration::from_secs(25);
     while Instant::now() < limit {
         if child.try_wait()?.is_some() {
             return Err(io::Error::other("native owner exited before readiness"));
         }
         match listener.accept() {
-            Ok((peer, _)) => {
-                fixture_readiness::read_from_owner(peer, expect)?;
-                if child.try_wait()?.is_some() {
-                    return Err(io::Error::other("native owner exited during readiness"));
-                }
-                return Ok(());
-            }
+            Ok((peer, _)) => return Ok(peer),
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => thread::sleep(Duration::from_millis(20)),
             Err(e) => return Err(e),
         }
@@ -281,8 +275,7 @@ fn wordpress_early_adapter_attested_before_site_boot(){
 }
 
 fn wp_http(worker:&Verified, target:&str, headers:&str)->io::Result<(u16,String,String)>{
-    let mut sock=UnixStream::connect(&worker.0.data)?;
-    fixture_readiness::require_owner_peer(&sock,&worker.0.expect)?;
+    let mut sock=worker.1.connect()?;
     sock.set_read_timeout(Some(Duration::from_secs(10)))?;
     sock.set_write_timeout(Some(Duration::from_secs(5)))?;
     write!(sock,"GET {target} HTTP/1.1\r\nHost: fixture.test\r\n{headers}Connection: close\r\n\r\n")?;
@@ -422,7 +415,8 @@ fn mixed_wordpress(worker:&mut Verified,app:&Path,dir:&Path,outputs:&Path)->io::
     }
     let before=shutdown_total()?;
     worker.0.stop()?;
-    if chosen_get(worker,"/",false).is_ok()||shutdown_total()?!=before{
+    let failure=chosen_get(worker,"/",false).err().ok_or_else(||io::Error::other("retired Isekai owner accepted traffic"))?;
+    if failure.to_string()!="native owner is no longer live"||shutdown_total()?!=before{
         return Err(io::Error::other("retired Isekai dispatch was retried or produced an effect"));
     }
     let (status,head,_)=chosen_get(worker,"/wp-login.php",false)?;

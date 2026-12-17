@@ -4,7 +4,8 @@
 use std::{
     io::{self, Read, Write},
     net::Shutdown,
-    os::{fd::{AsRawFd, FromRawFd, RawFd},unix::net::UnixStream},
+    os::{fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},unix::net::UnixStream},
+    path::PathBuf,
     time::{Duration,Instant},
 };
 
@@ -133,6 +134,55 @@ pub fn read_from_owner(socket: UnixStream, expected: &ExpectedOwner) -> io::Resu
         return Err(bad("readiness receipt does not match launch"));
     }
     Ok(receipt)
+}
+
+
+/// A launcher pins the child before waiting for its readiness. Keeping the
+/// pidfd alive prevents reusing a recycled PID as proof of a live owner.
+pub struct PinnedOwner {
+    expected: ExpectedOwner,
+    life: OwnedFd,
+    socket: PathBuf,
+}
+
+impl PinnedOwner {
+    pub fn pin(expected: ExpectedOwner, socket: PathBuf) -> io::Result<Self> {
+        let pid = i32::try_from(expected.pid).ok().filter(|pid| *pid > 0)
+            .ok_or_else(|| bad("invalid launched owner PID"))?;
+        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
+        if fd < 0 { return Err(io::Error::last_os_error()); }
+        let life = unsafe { OwnedFd::from_raw_fd(fd as RawFd) };
+        Ok(Self { expected, life, socket })
+    }
+
+    fn require_live(&self) -> io::Result<()> {
+        let mut poll = libc::pollfd { fd: self.life.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+        if unsafe { libc::poll(&mut poll, 1, 0) } != 0 {
+            return Err(bad("native owner is no longer live"));
+        }
+        Ok(())
+    }
+
+    pub fn attest(self, receipt: UnixStream) -> io::Result<AttestedOwner> {
+        self.require_live()?;
+        read_from_owner(receipt, &self.expected)?;
+        self.require_live()?;
+        Ok(AttestedOwner(self))
+    }
+}
+
+/// Unlike a pending offer or a raw socket path, this value proves that a
+/// specific live child returned the expected generation-bound receipt.
+pub struct AttestedOwner(PinnedOwner);
+
+impl AttestedOwner {
+    pub fn connect(&self) -> io::Result<UnixStream> {
+        self.0.require_live()?;
+        let stream = UnixStream::connect(&self.0.socket)?;
+        require_owner_peer(&stream, &self.0.expected)?;
+        self.0.require_live()?;
+        Ok(stream)
+    }
 }
 
 pub fn write(mut socket:UnixStream,ready:&Ready)->io::Result<()>{
