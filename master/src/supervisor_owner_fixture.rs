@@ -318,7 +318,10 @@ fn compare_wordpress_http(worker:&Verified,outputs:&Path)->io::Result<()>{
         }
     }
     for (path,headers) in [("/wp-admin/",""),("/__sandbox/frontend","Cookie: ci_demo=1\r\n"),
-        ("/__sandbox/frontend","Authorization: Bearer fixture\r\n")]{
+        ("/__sandbox/frontend","Authorization: Bearer fixture\r\n"),
+        ("/__sandbox/frontend?rest_route=%2Fwp%2Fv2%2Fposts",""),
+        ("/__sandbox/frontend?s=one&s=two",""),
+        ("/__sandbox/frontend","Range: bytes=0-10\r\n")]{
         if wp_http(worker,path,headers)?.0!=404{return Err(io::Error::other("unqualified request was not rejected by the fixture"))}
     }
     let sql=Command::new("docker").args(["exec","tensekai-wp-ci-db","mysql","-h127.0.0.1","-P13306",

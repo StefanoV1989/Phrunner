@@ -7,6 +7,8 @@ mod shutdown;
 #[path="../../../../src/fixture_readiness.rs"]
 #[allow(dead_code)]
 mod fixture_readiness;
+#[path="../../../../src/wordpress_early_http.rs"]
+mod wordpress_early_http;
 const CAP:usize=128;
 #[repr(C)]
 #[derive(Clone,Copy)]
@@ -36,8 +38,14 @@ impl VerifiedMount {
     fn admits(self,req:&Request)->bool {
         match self{
             Self::Literal=>req.method()==axum::http::Method::POST&&req.uri().path()=="/probe/"&&req.uri().query().is_none(),
-            Self::WordPressEarly=>req.method()==axum::http::Method::GET&&req.uri().path()=="/__sandbox/frontend"&&
-                !["cookie","authorization","x-wp-nonce"].iter().any(|key|req.headers().contains_key(*key)),
+            Self::WordPressEarly=>{
+                if req.uri().path()!="/__sandbox/frontend"{return false}
+                let headers=req.headers();
+                let needs_classic=["cookie","authorization","x-wp-nonce","range","if-none-match","if-modified-since","transfer-encoding"]
+                    .iter().any(|key|headers.contains_key(*key))
+                    ||headers.get_all("content-length").iter().any(|v|v.as_bytes()!=b"0");
+                wordpress_early_http::eligible(req.method().as_str(),"/",req.uri().query(),needs_classic)
+            },
         }
     }
 }

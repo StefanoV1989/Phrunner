@@ -12,6 +12,7 @@ on:
       - 'src/managed_scope_wire.rs'
       - 'src/managed_plan_wire.rs'
       - 'src/deployment_scope.rs'
+      - 'src/wordpress_early_http.rs'
       - 'master/src/supervisor.rs'
       - 'src/admission_shadow.rs'
       - 'src/http_cache.rs'
@@ -30,6 +31,8 @@ jobs:
         run: |
           rustc --edition=2021 --test -D warnings experiments/isekai-memory/entrypoint-admission.rs -o "$RUNNER_TEMP/entrypoint-admission-tests"
           "$RUNNER_TEMP/entrypoint-admission-tests"
+          rustc --edition=2021 --test -D warnings src/wordpress_early_http.rs -o "$RUNNER_TEMP/wordpress-http-policy-tests"
+          "$RUNNER_TEMP/wordpress-http-policy-tests"
 
   observer:
     name: Targeted Madosho observer and stale deploy fence
