@@ -9,6 +9,11 @@ mod admission_scope;
 mod managed_scope_wire;
 #[path="../../src/managed_plan_wire.rs"]
 mod managed_plan_wire;
+// Shared readiness validator, built and tested with the actual supervisor;
+// not wired to a production owner or exposed to a request path.
+#[allow(dead_code)]
+#[path="../../src/fixture_readiness.rs"]
+mod fixture_readiness;
 // Process-manager foundation; executor/control plane wired in subsequent batches.
 #[allow(dead_code)]
 mod process_manager;

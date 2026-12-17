@@ -62,3 +62,4 @@ jobs:
           cargo test --manifest-path master/Cargo.toml --target-dir target/master-scope admission_scope::
           cargo test --manifest-path master/Cargo.toml --target-dir target/master-scope managed_scope_wire::
           cargo test --manifest-path master/Cargo.toml --target-dir target/master-scope managed_plan_wire::
+          cargo test --manifest-path master/Cargo.toml --target-dir target/master-scope fixture_readiness::

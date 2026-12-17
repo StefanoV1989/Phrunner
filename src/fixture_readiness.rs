@@ -4,7 +4,7 @@
 use std::{
     io::{self, Read, Write},
     net::Shutdown,
-    os::{fd::{FromRawFd, RawFd},unix::net::UnixStream},
+    os::{fd::{AsRawFd, FromRawFd, RawFd},unix::net::UnixStream},
     time::{Duration,Instant},
 };
 
@@ -91,6 +91,45 @@ pub fn read(mut socket:UnixStream)->io::Result<Ready>{
     }
 }
 
+/// Identity of a child selected by the launcher, never learned from the
+/// readiness bytes. This must be a fresh connection made by that child:
+/// SO_PEERCRED on a socketpair would identify the pair's creator instead.
+#[derive(Clone, Copy)]
+pub struct ExpectedOwner {
+    pub pid: u32,
+    pub uid: u32,
+    pub gid: u32,
+    pub port: u16,
+    pub generation: u64,
+    pub scope: [u8; 32],
+    pub code: [u8; 32],
+}
+
+pub fn read_from_owner(socket: UnixStream, expected: &ExpectedOwner) -> io::Result<Ready> {
+    let mut peer: libc::ucred = unsafe { std::mem::zeroed() };
+    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    let result = unsafe {
+        libc::getsockopt(socket.as_raw_fd(), libc::SOL_SOCKET, libc::SO_PEERCRED,
+            (&mut peer as *mut libc::ucred).cast(), &mut len)
+    };
+    if result != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if len as usize != std::mem::size_of::<libc::ucred>()
+        || peer.pid <= 0 || peer.pid as u32 != expected.pid
+        || peer.uid != expected.uid || peer.gid != expected.gid
+    {
+        return Err(bad("readiness sender is not the launched owner"));
+    }
+    let receipt = read(socket)?;
+    if receipt.pid != expected.pid || receipt.code != expected.code
+        || !receipt.matches(expected.port, expected.generation, &expected.scope)
+    {
+        return Err(bad("readiness receipt does not match launch"));
+    }
+    Ok(receipt)
+}
+
 pub fn write(mut socket:UnixStream,ready:&Ready)->io::Result<()>{
     socket.set_write_timeout(Some(TIME))?;
     socket.write_all(&ready.bytes())?;
@@ -116,6 +155,37 @@ mod tests{
             send.write_all(&bad).unwrap();
             send.shutdown(Shutdown::Write).unwrap();
             assert!(read(recv).is_err());
+        }
+    }
+
+    #[test]
+    fn owner_identity_is_checked_before_read_and_frame_must_match_launch() {
+        let expected = ExpectedOwner {
+            pid: std::process::id(),
+            uid: unsafe { libc::geteuid() },
+            gid: unsafe { libc::getegid() },
+            port: 8123,
+            generation: 7,
+            scope: [5; 32],
+            code: [6; 32],
+        };
+        // Self-pair here tests a known kernel identity; real child acceptance
+        // uses a fresh Unix connection as exercised in the native fixture.
+        let (_peer, reader) = UnixStream::pair().unwrap();
+        let wrong = ExpectedOwner { pid: 0, ..expected };
+        assert_eq!(read_from_owner(reader, &wrong).err().unwrap().to_string(),
+                   "readiness sender is not the launched owner");
+        for changed in [false, true] {
+            let (sender, reader) = UnixStream::pair().unwrap();
+            let frame = Ready {
+                pid: expected.pid,
+                port: expected.port,
+                generation: expected.generation,
+                scope: expected.scope,
+                code: if changed { [7; 32] } else { expected.code },
+            };
+            write(sender, &frame).unwrap();
+            assert_eq!(read_from_owner(reader, &expected).is_ok(), !changed);
         }
     }
 }
