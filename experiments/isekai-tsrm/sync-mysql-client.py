@@ -82,6 +82,25 @@ with tempfile.TemporaryDirectory() as td:
                 if jit!='disable':
                     assert any(r['accel']['jit']['buffer_free']<r['accel']['jit']['buffer_size'] for r in rows),rows
             assert call('bad')=={'rejected':True}
+            wait_probe=os.environ.get('ISEKAI_MYSQL_FIBER_GATE')
+            if wait_probe is not None:
+                assert owners==1 and wait_probe in ('0','1')
+                assert env.get('PHRUNNER_NATIVE_MYSQL_FIBER_WAIT')==wait_probe
+                with concurrent.futures.ThreadPoolExecutor(max_workers=1) as ex:
+                    slow=ex.submit(call,'sql-wait',801)
+                    wait_for(lambda:marker(801,'query').exists(),1.0)
+                    slow_id=int(marker(801,'query').read_text())
+                    start=time.monotonic()
+                    fast=call('clean',802)
+                    elapsed=time.monotonic()-start
+                    fast_first=not slow.done()
+                    assert slow.result()['pid']==slow_id
+                    if wait_probe=='1':
+                        assert fast_first and fast['pid']!=slow_id and elapsed<0.65,(fast,slow_id,elapsed)
+                    else:
+                        assert not fast_first and elapsed>=0.60,(fast,slow_id,elapsed)
+                    print(f'ISEKAI_MYSQL_WIRE_FIBER_PROOF enabled={wait_probe} fast_first={fast_first} fast_ms={elapsed*1000:.1f}',flush=True)
+
             # Two worlds retain distinct leases through suspension. A third
             # must fail fast rather than block the owner that can release it.
             with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ex:

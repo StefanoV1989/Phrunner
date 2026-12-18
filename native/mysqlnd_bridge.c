@@ -50,7 +50,43 @@ static bool scoped_mysqli_call(void){
 static ssize_t native_write(php_stream *s,const char *p,size_t n) {
     return pr_mysql_native_write(s->abstract,(const uint8_t *)p,n);
 }
+#include "Zend/zend_fibers.h"
+#include "Zend/zend_interfaces.h"
+#include <stdlib.h>
+
+extern int pr_mysql_native_wait_probe(void *);
+extern void pr_mysql_native_wait_cancel(void *);
+
+/* Scheduler-owned Fiber only. Never suspend a nested application Fiber,
+ * Classic execution, bootstrap, or a cancellation unwind. */
+static _Thread_local zend_fiber *mysql_wait_owner;
+static _Thread_local int mysql_wait_enabled=-1;
+void pr_mysql_wait_scope(zend_fiber *owner){
+    if(mysql_wait_enabled<0){
+        const char *mode=getenv("PHRUNNER_NATIVE_MYSQL_FIBER_WAIT");
+        mysql_wait_enabled=mode && strcmp(mode,"1")==0;
+    }
+    mysql_wait_owner=owner;
+}
+
 static ssize_t native_read(php_stream *s,char *p,size_t n) {
+    // The scheduler retains the world and its exclusive physical lease.
+    if(n && mysql_wait_enabled==1 && mysql_wait_owner && !EG(exception)
+        && EG(active_fiber)==mysql_wait_owner && !zend_fiber_switch_blocked()){
+        while(pr_mysql_native_wait_probe(s->abstract)){
+            zval delay, resumed;
+            ZVAL_LONG(&delay,2);
+            ZVAL_UNDEF(&resumed);
+            zend_call_method_with_1_params(NULL,zend_ce_fiber,NULL,"suspend",&resumed,&delay);
+            const bool ok=Z_TYPE(resumed)==IS_TRUE && !EG(exception);
+            if(!Z_ISUNDEF(resumed)) zval_ptr_dtor(&resumed);
+            if(!ok){
+                pr_mysql_native_wait_cancel(s->abstract);
+                s->eof=1;
+                return -1;
+            }
+        }
+    }
     ssize_t k=pr_mysql_native_read(s->abstract,(uint8_t *)p,n);
     if(k<=0) s->eof=1;
     return k;

@@ -3559,6 +3559,7 @@ static void pr_fixed32_warm_finish_selected(pr_fixed32_slot *s,int success,const
 /* Return bounded positive timer delay or 0 when native cleanup completed.
  * The retained scheduler Fiber is destroyed before the original Warm
  * retained-fiber and snapshot guards. No exception may escape to Rust. */
+extern void pr_mysql_wait_scope(zend_fiber *owner);
 static int pr_fixed32_warm_step(pr_fixed32_slot *s,int start,int cancel){
     zval result,arg,ignored;
     ZVAL_UNDEF(&result);ZVAL_UNDEF(&arg);ZVAL_UNDEF(&ignored);
@@ -3570,7 +3571,10 @@ static int pr_fixed32_warm_step(pr_fixed32_slot *s,int start,int cancel){
         if(start){
             object_init_ex(&s->warm_fiber,zend_ce_fiber);
             zend_call_method_with_1_params(Z_OBJ(s->warm_fiber),zend_ce_fiber,NULL,"__construct",&ignored,&persistent_dispatch);
-            if(!EG(exception))zend_call_method_with_1_params(Z_OBJ(s->warm_fiber),zend_ce_fiber,NULL,"start",&result,&persistent_handler);
+            if(!EG(exception)){
+                pr_mysql_wait_scope((zend_fiber *)Z_OBJ(s->warm_fiber));
+                zend_call_method_with_1_params(Z_OBJ(s->warm_fiber),zend_ce_fiber,NULL,"start",&result,&persistent_handler);
+            }
         }else if(cancel){
             zend_throw_exception(zend_ce_exception,"Isekai request cancelled",0);
             F32_CHECK(EG(exception),"warm cancellation exception");
@@ -3578,8 +3582,10 @@ static int pr_fixed32_warm_step(pr_fixed32_slot *s,int start,int cancel){
             zend_call_method_with_1_params(Z_OBJ(s->warm_fiber),zend_ce_fiber,NULL,"throw",&result,&arg);
         }else{
             ZVAL_TRUE(&arg);
+            pr_mysql_wait_scope((zend_fiber *)Z_OBJ(s->warm_fiber));
             zend_call_method_with_1_params(Z_OBJ(s->warm_fiber),zend_ce_fiber,NULL,"resume",&result,&arg);
         }
+        pr_mysql_wait_scope(NULL);
         zend_fiber *fiber=(zend_fiber *)Z_OBJ(s->warm_fiber);
         if(fiber->context.status==ZEND_FIBER_STATUS_SUSPENDED){
             F32_CHECK(!EG(exception)&&!cancel&&Z_TYPE(result)==IS_LONG&&Z_LVAL(result)>0&&Z_LVAL(result)<=2000,"warm suspension contract");
@@ -3595,6 +3601,7 @@ static int pr_fixed32_warm_step(pr_fixed32_slot *s,int start,int cancel){
         if(!Z_ISUNDEF(ignored))zval_ptr_dtor(&ignored);
         if(!Z_ISUNDEF(result))zval_ptr_dtor(&result);
     } zend_catch { F32_CHECK(0,"warm dispatch bailout"); } zend_end_try();
+    pr_mysql_wait_scope(NULL);
     pr_phase_end(PR_PHASE_DISPATCH,phase);
     if(!wait)pr_fixed32_warm_finish_selected(s,good,cancel?"disconnect":"dispatch");
     else F32_CHECK(SG(server_context)==&s->context&&!EG(current_execute_data)&&!EG(active_fiber),"warm suspended root boundary");

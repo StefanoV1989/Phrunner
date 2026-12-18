@@ -226,6 +226,17 @@ impl Lease{
         if result.is_ok(){self.poisoned=false}
         (result,usize::from(waited))
     }
+    // Check readiness without consuming bytes or moving the exclusive lease.
+    pub(super) fn wait_probe(&self)->bool{
+        let Some(reader)=self.poll_reader.as_ref() else{return false};
+        let Some(back)=self.back.as_ref() else{return false};
+        if self.poisoned || self.phase==Phase::Idle || self.phase==Phase::Quit
+            || self.offset<self.reply.0.len() || !reader.empty() || !back.io.buffer().is_empty()
+            || self.deadline.is_none_or(|d|Instant::now()>=d){return false}
+        let mut p=libc::pollfd{fd:back.io.get_ref().as_raw_fd(),events:libc::POLLIN,revents:0};
+        // Calling thread exclusively owns the descriptor; zero timeout.
+        unsafe{libc::poll(&mut p,1,0)==0}
+    }
     pub(super) fn close(mut self,rt:&tokio::runtime::Handle,failed:bool){
         if self.sampled{finish(Some(&self.pool.profile.phases[2]),self.session_start.take());}
         // Only a fully consumed, explicitly closed logical session can be reset

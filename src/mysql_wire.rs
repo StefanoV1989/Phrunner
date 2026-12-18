@@ -771,6 +771,17 @@ fn ffi_measure(s:&NativeStream,start:Option<Instant>,index:usize,n:usize){
     }
 }
 #[no_mangle]
+pub unsafe extern "C" fn pr_mysql_native_wait_probe(handle:*mut std::ffi::c_void)->i32{
+    if handle.is_null(){return 0}
+    let s=unsafe{&*handle.cast::<NativeStream>()};
+    if s.failed{return 0}
+    match &s.io {NativeIo::Physical(lease)=>i32::from(lease.wait_probe()),NativeIo::Duplex(_)=>0}
+}
+#[no_mangle]
+pub unsafe extern "C" fn pr_mysql_native_wait_cancel(handle:*mut std::ffi::c_void){
+    if !handle.is_null(){unsafe{&mut *handle.cast::<NativeStream>()}.failed=true;}
+}
+#[no_mangle]
 pub unsafe extern "C" fn pr_mysql_native_read(handle:*mut std::ffi::c_void,buf:*mut u8,n:usize)->isize{
     if n==0{return 0} if handle.is_null()||buf.is_null()||n>MAX_PACKET+4{return -1}
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(||{
