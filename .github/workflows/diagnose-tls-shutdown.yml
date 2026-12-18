@@ -1,0 +1,79 @@
+name: Diagnose packaged ISEKAI TLS shutdown corruption
+on:
+  push:
+    branches: [diagnostic/tls-shutdown]
+    paths: ['.github/workflows/diagnose-tls-shutdown.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  reproduce:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        perturb: [0, 93, 165]
+    env:
+      TENSEKAI_TEST_CORE_DEFAULT: '1'
+      TENSEKAI_TEST_TRANSPORT: tls
+      ISEKAI_HTTP_EPOCH_GATE: '1'
+      ISEKAI_QUALIFY_K128: '1'
+      SAKER_TRACE_WARM_SHUTDOWN: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: de984b17b2d2a168944b11d0f2cab7e83e9f9d62
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: consolidated-release-package
+          run-id: 50372206842
+          github-token: ${{ github.token }}
+          path: release
+      - name: Install runtime and debugger
+        run: |
+          sudo apt-get -o Acquire::Retries=3 update
+          bash scripts/ci-noble-libpq.sh
+          sudo apt-get install -y gdb openssl libxml2-dev libssl-dev libcurl4-openssl-dev libonig-dev libicu-dev libpq-dev libzip-dev libjpeg-dev libpng-dev libfreetype6-dev libsodium-dev libsqlite3-dev zlib1g-dev
+      - name: Verify exact packaged revision
+        run: |
+          set -euo pipefail
+          (cd release && sha256sum -c phrunner-linux-x86_64.tar.gz.sha256)
+          tar -C release -xzf release/phrunner-linux-x86_64.tar.gz
+          (cd release/phrunner-linux-x86_64 && sha256sum -c release-manifest.sha256)
+          grep -Fq de984b17b2d2a168944b11d0f2cab7e83e9f9d62 release/phrunner-linux-x86_64/release-manifest.json
+      - name: Reproduce native shutdown with full cleanup and capture failure backtrace
+        env:
+          MALLOC_PERTURB_: ${{ matrix.perturb }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/tensekai-crash" results
+          old_pattern="$(cat /proc/sys/kernel/core_pattern)"
+          trap 'sudo sysctl -w "kernel.core_pattern=$old_pattern" >/dev/null; rm -rf -- "$RUNNER_TEMP/tensekai-crash"' EXIT
+          sudo sysctl -w "kernel.core_pattern=$RUNNER_TEMP/tensekai-crash/core.%e.%p"
+          ulimit -c unlimited
+          export TENSEKAI_TEST_MASTER="$PWD/release/phrunner-linux-x86_64/phrunner-master"
+          binary="$PWD/release/phrunner-linux-x86_64/phrunner"
+          set +e
+          timeout 300s python3 -u experiments/isekai-tsrm/accelerator-client.py "$binary" 1 tracing | tee results/deployment.log
+          rc=${PIPESTATUS[0]}
+          set -e
+          if (( rc != 0 )); then
+            shopt -s nullglob
+            cores=("$RUNNER_TEMP"/tensekai-crash/core.phrunner.*)
+            for core in "${cores[@]}"; do
+              gdb -nx -batch -ex 'set pagination off' -ex 'set print frame-arguments none' -ex 'info threads' -ex 'thread apply all bt 40' "$binary" "$core" 2>&1 | tee -a results/backtrace.txt || true
+              rm -f -- "$core"
+            done
+            if (( ${#cores[@]} == 0 )); then echo 'No server core file captured' | tee results/backtrace.txt; fi
+            exit "$rc"
+          fi
+          grep -q TENSEKAI_HTTP_K128_GATE_OK results/deployment.log
+          grep -q 'TENSEKAI_NATIVE_TRANSPORT_GATE_OK transport=tls' results/deployment.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: tls-shutdown-diagnostic-${{ matrix.perturb }}
+          path: results
+          if-no-files-found: warn
