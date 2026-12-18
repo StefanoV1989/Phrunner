@@ -1,0 +1,93 @@
+name: AddressSanitizer native TLS shutdown diagnosis
+on:
+  push:
+    branches: [diagnostic/tls-shutdown]
+    paths: ['.github/workflows/diagnose-tls-asan.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  native-asan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    env:
+      ISEKAI_QUALIFY_K128: '1'
+      TENSEKAI_TEST_CORE_DEFAULT: '1'
+      TENSEKAI_TEST_TRANSPORT: tls
+      ISEKAI_HTTP_EPOCH_GATE: '1'
+      SAKER_TRACE_WARM_SHUTDOWN: '1'
+      # Focus on invalid access/free. All actual PHP/Zend cleanup and gate
+      # assertions remain active; this is not a release or performance build.
+      ASAN_OPTIONS: 'detect_leaks=0:halt_on_error=1:abort_on_error=1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: de984b17b2d2a168944b11d0f2cab7e83e9f9d62
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: pgo-evidence
+          run-id: 50372206842
+          github-token: ${{ github.token }}
+          path: evidence
+      - name: Install pinned SDK toolchain
+        run: |
+          sudo apt-get -o Acquire::Retries=3 update
+          bash scripts/ci-noble-libpq.sh
+          sudo apt-get install -y build-essential pkg-config autoconf bison re2c curl xz-utils libxml2-dev libssl-dev libcurl4-openssl-dev libonig-dev libicu-dev libpq-dev libzip-dev libjpeg-dev libpng-dev libfreetype6-dev libsodium-dev libsqlite3-dev zlib1g-dev
+      - name: Build the same patched PHP with AddressSanitizer
+        run: |
+          set -euo pipefail
+          mkdir -p results "$RUNNER_TEMP/php-asan"
+          cd "$RUNNER_TEMP/php-asan"
+          curl -fL --retry 3 https://www.php.net/distributions/php-8.5.13.tar.xz -o php.tar.xz
+          echo '607602acaf0c3061818e9916ec44a058e8b3d43959a83862b9cd3ec7bf5b785f  php.tar.xz' | sha256sum -c -
+          tar -xf php.tar.xz
+          cd php-8.5.13
+          python3 "$GITHUB_WORKSPACE/experiments/isekai-tsrm/patch.py" "$PWD"
+          python3 "$GITHUB_WORKSPACE/experiments/isekai-memory/patch.py" "$PWD"
+          python3 "$GITHUB_WORKSPACE/scripts/patch-mysqlnd-handle.py" "$PWD"
+          prefix="$RUNNER_TEMP/php-asan/sdk"
+          CFLAGS="-O1 -g -fsanitize=address -fno-omit-frame-pointer" LDFLAGS="-fsanitize=address" \
+            ./configure --prefix="$prefix" --enable-zts --enable-embed=static --disable-cgi --without-pear \
+            --with-config-file-path="$prefix/etc" --with-config-file-scan-dir="$prefix/etc/conf.d" \
+            --with-openssl --with-curl --with-zlib --enable-mbstring --enable-bcmath --enable-intl \
+            --with-mysqli=mysqlnd --with-pdo-mysql=mysqlnd --with-pdo-pgsql --with-pgsql \
+            --with-zip --enable-gd --with-jpeg --with-freetype --with-sodium --enable-exif --enable-sockets
+          make -j"$(nproc)" > "$GITHUB_WORKSPACE/results/php-asan-build.log" 2>&1 || { tail -100 "$GITHUB_WORKSPACE/results/php-asan-build.log"; exit 1; }
+          make install
+      - name: Build native bridge with instrumentation and original dependency lock
+        run: |
+          set -euo pipefail
+          test -s evidence/Cargo.lock
+          cp evidence/Cargo.lock Cargo.lock
+          export PHP_CONFIG="$RUNNER_TEMP/php-asan/sdk/bin/php-config"
+          export CFLAGS="-O1 -g -fsanitize=address -fno-omit-frame-pointer"
+          export CARGO_PROFILE_RELEASE_DEBUG=1
+          cargo rustc --locked --release --bin phrunner --features core-default -- -C link-arg=-fsanitize=address
+          ldd target/release/phrunner | tee results/libraries.txt
+          grep -q libasan results/libraries.txt
+      - name: Exercise actual direct TLS K128 shutdown under AddressSanitizer
+        run: |
+          set -euo pipefail
+          ulimit -c 0
+          # Preload only into the diagnostic native server, ensuring ASan
+          # precedes every other allocator user in this mixed Rust/C binary.
+          export ACTUAL_BINARY="$PWD/target/release/phrunner"
+          export ASAN_RUNTIME="$(gcc -print-file-name=libasan.so)"
+          test -f "$ASAN_RUNTIME"
+          cat > "$RUNNER_TEMP/asan-runtime" <<'SH'
+          #!/usr/bin/env bash
+          export LD_PRELOAD="$ASAN_RUNTIME"
+          exec "$ACTUAL_BINARY" "$@"
+          SH
+          chmod +x "$RUNNER_TEMP/asan-runtime"
+          timeout 600s python3 -u experiments/isekai-tsrm/accelerator-client.py "$RUNNER_TEMP/asan-runtime" 1 tracing | tee results/asan-deployment.log
+          grep -q TENSEKAI_HTTP_K128_GATE_OK results/asan-deployment.log
+          grep -q 'TENSEKAI_NATIVE_TRANSPORT_GATE_OK transport=tls' results/asan-deployment.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: native-tls-asan-evidence
+          path: results
+          if-no-files-found: warn
