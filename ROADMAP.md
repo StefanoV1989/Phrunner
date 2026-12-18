@@ -9,6 +9,16 @@ The next privately managed framework candidate uses a local Madosho with `isekai
 
 Status: experimental, not production ready. Updated 2026-12-16. This is the durable handoff for future chats. Read this file, README, git log and latest Actions results before changing code. Do not restart the design or assume pending features are implemented.
 
+## Queued: automatic per-application hot deploy (2026-12-18)
+
+After the current framework benchmark checkpoint, add a deployment path that does not require an operator to edit a marker. This is planned work, not behavior available today. Keep the existing explicit immutable-revision mechanism until the replacement is qualified; do not change current defaults or the verified runtime as part of this roadmap entry.
+
+- Discover configured application roots independently. Keep an existing Madosho authoritative and never overwrite it. For an app without one, identify the configured entrypoint and a qualified adapter without executing a discovery request; record the effective mode in a newly created Madosho where installation policy permits. Native reuse must still pass normal admission; an explicit false remains Classic, and read-only releases must not fail merely because a file cannot be written.
+- Watch each root recursively, including new, removed and renamed files and non-PHP deployment inputs such as compiled routes, schemas and configuration. Respect nested application boundaries and exclude runtime-generated logs, sessions, temporary files and other volatile output; do not reload sibling apps. Coalesce upload bursts and verify a stable candidate instead of booting from a partial upload. Admit the new generation only when ready, drain in-flight requests on the old one, and keep the old generation on qualification failure.
+- Add a direct, authorized application reload command. Resolve the current working directory or an explicit path to a configured application root with its Madosho. Ask the supervisor to build a new generation without writing a marker or waiting for the watcher to find changed files. This must not replay requests or silently enable ISEKAI where it is disabled.
+- Log application, timestamp, automatic change or manual command, observed unique file count if known, generation and result. Expose the entries in the panel; do not dump an unbounded manifest of filenames.
+- Qualify an FTP-style batch, a new/removed compiled artifact, isolated reloads of nested and sibling apps, no loop from runtime writes, manual reload from the correct directory, and the failed-candidate path before release.
+
 ## Runtime handoff checkpoint (2026-12-17, branch experiment/tensei-z2)
 
 Base: [0739e9a](https://github.com/StefanoV1989/Phrunner/commit/0739e9af7ef29a3ad855869b6b0cfbdbe401c006), including the PostgreSQL evidence and unified naming audit. Latest completion, [plain PHP/MySQL 49931994389](https://github.com/StefanoV1989/Phrunner/actions/runs/49931994389), measures ancestor 42188c6, not the branch tip. [PostgreSQL 49936244973](https://github.com/StefanoV1989/Phrunner/actions/runs/49936244973) (7ebd692) and [WordPress 49938709190](https://github.com/StefanoV1989/Phrunner/actions/runs/49938709190) (0739e9a) passed independently. The failed PostgreSQL runs used earlier fixtures and are not performance results.
