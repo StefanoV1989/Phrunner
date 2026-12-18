@@ -1071,6 +1071,7 @@ void pr_free(pr_response *res) {
 extern int saker_tsrm_probe_create(int);
 extern int saker_tsrm_probe_select(int);
 extern int saker_tsrm_probe_destroy(int);
+#include "isekai_zend_epoch.h"
 enum { PR_FIXED32_CAP=32 };
 typedef struct {
     pr_context context;
@@ -1078,11 +1079,18 @@ typedef struct {
     zval warm_fiber;
     zend_long warm_resource_floor;
     int warm_rc,dirty;
+    pr_zend_epoch *epoch;
+    int epoch_retired;
 } pr_fixed32_slot;
 static __thread pr_fixed32_slot pr_fixed32_slots[PR_FIXED32_CAP];
 static __thread void *pr_fixed32_root_cache,*pr_fixed32_root_heap;
 #define F32_CHECK(c,m) do{if(!(c)){fprintf(stderr,"SAKER_FIXED32_FAIL %s\n",m);fflush(stderr);abort();}}while(0)
+static int pr_fixed32_epoch_enabled(void){
+    const char *s=getenv("TENSEKAI_HTTP_K128");
+    return s&&!strcmp(s,"1");
+}
 int pr_fixed32_compatible(int warm,int accelerator){
+    if(pr_fixed32_epoch_enabled()&&(!warm||!accelerator||!pr_zend_epoch_available()))return 0;
     if(pr_inline_mode!=(warm?1:0)||pr_isekai_enabled||
        INI_INT("max_execution_time")!=0||INI_INT("max_input_time")>0)return 0;
     if(!accelerator)return !INI_BOOL("opcache.enable");
@@ -1209,7 +1217,10 @@ void pr_fixed32_root_shutdown(void){
     pr_fixed32_root_check();
     for(int i=0;i<PR_FIXED32_CAP;i++){
         F32_CHECK(!pr_fixed32_slots[i].live,"undrained slot");
-        if(pr_fixed32_slots[i].created)F32_CHECK(saker_tsrm_probe_destroy(i),"destroy slot");
+        if(pr_fixed32_slots[i].created){
+            F32_CHECK(saker_tsrm_probe_destroy(i),"destroy slot");
+            if(pr_fixed32_slots[i].epoch)pr_zend_epoch_destroy(pr_fixed32_slots[i].epoch);
+        }
     }
     pr_fixed32_root_check();
     php_request_shutdown(NULL);
@@ -2988,6 +2999,14 @@ static void pr_http_neutral_sapi(void) {
 }
 
 void pr_persistent_shutdown(void) {
+#ifdef SAKER_FIXED32
+    if(pr_warm_owner){
+        pr_fixed32_slot *slot=&pr_fixed32_slots[pr_warm_owner-1];
+        if(slot->epoch&&!slot->epoch_retired){
+            pr_zend_epoch_unseal(slot->epoch);slot->epoch_retired=1;
+        }
+    }
+#endif
     if (!persistent_started) return;
     zend_unset_timeout();
     SG(server_context)=NULL;
@@ -3182,6 +3201,16 @@ static int pr_native_http_bootstrap_idle(void){
     pr_http_end_sapi();
     if(!pr_global_snapshot()||!pr_object_snapshot()||!pr_static_snapshot()||!pr_function_snapshot())return 0;
     pr_opaque_bootstrap_check();
+#ifdef SAKER_FIXED32
+    if(pr_warm_owner){
+        pr_fixed32_slot *slot=&pr_fixed32_slots[pr_warm_owner-1];
+        if(slot->epoch){
+            F32_CHECK(!slot->epoch_retired&&!persistent_opaque_bootstrap,"epoch neutral bootstrap eligibility");
+            zend_unset_timeout();
+            F32_CHECK(pr_zend_epoch_capture(slot->epoch),"epoch capture");
+        }
+    }
+#endif
     return 1;
 }
 static int pr_native_http_prepare(const pr_request *req,pr_context *context,zend_long *resource_floor,const char *volatile *stage){
@@ -3487,7 +3516,15 @@ static void pr_fixed32_warm_select(int id){
     pr_fixed32_root_check();
     F32_CHECK(pr_warm_owner==0&&id>=0&&id<PR_FIXED32_CAP,"warm owner admission");
     pr_fixed32_slot *s=&pr_fixed32_slots[id];
-    if(!s->created){F32_CHECK(saker_tsrm_probe_create(id),"warm slot create");s->created=1;}
+    if(!s->created){
+        if(pr_fixed32_epoch_enabled()){
+            s->epoch=pr_zend_epoch_arm(id);
+            F32_CHECK(s->epoch,"epoch private heap arm");
+        }
+        F32_CHECK(saker_tsrm_probe_create(id),"warm slot create");
+        if(s->epoch)pr_zend_epoch_disarm();
+        s->created=1;
+    }
     F32_CHECK(saker_tsrm_probe_select(id),"warm slot select");
     pr_warm_owner=(unsigned)id+1;
     F32_CHECK(tsrm_get_ls_cache()!=pr_fixed32_root_cache,"warm distinct TSRM");
@@ -3548,6 +3585,10 @@ static void pr_fixed32_warm_finish_selected(pr_fixed32_slot *s,int success,const
         F32_CHECK(persistent_started&&persistent_http_idle&&!SG(server_context)&&
                   !EG(current_execute_data)&&!EG(active_fiber)&&!zend_fiber_switch_blocked(),"dirty response boundary");
         s->dirty=1;s->warm_rc=0;return;
+    }
+    if(s->epoch&&good&&!recycle){
+        F32_CHECK(!s->epoch_retired&&persistent_http_idle&&!pr_opt_deferred_cleanup,"epoch idle cleanup");
+        F32_CHECK(pr_zend_epoch_restore(s->epoch),"epoch restore preflight");
     }
     s->warm_rc=pr_native_http_result(res,good,recycle,(const char *)stage);
     F32_CHECK(!SG(server_context),"warm logical SAPI detached");
@@ -3612,6 +3653,15 @@ static int pr_fixed32_warm_step(pr_fixed32_slot *s,int start,int cancel){
     else F32_CHECK(SG(server_context)==&s->context&&!EG(current_execute_data)&&!EG(active_fiber),"warm suspended root boundary");
     return wait;
 }
+static void pr_fixed32_epoch_drop_retired(int id){
+    pr_fixed32_slot *s=&pr_fixed32_slots[id];
+    if(!s->epoch||!s->epoch_retired)return;
+    pr_fixed32_root_check();
+    F32_CHECK(!s->live&&s->created,"epoch retired slot");
+    F32_CHECK(saker_tsrm_probe_destroy(id),"epoch retired TSRM destroy");
+    pr_zend_epoch_destroy(s->epoch);
+    memset(s,0,sizeof(*s));
+}
 int pr_fixed32_warm_begin(int id,const pr_request *req,pr_response *res,const char *path,uint64_t generation){
     static __thread int profile_initialized;
     if(!profile_initialized){
@@ -3631,6 +3681,15 @@ int pr_fixed32_warm_begin(int id,const pr_request *req,pr_response *res,const ch
     pr_phase_end(PR_PHASE_SELECT,phase);
     pr_fixed32_slot *s=&pr_fixed32_slots[id];
     F32_CHECK(!s->live&&!s->dirty&&Z_ISUNDEF(s->warm_fiber),"warm free slot");
+    if(s->epoch&&persistent_started&&(persistent_generation!=generation||persistent_count>=10000)){
+        fprintf(stderr,"SAKER_PERSISTENT_ROTATE reason=%s requests=%u\n",
+                persistent_generation!=generation?"generation-change":"request-limit",persistent_count);
+        pr_persistent_shutdown();
+        pr_fixed32_warm_root();
+        pr_fixed32_epoch_drop_retired(id);
+        pr_fixed32_warm_select(id);
+        s=&pr_fixed32_slots[id];
+    }
     s->context=(pr_context){req,res,0,0,0};s->live=1;s->warm_rc=-1;s->warm_resource_floor=0;
     if(!persistent_started||persistent_generation!=generation||persistent_count>=10000)
         fprintf(stderr,"ISEKAI_WARM_SLOT_BOOT slot=%d generation=%llu\n",id,(unsigned long long)generation);
@@ -3719,6 +3778,7 @@ int pr_fixed32_warm_end(int id){
     F32_CHECK(s->live&&!s->dirty&&Z_ISUNDEF(s->warm_fiber),"warm completed slot");
     int rc=s->warm_rc;
     s->live=0;memset(&s->context,0,sizeof(s->context));
+    pr_fixed32_epoch_drop_retired(id);
     return rc;
 }
 void pr_fixed32_warm_shutdown(void){

@@ -90,7 +90,7 @@ jobs:
         with:
           name: isekai-epoch-arena
           path: results
-  epoch-zend:
+  epoch-sdk:
     runs-on: ubuntu-24.04
     timeout-minutes: 75
     steps:
@@ -121,6 +121,34 @@ jobs:
           ./configure --prefix="$root/.build-core-epoch/php" --enable-zts --enable-embed=static --disable-cgi --without-pear --with-openssl --with-curl --with-zlib --enable-mbstring --enable-bcmath --enable-intl --with-mysqli=mysqlnd --with-pdo-mysql=mysqlnd --with-pdo-pgsql --with-pgsql --with-zip --enable-gd --with-jpeg --with-freetype --with-sodium --enable-exif --enable-sockets
           make -j"$(nproc)"
           make install
+      - name: Package one exact private-heap SDK
+        run: |
+          tar -C .build-core-epoch -czf /tmp/core-epoch-sdk.tar.gz php
+          sha256sum /tmp/core-epoch-sdk.tar.gz > /tmp/core-epoch-sdk.sha256
+      - uses: actions/upload-artifact@v4
+        with:
+          name: core-epoch-sdk
+          path: |
+            /tmp/core-epoch-sdk.tar.gz
+            /tmp/core-epoch-sdk.sha256
+  epoch-zend:
+    needs: epoch-sdk
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: core-epoch-sdk
+          path: /tmp
+      - name: Verify shared SDK and runtime dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get -o Acquire::Retries=3 update
+          sudo apt-get install -y build-essential pkg-config libxml2-dev libssl-dev libcurl4-openssl-dev libonig-dev libicu-dev libpq-dev libzip-dev libjpeg-dev libpng-dev libfreetype6-dev libsodium-dev libsqlite3-dev zlib1g-dev
+          sha256sum -c /tmp/core-epoch-sdk.sha256
+          mkdir -p .build-core-epoch
+          tar -C .build-core-epoch -xzf /tmp/core-epoch-sdk.tar.gz
       - name: Link core epoch implementation into private Zend arena harness
         run: |
           set -euo pipefail
@@ -148,4 +176,41 @@ jobs:
         if: always()
         with:
           name: isekai-epoch-zend
+          path: results
+  epoch-http:
+    needs: epoch-sdk
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: core-epoch-sdk
+          path: /tmp
+      - name: Verify shared SDK and build actual HTTP runtime
+        run: |
+          set -euo pipefail
+          sudo apt-get -o Acquire::Retries=3 update
+          sudo apt-get install -y build-essential pkg-config libxml2-dev libssl-dev libcurl4-openssl-dev libonig-dev libicu-dev libpq-dev libzip-dev libjpeg-dev libpng-dev libfreetype6-dev libsodium-dev libsqlite3-dev zlib1g-dev
+          sha256sum -c /tmp/core-epoch-sdk.sha256
+          mkdir -p .build-core-epoch results
+          tar -C .build-core-epoch -xzf /tmp/core-epoch-sdk.tar.gz
+          PHP_CONFIG="$PWD/.build-core-epoch/php/bin/php-config" cargo build --release --features experimental-fixed32 --bin phrunner 2>&1 | tee results/build.log
+          git rev-parse HEAD > results/core-sha.txt
+          sha256sum target/release/phrunner > results/sha256.txt
+      - name: Qualify real Fixed32 HTTP path across K128
+        env:
+          TENSEKAI_CORE_PROFILE: isekai-v1
+          TENSEKAI_HTTP_K128: '1'
+          ISEKAI_HTTP_EPOCH_GATE: '1'
+        run: |
+          set -euo pipefail
+          ulimit -c 0
+          python3 -m py_compile experiments/isekai-tsrm/accelerator-client.py
+          timeout 600s python3 -u experiments/isekai-tsrm/accelerator-client.py target/release/phrunner 1 tracing 2>&1 | tee results/epoch-http.log
+          grep -q 'TENSEKAI_HTTP_K128_GATE_OK worlds=32' results/epoch-http.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: isekai-epoch-http
           path: results

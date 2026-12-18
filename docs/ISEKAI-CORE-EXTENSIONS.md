@@ -37,8 +37,7 @@ sealed immutable baseline, isolated ownership, UFFD-WP_ASYNC, PAGEMAP_SCAN,
 exact copies, discard of post-bootstrap growth, K128 rearm and full
 verification at every boundary plus deterministic independent sampling.
 Any interrupted/invalid scan or restore poisons the tracker. No silent
-fallback to ordinary resident state. The public core build compiles the
-primitive but the normal runtime does not yet invoke it.
+fallback to ordinary resident state. The public core build compiles the primitive; the optional HTTP candidate described below invokes it.
 
 The separate byte-arena gate runs 4 owners × 32 independently owned
 regions, 257 restores each, and checks the cross-owner rejection and scan
@@ -47,12 +46,38 @@ inside the existing real Zend snapshot harness, retaining native prefix,
 TSRM/GC/INI/map restoration and independent full checks. It exercises 32
 worlds on one owner and 4 worlds per owner on four owners.
 
-This is not a claim that the current Fixed32 HTTP path has switched to
-snapshot restore. That path currently uses ordinary Zend heaps and logical
-restore; arbitrary heap-page rewind would invalidate native pointers and
-resources. Before enabling K128 there, the owner must adopt the private
-allocator at world creation, define neutral snapshot and resource lifetime
-boundaries for all admitted extensions (including DB pools and Fibers),
-and pass the actual HTTP lifecycle, cancellation, JIT, and isolation
-gates. Do not enable these paths from adapters or report K128 as deployed
+The default Fixed32 HTTP path still uses ordinary Zend heaps and logical
+restore. Arbitrary heap-page rewind would invalidate native pointers and
+resources. The optional candidate owns its private allocator; promotion
+requires actual HTTP lifecycle, cancellation, JIT and isolation gates. Do not enable these paths from adapters or report K128 as deployed
 merely because the primitive compiles.
+
+## Actual HTTP candidate
+
+The HTTP bridge now owns a `pr_zend_epoch` for each Fixed32 warm slot when
+the explicitly qualified `TENSEKAI_HTTP_K128=1` candidate is requested with
+`isekai-v1` and the private-heap SDK. It arms the private allocator BEFORE
+detached TSRM construction, seals the neutral native bootstrap (including
+the three native symbol tables, TSRM, GC, map table and INI pointer
+contract), and invokes K128 after the ordinary native HTTP cleanup and
+resource checks, before publishing the response. It never restores a
+suspended Fiber, a different owner's heap, or a partially restored world.
+On a failed native restore preflight the candidate fails closed. Recycled
+worlds unseal the prefix before PHP shutdown and destroy their mapping only
+after detached TSRM destruction. Ordinary SDKs reject the candidate.
+The previous logical restoration remains mandatory; do not claim the
+experimental gateway's speed until the actual HTTP artifact is measured.
+
+The PHP symbol-prefix registry now holds 96 disjoint regions per owner
+(three per Fixed32 world), instead of the old four-world capacity of 12.
+The two Zend tests share the same newly built patched SDK. The actual HTTP
+qualification demands K128 rearms from all 32 real HTTP worlds alongside
+the original response, isolation, JIT, and deployment generation checks.
+
+This is an unqualified candidate, not the default. In particular the
+private heap plus external native state contract needs verification on the
+real framework and database lifecycle, including disconnect and cleanup on
+failure. Do not promote it or enable it in the PGO artifact until that
+qualification passes. The prior consolidated PGO artifact and native FD
+path have independently passed; neither result certifies the combined
+K128 HTTP candidate.

@@ -17,6 +17,8 @@ binary=str(Path(sys.argv[1]).resolve())
 owners=int(sys.argv[2]);jit=sys.argv[3]
 assert owners in (1,4) and jit in ("disable","function","tracing")
 capacity=owners*32
+epoch_gate=os.environ.get("ISEKAI_HTTP_EPOCH_GATE")=="1"
+assert not epoch_gate or owners==1
 here=Path(__file__).parent
 def work(seed):
     v=seed&65535
@@ -87,6 +89,13 @@ with tempfile.TemporaryDirectory() as td:
                 # At least one code allocation after entering first bootstrap,
                 # not just a configured JIT buffer or enabled status.
                 assert min(v["jit"]["buffer_free"] for v in second)<max(v["before"] for v in first),(first[0],second[0])
+            # Same real HTTP handler, with normal response/cleanup and no
+            # benchmark-only bypass. Round robin ensures each slot crosses K128.
+            extra=0
+            if epoch_gate:
+                for t in range(10000,10000+128*capacity):
+                    assert call(t)["boot"] in ids
+                    extra+=1
             old=wave(3000,deploy=True)
             assert {v["boot"] for v in old}==ids
             b=call(9999,expected=503)
@@ -97,10 +106,15 @@ with tempfile.TemporaryDirectory() as td:
             rows=re.findall(r"^ISEKAI_WARM_FIXED32_DRAINED admitted=(\d+) completed=(\d+) abandoned=(\d+) peak=(\d+) owner=(\d+)$",out,re.M)
             assert len(rows)==owners,rows
             assert all(int(a)==int(c) and int(b)==0 and int(peak)==32 for a,c,b,peak,o in rows),rows
-            assert sum(int(r[0]) for r in rows)==capacity*3,rows
+            assert sum(int(r[0]) for r in rows)==capacity*3+extra,rows
             assert "SAKER_NATIVE_RECYCLE" not in out and "SAKER_NATIVE_REQUEST_REJECTED" not in out,out
             assert out.count("ISEKAI_WARM_SLOT_BOOT slot=")==capacity,out
+            if epoch_gate:
+                epochs=re.findall(r"TENSEKAI_HTTP_EPOCH_REARM slot=(\d+) restores=(\d+) rearms=(\d+)",out)
+                assert {int(slot) for slot,r,k in epochs if int(r)>=128 and int(k)>=1}==set(range(32)),epochs
+                print("TENSEKAI_HTTP_K128_GATE_OK worlds=32",flush=True)
             print(f"ISEKAI_ACCELERATOR_GATE_OK owners={owners} jit={jit} capacity={capacity} cached_hits={max(v['hits'] for v in second)}")
         finally:
             if p.poll() is None:p.kill();p.wait()
             if p.returncode!=0:print(log.read_text())
+

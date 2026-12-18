@@ -1144,6 +1144,14 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
     // One centrally controlled candidate profile; framework adapters no longer
     // need to reconstruct the native scheduler and pool flags individually.
     // This is still an experimental build and does not certify arbitrary apps.
+    let http_k128=match std::env::var_os("TENSEKAI_HTTP_K128"){
+        None=>false,
+        Some(v) if v=="1"&&std::env::var("TENSEKAI_CORE_PROFILE").as_deref()==Ok("isekai-v1")=>true,
+        Some(_)=>return Err("HTTP K128 candidate requires isekai-v1 and a private-heap SDK".into())
+    };
+    if http_k128&&std::env::var("ISEKAI_DEFERRED_CLEANUP").as_deref()==Ok("1"){
+        return Err("HTTP K128 requires completed logical cleanup".into())
+    }
     if let Some(profile)=std::env::var_os("TENSEKAI_CORE_PROFILE"){
         if profile!="isekai-v1"{return Err("unknown Tensekai core profile".into())}
         if !cfg!(feature="experimental-fixed32")||!inline_persistent||!php_enabled
@@ -1181,8 +1189,9 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
             }
             std::env::set_var(key,value);
         }
-        println!("TENSEKAI_CORE_PROFILE isekai-v1 fixed32=true contexts_per_owner=32 mysql_fiber_wait={} thinlto=build-profile pgo=unverified k128=probe-only",
-            std::env::var("PHRUNNER_NATIVE_MYSQL_FIBER_WAIT").as_deref()==Ok("1"));
+        println!("TENSEKAI_CORE_PROFILE isekai-v1 fixed32=true contexts_per_owner=32 mysql_fiber_wait={} thinlto=build-profile pgo=unverified k128={}",
+            std::env::var("PHRUNNER_NATIVE_MYSQL_FIBER_WAIT").as_deref()==Ok("1"),
+            if http_k128{"http-candidate"}else{"off"});
     }
     let experimental_fixed32=match std::env::var_os("SAKER_EXPERIMENTAL_FIXED32"){
         None=>false,Some(v) if v=="1"=>true,Some(_)=>return Err("invalid Fixed32 opt-in".into())
@@ -1577,3 +1586,4 @@ mod marshal_tests {
         }
     }
 }
+

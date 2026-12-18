@@ -250,12 +250,13 @@ assert s.count(marker)==1
 s=s.replace(marker,r'''
 #ifdef ZTS
 typedef struct { void *base; size_t size; } tensei_hash_region;
-ZEND_TLS tensei_hash_region tensei_hash_regions[12];
+enum { TENSEI_HASH_REGION_CAPACITY = 32 * 3 };
+ZEND_TLS tensei_hash_region tensei_hash_regions[TENSEI_HASH_REGION_CAPACITY];
 ZEND_TLS uintptr_t tensei_hash_low,tensei_hash_high;
 static void tensei_hash_bounds(void)
 {
     tensei_hash_low=UINTPTR_MAX;tensei_hash_high=0;
-    for(unsigned i=0;i<12;i++)if(tensei_hash_regions[i].base){
+    for(unsigned i=0;i<TENSEI_HASH_REGION_CAPACITY;i++)if(tensei_hash_regions[i].base){
         uintptr_t a=(uintptr_t)tensei_hash_regions[i].base,b=a+tensei_hash_regions[i].size;
         if(a<tensei_hash_low)tensei_hash_low=a;
         if(b>tensei_hash_high)tensei_hash_high=b;
@@ -265,7 +266,7 @@ static zend_always_inline void tensei_hash_guard(const void *p)
 {
     uintptr_t a=(uintptr_t)p;
     if(UNEXPECTED(a>=tensei_hash_low&&a<tensei_hash_high)){
-        for(unsigned i=0;i<12;i++)if(tensei_hash_regions[i].base&&
+        for(unsigned i=0;i<TENSEI_HASH_REGION_CAPACITY;i++)if(tensei_hash_regions[i].base&&
             a>=(uintptr_t)tensei_hash_regions[i].base&&
             a-(uintptr_t)tensei_hash_regions[i].base<tensei_hash_regions[i].size){
             fprintf(stderr,"TENSEI_PREFIX_REFUSE_RESIZE_OR_FREE\n");fflush(stderr);
@@ -278,7 +279,7 @@ ZEND_API void *tensei_hash_bind(HashTable *ht,void *dest,size_t size)
     if(!ht||!dest||!HT_IS_INITIALIZED(ht)||HT_IS_PACKED(ht)||
        !(GC_FLAGS(ht)&IS_ARRAY_PERSISTENT)||size!=HT_SIZE(ht)||
        HT_USED_SIZE(ht)>size||((uintptr_t)dest&4095))return NULL;
-    for(unsigned i=0;i<12;i++)if(!tensei_hash_regions[i].base){
+    for(unsigned i=0;i<TENSEI_HASH_REGION_CAPACITY;i++)if(!tensei_hash_regions[i].base){
         void *old=HT_GET_DATA_ADDR(ht);
         if(!old||old==dest)return NULL;
         memset(dest,0,size);memcpy(dest,old,HT_USED_SIZE(ht));
@@ -292,7 +293,7 @@ ZEND_API int tensei_hash_unbind(HashTable *ht,void *dest,void *old,size_t size)
 {
     if(!ht||!old||!dest||!HT_IS_INITIALIZED(ht)||HT_IS_PACKED(ht)||
        !(GC_FLAGS(ht)&IS_ARRAY_PERSISTENT)||size!=HT_SIZE(ht)||HT_GET_DATA_ADDR(ht)!=dest)return 0;
-    for(unsigned i=0;i<12;i++)if(tensei_hash_regions[i].base==dest&&tensei_hash_regions[i].size==size){
+    for(unsigned i=0;i<TENSEI_HASH_REGION_CAPACITY;i++)if(tensei_hash_regions[i].base==dest&&tensei_hash_regions[i].size==size){
         memcpy(old,dest,size);HT_SET_DATA_ADDR(ht,old);
         tensei_hash_regions[i]=(tensei_hash_region){0};
         tensei_hash_bounds();return 1;
@@ -461,3 +462,4 @@ assert part.count(old)==1
 part=part.replace(old,'if (!tensei_split_quarantine(heap,ptr) && size > ZEND_MM_MAX_SMALL_SIZE && size <= ZEND_MM_MAX_LARGE_SIZE) {')
 s=s[:a]+part+s[b:]
 p.write_text(s)
+
