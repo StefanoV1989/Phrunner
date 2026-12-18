@@ -40,6 +40,16 @@ with tempfile.TemporaryDirectory() as td:
         PHRUNNER_MYSQL_POOL_1_RSA_PUBLIC_KEY=rsa,PHRUNNER_MYSQL_POOL_1_MAX='2',PHRUNNER_MYSQL_POOL_1_KEEPALIVE_SECONDS='0',
         PHRUNNER_NATIVE_PHYSICAL='1',PHRUNNER_NATIVE_BATCH_RESET='1',PHRUNNER_NATIVE_MYSQL_SYNC_RESET='1',PHRUNNER_NATIVE_MYSQL_POLL_READ='1')
     if jit!='off':env['SAKER_EXPERIMENTAL_FIXED32_ACCELERATOR']='1'
+    # In the enabled arm exercise the official core profile rather than
+    # passing the scheduler/transport flags from an adapter.
+    if os.environ.get('ISEKAI_MYSQL_FIBER_GATE')=='1':
+        assert jit=='tracing'
+        for key in ('SAKER_EXPERIMENTAL_FIXED32','SAKER_EXPERIMENTAL_FIXED32_ACCELERATOR',
+                    'SAKER_EXPERIMENTAL_FIXED32_MYSQL_POOL','PHRUNNER_NATIVE_PHYSICAL',
+                    'PHRUNNER_NATIVE_BATCH_RESET','PHRUNNER_NATIVE_MYSQL_SYNC_RESET',
+                    'PHRUNNER_NATIVE_MYSQL_POLL_READ','PHRUNNER_NATIVE_MYSQL_FIBER_WAIT'):
+            env.pop(key,None)
+        env['TENSEKAI_CORE_PROFILE']='isekai-v1'
     log=root/'server.log'
     subprocess.run([binary,'--check-config',str(cfg)],env=env,check=True,timeout=15)
     with log.open('w+') as out:
@@ -85,7 +95,7 @@ with tempfile.TemporaryDirectory() as td:
             wait_probe=os.environ.get('ISEKAI_MYSQL_FIBER_GATE')
             if wait_probe is not None:
                 assert owners==1 and wait_probe in ('0','1')
-                assert env.get('PHRUNNER_NATIVE_MYSQL_FIBER_WAIT')==wait_probe
+                assert (env.get('TENSEKAI_CORE_PROFILE')=='isekai-v1' if wait_probe=='1' else env.get('PHRUNNER_NATIVE_MYSQL_FIBER_WAIT')=='0')
                 with concurrent.futures.ThreadPoolExecutor(max_workers=1) as ex:
                     slow=ex.submit(call,'sql-wait',801)
                     wait_for(lambda:marker(801,'query').exists(),1.0)
@@ -143,4 +153,6 @@ with tempfile.TemporaryDirectory() as td:
     assert 'MYSQL_NATIVE_RESET_PATH sync=true' in data,data[-6000:]
     drains=re.findall(r'ISEKAI_WARM_FIXED32_DRAINED admitted=(\d+) completed=(\d+) abandoned=(\d+) peak=(\d+) owner=(\d+)',data)
     assert len(drains)==owners and sum(int(d[2]) for d in drains)==1 and all(int(d[0])==int(d[1])+int(d[2]) for d in drains),drains
+    if os.environ.get('ISEKAI_MYSQL_FIBER_GATE')=='1':
+        assert 'TENSEKAI_CORE_PROFILE isekai-v1 fixed32=true contexts_per_owner=32 mysql_fiber_wait=true' in data,data[-6000:]
     print(f'ISEKAI_SYNC_MYSQL_GATE_OK owners={owners} jit={jit} physical=2 exclusive rollback reset saturation cancellation drain',flush=True)

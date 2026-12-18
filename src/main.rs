@@ -1141,6 +1141,49 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
     if extensions.iter().any(|n|!selected.contains(n.as_str()))||(!managed.is_empty()&&(handoff_sock.is_none()||extensions.is_empty())){return Err("managed extensions require approved master selection".into())}
     let extra_ini=CString::new(extra_ini)?;
     let php_enabled=ini.is_some();
+    // One centrally controlled candidate profile; framework adapters no longer
+    // need to reconstruct the native scheduler and pool flags individually.
+    // This is still an experimental build and does not certify arbitrary apps.
+    if let Some(profile)=std::env::var_os("TENSEKAI_CORE_PROFILE"){
+        if profile!="isekai-v1"{return Err("unknown Tensekai core profile".into())}
+        if !cfg!(feature="experimental-fixed32")||!inline_persistent||!php_enabled
+            ||isekai.is_some_and(|v|v.count!=32)||inflight!=threads*32{
+            return Err("isekai-v1 requires native persistent PHP, the patched Fixed32 build and 32 contexts per owner".into())
+        }
+        if std::env::var("SAKER_ISEKAI_SYNC_ONLY").as_deref()==Ok("1"){
+            return Err("isekai-v1 requires cooperative dispatch".into())
+        }
+        let mut required=vec![
+            ("SAKER_EXPERIMENTAL_FIXED32","1"),
+            ("SAKER_EXPERIMENTAL_FIXED32_ACCELERATOR","1"),
+        ];
+        // Only configured administrator profiles are admitted; no guessed
+        // database address, credentials, pool size or transport fallback.
+        if std::env::var_os("PHRUNNER_MYSQL_POOL_COUNT").is_some(){
+            required.extend([
+                ("SAKER_EXPERIMENTAL_FIXED32_MYSQL_POOL","1"),
+                ("PHRUNNER_NATIVE_PHYSICAL","1"),
+                ("PHRUNNER_NATIVE_BATCH_RESET","1"),
+                ("PHRUNNER_NATIVE_MYSQL_SYNC_RESET","1"),
+                ("PHRUNNER_NATIVE_MYSQL_POLL_READ","1"),
+                ("PHRUNNER_NATIVE_MYSQL_FIBER_WAIT","1"),
+            ]);
+        }
+        if std::env::var_os("PHRUNNER_PG_POOL_COUNT").is_some()
+            ||std::env::var_os("PHRUNNER_PG_POOL_DSN").is_some(){
+            required.push(("SAKER_EXPERIMENTAL_FIXED32_PG_POOL","1"));
+        }
+        // Reject contradictory overrides instead of silently benchmarking
+        // a different profile. Workers and pool initialization are later.
+        for (key,value) in required{
+            if std::env::var_os(key).is_some_and(|v|v!=value){
+                return Err(format!("isekai-v1 conflicting setting: {key}").into())
+            }
+            std::env::set_var(key,value);
+        }
+        println!("TENSEKAI_CORE_PROFILE isekai-v1 fixed32=true contexts_per_owner=32 mysql_fiber_wait={} thinlto=build-profile pgo=unverified k128=probe-only",
+            std::env::var("PHRUNNER_NATIVE_MYSQL_FIBER_WAIT").as_deref()==Ok("1"));
+    }
     let experimental_fixed32=match std::env::var_os("SAKER_EXPERIMENTAL_FIXED32"){
         None=>false,Some(v) if v=="1"=>true,Some(_)=>return Err("invalid Fixed32 opt-in".into())
     };
