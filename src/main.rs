@@ -1141,9 +1141,21 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
     if extensions.iter().any(|n|!selected.contains(n.as_str()))||(!managed.is_empty()&&(handoff_sock.is_none()||extensions.is_empty())){return Err("managed extensions require approved master selection".into())}
     let extra_ini=CString::new(extra_ini)?;
     let php_enabled=ini.is_some();
-    // One centrally controlled candidate profile; framework adapters no longer
-    // need to reconstruct the native scheduler and pool flags individually.
-    // This is still an experimental build and does not certify arbitrary apps.
+    // Only the qualified standalone native adapter selects the consolidated core.
+    // Structural discovery remains diagnostic, not authorization to reuse a world.
+    let core_default=cfg!(feature="core-default")&&inline_persistent
+        &&handoff_sock.is_none()&&tls.is_none()&&local.ip().is_loopback();
+    if core_default{
+        for (key,value) in [("TENSEKAI_CORE_PROFILE","isekai-v1"),("TENSEKAI_HTTP_K128","1")]{
+            if std::env::var_os(key).is_some_and(|v|v!=value){
+                return Err(format!("default ISEKAI core conflicting setting: {key}").into())
+            }
+            std::env::set_var(key,value);
+        }
+        println!("TENSEKAI_CORE_DEFAULT_ACTIVE source=native-adapter");
+    }else if cfg!(feature="core-default")&&(inline_persistent||persistent_auto){
+        eprintln!("TENSEKAI_CORE_DEFAULT_UNAVAILABLE source=unqualified-deployment-or-registration; retained existing lifecycle");
+    }
     let http_k128=match std::env::var_os("TENSEKAI_HTTP_K128"){
         None=>false,
         Some(v) if v=="1"&&std::env::var("TENSEKAI_CORE_PROFILE").as_deref()==Ok("isekai-v1")=>true,
@@ -1191,7 +1203,7 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
         }
         println!("TENSEKAI_CORE_PROFILE isekai-v1 fixed32=true contexts_per_owner=32 mysql_fiber_wait={} thinlto=build-profile pgo=unverified k128={}",
             std::env::var("PHRUNNER_NATIVE_MYSQL_FIBER_WAIT").as_deref()==Ok("1"),
-            if http_k128{"http-candidate"}else{"off"});
+            if http_k128{"on"}else{"off"});
     }
     let experimental_fixed32=match std::env::var_os("SAKER_EXPERIMENTAL_FIXED32"){
         None=>false,Some(v) if v=="1"=>true,Some(_)=>return Err("invalid Fixed32 opt-in".into())

@@ -1,7 +1,7 @@
 name: ISEKAI core native FD and K128 qualification
 on:
   push:
-    branches: [experiment/isekai-core-extensions]
+    branches: [experiment/isekai-core-extensions, main]
   workflow_dispatch:
 permissions:
   contents: read
@@ -216,7 +216,8 @@ jobs:
           path: results
 
   consolidated-pgo:
-    needs: [native-fd, epoch-arena, epoch-zend, epoch-http]
+    # The previous identical native implementation is green. Requalify both
+    # native controls and the default PGO artifact in parallel on this SHA.
     uses: ./.github/workflows/isekai-core-consolidation.yml
     with:
       qualify_k128: true

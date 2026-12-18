@@ -1,0 +1,9 @@
+# Default core qualification
+
+The consolidated PGO artifact compiles Cargo feature `core-default` with the full patched PHP SDK. A native standalone adapter (`[php] persistent=true`, one immutable entrypoint) selects the validated ISEKAI profile automatically. The administrator still supplies actual application/DB credentials and immutable deployment settings; no performance environment flags are needed. For this qualified standalone topology, default in-flight capacity is 32 per owner, with 1–4 owners. The original runtime rejects unsupported settings rather than weakening cleanup. Classic (without native adapter) does not select this profile.
+
+The official `scripts/build.sh` builds the full PGO artifact by default and packages that exact artifact. `TENSEKAI_CORE_ARTIFACT` is an input for reproducible packaging, validated against the current Git SHA and file checksums; the combined CI packages the same validated binary. GCC, rustup LLVM tools, pinned PHP dependencies and a kernel supporting the UFFD async-WP/pagemap contract are required for the training build. Historical regression controls explicitly use `TENSEKAI_LEGACY_BUILD=1`; they are not the consolidated release artifact.
+
+The actual gates use no scheduler, epoch or transport flags from the framework or DB clients. They assert automatic activation and K128, verify Classic separately, and exercise the packaged artifact. Structural adapter discovery is tested but remains diagnostic; it does not admit an arbitrary dynamic registration or managed TLS/handoff satellite into the native snapshot engine. Those deployment paths remain unqualified for this default and are reported distinctly. PostgreSQL pooling is not proof of asynchronous query support. Redis/MongoDB require separate native protocol drivers.
+
+Do not promote to main until default qualification and outstanding deployment/admission work are complete. No skipped cleanup, cache-only benchmark, or force-push.

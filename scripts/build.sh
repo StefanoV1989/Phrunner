@@ -1,14 +1,36 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
-bash scripts/build-php.sh
-export PHP_CONFIG="$PWD/.build/php/bin/php-config"
-cargo build --release
-ldd target/release/phrunner
+# The default release path uses the one PGO/ThinLTO consolidated artifact.
+# The legacy build is retained only for existing historical regression controls.
+if [[ "${TENSEKAI_LEGACY_BUILD:-0}" == 1 ]]; then
+  test -z "${TENSEKAI_CORE_ARTIFACT:-}"
+  bash scripts/build-php.sh
+  export PHP_CONFIG="$PWD/.build/php/bin/php-config"
+  cargo build --release
+  binary="$PWD/target/release/phrunner"
+  cli="$PWD/.build/php/bin/php"
+  license="$PWD/.build/php-8.5.13/LICENSE"
+else
+  if [[ -z "${TENSEKAI_CORE_ARTIFACT:-}" ]]; then
+    ISEKAI_QUALIFY_K128=1 bash scripts/isekai-core-pgo.sh
+    TENSEKAI_CORE_ARTIFACT="$PWD/benchmark-results/isekai-core-pgo/runtime"
+  fi
+  artifact="$(realpath "$TENSEKAI_CORE_ARTIFACT")"
+  test "$(cat "$artifact/core-sha.txt")" = "$(git rev-parse HEAD)"
+  (cd "$artifact" && sha256sum -c SHA256SUMS)
+  test "$(cat "$artifact/core-feature.txt")" = core-default
+  binary="$artifact/phrunner"
+  cli="$artifact/php"
+  license="$artifact/PHP-LICENSE"
+  chmod +x "$binary" "$cli"
+fi
+ldd "$binary"
 mkdir -p dist/phrunner-linux-x86_64
-install -m 0555 .build/php/bin/php dist/phrunner-linux-x86_64/php-cli
+install -m 0555 "$cli" dist/phrunner-linux-x86_64/php-cli
 (cd dist/phrunner-linux-x86_64 && sha256sum php-cli > php-cli.sha256)
-cp target/release/phrunner php.ini phrunner.toml README.md ROADMAP.md dist/phrunner-linux-x86_64/
+install -m 0755 "$binary" dist/phrunner-linux-x86_64/phrunner
+cp php.ini phrunner.toml README.md ROADMAP.md dist/phrunner-linux-x86_64/
 # One public launcher; exec replaces it immediately with the selected internal binary.
 bash scripts/build-master.sh
 cp target/master/release/phrunner-master dist/phrunner-linux-x86_64/
@@ -20,10 +42,10 @@ install -m 0755 scripts/sakerserver dist/phrunner-linux-x86_64/sakerserver
 
 cp -r applications extensions docs deployment compat examples dist/phrunner-linux-x86_64/
 mkdir -p dist/phrunner-linux-x86_64/licenses
-cp .build/php-8.5.13/LICENSE dist/phrunner-linux-x86_64/licenses/PHP-LICENSE
+cp "$license" dist/phrunner-linux-x86_64/licenses/PHP-LICENSE
 cp LICENSE dist/phrunner-linux-x86_64/licenses/PHrunner-LICENSE
 # Record dynamic system dependencies; only Zend/PHP itself is statically linked.
-ldd target/release/phrunner > dist/phrunner-linux-x86_64/system-libraries.txt
+ldd "$binary" > dist/phrunner-linux-x86_64/system-libraries.txt
 release_dir="$PWD/dist/phrunner-linux-x86_64"
 rm -f "$release_dir/release-manifest.json" "$release_dir/release-manifest.sha256"
 release_id="$(git rev-parse --verify HEAD)"

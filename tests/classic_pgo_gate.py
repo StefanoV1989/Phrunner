@@ -112,6 +112,7 @@ ini="php.ini"
                     proc.wait()
                     raise
                 assert proc.returncode == 0, proc.returncode
+    assert "TENSEKAI_CORE_DEFAULT_ACTIVE" not in pathlib.Path(log).read_text(errors="replace")
     print("TENSEKAI_CLASSIC_PGO_" + phase.upper() + "_OK", flush=True)
 
 if __name__ == "__main__":

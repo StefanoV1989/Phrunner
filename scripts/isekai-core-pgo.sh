@@ -37,14 +37,16 @@ export CARGO_PROFILE_RELEASE_LTO=thin
 export CFLAGS="-O2 -fno-lto"
 # Scope candidate activation to ISEKAI children; Classic remains unchanged.
 isekai_env=(TENSEKAI_CORE_PROFILE=isekai-v1)
+core_feature=experimental-fixed32
 if [[ "${ISEKAI_QUALIFY_K128:-0}" == 1 ]]; then
-  isekai_env+=(TENSEKAI_HTTP_K128=1)
+  core_feature=core-default
+  isekai_env=(TENSEKAI_TEST_CORE_DEFAULT=1)
 fi
 # This repository does not currently track Cargo.lock. Resolve once, then pin
 # the exact same dependency graph for both instrumented and optimized builds.
 if [[ ! -f Cargo.lock ]]; then cargo generate-lockfile; fi
 cp Cargo.lock "$results/Cargo.lock"
-TENSEKAI_PGO_GCOV="$(gcc -print-file-name=libgcov.a)" cargo build --locked --release --bin phrunner --features experimental-fixed32
+TENSEKAI_PGO_GCOV="$(gcc -print-file-name=libgcov.a)" cargo build --locked --release --bin phrunner --features "$core_feature"
 python3 -u tests/classic_pgo_gate.py "$CARGO_TARGET_DIR/release/phrunner" train "$results/php-training.log"
 env "${isekai_env[@]}" python3 -u experiments/isekai-tsrm/accelerator-client.py "$CARGO_TARGET_DIR/release/phrunner" 1 tracing | tee "$results/php-isekai-training.log"
 find "$profile" -name '*.gcda' -type f -size +0c | sort > "$results/gcc-files.txt"
@@ -73,7 +75,7 @@ cd "$workspace"
 # Keep the PHP archive identical for Rust generate/use. A clean target avoids
 # reusing the earlier binary with GCC instrumentation or its build-script flags.
 export CARGO_TARGET_DIR="$root/rust-target"
-RUSTFLAGS="-Cprofile-generate=$rust_profile" cargo build --locked --release --bin phrunner --features experimental-fixed32
+RUSTFLAGS="-Cprofile-generate=$rust_profile" cargo build --locked --release --bin phrunner --features "$core_feature"
 python3 -u tests/classic_pgo_gate.py "$CARGO_TARGET_DIR/release/phrunner" train "$results/rust-training.log"
 env "${isekai_env[@]}" python3 -u experiments/isekai-tsrm/accelerator-client.py "$CARGO_TARGET_DIR/release/phrunner" 1 tracing | tee "$results/rust-isekai-training.log"
 profdata="$(rustc --print sysroot)/lib/rustlib/$(rustc -vV | sed -n 's/^host: //p')/bin/llvm-profdata"
@@ -82,7 +84,7 @@ mapfile -t profiles < <(find "$rust_profile" -name '*.profraw' -type f -size +0c
 test "${#profiles[@]}" -gt 0
 "$profdata" merge -o "$root/merged.profdata" "${profiles[@]}"
 "$profdata" show "$root/merged.profdata" > "$results/rust-profile.txt"
-RUSTFLAGS="-Cprofile-use=$root/merged.profdata" cargo build --locked --release --bin phrunner --features experimental-fixed32
+RUSTFLAGS="-Cprofile-use=$root/merged.profdata" cargo build --locked --release --bin phrunner --features "$core_feature"
 python3 -u tests/classic_pgo_gate.py "$CARGO_TARGET_DIR/release/phrunner" holdout "$results/holdout.log"
 # Held-out topology, different JIT mode, and independent lifecycle fixture.
 env "${isekai_env[@]}" python3 -u experiments/isekai-tsrm/accelerator-client.py "$CARGO_TARGET_DIR/release/phrunner" 4 function | tee "$results/isekai-holdout.log"
@@ -93,8 +95,10 @@ fi
 mkdir -p "$results/runtime"
 cp "$CARGO_TARGET_DIR/release/phrunner" "$results/runtime/phrunner"
 cp "$prefix/bin/php" "$results/runtime/php"
+cp "$root/php-$version/LICENSE" "$results/runtime/PHP-LICENSE"
+printf '%s\n' "$core_feature" > "$results/runtime/core-feature.txt"
 git rev-parse HEAD > "$results/runtime/core-sha.txt"
-(cd "$results/runtime"; sha256sum phrunner php > SHA256SUMS)
+(cd "$results/runtime"; sha256sum phrunner php PHP-LICENSE core-feature.txt > SHA256SUMS)
 sha256sum "$CARGO_TARGET_DIR/release/phrunner" "$prefix/lib/libphp.a" "$root/merged.profdata" > "$results/sha256.txt"
 { git rev-parse HEAD; gcc --version; rustc -Vv; "$PHP_CONFIG" --configure-options; } > "$results/provenance.txt"
 echo TENSEKAI_ISEKAI_CORE_PGO_BUILD_OK

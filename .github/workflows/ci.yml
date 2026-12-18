@@ -67,7 +67,7 @@ jobs:
         run: |
           rustup toolchain install stable --profile minimal
           rustup override set stable
-          bash scripts/build.sh
+          TENSEKAI_LEGACY_BUILD=1 bash scripts/build.sh
       - name: Validate native MySQL connection manager
         env:
           PHRUNNER_TEST_MYSQL_URL: mysql://phrunner_ci:phrunner-ci-test-only@127.0.0.1:13306/phrunner_ci

@@ -2,6 +2,7 @@
 """Real synchronous PDO/libpq lease gate. No synthetic SQL or async DB shim."""
 import concurrent.futures, http.client, json, os, re, signal, socket, subprocess, sys, tempfile, time
 from pathlib import Path
+from core_default_test import default_environment, assert_default
 
 binary=str(Path(sys.argv[1]).resolve()); owners=int(sys.argv[2])
 assert owners in (1,4)
@@ -31,6 +32,7 @@ with tempfile.TemporaryDirectory() as td:
         PHRUNNER_PG_POOL_DSN='host=127.0.0.1 port=5432 dbname=isekai user=isekai password=isekai-ci-password sslmode=disable connect_timeout=5',
         PHRUNNER_PG_POOL_SIZE='2',PHRUNNER_NATIVE_PG_KEEPALIVE_SECONDS='0')
     if jit!='off':env['SAKER_EXPERIMENTAL_FIXED32_ACCELERATOR']='1'
+    default=default_environment(env)
     log=root/'server.log'
     subprocess.run([binary,'--check-config',str(cfg)],env=env,check=True,timeout=15)
     with log.open('w+') as out:
@@ -107,6 +109,7 @@ with tempfile.TemporaryDirectory() as td:
             out.flush();print(log.read_text()[-14000:],flush=True)
         assert p.returncode==0,p.returncode
     data=log.read_text()
+    if default:assert_default(data)
     m=re.search(r'POSTGRES_LIBPQ_POOL_STATS created=(\d+) reused=(\d+) reset=(\d+) discarded=(\d+) saturated=(\d+) drained=true',data)
     assert m and int(m[1])==2 and int(m[2])>=64 and int(m[3])>=int(m[2]) and int(m[4])==0 and int(m[5])>=1,data[-6000:]
     drains=re.findall(r'ISEKAI_WARM_FIXED32_DRAINED admitted=(\d+) completed=(\d+) abandoned=(\d+) peak=(\d+) owner=(\d+)',data)

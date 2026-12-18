@@ -2,6 +2,7 @@
 """Real synchronous PDO/mysqlnd physical lease gate. No shared PHP handles."""
 import base64, concurrent.futures, http.client, json, os, re, signal, socket, subprocess, sys, tempfile, time
 from pathlib import Path
+from core_default_test import default_environment, assert_default
 
 binary=str(Path(sys.argv[1]).resolve()); owners=int(sys.argv[2])
 assert owners in (1,4)
@@ -43,6 +44,7 @@ with tempfile.TemporaryDirectory() as td:
         PHRUNNER_MYSQL_POOL_1_RSA_PUBLIC_KEY=rsa,PHRUNNER_MYSQL_POOL_1_MAX='2',PHRUNNER_MYSQL_POOL_1_KEEPALIVE_SECONDS='0',
         PHRUNNER_NATIVE_PHYSICAL='1',PHRUNNER_NATIVE_BATCH_RESET='1',PHRUNNER_NATIVE_MYSQL_SYNC_RESET='1',PHRUNNER_NATIVE_MYSQL_POLL_READ='1')
     if jit!='off':env['SAKER_EXPERIMENTAL_FIXED32_ACCELERATOR']='1'
+    default=default_environment(env)
     log=root/'server.log'
     subprocess.run([binary,'--check-config',str(cfg)],env=env,check=True,timeout=15)
     # The aggregate cap must reject startup before serving requests.
@@ -132,6 +134,7 @@ with tempfile.TemporaryDirectory() as td:
             out.flush();print(log.read_text()[-14000:],flush=True)
         assert p.returncode==0,p.returncode
     data=log.read_text()
+    if default:assert_default(data)
     m=re.search(r'MYSQL_NATIVE_STATS created=(\d+) reused=(\d+) reset=(\d+) discarded=(\d+) drained=true',data)
     assert m and int(m[1])==2 and int(m[2])>=64 and int(m[4])==0,data[-6000:]
     pg=re.search(r'POSTGRES_LIBPQ_POOL_STATS created=(\d+) reused=(\d+) reset=(\d+) discarded=(\d+) saturated=(\d+) drained=true',data)

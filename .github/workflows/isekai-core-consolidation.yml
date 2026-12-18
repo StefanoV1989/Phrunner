@@ -118,7 +118,7 @@ jobs:
           bin="$PWD/runtime/phrunner"
           isekai_env=(TENSEKAI_CORE_PROFILE=isekai-v1)
           if [[ "$ISEKAI_QUALIFY_K128" == 1 ]]; then
-            isekai_env+=(TENSEKAI_HTTP_K128=1)
+            isekai_env=(TENSEKAI_TEST_CORE_DEFAULT=1)
           fi
           case "$GATE" in
             isolation)
@@ -168,3 +168,39 @@ jobs:
           name: consolidated-${{ matrix.gate }}
           path: results
 
+
+  package:
+    if: inputs.qualify_k128
+    needs: pgo
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: consolidated-core
+          path: runtime
+      - name: Install packaging and runtime dependencies
+        run: |
+          sudo apt-get -o Acquire::Retries=3 update
+          bash scripts/ci-noble-libpq.sh
+          sudo apt-get install -y build-essential pkg-config libxml2-dev libssl-dev libcurl4-openssl-dev libonig-dev libicu-dev libpq-dev libzip-dev libjpeg-dev libpng-dev libfreetype6-dev libsodium-dev libsqlite3-dev zlib1g-dev
+      - name: Package the exact qualified core without recompiling it
+        run: |
+          TENSEKAI_CORE_ARTIFACT="$PWD/runtime" bash scripts/build.sh
+          cmp runtime/phrunner dist/phrunner-linux-x86_64/phrunner
+          cmp runtime/php dist/phrunner-linux-x86_64/php-cli
+          (cd dist && sha256sum -c phrunner-linux-x86_64.tar.gz.sha256)
+          (cd dist/phrunner-linux-x86_64 && sha256sum -c release-manifest.sha256)
+          dist/phrunner-linux-x86_64/phrunner --help
+          dist/phrunner-linux-x86_64/php-cli -n adapters/runtime/tests/entrypoint-inspector.php
+          TENSEKAI_TEST_CORE_DEFAULT=1 timeout 120s python3 experiments/isekai-tsrm/accelerator-client.py dist/phrunner-linux-x86_64/phrunner 1 tracing
+          python3 tests/classic_pgo_gate.py dist/phrunner-linux-x86_64/phrunner holdout /tmp/packaged-classic.log
+      - uses: actions/upload-artifact@v4
+        with:
+          name: consolidated-release-package
+          path: |
+            dist/phrunner-linux-x86_64.tar.gz
+            dist/phrunner-linux-x86_64.tar.gz.sha256

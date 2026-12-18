@@ -123,7 +123,10 @@ fn finish(base:&Path, raw:FileConfig, public_tls:bool,public_http:bool,pending_t
             return Err("php.isekai requires native php.persistent and 1..4 PHP owner threads".into());
         }
     }
-    let inflight=raw.server.max_inflight.unwrap_or_else(||raw.php.isekai.map_or(128.max(threads*4),|v|threads*v.count));
+    let native_default=cfg!(feature="core-default")&&raw.php.persistent
+        &&!public_tls&&!public_http&&!pending_tls&&raw.server.tls.is_none();
+    let inflight=raw.server.max_inflight.unwrap_or_else(||raw.php.isekai.map_or_else(
+        ||if native_default {threads*32}else{128.max(threads*4)},|v|threads*v.count));
     if raw.php.isekai.is_some_and(|v|inflight!=threads*v.count){
         return Err("server.max_inflight must equal php_threads * php.isekai.count".into());
     }

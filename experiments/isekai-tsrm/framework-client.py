@@ -2,6 +2,7 @@
 """Actual Laravel/Symfony stateless HTTP adapter gate. Never benchmark a recycled world."""
 import concurrent.futures,http.client,json,os,pathlib,re,signal,socket,subprocess,sys,tempfile,time
 sys.path.insert(0,str(pathlib.Path(__file__).resolve().parents[1]/'isekai-memory'))
+from core_default_test import default_environment, assert_default
 from service_metrics import snapshot as proc_snapshot,delta as proc_delta
 binary=str(pathlib.Path(sys.argv[1]).resolve())
 php=str(pathlib.Path(sys.argv[2]).resolve())
@@ -91,6 +92,7 @@ echo json_encode($ids,JSON_THROW_ON_ERROR);$k->shutdown();"""
             if cache_enabled:e['SAKER_ISEKAI_CACHE']='1'
             if sync_only:e['SAKER_ISEKAI_SYNC_ONLY']='1'
         else:e.pop('SAKER_EXPERIMENTAL_FIXED32',None)
+        default=default_environment(e) if mode=='fixed32' else False
         with socket.socket() as s:
             s.bind(('127.0.0.1',0));port=s.getsockname()[1]
         cfg=root/(mode+'.toml')
@@ -232,6 +234,7 @@ echo json_encode($ids,JSON_THROW_ON_ERROR);$k->shutdown();"""
                         assert {call(cases[i%len(cases)])['boot'] for i in range(64)}<=boots
                     print('ISEKAI_FRAMEWORK_TRACING_OK',framework,json.dumps(status),flush=True)
                 if restore_plan:assert 'ISEKAI_RESTORE_PLAN_ENABLED' in log.read_text()
+                if default:assert_default(log.read_text())
                 assert 'SAKER_NATIVE_RECYCLE' not in log.read_text() if mode=='fixed32' else True
                 print('ISEKAI_FRAMEWORK_GATE_OK',framework,mode,'boots='+str(len(boots)),flush=True)
                 (output/(mode+'.json')).write_text(json.dumps({'framework':framework,'mode':mode,'boots':len(boots),'rows':rows},indent=2))

@@ -8,6 +8,8 @@ build = "build.rs"
 [features]
 # Deliberately requires a separately patched PHP SDK, never enabled by default.
 experimental-fixed32 = ["dep:isekai-fixed32-readiness"]
+# Consolidated PGO build with the patched private-heap SDK.
+core-default = ["experimental-fixed32"]
 # Integration fixture only; disabled in normal release builds.
 experimental-ci-snapshot-bridge = []
 

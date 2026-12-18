@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Immutable native Warm accelerator gate; actual cache/JIT readback and state isolation."""
 import concurrent.futures
+from core_default_test import default_environment, assert_default
 import http.client
 import json
 import os
@@ -37,6 +38,8 @@ with tempfile.TemporaryDirectory() as td:
     cfg=root/"server.toml"
     cfg.write_text(f'[server]\nlisten="127.0.0.1:{port}"\nphp_threads={owners}\nmax_inflight={capacity}\n[application]\nroot="app"\n[php]\nini="php.ini"\npersistent=true\n')
     env=dict(os.environ,SAKER_EXPERIMENTAL_FIXED32="1",SAKER_EXPERIMENTAL_FIXED32_ACCELERATOR="1",USE_ZEND_ALLOC="1")
+    default=default_environment(env)
+    if default:cfg.write_text(cfg.read_text().replace(f"max_inflight={capacity}\n",""))
     subprocess.run([binary,"--check-config",str(cfg)],env=env,check=True,timeout=15)
     log=root/"server.log"
     with log.open("w+") as output:
@@ -103,6 +106,7 @@ with tempfile.TemporaryDirectory() as td:
             p.send_signal(signal.SIGTERM)
             assert p.wait(timeout=20)==0,log.read_text()
             out=log.read_text();print(out,end="")
+            if default:assert_default(out)
             rows=re.findall(r"^ISEKAI_WARM_FIXED32_DRAINED admitted=(\d+) completed=(\d+) abandoned=(\d+) peak=(\d+) owner=(\d+)$",out,re.M)
             assert len(rows)==owners,rows
             assert all(int(a)==int(c) and int(b)==0 and int(peak)==32 for a,c,b,peak,o in rows),rows

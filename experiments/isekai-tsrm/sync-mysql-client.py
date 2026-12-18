@@ -2,6 +2,7 @@
 """Real synchronous PDO/mysqlnd physical lease gate. No shared PHP handles."""
 import base64, concurrent.futures, http.client, json, os, re, signal, socket, subprocess, sys, tempfile, time
 from pathlib import Path
+from core_default_test import default_environment, assert_default
 
 binary=str(Path(sys.argv[1]).resolve()); owners=int(sys.argv[2])
 assert owners in (1,4)
@@ -50,6 +51,7 @@ with tempfile.TemporaryDirectory() as td:
                     'PHRUNNER_NATIVE_MYSQL_POLL_READ','PHRUNNER_NATIVE_MYSQL_FIBER_WAIT'):
             env.pop(key,None)
         env['TENSEKAI_CORE_PROFILE']='isekai-v1'
+    default=default_environment(env)
     log=root/'server.log'
     subprocess.run([binary,'--check-config',str(cfg)],env=env,check=True,timeout=15)
     with log.open('w+') as out:
@@ -95,7 +97,7 @@ with tempfile.TemporaryDirectory() as td:
             wait_probe=os.environ.get('ISEKAI_MYSQL_FIBER_GATE')
             if wait_probe is not None:
                 assert owners==1 and wait_probe in ('0','1')
-                assert (env.get('TENSEKAI_CORE_PROFILE')=='isekai-v1' if wait_probe=='1' else env.get('PHRUNNER_NATIVE_MYSQL_FIBER_WAIT')=='0')
+                assert ((default or env.get('TENSEKAI_CORE_PROFILE')=='isekai-v1') if wait_probe=='1' else env.get('PHRUNNER_NATIVE_MYSQL_FIBER_WAIT')=='0')
                 with concurrent.futures.ThreadPoolExecutor(max_workers=1) as ex:
                     slow=ex.submit(call,'sql-wait',801)
                     wait_for(lambda:marker(801,'query').exists(),1.0)
@@ -161,6 +163,7 @@ with tempfile.TemporaryDirectory() as td:
             out.flush();print(log.read_text()[-14000:],flush=True)
         assert p.returncode==0,p.returncode
     data=log.read_text()
+    if default:assert_default(data)
     m=re.search(r'MYSQL_NATIVE_STATS created=(\d+) reused=(\d+) reset=(\d+) discarded=(\d+) drained=true',data)
     assert m and int(m[1])==2+int(fd_cancel) and int(m[2])>=64 and int(m[4])==int(fd_cancel),data[-6000:]
     auth=re.search(r'MYSQL_NATIVE_DIRECT_AUTH authenticated=(\d+)',data)
