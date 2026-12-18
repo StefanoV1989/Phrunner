@@ -57,12 +57,24 @@ with tempfile.TemporaryDirectory() as temp:
     (app/'public'/'escape.css').symlink_to(app/'outside.css')
     (app/'public'/'alias.css').symlink_to(app/'public'/'vendor'/'private.css')
     (app/'public'/'ordinary-link.css').symlink_to(app/'public'/'asset.css')
-    (app/'public'/'big.css').touch()
-    with (app/'public'/'big.css').open('r+b') as big:big.truncate(16*1024*1024+1)
+    # This fixture tests an explicit limit, not the streaming server default.
+    static_limit_mib=16
+    static_limit_bytes=static_limit_mib*1024*1024
+    for name,size in [('at-limit.css',static_limit_bytes),('big.css',static_limit_bytes+1)]:
+        with (app/'public'/name).open('wb') as asset:
+            asset.truncate(size)
+    cfg=pathlib.Path(temp)/'server.toml'
+    cfg.write_text(
+        '[server]\nlisten="127.0.0.1:18089"\nphp_threads=4\nmax_inflight=128\n'
+        '[application]\nroot="app"\n'
+        f'[php]\nini={json.dumps(str(ROOT/"php.ini"),ensure_ascii=False)}\n'
+        f'[static]\nmax_file_mib={static_limit_mib}\n',
+        encoding='utf-8',
+    )
     import os
     os.mkfifo(app/'public'/'fifo.css')
     with (OUT/'server.log').open('wb') as log:
-        proc=subprocess.Popen([str(ROOT/'target/release/phrunner'),str(app),'18089','4','128'],
+        proc=subprocess.Popen([str(ROOT/'target/release/phrunner'),'--config',str(cfg)],
                               cwd=ROOT,stdout=log,stderr=subprocess.STDOUT)
         try:
             for _ in range(100):
@@ -136,7 +148,11 @@ with tempfile.TemporaryDirectory() as temp:
                          '/a//b.css','//other/path','/secret.php.css','/secret%2ephp.css',
                          '/vendor/private.css','/%76endor/private.css','/escape.css','/alias.css',
                          '/ordinary-link.css','/big.css','/fifo.css','/PHrunnerFile','/PHrunnerFile.errors.log']:
-                assert request('GET',path)[0]==404,path
+                status,_,_=request('GET',path)
+                assert status==404,(path,status)
+            code,h,b=request('HEAD','/at-limit.css')
+            assert code==200 and b==b'' and h['Content-Length']==str(static_limit_bytes),(code,h)
+            assert request('HEAD','/big.css')[0]==404
             # Oversize and truncated uploads must never reach PHP.
             assert data('GET','/body-guard-check')[1]=={'dispatched':False}
             conn=http.client.HTTPConnection('127.0.0.1',18089,timeout=15)
