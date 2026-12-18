@@ -1,7 +1,7 @@
 name: ISEKAI core native FD and K128 qualification
 on:
   push:
-    branches: [experiment/isekai-core-extensions, main]
+    branches: [experiment/isekai-core-extensions, fix/isekai-realpath-cache-ownership, main]
   workflow_dispatch:
 permissions:
   contents: read

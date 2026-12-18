@@ -5,6 +5,7 @@
 #include "Zend/zend_fibers.h"
 #include "Zend/zend_ini.h"
 #include "Zend/zend_map_ptr.h"
+#include "Zend/zend_virtual_cwd.h"
 #include "TSRM.h"
 #include "isekai_epoch.h"
 #include "isekai_zend_epoch.h"
@@ -149,6 +150,10 @@ int pr_zend_epoch_capture(pr_zend_epoch *w){
     if(!tensei_pcre_quiesce(&cache)||!bind_prefix(w)||!ini_capture(w))return 0;
     w->baseline=w->used;
     if(!w->baseline||w->baseline>CAPACITY)return 0;
+    /* TSRM copies the cache heads, not the libc allocations they own.
+     * Seal an empty cache so the image cannot retain native allocations. */
+    if(realpath_cache_size()!=0)realpath_cache_clean();
+    if(realpath_cache_size()!=0)return 0;
     w->tsrm=isekai_tsrm_capture(w->id);w->gc=isekai_gc_capture();
     if(!w->tsrm||!w->gc)return 0;
     w->map_static=zend_map_ptr_static_size;w->map_last=CG(map_ptr_last);
@@ -182,6 +187,10 @@ int pr_zend_epoch_restore(pr_zend_epoch *w){
        ((last||w->map_static)&&!real))return 0;
     HashTable cache;
     if(!tensei_pcre_quiesce(&cache)||!isekai_gc_restore(w->gc))return 0;
+    /* Release this request's native cache entries before replacing the heads
+     * with the empty baseline. Classic and non-epoch contexts are untouched. */
+    if(realpath_cache_size()!=0)realpath_cache_clean();
+    if(realpath_cache_size()!=0)return 0;
     /* From here on, a failure is fatal to the process; no partial restore
      * can proceed to another request, even to logical shutdown. */
     for(int i=0;i<3;i++)*w->tables[i].address=w->tables[i].header;
