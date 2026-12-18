@@ -238,6 +238,12 @@ PHP_FUNCTION(tensekai_classic_discovery) {
     ZEND_PARSE_PARAMETERS_NONE();
     RETURN_BOOL(pr_inline_mode==2&&pr_registration_open&&!pr_auto_bootstrap&&ctx());
 }
+/* Only the already admitted inline bootstrap may register a native adapter.
+ * It is not an admission decision and is false during handler execution. */
+PHP_FUNCTION(tensekai_native_registration) {
+    ZEND_PARSE_PARAMETERS_NONE();
+    RETURN_BOOL(pr_inline_mode==1&&pr_registration_open&&!ctx());
+}
 
 PHP_FUNCTION(phrunner_run_once) {
     zval *callback;
@@ -734,6 +740,7 @@ static const zend_function_entry pr_inline_functions[] = {
     PHP_FE(server_create_download_from_data,arginfo_server_create_download_from_data)
     PHP_FE(server_revoke_download,arginfo_server_revoke_download)
     PHP_FE(tensekai_classic_discovery,arginfo_tensekai_classic_discovery)
+    PHP_FE(tensekai_native_registration,arginfo_tensekai_classic_discovery)
     PHP_FE(phrunner_run_once,arginfo_phrunner_callback)
     PHP_FE(phrunner_on_request,arginfo_phrunner_on_request)
     PHP_FALIAS(saker_run_once,phrunner_run_once,arginfo_phrunner_callback)

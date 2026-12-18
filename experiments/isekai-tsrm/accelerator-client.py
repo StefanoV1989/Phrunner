@@ -9,6 +9,7 @@ from pathlib import Path
 import re
 import signal
 import socket
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -19,6 +20,9 @@ owners=int(sys.argv[2]);jit=sys.argv[3]
 assert owners in (1,4) and jit in ("disable","function","tracing")
 capacity=owners*32
 epoch_gate=os.environ.get("ISEKAI_HTTP_EPOCH_GATE")=="1"
+transport=os.environ.get("TENSEKAI_TEST_TRANSPORT","http")
+assert transport in ("http","tls","handoff-tls")
+assert transport=="http" or os.environ.get("TENSEKAI_TEST_CORE_DEFAULT")=="1"
 assert not epoch_gate or owners==1
 here=Path(__file__).parent
 def work(seed):
@@ -37,13 +41,26 @@ with tempfile.TemporaryDirectory() as td:
         sock.bind(("127.0.0.1",0));port=sock.getsockname()[1]
     cfg=root/"server.toml"
     cfg.write_text(f'[server]\nlisten="127.0.0.1:{port}"\nphp_threads={owners}\nmax_inflight={capacity}\n[application]\nroot="app"\n[php]\nini="php.ini"\npersistent=true\n')
+    command=[binary,"--config",str(cfg)]
+    context=None
+    if transport!="http":
+        cert=root/"tls.crt";key=root/"tls.key"
+        subprocess.run(["openssl","req","-x509","-newkey","rsa:2048","-nodes","-days","1","-subj","/CN=localhost","-addext","subjectAltName=DNS:localhost","-keyout",str(key),"-out",str(cert)],check=True,capture_output=True)
+        key.chmod(0o600)
+        cfg.write_text(cfg.read_text().replace("[application]\n",f'hosts=["localhost"]\n[server.tls]\ncertificate={json.dumps(str(cert))}\nprivate_key={json.dumps(str(key))}\n[application]\n'))
+        context=ssl.create_default_context(cafile=str(cert))
+        if transport=="handoff-tls":
+            master=Path(os.environ["TENSEKAI_TEST_MASTER"]).resolve(strict=True)
+            master_cfg=root/"master.toml"
+            master_cfg.write_text(f'listen="127.0.0.1:{port}"\ntls=true\n[[sites]]\nhosts=["localhost"]\nruntime={json.dumps(binary)}\nconfig={json.dumps(str(cfg))}\n')
+            command=[str(master),"--config",str(master_cfg)]
     env=dict(os.environ,SAKER_EXPERIMENTAL_FIXED32="1",SAKER_EXPERIMENTAL_FIXED32_ACCELERATOR="1",USE_ZEND_ALLOC="1")
     default=default_environment(env)
     if default:cfg.write_text(cfg.read_text().replace(f"max_inflight={capacity}\n",""))
     subprocess.run([binary,"--check-config",str(cfg)],env=env,check=True,timeout=15)
     log=root/"server.log"
     with log.open("w+") as output:
-        p=subprocess.Popen([binary,"--config",str(cfg)],env=env,stdout=output,stderr=subprocess.STDOUT)
+        p=subprocess.Popen(command,env=env,stdout=output,stderr=subprocess.STDOUT)
         def wait_for(test,seconds=5):
             deadline=time.monotonic()+seconds
             while time.monotonic()<deadline:
@@ -52,7 +69,7 @@ with tempfile.TemporaryDirectory() as td:
                 time.sleep(.005)
             raise AssertionError(log.read_text())
         def call(t,delay=0,expected=200):
-            conn=http.client.HTTPConnection("127.0.0.1",port,timeout=15)
+            conn=(http.client.HTTPSConnection("localhost",port,timeout=15,context=context) if context else http.client.HTTPConnection("127.0.0.1",port,timeout=15))
             try:
                 conn.request("POST",f"/api?token={t}&delay={delay}",f"value=b{t}",{
                     "Content-Type":"application/x-www-form-urlencoded","Cookie":f"probe=c{t}"})
@@ -72,8 +89,8 @@ with tempfile.TemporaryDirectory() as td:
         def wave(start,deploy=False):
             tokens=range(start,start+capacity)
             with concurrent.futures.ThreadPoolExecutor(max_workers=capacity) as pool:
-                fs=[pool.submit(call,t,2000) for t in tokens]
-                wait_for(lambda:all((signals/f"{t}.ready").exists() for t in tokens),1.8)
+                fs=[pool.submit(call,t,4000 if context else 2000) for t in tokens]
+                wait_for(lambda:all((signals/f"{t}.ready").exists() for t in tokens),3.5 if context else 1.8)
                 assert not any((signals/f"{t}.done").exists() for t in tokens)
                 if deploy:
                     new=root/"new-marker";new.write_text("two");new.replace(marker)
@@ -81,7 +98,14 @@ with tempfile.TemporaryDirectory() as td:
                 else:call(start+999,expected=503)
                 return [f.result() for f in fs]
         try:
-            wait_for(lambda:"PHrunner listening on" in log.read_text(),30)
+            wait_for(lambda:("PHRUNNER_HANDOFF_READY" if transport=="handoff-tls" else "PHrunner listening on") in log.read_text(),30)
+            if transport=="handoff-tls":
+                # SNI selects localhost; a foreign authority cannot reach its PHP world.
+                bad=http.client.HTTPSConnection("localhost",port,timeout=10,context=context)
+                try:
+                    bad.request("GET","/api",headers={"Host":"foreign.test"})
+                    denied=bad.getresponse();denied.read();assert denied.status==421,denied.status
+                finally:bad.close()
             # First fill creates exactly one independent resident boot per slot.
             first=wave(1000);second=wave(2000)
             ids={v["boot"] for v in first}
@@ -107,6 +131,7 @@ with tempfile.TemporaryDirectory() as td:
             assert p.wait(timeout=20)==0,log.read_text()
             out=log.read_text();print(out,end="")
             if default:assert_default(out)
+            print(f"TENSEKAI_NATIVE_TRANSPORT_GATE_OK transport={transport}",flush=True)
             rows=re.findall(r"^ISEKAI_WARM_FIXED32_DRAINED admitted=(\d+) completed=(\d+) abandoned=(\d+) peak=(\d+) owner=(\d+)$",out,re.M)
             assert len(rows)==owners,rows
             assert all(int(a)==int(c) and int(b)==0 and int(peak)==32 for a,c,b,peak,o in rows),rows

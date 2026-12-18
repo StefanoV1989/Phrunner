@@ -61,14 +61,16 @@ final class Runtime
     {
         $configured = $mode ?? getenv('TENSEKAI_RUNTIME_MODE');
         if ($mode === null && ($configured === false || $configured === '')) {
-            // These callbacks still run in the real Classic request. The
-            // native probe signals registration context, not ISEKAI admission.
-            $probe = 'tensekai_classic_discovery';
-            return function_exists($probe)
-                && (new \ReflectionFunction($probe))->isInternal()
-                && $probe()
-                && self::nativeApi() !== null
-                ? 'isekai' : 'classic';
+            // The server alone admits a world. A native registration probe
+            // selects callbacks only inside an already admitted bootstrap.
+            // Classic discovery still executes the real request, not a snapshot.
+            foreach (['tensekai_native_registration','tensekai_classic_discovery'] as $probe) {
+                if (function_exists($probe) && (new \ReflectionFunction($probe))->isInternal()
+                    && $probe() && self::nativeApi() !== null) {
+                    return 'isekai';
+                }
+            }
+            return 'classic';
         }
         $mode = $configured;
         if (!in_array($mode, ['classic','isekai'], true)) {
