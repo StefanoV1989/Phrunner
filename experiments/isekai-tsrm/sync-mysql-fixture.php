@@ -45,11 +45,17 @@ saker_on_request(static function()use($boot):void{
             $st=$p->prepare('SELECT CAST(? AS SIGNED)+1');$st->execute([41]);
             isekai_mysql_check((int)$st->fetchColumn()===42,'native prepare failed');unset($st);
         }
-        if($action==='sql-wait'){
-            file_put_contents(dirname(__DIR__,2).'/signals/'.$token.'.query',(string)$id);
-            $row=$p->query('SELECT SLEEP(0.800), CONNECTION_ID()')->fetch(PDO::FETCH_NUM);
-            isekai_mysql_check((int)$row[0]===0&&(int)$row[1]===$id,'query failed or lease changed during wait');
-            file_put_contents(dirname(__DIR__,2).'/signals/'.$token.'.query-done',(string)$id);
+        if($action==='sql-wait'||$action==='sql-cancel'){
+            $signals=dirname(__DIR__,2).'/signals';
+            file_put_contents($signals.'/'.$token.'.query',(string)$id);
+            try{
+                $sql=$action==='sql-cancel'?'SELECT SLEEP(3), CONNECTION_ID()':'SELECT SLEEP(0.800), CONNECTION_ID()';
+                $row=$p->query($sql)->fetch(PDO::FETCH_NUM);
+                isekai_mysql_check((int)$row[0]===0&&(int)$row[1]===$id,'query failed or lease changed during wait');
+                file_put_contents($signals.'/'.$token.'.query-done',(string)$id);
+            }finally{
+                if($action==='sql-cancel'){unset($p);file_put_contents($signals.'/'.$token.'.cancelled','1');}
+            }
         }
         if($action==='hold'){
             $p->exec("SET @isekai_private=".$token);
@@ -81,3 +87,4 @@ saker_on_request(static function()use($boot):void{
     if($accel!==null)$result['accel']=$accel;
     echo json_encode($result,JSON_THROW_ON_ERROR);
 },true);
+

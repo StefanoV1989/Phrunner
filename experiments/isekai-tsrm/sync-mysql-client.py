@@ -130,12 +130,28 @@ with tempfile.TemporaryDirectory() as td:
                 wait_for(lambda:marker(201,'ready').exists())
                 s.shutdown(socket.SHUT_RDWR)
             wait_for(lambda:marker(201,'done').exists(),1.2)
+            fd_cancel=os.environ.get('ISEKAI_NATIVE_FD_CANCEL_GATE')=='1'
+            if fd_cancel:
+                assert wait_probe=='1' and owners==1
+                with socket.create_connection(('127.0.0.1',port),timeout=3) as sock:
+                    sock.sendall(b'GET /api?action=sql-cancel&token=901 HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n')
+                    wait_for(lambda:marker(901,'query').exists())
+                    lost=int(marker(901,'query').read_text())
+                    sock.shutdown(socket.SHUT_RDWR)
+                wait_for(lambda:marker(901,'cancelled').exists(),1.5)
+                assert not marker(901,'query-done').exists()
+                assert lost in ids
+                ids.remove(lost)
             # Hold both physical sessions again: cancelled lease must be
             # available and reset, not merely replaced by a direct connection.
             with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ex:
                 a=ex.submit(call,'hold',301);b=ex.submit(call,'hold',302)
                 wait_for(lambda:all(marker(t,'ready').exists() for t in (301,302)),1.5)
-                assert {int(marker(t,'ready').read_text()) for t in (301,302)}==ids
+                final_ids={int(marker(t,'ready').read_text()) for t in (301,302)}
+                if fd_cancel:
+                    assert len(final_ids)==2 and ids<final_ids and lost not in final_ids
+                    ids=final_ids
+                else:assert final_ids==ids
                 p.send_signal(signal.SIGTERM)
                 assert {a.result()['pid'],b.result()['pid']}==ids
         finally:
@@ -146,13 +162,18 @@ with tempfile.TemporaryDirectory() as td:
         assert p.returncode==0,p.returncode
     data=log.read_text()
     m=re.search(r'MYSQL_NATIVE_STATS created=(\d+) reused=(\d+) reset=(\d+) discarded=(\d+) drained=true',data)
-    assert m and int(m[1])==2 and int(m[2])>=64 and int(m[4])==0,data[-6000:]
+    assert m and int(m[1])==2+int(fd_cancel) and int(m[2])>=64 and int(m[4])==int(fd_cancel),data[-6000:]
     auth=re.search(r'MYSQL_NATIVE_DIRECT_AUTH authenticated=(\d+)',data)
     physical=re.search(r'MYSQL_NATIVE_PHYSICAL leases=(\d+)',data)
-    assert auth and physical and int(auth[1])==int(physical[1])==int(m[3]),data[-6000:]
+    assert auth and physical and int(auth[1])==int(physical[1])==int(m[3])+int(fd_cancel),data[-6000:]
     assert 'MYSQL_NATIVE_RESET_PATH sync=true' in data,data[-6000:]
     drains=re.findall(r'ISEKAI_WARM_FIXED32_DRAINED admitted=(\d+) completed=(\d+) abandoned=(\d+) peak=(\d+) owner=(\d+)',data)
-    assert len(drains)==owners and sum(int(d[2]) for d in drains)==1 and all(int(d[0])==int(d[1])+int(d[2]) for d in drains),drains
+    assert len(drains)==owners and sum(int(d[2]) for d in drains)==1+int(fd_cancel) and all(int(d[0])==int(d[1])+int(d[2]) for d in drains),drains
     if os.environ.get('ISEKAI_MYSQL_FIBER_GATE')=='1':
         assert 'TENSEKAI_CORE_PROFILE isekai-v1 fixed32=true contexts_per_owner=32 mysql_fiber_wait=true' in data,data[-6000:]
+    if fd_cancel:
+        matches=re.findall(r'ISEKAI_NATIVE_FD_WAITS owner=\d+ count=(\d+)',data)
+        assert matches and sum(map(int,matches))>=2,data[-6000:]
+        print('TENSEKAI_NATIVE_FD_CANCEL_GATE_OK',flush=True)
     print(f'ISEKAI_SYNC_MYSQL_GATE_OK owners={owners} jit={jit} physical=2 exclusive rollback reset saturation cancellation drain',flush=True)
+

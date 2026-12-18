@@ -37,6 +37,9 @@ struct pm_scan_arg {
 #define PAGE_IS_WRITTEN (1U<<1)
 #define PM_SCAN_CHECK_WPASYNC (1U<<1)
 #endif
+#ifdef TENSEKAI_CORE_EPOCH
+#include "../../native/isekai_epoch.h"
+#endif
 #include "php.h"
 #include "SAPI.h"
 #include "sapi/embed/php_embed.h"
@@ -84,6 +87,9 @@ typedef struct {
     int fd;
     const unsigned char *resident_image;
     int uffd,pagemap;
+#ifdef TENSEKAI_CORE_EPOCH
+    pr_epoch *core_epoch;
+#endif
     struct page_region *dirty_regions;
     size_t dirty_capacity,tracked_len;
     uint64_t *epoch_seen,*epoch_now;
@@ -104,7 +110,12 @@ typedef struct {
     zval callable;
     int marker;
 } arena;
-static _Thread_local arena worlds[4];
+#ifdef TENSEKAI_CORE_EPOCH
+#define PROBE_WORLDS 32
+#else
+#define PROBE_WORLDS 4
+#endif
+static _Thread_local arena worlds[PROBE_WORLDS];
 static _Thread_local bool resident_reset,tracked_reset,tracked_verify;
 static _Thread_local unsigned epoch_k,owner_rank,scan_vec_limit,native_copy_mode;
 static _Thread_local bool native_census,scan_detail;
@@ -736,7 +747,16 @@ static void seal(arena *a,int id){
         void *p=mmap(a->base,CAPACITY,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_FIXED,a->fd,0);
         CHECK(p==a->base,"same-address private image");
     }
+#ifdef TENSEKAI_CORE_EPOCH
+    if(tracked_reset){
+        CHECK(epoch_k==128&&!mm_census&&!mm_split&&!mm_exact,"core epoch mode requires K128");
+        a->tracked_len=(a->image_len+4095)&~(size_t)4095;
+        a->core_epoch=pr_epoch_create(a->track_base,a->image_len,CAPACITY+a->prefix,a->verify_seed);
+        CHECK(a->core_epoch,"core epoch create");
+    }
+#else
     if(tracked_reset)tracked_setup(a);
+#endif
     CHECK(zend_mm_get_heap()==a->heap,"heap identity after mapping");
     fprintf(stderr,"ISEKAI_MEMORY_BASELINE world=%d heap_bytes=%zu tsrm_bytes=%zu owner=%u thread=%lu map_last=%zu\n",id,a->baseline,isekai_tsrm_image_size(a->tsrm_image),owner_rank,(unsigned long)pthread_self(),a->map_last);
 }
@@ -845,6 +865,18 @@ static void restore_world(int id){
     size_t len=(a->used+4095)&~(size_t)4095;
     if(block_reset||bulk_reset){
         light_restore(a,len);
+#ifdef TENSEKAI_CORE_EPOCH
+    }else if(a->core_epoch){
+        pr_epoch_stats before,after;
+        CHECK(!pr_epoch_read_stats(a->core_epoch,&before),"core epoch prior stats");
+        CHECK(!pr_epoch_restore(a->core_epoch,len),"core epoch restore");
+        CHECK(!pr_epoch_read_stats(a->core_epoch,&after),"core epoch resulting stats");
+        CHECK(after.restores==before.restores+1,"core epoch restore accounting");
+        ++tracked_scans;
+        tracked_pages+=after.dirty_pages-before.dirty_pages;
+        tracked_ranges+=after.dirty_ranges-before.dirty_ranges;
+        epoch_rearms+=after.rearms-before.rearms;
+#endif
     }else if(a->uffd>=0){
         if(epoch_k)epoch_restore(a,len);else tracked_restore(a,len);
     }else if(a->resident_image){
@@ -879,8 +911,14 @@ static void restore_world(int id){
         CHECK(!memcmp(a->track_base,a->resident_image,a->image_len),"epoch final full-image mismatch");
         for(size_t i=a->image_len;i<a->tracked_len;i++)CHECK(a->track_base[i]==0,"epoch final tail mismatch");
         prefix_verify(a);
-        size_t n=tracked_scan(a);epoch_bitmap(a,n);
-        CHECK(!memcmp(a->epoch_seen,a->epoch_now,a->epoch_words*sizeof(uint64_t)),"epoch unexpected post-restore write");
+#ifdef TENSEKAI_CORE_EPOCH
+        if(a->core_epoch)CHECK(!pr_epoch_verify_idle(a->core_epoch),"core epoch final idle verification");
+        else
+#endif
+        {
+            size_t n=tracked_scan(a);epoch_bitmap(a,n);
+            CHECK(!memcmp(a->epoch_seen,a->epoch_now,a->epoch_words*sizeof(uint64_t)),"epoch unexpected post-restore write");
+        }
         for(int i=0;i<3;i++)CHECK(!memcmp(HT_GET_DATA_ADDR(a->native_tables[i].address),a->native_tables[i].data,a->native_tables[i].length),"epoch native table bytes");
         CHECK(a->precision_entry->value==a->precision_image.value&&a->precision_entry->modified==a->precision_image.modified,"epoch INI baseline");
         if(a->map_static_size+a->map_last)CHECK(!memcmp(map_real,a->map_image,(a->map_static_size+a->map_last)*sizeof(void*)),"epoch map baseline");
@@ -913,6 +951,14 @@ static void destroy_worlds(int width){
     for(int i=width-1;i>=0;i--){
         arena *a=&worlds[i];
         CHECK(saker_tsrm_probe_select(i),"select for shutdown");
+#ifdef TENSEKAI_CORE_EPOCH
+        if(a->core_epoch){
+            pr_epoch_stats stats;
+            CHECK(!pr_epoch_read_stats(a->core_epoch,&stats)&&stats.restores>=128&&stats.rearms==stats.restores/128,"core epoch K128 boundary coverage");
+            fprintf(stderr,"TENSEKAI_CORE_EPOCH_WORLD_OK owner=%u world=%d restores=%llu rearms=%llu\n",owner_rank,i,(unsigned long long)stats.restores,(unsigned long long)stats.rearms);
+            pr_epoch_destroy(a->core_epoch);
+        }
+#endif
         tracked_release(a);
         prefix_unbind(a);
         zval_ptr_dtor(&a->callable);
@@ -973,7 +1019,11 @@ static void *owner_main(void *arg){
         fprintf(stderr,"TENSEI_LIGHT_SYNTHETIC_OK checks=%llu\n",(unsigned long long)light_checks);
     }
     if(prefix_mask){
+        #ifdef TENSEKAI_CORE_EPOCH
+        CHECK(prefix_checked>=tracked_checks,"core prefix synthetic coverage");
+#else
         CHECK(prefix_checked>=tracked_checks&&prefix_copied>0,"prefix synthetic coverage");
+#endif
         fprintf(stderr,"TENSEI_PREFIX_PROFILE owner=%u bytes=%llu copied=%llu checks=%llu\n",owner_rank,(unsigned long long)prefix_bytes,(unsigned long long)prefix_copied,(unsigned long long)prefix_checked);
     }
     destroy_worlds(job->width);
@@ -986,7 +1036,7 @@ static void *owner_main(void *arg){
 }
 int main(int argc,char **argv){
     int width=argc>1?atoi(argv[1]):2,rounds=argc>2?atoi(argv[2]):512,owners=argc>3?atoi(argv[3]):1;
-    CHECK(width>=1&&width<=4&&rounds>=1&&rounds<=100000&&owners>=1&&owners<=4,"bounds");
+    CHECK(width>=1&&width<=PROBE_WORLDS&&rounds>=1&&rounds<=100000&&owners>=1&&owners<=4,"bounds");
     CHECK(sysconf(_SC_PAGESIZE)==4096,"4k page size");
     php_embed_module.php_ini_ignore=1;
     CHECK(php_embed_init(1,argv)==SUCCESS,"embed startup");
@@ -1017,3 +1067,4 @@ int main(int argc,char **argv){
         width,owners,total,atomic_load(&peak),(double)dispatch/total/1000,(double)reset/total/1000,total*1e9/elapsed);
     return 0;
 }
+

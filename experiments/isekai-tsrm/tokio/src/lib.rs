@@ -5,7 +5,7 @@ use std::{
     cell::RefCell, collections::HashMap, os::fd::{FromRawFd, OwnedFd},
     sync::mpsc, time::Duration,
 };
-use tokio::{io::unix::AsyncFd, runtime::Runtime, task::JoinHandle};
+use tokio::{io::{unix::AsyncFd,Interest}, runtime::Runtime, task::JoinHandle};
 const CAP: usize = 32;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Completion { slot: usize, generation: u64, ticket: u64, status: i32 }
@@ -24,9 +24,9 @@ impl Broker {
         let (tx, rx) = mpsc::channel();
         Some(Self { rt, tx, rx, active: HashMap::new(), generation: [0; CAP], next: 1 })
     }
-    fn submit(&mut self, slot: usize, generation: u64, fd: i32, ms: u64) -> Option<u64> {
+    fn submit(&mut self, slot: usize, generation: u64, fd: i32, ms: u64, interest: i32) -> Option<u64> {
         if slot >= CAP || generation <= self.generation[slot] || self.active.contains_key(&slot)
-            || ms == 0 || ms > 10_000 { return None; }
+            || ms == 0 || ms > 30_000 || !matches!(interest,1|2) { return None; }
         // Unlike the existing stream-only broker this gate accepts nonblocking
         // timerfd descriptors from trusted C; duplicate before handing to Tokio.
         let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
@@ -39,8 +39,10 @@ impl Broker {
         self.generation[slot] = generation;
         let tx = self.tx.clone();
         let task = self.rt.spawn(async move {
-            let status = match AsyncFd::new(fd) {
-                Ok(watch) => match tokio::time::timeout(Duration::from_millis(ms), watch.readable()).await {
+            let status = match AsyncFd::with_interest(fd,if interest==1{Interest::READABLE}else{Interest::WRITABLE}) {
+                Ok(watch) => match tokio::time::timeout(Duration::from_millis(ms), async {
+                    if interest==1{watch.readable().await.map(|_|())}else{watch.writable().await.map(|_|())}
+                }).await {
                     Ok(Ok(_)) => 1, Ok(Err(_)) => -1, Err(_) => 0,
                 },
                 Err(_) => -1,
@@ -93,7 +95,11 @@ pub extern "C" fn isekai_ready_init() -> i32 {
 }
 #[no_mangle]
 pub extern "C" fn isekai_ready_submit(slot: u32, generation: u64, fd: i32, ms: u64) -> u64 {
-    BROKER.with(|b| b.borrow_mut().as_mut().and_then(|b| b.submit(slot as usize,generation,fd,ms)).unwrap_or(0))
+    BROKER.with(|b| b.borrow_mut().as_mut().and_then(|b| b.submit(slot as usize,generation,fd,ms,1)).unwrap_or(0))
+}
+#[no_mangle]
+pub extern "C" fn isekai_ready_submit_interest(slot:u32,generation:u64,fd:i32,ms:u64,interest:i32)->u64{
+    BROKER.with(|b|b.borrow_mut().as_mut().and_then(|b|b.submit(slot as usize,generation,fd,ms,interest)).unwrap_or(0))
 }
 #[no_mangle]
 pub extern "C" fn isekai_ready_cancel(slot: u32, generation: u64, ticket: u64) -> i32 {
@@ -144,7 +150,13 @@ mod tests {
         peer.write_all(b"x").unwrap();
         let c = BROKER.with(|b| b.borrow_mut().as_mut().unwrap().take(1000)).unwrap();
         assert_eq!((c.slot,c.generation,c.ticket,c.status),(0,3,ready,1));
+        assert_eq!(isekai_ready_submit_interest(0,4,fd,1000,3),0);
+        let writable=isekai_ready_submit_interest(0,4,fd,1000,2);
+        assert_ne!(writable,0);
+        let c=BROKER.with(|b|b.borrow_mut().as_mut().unwrap().take(1000)).unwrap();
+        assert_eq!((c.generation,c.ticket,c.status),(4,writable,1));
         assert_eq!(isekai_ready_pending(),0);
         assert_eq!(isekai_ready_shutdown(),1);
     }
 }
+

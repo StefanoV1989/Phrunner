@@ -771,11 +771,15 @@ fn ffi_measure(s:&NativeStream,start:Option<Instant>,index:usize,n:usize){
     }
 }
 #[no_mangle]
-pub unsafe extern "C" fn pr_mysql_native_wait_probe(handle:*mut std::ffi::c_void)->i32{
-    if handle.is_null(){return 0}
+pub unsafe extern "C" fn pr_mysql_native_wait_target(handle:*mut std::ffi::c_void,fd:*mut i32,ms:*mut u64)->i32{
+    if handle.is_null()||fd.is_null()||ms.is_null(){return 0}
     let s=unsafe{&*handle.cast::<NativeStream>()};
     if s.failed{return 0}
-    match &s.io {NativeIo::Physical(lease)=>i32::from(lease.wait_probe()),NativeIo::Duplex(_)=>0}
+    match &s.io {
+        NativeIo::Physical(lease)=>match lease.wait_target(){
+            Some((f,t))=>{unsafe{*fd=f;*ms=t;}1},None=>0
+        },NativeIo::Duplex(_)=>0
+    }
 }
 #[no_mangle]
 pub unsafe extern "C" fn pr_mysql_native_wait_cancel(handle:*mut std::ffi::c_void){
@@ -1004,3 +1008,4 @@ mod tests{
     }
     #[test]fn proof_changes_with_nonce(){assert_ne!(scramble(b"test",&[1;20]),scramble(b"test",&[2;20]));}
 }
+

@@ -227,15 +227,18 @@ impl Lease{
         (result,usize::from(waited))
     }
     // Check readiness without consuming bytes or moving the exclusive lease.
-    pub(super) fn wait_probe(&self)->bool{
-        let Some(reader)=self.poll_reader.as_ref() else{return false};
-        let Some(back)=self.back.as_ref() else{return false};
+    pub(super) fn wait_target(&self)->Option<(i32,u64)>{
+        let reader=self.poll_reader.as_ref()?;
+        let back=self.back.as_ref()?;
         if self.poisoned || self.phase==Phase::Idle || self.phase==Phase::Quit
-            || self.offset<self.reply.0.len() || !reader.empty() || !back.io.buffer().is_empty()
-            || self.deadline.is_none_or(|d|Instant::now()>=d){return false}
-        let mut p=libc::pollfd{fd:back.io.get_ref().as_raw_fd(),events:libc::POLLIN,revents:0};
-        // Calling thread exclusively owns the descriptor; zero timeout.
-        unsafe{libc::poll(&mut p,1,0)==0}
+            || self.offset<self.reply.0.len() || !reader.empty() || !back.io.buffer().is_empty(){return None}
+        let remaining=self.deadline?.checked_duration_since(Instant::now())?;
+        if remaining.is_zero(){return None}
+        let fd=back.io.get_ref().as_raw_fd();
+        let mut p=libc::pollfd{fd,events:libc::POLLIN,revents:0};
+        // Round up the existing protocol deadline; never extend it on wake.
+        let ms=remaining.as_millis().saturating_add(1).min(30_000) as u64;
+        (unsafe{libc::poll(&mut p,1,0)}==0).then_some((fd,ms))
     }
     pub(super) fn close(mut self,rt:&tokio::runtime::Handle,failed:bool){
         if self.sampled{finish(Some(&self.pool.profile.phases[2]),self.session_start.take());}
@@ -444,3 +447,4 @@ mod tests{
     }
 
 }
+

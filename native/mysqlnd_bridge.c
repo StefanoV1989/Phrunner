@@ -54,7 +54,8 @@ static ssize_t native_write(php_stream *s,const char *p,size_t n) {
 #include "Zend/zend_interfaces.h"
 #include <stdlib.h>
 
-extern int pr_mysql_native_wait_probe(void *);
+#include "isekai_wait.h"
+extern int pr_mysql_native_wait_target(void *,int *,uint64_t *);
 extern void pr_mysql_native_wait_cancel(void *);
 
 /* Scheduler-owned Fiber only. Never suspend a nested application Fiber,
@@ -73,14 +74,11 @@ static ssize_t native_read(php_stream *s,char *p,size_t n) {
     // The scheduler retains the world and its exclusive physical lease.
     if(n && mysql_wait_enabled==1 && mysql_wait_owner && !EG(exception)
         && EG(active_fiber)==mysql_wait_owner && !zend_fiber_switch_blocked()){
-        while(pr_mysql_native_wait_probe(s->abstract)){
-            zval delay, resumed;
-            ZVAL_LONG(&delay,2);
-            ZVAL_UNDEF(&resumed);
-            zend_call_method_with_1_params(NULL,zend_ce_fiber,NULL,"suspend",&resumed,&delay);
-            const bool ok=Z_TYPE(resumed)==IS_TRUE && !EG(exception);
-            if(!Z_ISUNDEF(resumed)) zval_ptr_dtor(&resumed);
-            if(!ok){
+        int fd;uint64_t ms;
+        while(pr_mysql_native_wait_target(s->abstract,&fd,&ms)){
+            int ready=pr_isekai_wait_fd(fd,ms,PR_WAIT_READ);
+            if(ready==0)break; /* no qualified scheduler owner */
+            if(ready<0){
                 pr_mysql_native_wait_cancel(s->abstract);
                 s->eof=1;
                 return -1;
@@ -236,3 +234,4 @@ void pr_mysqlnd_uninstall(void) {
     if(installed){mysqlnd_vio_set_methods(&original);installed=0;}
     scoped_mode=0;
 }
+

@@ -1,10 +1,11 @@
 //! Actual main-router Job -> independent Zend slot gate, not a default runtime.
-//! One owner OS thread; copied SAPI response; explicit timer suspension only.
+//! One owner OS thread; copied SAPI response; timer and trusted native FD suspension.
 use super::*;
 use isekai_fixed32_readiness as broker;
 use std::os::fd::{AsRawFd,FromRawFd,OwnedFd};
 const CAP:usize=32;
 extern "C"{
+    fn pr_isekai_wait_take(fd:*mut i32,ms:*mut u64,interest:*mut i32)->i32;
     fn pr_fixed32_compatible(warm:i32,accelerator:i32)->i32;
     fn pr_fixed32_warm_prewarm(id:i32,path:*const c_char,generation:u64)->i32;
     fn pr_fixed32_warm_begin(id:i32,req:*const NativeRequest,res:*mut NativeResponse,path:*const c_char,generation:u64)->i32;
@@ -32,6 +33,7 @@ struct Frame {
     request:NativeRequest,
     response:NativeResponse,
     timer:Option<OwnedFd>,
+    native_wait:bool,
     ticket:u64,
     generation:u64,
 }
@@ -42,7 +44,7 @@ impl Frame{
             request:NativeRequest{method:std::ptr::null(),uri:std::ptr::null(),query:std::ptr::null(),script:std::ptr::null(),
             content_type:std::ptr::null(),cookie:std::ptr::null(),authorization:std::ptr::null(),body:std::ptr::null(),body_len:0,
             vars:std::ptr::null(),vars_len:0,profile:0,proto_num:0,stream:std::ptr::null_mut(),diagnostic_mode:0},
-            response:NativeResponse::default(),timer:None,ticket:0,generation:0});
+            response:NativeResponse::default(),timer:None,native_wait:false,ticket:0,generation:0});
         let j=f.job.as_ref().unwrap();let scratch=&mut f.scratch;
         let fields=[&j.method,&j.uri,&j.query,&j.content_type,&j.cookie,&j.authorization];
         let size=fields.iter().map(|s|s.len()+1).sum::<usize>()+j.vars.iter().map(|(k,v)|k.len()+v.len()+2).sum::<usize>();
@@ -56,9 +58,16 @@ impl Frame{
     }
     fn closed(&self)->bool{self.job.as_ref().and_then(|j|j.reply.as_ref()).is_none_or(|r|r.is_closed())}
     fn arm(&mut self,id:usize,generations:&mut [u64;CAP],wait:i32){
-        assert!((1..=2000).contains(&wait)&&self.timer.is_none());
+        assert!((1..=2000).contains(&wait)&&self.timer.is_none()&&!self.native_wait);
         generations[id]=generations[id].checked_add(1).expect("operation generation exhausted");
         self.generation=generations[id];
+        let (mut fd,mut ms,mut interest)=(-1,0,0);
+        if unsafe{pr_isekai_wait_take(&mut fd,&mut ms,&mut interest)}==1{
+            self.ticket=broker::isekai_ready_submit_interest(id as u32,self.generation,fd,ms,interest);
+            assert_ne!(self.ticket,0,"native readiness registration failed");
+            self.native_wait=true;
+            return
+        }
         let fd=unsafe{libc::timerfd_create(libc::CLOCK_MONOTONIC,libc::TFD_CLOEXEC|libc::TFD_NONBLOCK)};
         assert!(fd>=0);
         let fd=unsafe{OwnedFd::from_raw_fd(fd)};
@@ -69,7 +78,7 @@ impl Frame{
         assert_ne!(self.ticket,0);self.timer=Some(fd);
     }
     fn complete(mut self:Box<Self>,id:usize,abandoned:bool,warm:bool){
-        assert!(self.timer.is_none());
+        assert!(self.timer.is_none()&&!self.native_wait);
         let rc=unsafe{if warm{pr_fixed32_warm_end(id as i32)}else{pr_fixed32_end(id as i32)}};
         self.publish(rc,abandoned);
         self.dispose();
@@ -206,12 +215,13 @@ pub fn run(rx:crossbeam_channel::Receiver<Job>,ready:std::sync::mpsc::SyncSender
     let mut generations=[0u64;CAP];let mut closed=false;let mut next=0usize;
     if adaptive{println!("ISEKAI_ADAPTIVE_READY owner={owner} max_isekai={capacity}");}
     let(mut admitted,mut completed,mut abandoned,mut peak)=(0u64,0u64,0u64,0usize);
+    let mut native_waits=0u64;
     loop{
         for id in 0..capacity{
             if slots[id].as_ref().is_some_and(|f|f.closed()){
                 let mut f=slots[id].take().unwrap();
                 assert_eq!(broker::isekai_ready_cancel(id as u32,f.generation,f.ticket),1);
-                f.timer.take();
+                f.timer.take();f.native_wait=false;
                 assert_eq!(unsafe{if warm{pr_fixed32_warm_resume(id as i32,1)}else{pr_fixed32_resume(id as i32,1)}},0);
                 f.complete(id,true,warm);abandoned+=1;
             }
@@ -249,7 +259,7 @@ pub fn run(rx:crossbeam_channel::Receiver<Job>,ready:std::sync::mpsc::SyncSender
                 pr_fixed32_warm_begin(id as i32,&f.request,&mut f.response,p.bootstrap.as_ptr(),boot_generation)
             }else{pr_fixed32_begin(id as i32,&f.request,&mut f.response)}};
             if wait==0{f.complete(id,false,warm);completed+=1}
-            else{f.arm(id,&mut generations,wait);slots[id]=Some(f);peak=peak.max(slots.iter().filter(|x|x.is_some()).count());}
+            else{f.arm(id,&mut generations,wait);native_waits+=u64::from(f.native_wait);slots[id]=Some(f);peak=peak.max(slots.iter().filter(|x|x.is_some()).count());}
         }
         if slots.iter().all(Option::is_none){if closed{break}continue}
         let(mut id,mut generation,mut ticket,mut status)=(0,0,0,-1);
@@ -258,22 +268,30 @@ pub fn run(rx:crossbeam_channel::Receiver<Job>,ready:std::sync::mpsc::SyncSender
                 let id=id as usize;assert!(id<capacity);
                 let mut f=slots[id].take().expect("completion without live slot");
                 assert_eq!((generation,ticket),(f.generation,f.ticket));
-                let fd=f.timer.take().unwrap();
-                assert_eq!(status,1,"unexpected readiness failure");
-                let mut ticks=0u64;
-                assert_eq!(unsafe{libc::read(fd.as_raw_fd(),(&mut ticks as *mut u64).cast(),8)},8);
-                assert_eq!(ticks,1);drop(fd);
+                let native=std::mem::take(&mut f.native_wait);
+                if native{
+                    assert!(warm&&f.timer.is_none()&&matches!(status,-1|0|1));
+                }else{
+                    let fd=f.timer.take().unwrap();
+                    assert_eq!(status,1,"unexpected timer readiness failure");
+                    let mut ticks=0u64;
+                    assert_eq!(unsafe{libc::read(fd.as_raw_fd(),(&mut ticks as *mut u64).cast(),8)},8);
+                    assert_eq!(ticks,1);drop(fd);
+                }
                 let cancel=f.closed();
-                let wait=unsafe{if warm{pr_fixed32_warm_resume(id as i32,i32::from(cancel))}else{pr_fixed32_resume(id as i32,i32::from(cancel))}};
+                let resume=if cancel{1}else if native&&status!=1{2}else{0};
+                let wait=unsafe{if warm{pr_fixed32_warm_resume(id as i32,resume)}else{pr_fixed32_resume(id as i32,resume)}};
                 if wait==0{f.complete(id,cancel,warm);if cancel{abandoned+=1}else{completed+=1}}
-                else{assert!(!cancel);f.arm(id,&mut generations,wait);slots[id]=Some(f);}
+                else{assert!(!cancel);f.arm(id,&mut generations,wait);native_waits+=u64::from(f.native_wait);slots[id]=Some(f);}
             },_=>panic!("invalid broker result")
         }
     }
     assert_eq!(broker::isekai_ready_pending(),0);assert_eq!(broker::isekai_ready_shutdown(),1);
     unsafe{if warm{pr_fixed32_warm_shutdown()}else{pr_fixed32_root_shutdown()}};
     assert_eq!(admitted,completed+abandoned);
+    if warm{println!("ISEKAI_NATIVE_FD_WAITS owner={owner} count={native_waits}");}
     if warm{println!("ISEKAI_WARM_FIXED32_DRAINED admitted={admitted} completed={completed} abandoned={abandoned} peak={peak} owner={owner}");}
     else{println!("SAKER_FIXED32_MAIN_DRAINED admitted={admitted} completed={completed} abandoned={abandoned} peak={peak} owner={owner}");}
 }
+
 
