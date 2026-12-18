@@ -55,6 +55,23 @@ def socket_snapshot(phase,c,rnd):
 def validate():
     with urllib.request.urlopen(urllib.request.Request(a.url,method=a.method,data=b'' if a.method=='POST' else None),timeout=10) as r:
         assert r.status==200 and r.read()==expected, 'Unexpected response body'
+def check_wrk(result,base,c,rnd,phase):
+    if not re.search(r'Socket errors:|Non-2xx or 3xx responses: [1-9]',result):
+        return
+    # Keep the failed measurement fatal. A separate short diagnostic run
+    # distinguishes admission/queue errors from PHP/DB errors without adding
+    # a Lua response callback to the timed benchmark.
+    diagnostic=pathlib.Path(__file__).with_name('metrics-errors.lua').resolve()
+    try:
+        detail=subprocess.run(base+['-d1s','-s',str(diagnostic),a.url],
+            capture_output=True,text=True,env=wrk_env,timeout=20)
+        report=detail.stdout+'\n'+detail.stderr
+        (out/f'{a.label}-c{c}-r{rnd}-{phase}-errors.txt').write_text(report)
+        print(report,flush=True)
+    except (OSError,subprocess.TimeoutExpired) as exc:
+        print('Failure diagnostic unavailable: '+str(exc),flush=True)
+    raise RuntimeError(result)
+
 validate()
 for c in concurrencies:
     for rnd in range(1,a.rounds+1):
@@ -64,13 +81,13 @@ for c in concurrencies:
         warm=subprocess.run(base+['-d1s','-s',str(lua),a.url],check=True,capture_output=True,text=True,env=wrk_env).stdout
         (out/f'{a.label}-c{c}-r{rnd}-warmup.txt').write_text(warm)
         socket_snapshot('after_warmup',c,rnd)
-        if re.search(r'Socket errors:|Non-2xx or 3xx responses: [1-9]',warm):raise RuntimeError(warm)
+        check_wrk(warm,base,c,rnd,'warmup')
         before=resources(); start=time.monotonic()
         result=subprocess.run(base+[f'-d{a.duration}s','--latency','-s',str(lua),a.url],check=True,capture_output=True,text=True,env=wrk_env).stdout
         elapsed=time.monotonic()-start; after=resources()
         (out/f'{a.label}-c{c}-r{rnd}.txt').write_text(result)
         socket_snapshot('after_measurement',c,rnd)
-        if re.search(r'Socket errors:|Non-2xx or 3xx responses: [1-9]',result):raise RuntimeError(result)
+        check_wrk(result,base,c,rnd,'measurement')
         r=re.search(r'Requests/sec:\s*([\d.]+)',result)
         q=re.search(r'METRIC requests=(\d+) p50_us=([\d.]+) p95_us=([\d.]+) p99_us=([\d.]+)',result)
         assert r and q and int(q[1])>0,result

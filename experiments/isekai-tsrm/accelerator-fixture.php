@@ -26,9 +26,14 @@ saker_on_request(static function() use($state):void {
         ob_start();echo 'private:'.$token;
         file_put_contents($root.'/signals/'.$token.'.ready',$state['id']);
         try{
-            accel_check(Fiber::suspend($delay)===true,'resume');
-            accel_check($state['object']->value===$token&&AccelWorldState::$counter===$token&&ini_get('precision')==='9','suspended state');
-            accel_check($_POST===['value'=>'b'.$token]&&ob_get_contents()==='private:'.$token,'resumed SAPI');
+            // The native scheduler admits timer waits of at most 2000 ms.
+            // TLS waves need a longer total hold, not a longer single wait.
+            for ($remaining=$delay; $remaining>0; $remaining-=$slice) {
+                $slice=min($remaining,2000);
+                accel_check(Fiber::suspend($slice)===true,'resume');
+                accel_check($state['object']->value===$token&&AccelWorldState::$counter===$token&&ini_get('precision')==='9','suspended state');
+                accel_check($_POST===['value'=>'b'.$token]&&ob_get_contents()==='private:'.$token,'resumed SAPI');
+            }
             accel_check(Fiber::suspend(5)===true,'second resume');
             $sum+=isekai_accel_work($token);
         }finally{
