@@ -35,7 +35,13 @@ jobs:
           sudo apt-get -o Acquire::Retries=3 update
           bash scripts/ci-noble-libpq.sh
           sudo apt-get install -y build-essential pkg-config autoconf bison re2c curl xz-utils libxml2-dev libssl-dev libcurl4-openssl-dev libonig-dev libicu-dev libpq-dev libzip-dev libjpeg-dev libpng-dev libfreetype6-dev libsodium-dev libsqlite3-dev zlib1g-dev
+      - uses: actions/cache/restore@v4
+        id: asan-sdk
+        with:
+          path: ${{ runner.temp }}/php-asan/sdk
+          key: tls-asan-sdk-v1-${{ runner.arch }}-de984b17-gcc
       - name: Build the same patched PHP with AddressSanitizer
+        if: steps.asan-sdk.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
           mkdir -p results "$RUNNER_TEMP/php-asan"
@@ -56,6 +62,11 @@ jobs:
             --with-zip --enable-gd --with-jpeg --with-freetype --with-sodium --enable-exif --enable-sockets
           make -j"$(nproc)" > "$GITHUB_WORKSPACE/results/php-asan-build.log" 2>&1 || { tail -100 "$GITHUB_WORKSPACE/results/php-asan-build.log"; exit 1; }
           make install
+      - uses: actions/cache/save@v4
+        if: steps.asan-sdk.outputs.cache-hit != 'true'
+        with:
+          path: ${{ runner.temp }}/php-asan/sdk
+          key: tls-asan-sdk-v1-${{ runner.arch }}-de984b17-gcc
       - name: Build native bridge with instrumentation and original dependency lock
         run: |
           set -euo pipefail
@@ -64,7 +75,12 @@ jobs:
           export PHP_CONFIG="$RUNNER_TEMP/php-asan/sdk/bin/php-config"
           export CFLAGS="-O1 -g -fsanitize=address -fno-omit-frame-pointer"
           export CARGO_PROFILE_RELEASE_DEBUG=1
-          cargo rustc --locked --release --bin phrunner --features core-default -- -C link-arg=-fsanitize=address
+          # rustc passes -nodefaultlibs, so -fsanitize=address alone does
+          # not pull in GCC's sanitizer runtime. Link the shared ABI explicitly.
+          asan="$(gcc -print-file-name=libasan.so)"
+          test -f "$asan"
+          mkdir -p results
+          cargo rustc --locked --release --bin phrunner --features core-default -- -C link-arg=-Wl,--no-as-needed -C link-arg="$asan" -C link-arg=-Wl,--as-needed
           ldd target/release/phrunner | tee results/libraries.txt
           grep -q libasan results/libraries.txt
       - name: Exercise actual direct TLS K128 shutdown under AddressSanitizer
