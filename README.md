@@ -1,24 +1,44 @@
 <div align="center">
-  <img src="branding/isekai-mark.svg" width="112" height="112" alt="Isekai Server grimoire logo">
+  <h1><img src="branding/tensekai-mark.png" width="176" height="176" alt="Tensekai — three isolated execution layers, orbital streams and segmented targeting ring"><br>TENSEKAI</h1>
+  <p><strong>転世界</strong></p>
+  <p><strong>Another World. Another Level of Performance.</strong></p>
+  <p>Reincarnate · Isolate · Execute</p>
 
-  <h1>Isekai Server</h1>
-  <strong>Built for everything. Optimized for PHP.</strong>
+  [![License: MIT](https://img.shields.io/badge/License-MIT-D4A017?style=flat-square)](LICENSE)
+  [![Rust](https://img.shields.io/badge/Server-Rust-0F1113?style=flat-square)](https://www.rust-lang.org/)
+  [![PHP](https://img.shields.io/badge/Runtime-PHP%20%2F%20Zend-2FB7A7?style=flat-square)](https://www.php.net/)
+  [![Status](https://img.shields.io/badge/Status-Pre--release-D4A017?style=flat-square)](docs/STATUS.md)
 
-  Universal by design. Faster by nature.
-
-  [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-  [Preview builds](https://github.com/StefanoV1989/Phrunner/releases) · [Builds and tests](https://github.com/StefanoV1989/Phrunner/actions) · [Roadmap](ROADMAP.md)
+  [Preview builds](https://github.com/Tensekai/Tensekai/releases) · [Builds and tests](https://github.com/Tensekai/Tensekai/actions) · [Roadmap](ROADMAP.md) · [Brand assets](branding/TENSEKAI.md)
 </div>
 
-> **Status: active development / pre-release.** Isekai Server is the current project name. No stable production release has been published. Earlier development snapshots, internal identifiers and benchmark artifacts belong to this same project, not to a predecessor product. Packaging and command names are transitional; examples retain actual executable, API and configuration identifiers until the release migration. Independent security review and production acceptance remain outstanding.
+> **Status: active development / pre-release.** Tensekai is the project’s new public identity. Historical artifacts, executable names and configuration identifiers remain transitional during the migration. No stable production release has been published. Earlier development snapshots, internal identifiers and benchmark artifacts belong to this same project, not to a predecessor product. Packaging and command names are transitional; examples retain actual executable, API and configuration identifiers until the release migration. Independent security review and production acceptance remain outstanding.
 
-## About Isekai Server
+## About Tensekai
 
-Isekai Server is a general-purpose web server and reverse proxy written in Rust, designed for applications of any technology stack, with optional native PHP execution through the embedded Zend Engine. PHP runs in Zend, not as translated Rust code. Classic request mode preserves the PHP request lifecycle without PHP-FPM; an explicit persistent application adapter is experimental.
+Tensekai is a general-purpose web server and reverse proxy written in Rust, designed for applications of any technology stack, with optional native PHP execution through the embedded Zend Engine. PHP runs in Zend, not as translated Rust code. Classic request mode preserves the PHP request lifecycle without PHP-FPM; an explicit persistent application adapter is experimental.
 
 This active development branch includes automated-verified isolated master/satellite hosting, HTTP/1.1 and HTTP/2, native TLS/ACME, static HTTP, access policies, logging, reverse proxy, load balancing and protected delivery. HTTP/3/QUIC is under development. No stable or production-ready release claim. See the manual and linked CI for exact verification scope.
 
 Development is AI-assisted under project-owner supervision. Published test and benchmark results are tied to the exact measured source revision; they do not establish production readiness or universal performance superiority.
+
+## The Tensekai concept
+
+**Tensekai (転世界)** is a coined Japanese-inspired name combining the idea of transition (転) with world (世界). The project's developing runtime architecture uses a vocabulary inspired by parallel worlds:
+
+| Concept | Role in the architecture |
+|---|---|
+| **Tensei** (転生) | Reincarnation and renewal of execution state. |
+| **Sekai** (世界) | A PHP fiber together with its execution context. |
+| **Isekai** (異世界) | A runtime unit grouping execution worlds. |
+| **Kami** (神) | The supervisor that orchestrates runtime units. |
+| **Madosho** (魔導書) | The configuration concept, named after a grimoire. |
+
+These names describe the evolving architecture, not a promise that every component is available in the default-branch preview. The classic PHP lifecycle and the experimental persistent runtime remain distinct. Consult the documentation and revision-specific tests before deploying.
+
+## Core consolidation
+
+The [canonical core qualification policy](docs/CORE-CONSOLIDATION.md) tracks the transition to a single default branch and artifact. Candidate features are not production defaults until the combined lifecycle and isolation gates pass.
 
 ## Current implementation manual
 
@@ -60,13 +80,13 @@ The v0.3 candidate adds `server.hosts = ["example.com"]` (in the `[server]` tabl
 
 ## Native virtual host edge (v0.4 candidate)
 
-`phrunner serve --config /etc/phrunner/phrunner.toml` starts the Rust host router without loading Zend. Use [example global configuration](deployment/phrunner-edge.toml) and [systemd unit](deployment/phrunner-edge.service); each backend remains a separate Isekai Server service, preferably a separate Unix account. `phrunner check-sites --config PATH` validates routing config; SIGHUP replaces only the host map atomically and retains last-good routes on invalid input. Listener/TLS/limit changes require restart. The edge implements `max_buffered_mib` (default 512, range 24–4096): each admitted request reserves 24 MiB (8 MiB request + 16 MiB response maxima) and retains its reservation while the owned request/response payload remains referenced. Effective admitted concurrency is at most min(max_inflight, floor(max_buffered_mib/24)); excess work receives 503. This is a conservative payload budget, not a bound on total process RSS or HTTP/TLS/kernel buffers. Slow-client admission, disconnect recovery, full response and aggregate budget passed in [CI #47](https://github.com/StefanoV1989/Phrunner/actions/runs/47547083774). Unknown hosts are rejected. Both upstream and listener are loopback-only. The current edge buffers request/response, does not support WebSocket upgrades, CONNECT or SSE, and is not a public production gateway. [v0.4 CI 47543018616](https://github.com/StefanoV1989/Phrunner/actions/runs/47543018616) passed routing, isolated backend processes, forwarding, unknown host rejection, invalid/valid route reload and upstream failure checks. Backend service lifecycle is administered by systemd, not automatically spawned by the edge.
+`phrunner serve --config /etc/phrunner/phrunner.toml` starts the Rust host router without loading Zend. Use [example global configuration](deployment/phrunner-edge.toml) and [systemd unit](deployment/phrunner-edge.service); each backend remains a separate Tensekai service, preferably a separate Unix account. `phrunner check-sites --config PATH` validates routing config; SIGHUP replaces only the host map atomically and retains last-good routes on invalid input. Listener/TLS/limit changes require restart. The edge implements `max_buffered_mib` (default 512, range 24–4096): each admitted request reserves 24 MiB (8 MiB request + 16 MiB response maxima) and retains its reservation while the owned request/response payload remains referenced. Effective admitted concurrency is at most min(max_inflight, floor(max_buffered_mib/24)); excess work receives 503. This is a conservative payload budget, not a bound on total process RSS or HTTP/TLS/kernel buffers. Slow-client admission, disconnect recovery, full response and aggregate budget passed in [CI #47](https://github.com/StefanoV1989/Phrunner/actions/runs/47547083774). Unknown hosts are rejected. Both upstream and listener are loopback-only. The current edge buffers request/response, does not support WebSocket upgrades, CONNECT or SSE, and is not a public production gateway. [v0.4 CI 47543018616](https://github.com/StefanoV1989/Phrunner/actions/runs/47543018616) passed routing, isolated backend processes, forwarding, unknown host rejection, invalid/valid route reload and upstream failure checks. Backend service lifecycle is administered by systemd, not automatically spawned by the edge.
 
 ## Development workflow and hot deployment
 
-**Deploy PHP application code, not a newly compiled server.** Classic mode supports atomic source updates with timestamp revalidation; persistent mode supports worker generation recycling and can use externally orchestrated rolling deployment without recompiling Isekai Server. Managed generation replacement and rollback have automated coverage; application-specific persistent-state safety and production deployment acceptance remain separate. See [hot deployment contract and CI/CD guidance](docs/HOT-DEPLOY.md).
+**Deploy PHP application code, not a newly compiled server.** Classic mode supports atomic source updates with timestamp revalidation; persistent mode supports worker generation recycling and can use externally orchestrated rolling deployment without recompiling Tensekai. Managed generation replacement and rollback have automated coverage; application-specific persistent-state safety and production deployment acceptance remain separate. See [hot deployment contract and CI/CD guidance](docs/HOT-DEPLOY.md).
 
-Isekai Server is not PHP-FPM internally: it embeds the PHP/Zend runtime in Rust instead of forwarding FastCGI requests. Classic mode deliberately preserves the familiar full-request PHP lifecycle. Each PHP request starts and shuts down independently; the next request sees newly deployed PHP source when OPcache timestamp revalidation is enabled (the supplied php.ini uses `opcache.validate_timestamps=1` and `opcache.revalidate_freq=0`). Use atomic file replacement or an atomic deployment procedure. Immutable OPcache settings require a restart/cache invalidation. Native resources, extensions and process-wide state still require normal operational monitoring.
+Tensekai is not PHP-FPM internally: it embeds the PHP/Zend runtime in Rust instead of forwarding FastCGI requests. Classic mode deliberately preserves the familiar full-request PHP lifecycle. Each PHP request starts and shuts down independently; the next request sees newly deployed PHP source when OPcache timestamp revalidation is enabled (the supplied php.ini uses `opcache.validate_timestamps=1` and `opcache.revalidate_freq=0`). Use atomic file replacement or an atomic deployment procedure. Immutable OPcache settings require a restart/cache invalidation. Native resources, extensions and process-wide state still require normal operational monitoring.
 
 Persistent mode is explicitly different. Put only stable worker initialization (Composer autoload, framework boot and immutable configuration) in `phrunner_run_once`. Put request construction, authentication, middleware, routing, controllers, models, response generation **and the necessary per-request cleanup** inside `phrunner_on_request`. Framework-specific cleanup belongs in a `finally` block after dispatch, including rollback/disconnection of outstanding database leases and clearing mutable request-scoped state. Returning a response does not automatically reset arbitrary application globals, singletons or static properties. No second entrypoint or changes to framework vendor code are required for the documented synthetic Laravel example. The compatibility helper runs the same callbacks once per request on ordinary PHP/FPM.
 
@@ -74,7 +94,7 @@ Adding the optional callback adapter to an application is not sufficient to acti
 
 ## Optional callback API — PHP without a framework
 
-Enable explicitly with [php] persistent = true and entrypoints = ["/index.php"] in Isekai Server's TOML configuration. Create the private .phrunner-generation marker in the application root. Copy [the portable helper](compat/phrunner.php) outside the public directory.
+Enable explicitly with [php] persistent = true and entrypoints = ["/index.php"] in Tensekai's TOML configuration. Create the private .phrunner-generation marker in the application root. Copy [the portable helper](compat/phrunner.php) outside the public directory.
 
 ~~~php
 <?php
@@ -110,9 +130,9 @@ Symfony has the corresponding Symfony::serve factory. Ariel integration is devel
 
 ## Verified benchmark — Laravel 12.75.0 (v0.3, full saturation sweep)
 
-[Public benchmark run 47542384518](https://github.com/StefanoV1989/Phrunner/actions/runs/47542384518) completed all three worker-budget jobs (8, 16, 32) and the summary, 648 measurements total. Exact v0.3 candidate binary from [green CI](https://github.com/StefanoV1989/Phrunner/actions/runs/47487105802), four shared logical CPUs per job, C25/C50/C100, two opposite-order rounds, tracing JIT verified, no response cache. Ordinary Laravel, native single-index API, identical application and DB; Isekai Server uses its native MySQL pool. The table reports the best observed persistent result per endpoint in the corrected 32-worker job, with other runtimes matched at the same concurrency. It is not a universal maximum.
+[Public benchmark run 47542384518](https://github.com/StefanoV1989/Phrunner/actions/runs/47542384518) completed all three worker-budget jobs (8, 16, 32) and the summary, 648 measurements total. Exact v0.3 candidate binary from [green CI](https://github.com/StefanoV1989/Phrunner/actions/runs/47487105802), four shared logical CPUs per job, C25/C50/C100, two opposite-order rounds, tracing JIT verified, no response cache. Ordinary Laravel, native single-index API, identical application and DB; Tensekai uses its native MySQL pool. The table reports the best observed persistent result per endpoint in the corrected 32-worker job, with other runtimes matched at the same concurrency. It is not a universal maximum.
 
-| Endpoint | C | FPM | FPM keepalive | FrankenPHP classic | Isekai Server classic | Isekai Server persistent | Persistent / FPM keepalive | Persistent RAM MiB |
+| Endpoint | C | FPM | FPM keepalive | FrankenPHP classic | Tensekai classic | Tensekai persistent | Persistent / FPM keepalive | Persistent RAM MiB |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
 | Ping | 100 | 1836.82 | 1881.77 | 1758.77 | 1962.51 | 11148.36 | 5.924x | 246.7 |
 | Route | 100 | 1801.69 | 1853.58 | 1743.35 | 1926.85 | 10334.05 | 5.575x | 345.7 |

@@ -214,3 +214,9 @@ jobs:
         with:
           name: isekai-epoch-http
           path: results
+
+  consolidated-pgo:
+    needs: [native-fd, epoch-arena, epoch-zend, epoch-http]
+    uses: ./.github/workflows/isekai-core-consolidation.yml
+    with:
+      qualify_k128: true
