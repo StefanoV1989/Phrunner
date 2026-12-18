@@ -1,0 +1,154 @@
+name: ISEKAI core consolidated artifact
+on:
+  push:
+    branches: [experiment/isekai-mysql-fiber-wait]
+    paths:
+      - 'src/**'
+      - 'native/**'
+      - 'scripts/isekai-core-pgo.sh'
+      - 'experiments/isekai-tsrm/**'
+      - '.github/workflows/isekai-core-consolidation.yml'
+      - 'build.rs'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: isekai-core-consolidation-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  pgo:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install runtime toolchain
+        run: |
+          sudo apt-get -o Acquire::Retries=3 update
+          bash scripts/ci-noble-libpq.sh
+          sudo apt-get install -y build-essential pkg-config autoconf bison re2c curl xz-utils libxml2-dev libssl-dev libcurl4-openssl-dev libonig-dev libicu-dev libpq-dev libzip-dev libjpeg-dev libpng-dev libfreetype6-dev libsodium-dev libsqlite3-dev zlib1g-dev
+          rustup component add llvm-tools-preview
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: isekai-core-pgo-cargo-${{ runner.arch }}-${{ hashFiles('Cargo.toml', 'Cargo.lock') }}
+      - name: Train and rebuild actual PHP and Rust Fixed32 artifact
+        run: |
+          bash -n scripts/isekai-core-pgo.sh
+          bash scripts/isekai-core-pgo.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: consolidated-core
+          path: benchmark-results/isekai-core-pgo/runtime
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pgo-evidence
+          path: benchmark-results/isekai-core-pgo/*.*
+  gate:
+    needs: pgo
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        gate: [isolation, mysql, postgres, dual, laravel, symfony]
+    services:
+      mysql:
+        image: mysql:8.4.13
+        env:
+          MYSQL_ROOT_PASSWORD: root-ci-password
+          MYSQL_DATABASE: isekai
+          MYSQL_USER: isekai
+          MYSQL_PASSWORD: isekai-ci-password
+        ports: ['3306:3306']
+        options: --health-cmd="mysqladmin ping -h localhost" --health-interval=10s --health-timeout=5s --health-retries=10
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_DB: isekai
+          POSTGRES_USER: isekai
+          POSTGRES_PASSWORD: isekai-ci-password
+        ports: ['5432:5432']
+        options: --health-cmd="pg_isready -U isekai" --health-interval=10s --health-timeout=5s --health-retries=10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install runtime dependencies
+        run: |
+          sudo apt-get -o Acquire::Retries=3 update
+          bash scripts/ci-noble-libpq.sh
+          sudo apt-get install -y libxml2-dev libssl-dev libcurl4-openssl-dev libonig-dev libicu-dev libpq-dev libzip-dev libjpeg-dev libpng-dev libfreetype6-dev libsodium-dev libsqlite3-dev zlib1g-dev wrk
+      - uses: actions/download-artifact@v4
+        with:
+          name: consolidated-core
+          path: runtime
+      - name: Verify exact artifact
+        run: |
+          set -euo pipefail
+          test "$(cat runtime/core-sha.txt)" = "$GITHUB_SHA"
+          (cd runtime; sha256sum -c SHA256SUMS)
+          chmod +x runtime/phrunner runtime/php
+          ldd runtime/phrunner | tee libraries.log
+          ! grep -q 'not found' libraries.log
+          mkdir -p results
+          cp runtime/core-sha.txt runtime/SHA256SUMS results/
+      - name: Exercise actual core
+        env:
+          GATE: ${{ matrix.gate }}
+          ISEKAI_MYSQL_SERVICE: ${{ job.services.mysql.id }}
+          PHP_INI_SCAN_DIR: ''
+        run: |
+          set -euo pipefail
+          ulimit -c 0
+          bin="$PWD/runtime/phrunner"
+          case "$GATE" in
+            isolation)
+              timeout 120s python3 experiments/isekai-tsrm/main-client.py "$bin" | tee results/main.log
+              grep -q SAKER_FIXED32_MAIN_GATE_OK results/main.log
+              for owners in 1 4; do
+                TENSEKAI_CORE_PROFILE=isekai-v1 timeout 120s python3 experiments/isekai-tsrm/accelerator-client.py "$bin" "$owners" tracing | tee "results/accelerator-$owners.log"
+                grep -q "ISEKAI_ACCELERATOR_GATE_OK owners=$owners jit=tracing" "results/accelerator-$owners.log"
+              done
+              ;;
+            mysql)
+              ISEKAI_MYSQL_FIBER_GATE=1 TENSEKAI_CORE_PROFILE=isekai-v1 timeout 150s python3 experiments/isekai-tsrm/sync-mysql-client.py "$bin" 1 tracing | tee results/mysql.log
+              grep -q ISEKAI_SYNC_MYSQL_GATE_OK results/mysql.log
+              grep -q "ISEKAI_MYSQL_WIRE_FIBER_PROOF enabled=1 fast_first=True" results/mysql.log
+              ;;
+            postgres|dual)
+              kind=pg
+              [[ "$GATE" != dual ]] || kind=dual
+              for owners in 1 4; do
+                TENSEKAI_CORE_PROFILE=isekai-v1 timeout 120s python3 "experiments/isekai-tsrm/sync-$kind-client.py" "$bin" "$owners" tracing | tee "results/$kind-$owners.log"
+                grep -q "ISEKAI_SYNC_${kind^^}_GATE_OK owners=$owners jit=tracing" "results/$kind-$owners.log"
+              done
+              ;;
+            laravel|symfony)
+              case "$GATE" in
+                laravel) package=laravel/framework; version=13.46.0 ;;
+                symfony) package=symfony/framework-bundle; version=8.2.1 ;;
+              esac
+              mkdir -p "$RUNNER_TEMP/framework-vendor"
+              printf '{"name":"tensekai/core-fixture","require":{"%s":"%s"},"config":{"platform":{"php":"8.5.13"}}}\n' "$package" "$version" > "$RUNNER_TEMP/framework-vendor/composer.json"
+              runtime/php -n "$(command -v composer)" --working-dir="$RUNNER_TEMP/framework-vendor" install --no-dev --no-interaction --no-scripts --prefer-dist
+              runtime/php -n "$(command -v composer)" --working-dir="$RUNNER_TEMP/framework-vendor" check-platform-reqs --no-dev
+              cp "$RUNNER_TEMP/framework-vendor/composer.lock" results/composer.lock
+              python3 "tests/${GATE}_native_lifecycle.py" --vendor "$RUNNER_TEMP/framework-vendor/vendor" --export-app "$RUNNER_TEMP/framework-app" --output results/fixture
+              python3 benchmarks/competitive_suite.py "$GATE" "$RUNNER_TEMP/framework-suite.json"
+              TENSEKAI_CORE_PROFILE=isekai-v1 timeout 500s python3 -u experiments/isekai-tsrm/framework-client.py "$bin" runtime/php "$RUNNER_TEMP/framework-app" "$RUNNER_TEMP/framework-suite.json" "$GATE" results/holdout --tracing | tee results/framework.log
+              grep -q "ISEKAI_FRAMEWORK_GATE_OK $GATE fixed32 boots=32" results/framework.log
+              ;;
+          esac
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: consolidated-${{ matrix.gate }}
+          path: results

@@ -49,6 +49,7 @@ saker_on_request(static function()use($boot):void{
             file_put_contents(dirname(__DIR__,2).'/signals/'.$token.'.query',(string)$id);
             $row=$p->query('SELECT SLEEP(0.800), CONNECTION_ID()')->fetch(PDO::FETCH_NUM);
             isekai_mysql_check((int)$row[0]===0&&(int)$row[1]===$id,'query failed or lease changed during wait');
+            file_put_contents(dirname(__DIR__,2).'/signals/'.$token.'.query-done',(string)$id);
         }
         if($action==='hold'){
             $p->exec("SET @isekai_private=".$token);

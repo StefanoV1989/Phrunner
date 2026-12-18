@@ -221,7 +221,7 @@ pub fn run(rx:crossbeam_channel::Receiver<Job>,ready:std::sync::mpsc::SyncSender
             // Prefer lowest already-hot world. New worlds are opened only
             // while previous worlds have suspended; still bound admission
             // so a continuous stream of synchronous jobs cannot starve I/O.
-            if adaptive&&quantum>=capacity&&slots.iter().any(Option::is_some){break}
+            if quantum>=capacity&&slots.iter().any(Option::is_some){break}
             let start=if adaptive{0}else{next};
             let Some(id)=(0..capacity).map(|i|(i+start)%capacity).find(|&i|slots[i].is_none()) else{break};
             let active=slots.iter().any(Option::is_some);
@@ -276,3 +276,4 @@ pub fn run(rx:crossbeam_channel::Receiver<Job>,ready:std::sync::mpsc::SyncSender
     if warm{println!("ISEKAI_WARM_FIXED32_DRAINED admitted={admitted} completed={completed} abandoned={abandoned} peak={peak} owner={owner}");}
     else{println!("SAKER_FIXED32_MAIN_DRAINED admitted={admitted} completed={completed} abandoned={abandoned} peak={peak} owner={owner}");}
 }
+

@@ -103,7 +103,7 @@ with tempfile.TemporaryDirectory() as td:
                     start=time.monotonic()
                     fast=call('clean',802)
                     elapsed=time.monotonic()-start
-                    fast_first=not slow.done()
+                    fast_first=not marker(801,'query-done').exists()
                     assert slow.result()['pid']==slow_id
                     if wait_probe=='1':
                         assert fast_first and fast['pid']!=slow_id and elapsed<0.65,(fast,slow_id,elapsed)
