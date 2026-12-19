@@ -18,11 +18,13 @@ with tempfile.TemporaryDirectory() as td:
     app = site / "project"
     public = app / "public"
     nested = app / "v2"
+    descendant = nested / "deeper/api"
     other_public = site / "www/api"
-    for d in (public, nested, other_public):
+    for d in (public, nested, descendant, other_public):
         d.mkdir(parents=True)
     (app / "Madosho").write_text('isekai=true\n[observer]\nextra_files=["www/api/index.php"]\n')
     (nested / "Madosho").write_text("isekai=false\n")
+    (descendant / "Madosho").write_text("isekai=true\n")
     # Keep the already-supported legacy generation control in place.
     (app / ".phrunner-generation").write_text("one\n")
     extra = other_public / "index.php"
@@ -74,6 +76,11 @@ phrunner_on_request(static fn(array $request): array => [
                     assert time.monotonic() < until, "server not ready"
                     time.sleep(0.05)
             (nested / "controller.php").write_text("<?php // Classic child\n")
+            (descendant / "index.php").write_text("<?php // separate ISEKAI child, no parent restart\n")
+            until = time.monotonic() + 5
+            while "TENSEKAI_OBSERVER_NESTED_APPLICATIONS count=1" not in (OUT / "madosho-observer.log").read_text():
+                assert time.monotonic() < until, "nested ISEKAI declaration was not discovered through Classic boundary"
+                time.sleep(0.05)
             (other_public / "unrelated.html").write_text("unrelated")
             # Allow more than two extra-file polling intervals.
             for _ in range(24):

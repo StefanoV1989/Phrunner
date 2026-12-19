@@ -106,6 +106,39 @@ fn scan(scope:&File,app_relative:&Path,excludes:&[PathBuf],require_marker:bool,s
     }
     Ok((snapshot,fd))
 }
+// Boundary discovery is deliberately separate from the parent file snapshot.
+// Scan only directory entries and exact Madosho declarations, including below
+// explicit false boundaries. An error in a child discovery does not invalidate
+// the parent's published generation or give the child routing authority.
+fn discover_apps(scope:&File,app_relative:&Path,excludes:&[PathBuf],stale:impl Fn()->bool)->io::Result<std::collections::BTreeSet<PathBuf>>{
+    let project=crate::observer_scope::subdir(scope,app_relative)?;
+    let mut found=std::collections::BTreeSet::new();
+    let mut pending=vec![(PathBuf::new(),0usize)];
+    let(mut dirs,mut entries,mut bytes)=(0usize,0usize,0usize);
+    while let Some((relative,depth))=pending.pop(){
+        if stale(){return Err(io::ErrorKind::Interrupted.into())}
+        dirs+=1;
+        if dirs>MAX_DIRS||depth>MAX_DEPTH{return Err(error("observer discovery directory limit"))}
+        let directory=crate::observer_scope::subdir(&project,&relative)?;
+        if depth>0&&crate::observer_scope::settings(&directory)?.isekai==Some(true){
+            found.insert(relative.clone());
+        }
+        let path=PathBuf::from(format!("/proc/self/fd/{}",directory.as_raw_fd()));
+        for item in fs::read_dir(path)?{
+            if stale(){return Err(io::ErrorKind::Interrupted.into())}
+            let item=item?;
+            entries+=1;
+            if entries>MAX_ENTRIES{return Err(error("observer discovery entry limit"))}
+            if !item.file_type()?.is_dir(){continue}
+            let rel=relative.join(item.file_name());
+            if ignored(&rel,excludes){continue}
+            bytes=bytes.saturating_add(rel.as_os_str().as_bytes().len());
+            if bytes>MAX_PATH_BYTES{return Err(error("observer discovery path limit"))}
+            pending.push((rel,depth+1));
+        }
+    }
+    Ok(found)
+}
 fn drain(fd:&mut File)->bool{
     let mut dirty=false;let mut buf=[0u8;16384];
     // Bounded drain; a flood cannot monopolize the observer.
@@ -176,10 +209,30 @@ impl Watcher{
         let stop=Arc::new(AtomicBool::new(false));let signal=stop.clone();
         let thread=thread::Builder::new().name("saker-bootstrap-watch".into()).spawn(move||{
             let mut epoch=1u64;let mut valid=true;let mut last=Instant::now();let mut handled=0u64;let mut last_extra=Instant::now();let mut config_error=false;
+            let mut last_discovery:Option<Instant>=None;let mut discovered=std::collections::BTreeSet::new();let mut discovery_error=false;
             while !signal.load(Ordering::Acquire){
                 if fence.version()==handled{thread::park_timeout(TICK);}
                 if signal.load(Ordering::Acquire){break}
                 let ticket=fence.version();
+                if last_discovery.is_none_or(|last|last.elapsed()>=RECONCILE){
+                    last_discovery=Some(Instant::now());
+                    match discover_apps(&scope,&app_relative,&excludes,||signal.load(Ordering::Relaxed)||fence.version()!=ticket){
+                        Ok(next)=>{
+                            if next!=discovered {
+                                eprintln!("TENSEKAI_OBSERVER_NESTED_APPLICATIONS count={}",next.len());
+                                discovered=next;
+                            }
+                            discovery_error=false;
+                        },
+                        Err(e) if e.kind()==io::ErrorKind::Interrupted=>{},
+                        Err(_)=>{
+                            if !discovery_error{eprintln!("TENSEKAI_OBSERVER_DISCOVERY_RETAINED");}
+                            discovery_error=true;
+                        }
+                    }
+                }
+                if signal.load(Ordering::Acquire){break}
+                if fence.version()!=ticket{continue}
                 let forced=ticket!=handled;
                 let dirty=fd.as_mut().is_some_and(drain);
                 let interval=if fd.is_some()&&valid{RECONCILE}else{Duration::from_secs(1)};
@@ -332,6 +385,35 @@ mod tests{
             thread::sleep(Duration::from_millis(20));
         }
         assert_eq!(generation.load(Ordering::Acquire),2);
+    }
+    #[test]
+    fn discovery_crosses_classic_boundaries_without_parent_file_ownership(){
+        let root=std::env::temp_dir().join(format!("tensekai-nested-discovery-{}",std::process::id()));
+        fs::create_dir(&root).unwrap();
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup{fn drop(&mut self){let _=fs::remove_dir_all(&self.0);}}
+        let _cleanup=Cleanup(root.clone());
+        for dir in ["app/classic/deep/api","app/rewrite/child","app/nested/inner","app/plain"]{
+            fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        let put=|path:&str,text:&str|fs::write(root.join(path),text).unwrap();
+        put("app/Madosho","isekai=true");
+        put("app/classic/Madosho","isekai=false");
+        put("app/classic/deep/api/Madosho","isekai=true");
+        put("app/rewrite/Madosho","rewrite = \"local\"");
+        put("app/nested/Madosho","isekai=true");
+        put("app/nested/inner/Madosho","isekai=true");
+        std::os::unix::fs::symlink(root.join("app/nested"),root.join("app/alias")).unwrap();
+        let scope=File::open(&root).unwrap();
+        let names=discover_apps(&scope,Path::new("app"),&[],||false).unwrap();
+        assert_eq!(names,["classic/deep/api","nested","nested/inner"].into_iter().map(PathBuf::from).collect::<std::collections::BTreeSet<_>>());
+        let snapshot=||scan(&scope,Path::new("app"),&[],false,||false).unwrap().0;
+        let before=snapshot();
+        put("app/classic/deep/api/index.php","new child");
+        put("app/nested/inner/index.php","new second child");
+        assert!(before==snapshot(),"independent child writes must not change parent generation");
+        put("app/rewrite/child/code.php","parent code");
+        assert!(before!=snapshot(),"rewrite-only declaration remains part of parent");
     }
     #[test]
     fn madosho_not_public(){

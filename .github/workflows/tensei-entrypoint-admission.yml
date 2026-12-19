@@ -54,6 +54,8 @@ jobs:
           set -euo pipefail
           cargo test --manifest-path experiments/isekai-memory/admission-observer/Cargo.toml
           PHP_CONFIG="$PWD/.build/php/bin/php-config" cargo test --bin phrunner routing::tests --release
+          PHP_CONFIG="$PWD/.build/php/bin/php-config" cargo test --bin phrunner persistent_watch::tests --release
+          PHP_CONFIG="$PWD/.build/php/bin/php-config" cargo test --bin phrunner observer_scope::tests --release
           python3 -u tests/unified_dispatch.py
           python3 -u tests/multi_mount_admission.py
           python3 -u tests/madosho_observer.py

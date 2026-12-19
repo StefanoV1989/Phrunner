@@ -30,17 +30,18 @@ jobs:
           mkdir -p results
           bash scripts/build-php.sh
           export PHP_CONFIG="$PWD/.build/php/bin/php-config"
-          export CARGO_TARGET_DIR="$PWD/target"
+          candidate_target="$PWD/target"
+          control_target="$RUNNER_TEMP/classic-control-target"
           cargo generate-lockfile
           cp Cargo.lock results/Cargo.lock
           git worktree add --detach "$RUNNER_TEMP/classic-control" 86a09c51d2e08bc189412efe14fffc192d7155f5
           cmp Cargo.toml "$RUNNER_TEMP/classic-control/Cargo.toml"
           cp Cargo.lock "$RUNNER_TEMP/classic-control/Cargo.lock"
-          cargo build --locked --release --bin phrunner
-          cp target/release/phrunner results/candidate
-          (cd "$RUNNER_TEMP/classic-control"; cargo build --locked --release --bin phrunner)
-          cp target/release/phrunner results/control
-          cp results/candidate target/release/phrunner
+          # Keep native build scripts, object files and fingerprints separate across revisions.
+          CARGO_TARGET_DIR="$candidate_target" cargo build --locked --release --bin phrunner
+          cp "$candidate_target/release/phrunner" results/candidate
+          (cd "$RUNNER_TEMP/classic-control"; CARGO_TARGET_DIR="$control_target" cargo build --locked --release --bin phrunner)
+          cp "$control_target/release/phrunner" results/control
           git rev-parse HEAD > results/candidate-sha.txt
           git -C "$RUNNER_TEMP/classic-control" rev-parse HEAD > results/control-sha.txt
           sha256sum results/candidate results/control "$PHP_CONFIG" > results/sha256.txt

@@ -21,7 +21,7 @@ Status: experimental, not production ready. Updated 2026-12-16. This is the dura
 
 ## Queued: automatic per-application hot deploy (2026-12-18)
 
-**Observer contract (2026-12-19):** [Madosho extra files and nested application boundaries](docs/MADOSHO-OBSERVER.md). Watch-only extra files are not HTTP entrypoints; explicit nested Classic opts out of the parent watch.
+**Observer contract (2026-12-19):** [Madosho extra files and nested application boundaries](docs/MADOSHO-OBSERVER.md). Watch-only extra files are not HTTP entrypoints; explicit nested Classic opts out of the parent watch. A Madosho with no `isekai` key (for example rewrite-only) inherits its parent's observation; an explicit `true` is an independent app. Declaration-only discovery continues beneath explicit `false` and `true` boundaries without adding their ordinary files to the parent snapshot. Scope and discovery are separated from provisioning: actual default Fixed32/K128 still rejects changed generations, so connect the trusted managed supervisor to immutable staging, qualification, atomic new-worker publication, old-request drain, rollback and a cwd-based authenticated reset command before declaring automatic hot deploy complete.
 
 After the current framework benchmark checkpoint, add a deployment path that does not require an operator to edit a marker. This is planned work, not behavior available today. Keep the existing explicit immutable-revision mechanism until the replacement is qualified; do not change current defaults or the verified runtime as part of this roadmap entry.
 
