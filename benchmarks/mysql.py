@@ -37,8 +37,12 @@ expected_user={'id':42,'name':'Author 42'}
 expected_search=[{'id':i,'title':f'Post {i}','author':f'Author {(i-1)%100+1}'} for i in range(100,125)]
 for name,value in [('user',expected_user),('search',expected_search)]:
     (out/f'{name}-expected.json').write_text(json.dumps(value,separators=(',',':')))
+# Separate wrk clients can overlap at a sample boundary: closing the old
+# sockets does not immediately release admitted jobs on the server.
+connections=max(map(int,a.concurrency.split(',')))
+inflight=max(128,2*connections+a.threads)
 with (out/'server.log').open('wb') as log:
-    server=subprocess.Popen([str(a.binary.resolve()),str(app),str(a.port),str(a.threads),str(max(128, max(map(int,a.concurrency.split(',')))+a.threads))],env=env,cwd=ROOT,stdout=log,stderr=subprocess.STDOUT)
+    server=subprocess.Popen([str(a.binary.resolve()),str(app),str(a.port),str(a.threads),str(inflight)],env=env,cwd=ROOT,stdout=log,stderr=subprocess.STDOUT)
     base=f'http://127.0.0.1:{a.port}'
     try:
         for _ in range(100):

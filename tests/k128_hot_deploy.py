@@ -241,10 +241,13 @@ saker_on_request(static function() use ($boot) {
                     child_second=get(host="b.test")
                     assert child_second["version"]=="nested-two" and child_second["pid"]!=child_first["pid"]
                     assert get()["pid"]==first["pid"] and activations(source)==1
-                    before=(child_source/"Madosho").read_bytes()
+                    declaration=child_source/"Madosho"
+                    before=declaration.read_bytes()
+                    before_mtime=declaration.stat().st_mtime_ns
                     requested=reset(child_source)
                     assert requested.returncode==0 and "TENSEKAI_RESET_REQUESTED" in requested.stdout,requested.stderr
-                    assert (child_source/"Madosho").read_bytes()==before
+                    assert declaration.read_bytes()==before
+                    assert declaration.stat().st_mtime_ns!=before_mtime
                     wait_for(lambda:activations(child_source)==3)
                     child_third=get(host="b.test")
                     assert child_third["pid"]!=child_second["pid"] and get()["pid"]==first["pid"]

@@ -27,9 +27,12 @@ pub(crate) fn run(args:&[String])->io::Result<()>{
         crate::observer_scope::parse(&contents)?.isekai!=Some(true){
         return Err(invalid("reset requires a stable explicit isekai=true Madosho"))
     }
-    // Update only mtime. inotify IN_ATTRIB is the existing authorized source
-    // event; both persistent and managed K128 use their normal reload gates.
-    let times=[libc::timespec{tv_sec:0,tv_nsec:libc::UTIME_OMIT as _},libc::timespec{tv_sec:0,tv_nsec:libc::UTIME_NOW as _}];
+    // Linux emits IN_MODIFY for an mtime-only update. Supply the current atime
+    // explicitly so the timestamp pair produces IN_ATTRIB, which both observers
+    // already watch, without changing the declaration or accepting partial writes.
+    let meta=file.metadata()?;
+    let times=[libc::timespec{tv_sec:meta.atime() as _,tv_nsec:meta.atime_nsec() as _},
+        libc::timespec{tv_sec:0,tv_nsec:libc::UTIME_NOW as _}];
     if unsafe{libc::futimens(file.as_raw_fd(),times.as_ptr())}!=0{return Err(io::Error::last_os_error())}
     if !same(&before,&fs::symlink_metadata(&path)?){return Err(invalid("Madosho replaced during reset request"))}
     println!("TENSEKAI_RESET_REQUESTED: observer notified; activation is confirmed by deployment logs, not this command");
