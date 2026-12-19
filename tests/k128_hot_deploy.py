@@ -212,9 +212,12 @@ saker_on_request(static function() use ($boot) {
             shutil.copy2(runtime.parent/"tensekai",launcher)
             launcher.chmod(0o755)
             def activations(path):
-                lines=log.read_text().splitlines()
+                # The producer may append while we read. Only parse complete records;
+                # still fail on malformed JSON in a complete activation line.
+                lines=log.read_text().split("\n")[:-1]
                 prefix="TENSEKAI_SOURCE_DEPLOY_ACTIVATED "
-                return sum(json.loads(line.split(prefix,1)[1])["source"]==str(path) for line in lines if prefix in line)
+                return sum(json.loads(line[len(prefix):])["source"]==str(path)
+                           for line in lines if line.startswith(prefix))
             def reset(path):
                 return subprocess.run([str(launcher),"reset"],cwd=path,user=uid,group=gid,extra_groups=[],capture_output=True,text=True,timeout=10)
             config.chmod(0o600)

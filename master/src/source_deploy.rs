@@ -310,7 +310,10 @@ impl Source{
     pub fn activated(&mut self,mut candidate:Candidate){
         let changed=self.accepted.iter().filter(|(p,s)|candidate.files.get(*p)!=Some(*s)).count()
             +candidate.files.keys().filter(|p|!self.accepted.contains_key(*p)).count();
-        eprintln!("TENSEKAI_SOURCE_DEPLOY_ACTIVATED {}",serde_json::json!({"source":self.path.to_string_lossy(),"revision":candidate.config.file_name().unwrap_or_default().to_string_lossy(),"changed_files":changed}));
+        // A retiring worker shares this log sink and may write during activation.
+        // Serialize the whole record before writing it, including the newline.
+        let line=format!("TENSEKAI_SOURCE_DEPLOY_ACTIVATED {}\n",serde_json::json!({"source":self.path.to_string_lossy(),"revision":candidate.config.file_name().unwrap_or_default().to_string_lossy(),"changed_files":changed}));
+        let _=io::stderr().lock().write_all(line.as_bytes());
         let mut count=0usize;
         for (p,s) in &self.accepted{
             if candidate.files.get(p)==Some(s){continue}
