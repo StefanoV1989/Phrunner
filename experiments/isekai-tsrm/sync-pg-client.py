@@ -88,6 +88,17 @@ with tempfile.TemporaryDirectory() as td:
                 assert not a.done() and not b.done(),'leases already released'
                 assert {a.result()['pid'],b.result()['pid']}==ids
             assert all(call('clean',i)['pid'] in ids for i in range(40,72))
+            # The caller does not explicitly suspend. On a single owner the
+            # fast request must finish while PostgreSQL delays a prepared query.
+            if owners == 1:
+                with concurrent.futures.ThreadPoolExecutor(max_workers=1) as ex:
+                    slow=ex.submit(call,'wire_wait',401)
+                    wait_for(lambda:marker(401,'wire').exists())
+                    slow_pid=int(marker(401,'wire').read_text())
+                    fast=call('clean',402)
+                    assert fast['pid']!=slow_pid and not slow.done(), 'PostgreSQL wait blocked the owner'
+                    assert slow.result()['pid']==slow_pid
+                    print('ISEKAI_POSTGRES_WIRE_FIBER_PROOF fast_first=True',flush=True)
             # Drop an actual HTTP connection while its PDO transaction is live.
             with socket.create_connection(('127.0.0.1',port),timeout=3) as s:
                 s.sendall(b'GET /api?action=hold&token=201 HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n')

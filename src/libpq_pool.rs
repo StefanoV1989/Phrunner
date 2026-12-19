@@ -140,6 +140,18 @@ pub fn start_reaper()->std::io::Result<()>{
 #[no_mangle] pub extern "C" fn pr_pg_taint(conn:usize){
     for p in all(){if let Ok(mut s)=p.state.lock(){if let Some(v)=s.active.get_mut(&conn){*v=true;return}}}
 }
+// This check does not pin the mutex through I/O. The active PGconn already
+// belongs exclusively to the calling request until PQfinish.
+#[no_mangle] pub extern "C" fn pr_pg_wait_lease(conn:usize)->i32{
+    if let Some(pools)=POOLS.get(){if let Ok(pools)=pools.lock(){
+        for p in pools.iter(){
+            if let Ok(s)=p.state.lock(){if let Some(tainted)=s.active.get(&conn){
+                return if *tainted{0}else{1};
+            }}
+        }
+    }}
+    0
+}
 // Positive ID = clean owned lease; negative ID = tainted owned lease.
 // Zero = ordinary nonpooled handle. The caller retains the ID through reset,
 // even when the physical pointer has already been destroyed.

@@ -16,11 +16,12 @@ fn main() {
     println!("cargo:rerun-if-changed=native/mysqlnd_bridge.c");
     println!("cargo:rerun-if-changed=native/mysqlnd_handle_pool.c");
     println!("cargo:rerun-if-changed=native/libpq_probe.c");
+    println!("cargo:rerun-if-changed=native/libpq_wait.c");
     println!("cargo:rerun-if-env-changed=PHP_CONFIG");
     println!("cargo:rerun-if-env-changed=TENSEKAI_PGO_GCOV");
     let cfg = PathBuf::from(env::var("PHP_CONFIG").expect("set PHP_CONFIG to the ZTS embed php-config"));
     let mut builder = cc::Build::new();
-    builder.file("native/bridge.c").file("native/mysqlnd_bridge.c").file("native/isekai_wait.c").file("native/isekai_epoch.c").file("native/isekai_zend_epoch.c").file("native/mysqlnd_handle_pool.c").file("native/libpq_probe.c").define("_GNU_SOURCE",None).debug(true).flag("-std=gnu11").flag("-Werror=implicit-function-declaration");
+    builder.file("native/bridge.c").file("native/mysqlnd_bridge.c").file("native/isekai_wait.c").file("native/isekai_epoch.c").file("native/isekai_zend_epoch.c").file("native/mysqlnd_handle_pool.c").file("native/libpq_probe.c").file("native/libpq_wait.c").define("_GNU_SOURCE",None).debug(true).flag("-std=gnu11").flag("-Werror=implicit-function-declaration");
     if env::var_os("CARGO_FEATURE_EXPERIMENTAL_FIXED32").is_some() {
         builder.define("SAKER_FIXED32",None);
     }
@@ -39,7 +40,7 @@ fn main() {
     let lib = [prefix.join("lib/libphp.a"), prefix.join("lib64/libphp.a")].into_iter()
         .find(|p| p.is_file()).expect("static libphp.a missing");
     println!("cargo:rustc-link-arg-bin=phrunner=-Wl,--export-dynamic");
-    for symbol in ["PQconnectdb","PQconnectdbParams","PQconnectStart","PQconnectStartParams","PQfinish","PQreset","PQresetStart","PQtrace","PQsetNoticeProcessor","PQsetNoticeReceiver"] {
+    for symbol in ["PQconnectdb","PQconnectdbParams","PQconnectStart","PQconnectStartParams","PQfinish","PQreset","PQresetStart","PQtrace","PQsetNoticeProcessor","PQsetNoticeReceiver","PQexec","PQexecParams","PQprepare","PQexecPrepared"] {
         println!("cargo:rustc-link-arg-bin=phrunner=-Wl,--wrap={symbol}");
     }
     println!("cargo:rustc-link-arg-bin=phrunner=-Wl,--start-group");
