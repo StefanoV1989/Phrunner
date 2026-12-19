@@ -15,6 +15,7 @@ mod libpq_pool;
 mod config;
 mod sapi_profile;
 mod persistent_watch;
+mod observer_scope;
 mod deploy_control;
 mod admission_watch;
 mod admission_shadow;
@@ -1036,7 +1037,7 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
     if args.iter().any(|x|x=="--help"||x=="-h"){
         println!("Usage: phrunner serve --config PATH (virtual hosts)\n       phrunner check-sites --config PATH\n       phrunner --config PATH\n       phrunner deploy refresh --root ABSOLUTE_DIRECTORY --socket PRIVATE_SOCKET\n       phrunner [application directory] [port] [PHP threads] [max in-flight PHP requests]\nDefault: applications/demo 8080 available CPU threads, max(128, threads*4) in-flight");return Ok(())
     }
-    let config::Config{listen:local,threads,inflight,root,public,entrypoints,application_roots,ini,locked_ini,required_extensions,extensions,forward_authorization,persistent_bootstrap,persistent: inline_persistent,persistent_auto,isekai,persistent_watch_exclude,tls,reject_expired,static_policy,hosts,access,connections,requests,basic_auth,response,hotlink,bandwidth,http2_max_streams,http3,logging,proxy:mut proxy,private_delivery}=config::load_mode(&args[1..],public_tls,public_http,pending_tls)?;
+    let config::Config{listen:local,threads,inflight,root,observer_root,public,entrypoints,application_roots,ini,locked_ini,required_extensions,extensions,forward_authorization,persistent_bootstrap,persistent: inline_persistent,persistent_auto,isekai,persistent_watch_exclude,tls,reject_expired,static_policy,hosts,access,connections,requests,basic_auth,response,hotlink,bandwidth,http2_max_streams,http3,logging,proxy:mut proxy,private_delivery}=config::load_mode(&args[1..],public_tls,public_http,pending_tls)?;
     if handoff_sock.is_some()&&(http3.is_some()!=quic_relay.is_some()){return Err("HTTP/3 managed configuration and inherited relay must agree".into())}
     if handoff_sock.is_some()&&hosts.is_empty(){return Err("experimental handoff requires explicit site hosts".into())}
     let deploy_socket=std::env::var_os("TENSEKAI_DEPLOY_CONTROL_SOCKET").map(PathBuf::from);
@@ -1351,8 +1352,8 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
     }
     let rules=sakerfile_live::Watcher::start(&root,handoff_sock.is_some(),cache.clone())?;
     let persistent_watcher=match (persistent.as_ref(),deploy_socket.as_ref()){
-        (Some(p),_)=>Some(Arc::new(persistent_watch::Watcher::start(root.clone(),persistent_watch_exclude,p.generation.clone(),cache.clone(),!p.auto)?)),
-        (None,Some(_))=>Some(Arc::new(persistent_watch::Watcher::start(root.clone(),persistent_watch_exclude,Arc::new(AtomicU64::new(0)),cache.clone(),false)?)),
+        (Some(p),_)=>Some(Arc::new(persistent_watch::Watcher::start(root.clone(),observer_root.clone(),persistent_watch_exclude,p.generation.clone(),cache.clone(),!p.auto)?)),
+        (None,Some(_))=>Some(Arc::new(persistent_watch::Watcher::start(root.clone(),observer_root.clone(),persistent_watch_exclude,Arc::new(AtomicU64::new(0)),cache.clone(),false)?)),
         (None,None)=>None,
     };
     let deploy_control=match (&deploy_socket,&persistent_watcher){

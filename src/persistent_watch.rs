@@ -1,5 +1,5 @@
-//! Bounded tenant-local deployment watcher. Never open application content or
-//! traverse symlinks; only background metadata reconciliation. The HTTP path
+//! Bounded tenant-local deployment watcher. Reads only bounded Madosho files;
+//! all other files are observed through background metadata reconciliation. The HTTP path
 //! reads an atomic generation and never accesses the filesystem.
 use std::{collections::BTreeMap,ffi::CString,fs::{self,File},io::{self,Read},os::{fd::{AsRawFd,FromRawFd},unix::{ffi::OsStrExt,fs::MetadataExt}},path::{Path,PathBuf},sync::{Arc,Mutex,atomic::{AtomicBool,AtomicU64,Ordering}},thread::{self,JoinHandle},time::{Duration,Instant}};
 const MAX_ENTRIES:usize=100_000;
@@ -10,7 +10,15 @@ const RECONCILE:Duration=Duration::from_secs(30);
 const TICK:Duration=Duration::from_millis(200);
 const MARKER:&str=".phrunner-generation";
 type Fingerprint=(u64,u64,u32,u64,i64,i64,i64,i64);
-type Snapshot=BTreeMap<PathBuf,Fingerprint>;
+#[derive(Default, PartialEq, Eq)]
+struct Snapshot {
+    local:BTreeMap<PathBuf,Fingerprint>,
+    extra:crate::observer_scope::Extras,
+}
+fn changed_entries<K:Ord,V:Eq>(old:&BTreeMap<K,V>,new:&BTreeMap<K,V>)->usize{
+    old.iter().filter(|(path,stamp)|new.get(*path)!=Some(*stamp)).count()
+        +new.keys().filter(|path|!old.contains_key(*path)).count()
+}
 fn error(msg:&str)->io::Error{io::Error::other(msg)}
 pub fn default_excludes()->Vec<PathBuf>{
     [".git","node_modules","storage/logs","storage/framework/cache","storage/framework/sessions",
@@ -41,24 +49,36 @@ fn inotify()->io::Result<File>{
 fn watch(fd:&File,path:&Path)->io::Result<()>{
     let path=CString::new(path.as_os_str().as_bytes()).map_err(|_|error("invalid watch path"))?;
     let mask=libc::IN_CLOSE_WRITE|libc::IN_MOVED_TO|libc::IN_MOVED_FROM|libc::IN_DELETE|
-        libc::IN_ATTRIB|libc::IN_CREATE|libc::IN_MOVE_SELF|libc::IN_DELETE_SELF|libc::IN_ONLYDIR|libc::IN_DONT_FOLLOW;
+        libc::IN_ATTRIB|libc::IN_CREATE|libc::IN_MOVE_SELF|libc::IN_DELETE_SELF|libc::IN_ONLYDIR;
     if unsafe{libc::inotify_add_watch(fd.as_raw_fd(),path.as_ptr(),mask)}<0{return Err(io::Error::last_os_error())}
     Ok(())
 }
 // Build a fresh watch set while scanning: changes to already visited
 // directories are queued in the new FD. Every scan is bounded. The root
 // belongs to this unprivileged satellite, not to the privileged master.
-fn scan(root:&Path,excludes:&[PathBuf],require_marker:bool,stale:impl Fn()->bool)->io::Result<(Snapshot,Option<File>)>{
+fn scan(scope:&File,app_relative:&Path,excludes:&[PathBuf],require_marker:bool,stale:impl Fn()->bool)->io::Result<(Snapshot,Option<File>)>{
     let mut fd=inotify().ok();
-    let mut snapshot=Snapshot::new();
+    let project=crate::observer_scope::subdir(scope,app_relative)?;
+    let config=crate::observer_scope::settings(&project)?;
+    let mut snapshot=Snapshot {
+        extra:crate::observer_scope::extras(scope,app_relative,&config.extra,true)?,
+        ..Default::default()
+    };
     let mut pending=vec![(PathBuf::new(),0usize)];
     let mut dirs=0usize;let mut entries=0usize;let mut bytes=0usize;
     while let Some((relative,depth))=pending.pop(){
         if stale(){return Err(io::ErrorKind::Interrupted.into())}
         dirs+=1;
         if depth>MAX_DEPTH||dirs>MAX_DIRS{return Err(error("persistent watch directory limit exceeded"))}
-        let path=root.join(&relative);
-        if !fs::symlink_metadata(&path)?.is_dir(){return Err(error("persistent watch directory changed"))}
+        let directory=crate::observer_scope::subdir(&project,&relative)?;
+        let path=PathBuf::from(format!("/proc/self/fd/{}",directory.as_raw_fd()));
+        if depth>0 && config.isekai==Some(true)
+            && crate::observer_scope::settings(&directory)?.isekai.is_some() {
+            // The parent's directory is watched for changes to membership.
+            // Watch the boundary directory only for changes to its Madosho
+            // via periodic reconciliation, never descend into its files.
+            continue;
+        }
         if fd.as_ref().is_some_and(|f|watch(f,&path).is_err()){fd=None;}
         for entry in fs::read_dir(&path)?{
             if stale(){return Err(io::ErrorKind::Interrupted.into())}
@@ -71,15 +91,18 @@ fn scan(root:&Path,excludes:&[PathBuf],require_marker:bool,stale:impl Fn()->bool
             if bytes>MAX_PATH_BYTES{return Err(error("persistent watch path budget exceeded"))}
             let m=fs::symlink_metadata(entry.path())?;
             if m.is_dir(){pending.push((rel,depth+1));}
-            else if m.is_file()||m.file_type().is_symlink(){snapshot.insert(rel,fingerprint(&m));}
+            else if m.is_file()||m.file_type().is_symlink(){snapshot.local.insert(rel,fingerprint(&m));}
         }
     }
     // An explicit deployment marker remains mandatory, and must not be
     // a symlink or special file. Its metadata is in the snapshot too.
-    match fs::symlink_metadata(root.join(MARKER)){
+    match fs::symlink_metadata(format!("/proc/self/fd/{}/{MARKER}",project.as_raw_fd())){
         Ok(m) if m.is_file()=>{},
         Err(e) if !require_marker&&e.kind()==io::ErrorKind::NotFound=>{},
         _=>return Err(error("invalid persistent generation marker")),
+    }
+    if crate::observer_scope::settings(&project)?!=config {
+        return Err(io::Error::new(io::ErrorKind::InvalidData,"observer config changed during scan"));
     }
     Ok((snapshot,fd))
 }
@@ -141,16 +164,18 @@ pub struct Watcher{
     refresh:Arc<RefreshFence>,
 }
 impl Watcher{
-    pub fn start(root:PathBuf,excludes:Vec<PathBuf>,generation:Arc<AtomicU64>,cache:Arc<crate::http_cache::Cache>,require_marker:bool)->io::Result<Self>{
+    pub fn start(root:PathBuf,scope_root:PathBuf,excludes:Vec<PathBuf>,generation:Arc<AtomicU64>,cache:Arc<crate::http_cache::Cache>,require_marker:bool)->io::Result<Self>{
         validate_excludes(&excludes)?;
-        let (mut current,mut fd)=scan(&root,&excludes,require_marker,||false)?;
+        let app_relative=root.strip_prefix(&scope_root).map_err(|_|error("invalid tenant observer root"))?.to_owned();
+        let scope=File::open(scope_root)?;
+        let (mut current,mut fd)=scan(&scope,&app_relative,&excludes,require_marker,||false)?;
         if fd.is_none(){eprintln!("SAKER_PERSISTENT_WATCH_POLL_FALLBACK");}
         generation.store(1,Ordering::Release);
         let refresh=Arc::new(RefreshFence{wanted:AtomicU64::new(0),publish:Mutex::new(()),generation,cache});
         let fence=refresh.clone();
         let stop=Arc::new(AtomicBool::new(false));let signal=stop.clone();
         let thread=thread::Builder::new().name("saker-bootstrap-watch".into()).spawn(move||{
-            let mut epoch=1u64;let mut valid=true;let mut last=Instant::now();let mut handled=0u64;
+            let mut epoch=1u64;let mut valid=true;let mut last=Instant::now();let mut handled=0u64;let mut last_extra=Instant::now();let mut config_error=false;
             while !signal.load(Ordering::Acquire){
                 if fence.version()==handled{thread::park_timeout(TICK);}
                 if signal.load(Ordering::Acquire){break}
@@ -158,21 +183,36 @@ impl Watcher{
                 let forced=ticket!=handled;
                 let dirty=fd.as_mut().is_some_and(drain);
                 let interval=if fd.is_some()&&valid{RECONCILE}else{Duration::from_secs(1)};
-                if !forced&&!dirty&&last.elapsed()<interval{continue}
+                let extra_changed=if !current.extra.is_empty() && last_extra.elapsed()>=Duration::from_secs(1) {
+                    last_extra=Instant::now();
+                    !crate::observer_scope::extras(&scope,&app_relative,current.extra.keys(),false)
+                        .is_ok_and(|next| next==current.extra)
+                }else{false};
+                if !forced&&!dirty&&!extra_changed&&last.elapsed()<interval{continue}
                 last=Instant::now();
-                let result=scan(&root,&excludes,require_marker,||signal.load(Ordering::Relaxed)||fence.version()!=ticket);
+                let result=scan(&scope,&app_relative,&excludes,require_marker,||signal.load(Ordering::Relaxed)||fence.version()!=ticket);
                 if signal.load(Ordering::Acquire){break}
                 if fence.version()!=ticket{continue}
                 match result{
                     Ok((next,newfd))=>{
+                        config_error=false;
                         if forced||!valid||next!=current{
                             let Some(next_epoch)=epoch.checked_add(1)else{return};
                             if !fence.complete(ticket,next_epoch){valid=false;handled=ticket;continue}
                             epoch=next_epoch;
+                            let reason=if forced{"manual"}else{"filesystem"};
+                            let changes=changed_entries(&current.local,&next.local)
+                                +changed_entries(&current.extra,&next.extra);
                             current=next;valid=true;
-                            eprintln!("SAKER_PERSISTENT_GENERATION epoch={epoch}");
+                            eprintln!("SAKER_PERSISTENT_GENERATION epoch={epoch} reason={reason} changed_entries={changes}");
                         }
                         fd=newfd;
+                    }
+                    Err(e) if e.kind()==io::ErrorKind::InvalidData && !forced=>{
+                        // Partial or invalid declarations must not drop an
+                        // existing subtree boundary or publish a new epoch.
+                        if !config_error {eprintln!("TENSEKAI_OBSERVER_CONFIG_RETAINED");}
+                        config_error=true;
                     }
                     Err(_)=>{
                         if fence.failed(ticket,valid)&&valid{eprintln!("SAKER_PERSISTENT_WATCH_UNAVAILABLE");}
@@ -229,7 +269,7 @@ mod tests{
         let now=Instant::now();
         let old=cache.epoch().unwrap();
         assert!(cache.insert(key.clone(),old,Default::default(),Arc::from(&b"old release"[..]),Duration::from_secs(30),now));
-        let watcher=Watcher::start(root,vec![],generation.clone(),cache.clone(),false).unwrap();
+        let watcher=Watcher::start(root.clone(),root,vec![],generation.clone(),cache.clone(),false).unwrap();
         assert_eq!(generation.load(Ordering::Acquire),1);
         assert_eq!(watcher.request_refresh().unwrap(),1);
         assert!(cache.get(&key,old,now).is_none());
@@ -239,6 +279,59 @@ mod tests{
             assert!(start.elapsed()<Duration::from_secs(5),"refresh never reconciled");
             thread::sleep(Duration::from_millis(10));
         }
+    }
+    #[test]
+    fn nested_mode_and_external_files_are_scoped() {
+        let root = std::env::temp_dir().join(format!("tensekai-observer-scope-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); }
+        }
+        let _cleanup = Cleanup(root.clone());
+        for path in ["a/v2", "a/v3", "b", "www/api", "www/api2"] {
+            fs::create_dir_all(root.join(path)).unwrap();
+        }
+        let put = |path: &str, value: &str| fs::write(root.join(path), value).unwrap();
+        put("a/Madosho", "isekai=true\n[observer]\nextra_files=[\"www/api/index.php\"]");
+        put("a/v2/Madosho", "isekai=false");
+        put("a/v3/Madosho", "rewrite = \"local\"");
+        put("b/Madosho", "isekai=true\n[observer]\nextra_files=[\"www/api2/index.php\"]");
+        put("www/api/index.php", "old A");
+        put("www/api2/index.php", "old B");
+        let scope = File::open(&root).unwrap();
+        let scan_app = |name: &str| scan(&scope, Path::new(name), &[], false, ||false).unwrap().0;
+        let first = scan_app("a");
+        let b = scan_app("b");
+        put("a/v2/source.php", "changed Classic child");
+        put("a/v2/Madosho", "isekai=true");
+        put("www/react.html", "frontend changed");
+        assert!(scan_app("a")==first && scan_app("b")==b);
+        put("www/api/new-index.php", "new A");
+        fs::rename(root.join("www/api/new-index.php"), root.join("www/api/index.php")).unwrap();
+        assert!(scan_app("a")!=first && scan_app("b")==b);
+        let after_replace = scan_app("a");
+        fs::remove_file(root.join("www/api/index.php")).unwrap();
+        assert!(scan_app("a")!=after_replace && scan_app("b")==b);
+        put("www/api/index.php", "new A");
+        let before_rewrite = scan_app("a");
+        put("a/v3/source.php", "inside A");
+        assert!(scan_app("a")!=before_rewrite);
+        let generation=Arc::new(AtomicU64::new(0));
+        let cache=Arc::new(crate::http_cache::Cache::new(4096,4,512));
+        let _watcher=Watcher::start(root.join("a"),root.clone(),vec![],generation.clone(),cache,false).unwrap();
+        put("a/v2/private.php", "nested");
+        put("www/react.html", "another unrelated frontend update");
+        thread::sleep(Duration::from_millis(1200));
+        assert_eq!(generation.load(Ordering::Acquire),1);
+        put("www/api/next.php","replacement through watcher");
+        fs::rename(root.join("www/api/next.php"),root.join("www/api/index.php")).unwrap();
+        let deadline=Instant::now()+Duration::from_secs(6);
+        while generation.load(Ordering::Acquire)==1 {
+            assert!(Instant::now()<deadline,"watcher missed explicit extra file");
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(generation.load(Ordering::Acquire),2);
     }
     #[test]
     fn madosho_not_public(){

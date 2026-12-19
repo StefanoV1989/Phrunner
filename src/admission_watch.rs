@@ -74,9 +74,10 @@ fn read_current(root: &File, path: &Path, expected: Identity, max: usize) -> Opt
 }
 
 fn requested(bytes: &[u8]) -> bool {
-    // This fixture accepts one exact directive; unknown or duplicate
-    // directives never opt in. It does not modify the existing routing grammar.
+    // Accept the existing single directive or its observer-only extension.
+    // Unknown or duplicate directives never opt in.
     std::str::from_utf8(bytes).ok().is_some_and(|s| {
+        if crate::observer_scope::observer_opt_in(s) {return true}
         let mut lines = s.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#'));
         lines.next().and_then(|l| l.split_once('=')).is_some_and(|(k, v)| {
             // The old spelling is temporary for the pinned experimental CI.

@@ -28,7 +28,7 @@ impl Default for Server {
 struct Tls { certificate:PathBuf, private_key:PathBuf, #[serde(default)] reject_expired:bool }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Application { root:PathBuf, #[serde(default="default_public")] public:PathBuf }
+struct Application { root:PathBuf, #[serde(default="default_public")] public:PathBuf, #[serde(default)] observer_root:Option<PathBuf> }
 fn default_isekai_count()->usize{32}
 #[derive(Clone,Copy,Debug,Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -65,6 +65,7 @@ pub struct Config {
     pub threads:usize,
     pub inflight:usize,
     pub root:PathBuf,
+    pub observer_root:PathBuf,
     pub public:PathBuf,
     pub entrypoints:Vec<(String,PathBuf)>,
     pub application_roots:std::collections::BTreeMap<String,PathBuf>,
@@ -133,6 +134,13 @@ fn finish(base:&Path, raw:FileConfig, public_tls:bool,public_http:bool,pending_t
     if inflight<threads || inflight>4096 {return Err("in-flight PHP requests must be >= PHP threads and <=4096".into());}
     let root=std::fs::canonicalize(base.join(raw.application.root))?;
     if !root.is_dir() {return Err("application root must be a directory".into());}
+    let observer_root=match raw.application.observer_root {
+        Some(path)=>std::fs::canonicalize(base.join(path))?,
+        None=>root.clone(),
+    };
+    if !observer_root.is_dir() || !root.starts_with(&observer_root) || observer_root.parent().is_none() {
+        return Err("application.observer_root must be a tenant directory containing the application root".into());
+    }
     let public=std::fs::canonicalize(root.join(raw.application.public))?;
     // Separate private application root and public document root.
     if public==root || !public.starts_with(&root) || !public.is_dir() {
@@ -228,7 +236,7 @@ fn finish(base:&Path, raw:FileConfig, public_tls:bool,public_http:bool,pending_t
     let proxy=raw.proxy.map(|c|c.compile(base,&root,listen)).transpose()?;
     let private_delivery=raw.private_delivery.map(|c|c.compile(&root,&public)).transpose()?;
     if bandwidth.is_some()&&proxy.as_ref().is_some_and(|p|p.has_websocket()){return Err("WebSocket routes cannot use HTTP response bandwidth policy".into())}
-    Ok(Config{listen,threads,inflight,root,public,entrypoints:scripts,application_roots,ini,locked_ini:raw.php.locked_ini,required_extensions:raw.php.required_extensions,extensions:raw.php.extensions,forward_authorization:raw.php.forward_authorization,persistent_bootstrap:raw.php.persistent_bootstrap,persistent:raw.php.persistent,persistent_auto:raw.php.persistent_auto,isekai:raw.php.isekai,persistent_watch_exclude:raw.php.persistent_watch_exclude,tls,reject_expired,static_policy:raw.static_policy,hosts,access,connections,requests,basic_auth,response,hotlink,bandwidth,http2_max_streams,http3,logging,proxy,private_delivery})
+    Ok(Config{listen,threads,inflight,root,observer_root,public,entrypoints:scripts,application_roots,ini,locked_ini:raw.php.locked_ini,required_extensions:raw.php.required_extensions,extensions:raw.php.extensions,forward_authorization:raw.php.forward_authorization,persistent_bootstrap:raw.php.persistent_bootstrap,persistent:raw.php.persistent,persistent_auto:raw.php.persistent_auto,isekai:raw.php.isekai,persistent_watch_exclude:raw.php.persistent_watch_exclude,tls,reject_expired,static_policy:raw.static_policy,hosts,access,connections,requests,basic_auth,response,hotlink,bandwidth,http2_max_streams,http3,logging,proxy,private_delivery})
 }
 pub fn load(args:&[String])->Result<Config> {load_mode(args,false,false,false)}
 pub fn load_mode(args:&[String],public_tls:bool,public_http:bool,pending_tls:bool)->Result<Config> {
@@ -253,7 +261,7 @@ pub fn load_mode(args:&[String],public_tls:bool,public_http:bool,pending_tls:boo
             http2_max_streams:None,
             http3:None,
         },
-        application:Application {root:args.first().map(PathBuf::from).unwrap_or_else(||"applications/demo".into()),public:default_public()},
+        application:Application {root:args.first().map(PathBuf::from).unwrap_or_else(||"applications/demo".into()),public:default_public(),observer_root:None},
         static_policy:crate::static_http::Policy::default(),
         php:Php::default(),
         access:crate::access::Config::default(),

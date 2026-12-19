@@ -1,4 +1,7 @@
 #[allow(dead_code)]
+#[path = "../../../../src/observer_scope.rs"]
+mod observer_scope;
+#[allow(dead_code)]
 #[path = "../../../../src/deployment_scope.rs"]
 mod deployment_scope;
 #[path = "../../../../src/admission_watch.rs"]

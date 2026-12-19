@@ -13,7 +13,18 @@ isekai = true
 extra_files = ["www/api/index.php"]
 ```
 
-Paths in this list are relative to the trusted satellite/observer root, not to the Madosho. For example, `project-a/Madosho` and `www/api/index.php` can be siblings under one satellite; a second project can declare `www/api2/index.php` in its own Madosho. The administrator supplies the allowed root, not the application. The observer must never escape that scope or follow symlinks. Watch individual regular files, not their containing tree; an unrelated change in `www` must not reload the app. Track content-replacement events through metadata (file creation, write, deletion, atomic rename and re-creation). The list carries **no routing, execution or Isekai admission authority**: a public script is served by existing HTTP rules, and normal qualification still applies. The observer never executes these files.
+Paths in this list are relative to the trusted satellite/observer root, not to the Madosho. For example, `project-a/Madosho` and `www/api/index.php` can be siblings under one satellite; a second project can declare `www/api2/index.php` in its own Madosho. The administrator supplies the allowed root in the server TOML, not in the Madosho:
+
+```toml
+[application]
+root = "/srv/tenant/project-a"
+public = "public"
+observer_root = "/srv/tenant"
+```
+
+Without `observer_root` observation is confined to the application root and no sibling `extra_files` are available. This setting does not change `public` or the virtual host.
+
+ The observer must never escape that scope or follow symlinks. Watch individual regular files outside the application tree, not their containing tree; an unrelated change in `www` must not reload the app. Track content-replacement events through metadata (file creation, write, deletion, atomic rename and re-creation). The list carries **no routing, execution or Isekai admission authority**: a public script is served by existing HTTP rules, and normal qualification still applies. The observer never executes these files. This checkpoint checks extra file metadata at one-second intervals in the background when the list is nonempty, without rescanning either tree just to check metadata. Normal filesystem events and bounded periodic reconciliation remain in place for the project. Saving the nested Classic boundary before bulk upload avoids an intermediate parent reload while the boundary is not yet present.
 
 ## Recursive ownership
 

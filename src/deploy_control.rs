@@ -209,7 +209,7 @@ mod tests{
         fs::create_dir(&b).unwrap();
         let generation=Arc::new(AtomicU64::new(0));
         let cache=Arc::new(Cache::new(4096,4,512));
-        let watcher=Arc::new(Watcher::start(a.clone(),vec![],generation.clone(),cache.clone(),false).unwrap());
+        let watcher=Arc::new(Watcher::start(a.clone(),a.clone(),vec![],generation.clone(),cache.clone(),false).unwrap());
         let socket=private.join("deploy.sock");
         let control=Control::start(&socket,a.clone(),watcher.clone()).unwrap();
         let gate=OpcodeGate::new(watcher.clone());

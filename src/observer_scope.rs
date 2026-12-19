@@ -1,0 +1,194 @@
+//! Filesystem observation only. No routing or runtime admission is performed here.
+use std::{
+    collections::BTreeMap,
+    ffi::CString,
+    fs::File,
+    io::{self, Read},
+    os::{fd::{AsRawFd, FromRawFd}, unix::fs::MetadataExt},
+    path::{Component, Path, PathBuf},
+};
+
+const MADOSHO_LIMIT: u64 = 64 * 1024;
+const EXTRA_LIMIT: usize = 64;
+const MADOSHO: &str = "Madosho";
+pub(crate) type ExtraStamp = (u64, u64, u32, u64, i64, i64, i64, i64);
+pub(crate) type Extras = BTreeMap<PathBuf, Option<ExtraStamp>>;
+
+fn invalid(message: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message)
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Observer {
+    #[serde(default)]
+    extra_files: Vec<String>,
+}
+
+// Reject aliases before normalizing: duplicate names must not silently merge.
+fn extra_path(s: &str) -> io::Result<PathBuf> {
+    if s.is_empty() || s.len() > 1024 || s.split('/').count() > 32
+        || s.split('/').any(|part| matches!(part, "" | "." | ".." | MADOSHO | ".phrunner-generation"))
+        || s.bytes().any(|b| b.is_ascii_control() || b == b'\\')
+    {
+        return Err(invalid("invalid observer extra file"));
+    }
+    Ok(PathBuf::from(s))
+}
+
+#[derive(Default, PartialEq, Eq)]
+pub(crate) struct Settings {
+    pub isekai: Option<bool>,
+    pub extra: Vec<PathBuf>,
+}
+
+fn parse(source: &str) -> io::Result<Settings> {
+    let value = match source.parse::<toml::Table>() {
+        Ok(value) => value,
+        Err(_) => {
+            let declared = source.lines().map(str::trim).any(|line| {
+                line.split_once('=').is_some_and(|(k, _)| {
+                    matches!(k.trim(), "isekai" | "\"isekai\"" | "'isekai'")
+                }) || line.starts_with("[observer")
+            });
+            return if declared { Err(invalid("invalid observer Madosho")) }
+                else { Ok(Settings::default()) };
+        }
+    };
+    let isekai = value.get("isekai").map(|v| v.as_bool().ok_or_else(|| invalid("isekai must be boolean"))).transpose()?;
+    let observer = value.get("observer").cloned().map(|v| {
+        v.try_into::<Observer>().map_err(|_| invalid("invalid observer section"))
+    }).transpose()?;
+    let mut extra = observer.map_or_else(Vec::new, |obs| obs.extra_files);
+    if extra.len() > EXTRA_LIMIT || (isekai != Some(true) && !extra.is_empty()) {
+        return Err(invalid("observer.extra_files requires isekai=true and at most 64 files"));
+    }
+    extra.sort_unstable();
+    if extra.windows(2).any(|p| p[0] == p[1]) {
+        return Err(invalid("duplicate observer extra file"));
+    }
+    Ok(Settings {
+        isekai,
+        extra: extra.iter().map(|s| extra_path(s)).collect::<io::Result<_>>()?,
+    })
+}
+
+// Preserve the admission contract: the dedicated observer stanza adds no
+// authority, and unrelated/unknown declarations remain unqualified.
+pub(crate) fn observer_opt_in(source: &str) -> bool {
+    source.parse::<toml::Table>().ok().is_some_and(|table| {
+        table.contains_key("observer")
+            && table.keys().all(|k| matches!(k.as_str(), "isekai" | "observer"))
+            && parse(source).is_ok_and(|settings| settings.isekai == Some(true))
+    })
+}
+
+fn child(directory: &File, name: &std::ffi::OsStr, dir: bool) -> io::Result<File> {
+    use std::os::unix::ffi::OsStrExt;
+    let name = CString::new(name.as_bytes())?;
+    let flags = libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_PATH
+        | if dir { libc::O_DIRECTORY } else { 0 };
+    let fd = unsafe { libc::openat(directory.as_raw_fd(), name.as_ptr(), flags) };
+    if fd < 0 { return Err(io::Error::last_os_error()); }
+    Ok(unsafe { File::from_raw_fd(fd) })
+}
+
+fn file_stamp(file: &File) -> io::Result<ExtraStamp> {
+    let m = file.metadata()?;
+    if !m.is_file() || m.nlink() != 1 {
+        return Err(invalid("observer needs a regular file without hard links"));
+    }
+    Ok((m.dev(), m.ino(), m.mode(), m.len(), m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec()))
+}
+
+pub(crate) fn settings(directory: &File) -> io::Result<Settings> {
+    let pinned = match child(directory, MADOSHO.as_ref(), false) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Settings::default()),
+        Err(e) => return Err(e),
+    };
+    let before = file_stamp(&pinned)?;
+    if before.3 > MADOSHO_LIMIT {
+        return Err(invalid("observer Madosho exceeds size limit"));
+    }
+    // Reopen the exact checked inode, never a replacement pathname.
+    let mut content = String::new();
+    let f = File::open(format!("/proc/self/fd/{}", pinned.as_raw_fd()))?;
+    f.take(MADOSHO_LIMIT + 1).read_to_string(&mut content)?;
+    let unchanged = child(directory, MADOSHO.as_ref(), false)
+        .and_then(|file| file_stamp(&file)).is_ok_and(|after| before == after);
+    if content.len() as u64 > MADOSHO_LIMIT || !unchanged {
+        return Err(invalid("observer Madosho changed while reading"));
+    }
+    parse(&content)
+}
+
+pub(crate) fn subdir(root: &File, relative: &Path) -> io::Result<File> {
+    let mut current = root.try_clone()?;
+    for p in relative.components() {
+        let Component::Normal(name) = p else { return Err(invalid("invalid observer directory")); };
+        current = child(&current, name, true)?;
+    }
+    Ok(current)
+}
+
+fn extra_stamp(scope: &File, app: &Path, path: &Path, check_boundaries: bool) -> io::Result<ExtraStamp> {
+    if app.as_os_str().is_empty() || path.starts_with(app) {
+        return Err(invalid("extra file must be outside the application in an authorized observer root"));
+    }
+    let mut parent = scope.try_clone()?;
+    let mut scanned = PathBuf::new();
+    let mut parts = path.components().peekable();
+    while let Some(Component::Normal(name)) = parts.next() {
+        scanned.push(name);
+        if parts.peek().is_none() {
+            return file_stamp(&child(&parent, name, false)?);
+        }
+        parent = child(&parent, name, true).map_err(|e| {
+            if matches!(e.raw_os_error(), Some(libc::ENOTDIR) | Some(libc::ELOOP)) {
+                invalid("extra file parent is not a regular directory")
+            } else {
+                e
+            }
+        })?;
+        if check_boundaries && !app.starts_with(&scanned) && settings(&parent)?.isekai.is_some() {
+            return Err(invalid("extra file crosses another application boundary"));
+        }
+    }
+    Err(invalid("missing observer extra file path"))
+}
+
+pub(crate) fn extras<'a>(
+    scope: &File,
+    app: &Path,
+    paths: impl IntoIterator<Item = &'a PathBuf>,
+    check_boundaries: bool,
+) -> io::Result<Extras> {
+    paths.into_iter().map(|path| {
+        let stamp = match extra_stamp(scope, app, path, check_boundaries) {
+            Ok(stamp) => Some(stamp),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e),
+        };
+        Ok((path.clone(), stamp))
+    }).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn watch_list_validates_paths_and_does_not_change_admission_authority() {
+        assert!(observer_opt_in("isekai=true\n[observer]\nextra_files=[\"www/api/index.php\"]"));
+        assert!(!observer_opt_in("isekai=true\n[observer]\nextra_files=[\"../outside.php\"]"));
+        assert!(!observer_opt_in("isekai=true\nunknown=true\n[observer]"));
+        assert!(!observer_opt_in("isekai=false\n[observer]"));
+        assert!(parse("rewrite = \"/local\"").unwrap().isekai.is_none());
+        assert!(parse("isekai=false").unwrap().isekai==Some(false));
+        assert!(extra_path("www//index.php").is_err());
+        assert!(extra_path("/www/index.php").is_err());
+        assert!(extra_path("www/api/Madosho").is_err());
+        assert!(parse("isekai=true\n[observer]\nextra_files=[\"www/a\",\"www/a\"]").is_err());
+    }
+}

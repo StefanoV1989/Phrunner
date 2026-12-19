@@ -1,7 +1,7 @@
 name: Tensekai native entrypoint admission
 on:
   push:
-    branches: [experiment/tensei-z2]
+    branches: [experiment/tensei-z2, feature/madosho-observer-scope]
     paths:
       - 'tests/auto_registration.py'
       - 'tests/auto_promotion.py'
@@ -10,6 +10,9 @@ on:
       - 'tests/managed_scope_satellite.py'
       - 'tests/unified_dispatch.py'
       - 'tests/multi_mount_admission.py'
+      - 'tests/madosho_observer.py'
+      - 'src/observer_scope.rs'
+      - 'src/persistent_watch.rs'
       - '.github/workflows/tensei-entrypoint-admission.yml'
   workflow_dispatch:
 permissions:
@@ -24,7 +27,7 @@ jobs:
         run: |
           set -euo pipefail
           rustfmt --edition 2021 --emit stdout src/main.rs >/dev/null
-          python3 -m py_compile tests/auto_registration.py tests/auto_promotion.py tests/deploy_refresh.py tests/admission_shadow.py tests/managed_scope_satellite.py tests/unified_dispatch.py tests/multi_mount_admission.py
+          python3 -m py_compile tests/auto_registration.py tests/auto_promotion.py tests/deploy_refresh.py tests/admission_shadow.py tests/managed_scope_satellite.py tests/unified_dispatch.py tests/multi_mount_admission.py tests/madosho_observer.py
       - name: Install native build dependencies
         run: |
           sudo apt-get update
@@ -53,6 +56,7 @@ jobs:
           PHP_CONFIG="$PWD/.build/php/bin/php-config" cargo test --bin phrunner routing::tests --release
           python3 -u tests/unified_dispatch.py
           python3 -u tests/multi_mount_admission.py
+          python3 -u tests/madosho_observer.py
       - name: Check registration and promotion independently
         run: |
           set -u
@@ -76,3 +80,4 @@ jobs:
           path: |
             benchmark-results/auto-registration/*.log
             benchmark-results/sapi-compat/unified-*.log
+            benchmark-results/sapi-compat/madosho-observer.log
