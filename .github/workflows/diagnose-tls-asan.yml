@@ -22,12 +22,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: de984b17b2d2a168944b11d0f2cab7e83e9f9d62
+          ref: 86a09c51d2e08bc189412efe14fffc192d7155f5
           persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
           name: pgo-evidence
-          run-id: 50372206842
+          run-id: 50413145219
           github-token: ${{ github.token }}
           path: evidence
       - name: Install pinned SDK toolchain
