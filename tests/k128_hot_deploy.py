@@ -177,12 +177,21 @@ saker_on_request(static function() use ($boot) {
         # Automatic source publication uses a separate tenant-writable tree;
         # the active generation is always the protected copy, never this tree.
         with tempfile.TemporaryDirectory(prefix="tensekai-source-", dir="/var/lib") as incoming:
-            source = pathlib.Path(incoming)
-            shutil.copytree(base / "v1", source, dirs_exist_ok=True)
+            scope = pathlib.Path(incoming)
+            scope.chmod(0o755)
+            source = scope / "project"
+            shutil.copytree(base / "v1", source)
+            (source/"Madosho").write_text('isekai=true\n[observer]\nextra_files=["www/api/index.php"]\n')
+            extra = scope / "www/api/index.php"
+            extra.parent.mkdir(parents=True)
+            extra.write_text("<?php // initial public wrapper")
+            for item in [scope/"www", extra.parent, extra]:
+                os.chown(item, uid, gid)
+                item.chmod(0o750 if item.is_dir() else 0o640)
             for item in [source, *source.rglob("*")]:
                 os.chown(item, uid, gid)
                 item.chmod(0o750 if item.is_dir() else 0o640)
-            config.write_text(config.read_text()+f'source_root={json.dumps(str(source))}\n')
+            config.write_text(config.read_text()+f'source_root={json.dumps(str(source))}\nsource_observer_root={json.dumps(str(scope))}\n')
             config.chmod(0o600)
             with log.open("wb") as output:
                 p=subprocess.Popen([str(master_binary),"--config",str(config)],
@@ -199,13 +208,26 @@ saker_on_request(static function() use ($boot) {
                     third=get()
                     assert third["version"]=="three" and third["pid"]!=first["pid"]
                     assert "version.php" in log.read_text()
+                    unrelated=extra.parent/"other.php"
+                    unrelated.write_text("unrelated")
+                    os.chown(unrelated,uid,gid)
+                    time.sleep(1)
+                    assert get()["pid"]==third["pid"]
+                    replacement=extra.parent/"upload.tmp"
+                    replacement.write_text("<?php // changed wrapper")
+                    os.chown(replacement,uid,gid);replacement.chmod(0o640)
+                    replacement.replace(extra)
+                    wait_for(lambda:log.read_text().count("TENSEKAI_SOURCE_DEPLOY_ACTIVATED ")==3)
+                    wrapper=get()
+                    assert wrapper["version"]=="three" and wrapper["pid"]!=third["pid"]
+                    assert "www/api/index.php" in log.read_text()
                     # An unsafe source entry must not be followed/copied. The
                     # current protected generation continues to serve traffic.
                     (source/"escape").symlink_to("/etc/shadow")
                     wait_for(lambda:"TENSEKAI_SOURCE_DEPLOY_REJECTED" in log.read_text())
-                    assert get()["pid"]==third["pid"]
+                    assert get()["pid"]==wrapper["pid"]
                     (source/"escape").unlink()
-                    wait_for(lambda:log.read_text().count("TENSEKAI_SOURCE_DEPLOY_ACTIVATED ")==3)
+                    wait_for(lambda:log.read_text().count("TENSEKAI_SOURCE_DEPLOY_ACTIVATED ")==4)
                     assert get()["version"]=="three"
                     assert (base/".deploy.marker.last-good").read_text().startswith("tensekai-auto-")
                     assert a.is_file() and b.is_file(), "manual revisions must not be pruned"

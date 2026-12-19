@@ -20,9 +20,12 @@ pub fn validate(config:&Path,worker:&toml::Value)->io::Result<()>{
     let root=dir.join(app.get("root").and_then(toml::Value::as_str).ok_or_else(||invalid("missing application root"))?);
     if fs::canonicalize(&root)?!=root{return Err(invalid("K128 root must be canonical and immutable"))}
     crate::observer::check_dir(&root)?;
-    if app.get("observer_root").and_then(toml::Value::as_str).is_some_and(|p|dir.join(p)!=root){
-        return Err(invalid("K128 managed release cannot reference external mutable observer roots"))
-    }
+    let scope=app.get("observer_root").and_then(toml::Value::as_str).map(|p|dir.join(p)).unwrap_or_else(||root.clone());
+    if fs::canonicalize(&scope)?!=scope||!root.starts_with(&scope){return Err(invalid("invalid protected observer scope"))}
+    crate::observer::check_dir(&scope)?;
+    let relative=root.strip_prefix(&scope).map_err(|_|invalid("invalid application scope"))?;
+    let scope_fd=fs::File::open(&scope)?;
+    let scope_dev=scope_fd.metadata()?.dev();
     // No tenant can alter any directory traversed by this privileged check:
     // every ancestor and each entry is root-owned and non-writable by others.
     // Reject symlinks, hard links, special files and mount crossings.
@@ -34,7 +37,26 @@ pub fn validate(config:&Path,worker:&toml::Value)->io::Result<()>{
         let d=fs::File::open(&path)?;
         let settings=crate::observer_scope::settings(&d)?;
         if depth==0 {
-            if settings.isekai!=Some(true)||!settings.extra.is_empty(){return Err(invalid("K128 root needs Madosho isekai=true without external extra files"))}
+            if settings.isekai!=Some(true){return Err(invalid("K128 root needs Madosho isekai=true"))}
+            // Extra files can be outside the app only within the protected
+            // observer scope. Validate existing ancestors even for absent files.
+            for extra in &settings.extra{
+                let mut target=scope.clone();
+                let mut parts=extra.components().peekable();
+                while let Some(part)=parts.next(){
+                    target.push(part.as_os_str());
+                    let md=match fs::symlink_metadata(&target){
+                        Ok(md)=>md,
+                        Err(e) if e.kind()==io::ErrorKind::NotFound=>break,
+                        Err(e)=>return Err(e),
+                    };
+                    let bad_type=if parts.peek().is_some(){!md.is_dir()}else{!md.is_file()||md.nlink()!=1};
+                    if md.uid()!=0||md.mode()&0o6022!=0||md.dev()!=scope_dev||bad_type{
+                        return Err(invalid("mutable or unsupported external extra file"))
+                    }
+                }
+            }
+            crate::observer_scope::extras(&scope_fd,relative,&settings.extra,true)?;
         }else if settings.isekai.is_some(){
             return Err(invalid("K128 managed revision must not contain independent application boundaries"))
         }

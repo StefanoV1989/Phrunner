@@ -24,14 +24,14 @@ fn allowed(m:&fs::Metadata,owner:u32,dev:u64,gid:u32)->bool{
     let root_safe=owner!=0||(m.mode()&0o022==0&&((m.mode()&readable)==readable||(m.gid()==gid&&(m.mode()>>(3)&readable)==readable)));
     root_safe&&m.uid()==owner&&m.dev()==dev&&m.mode()&0o6002==0&&(m.is_dir()||(m.is_file()&&m.nlink()==1))
 }
-struct Watches{fd:File,dirs:BTreeMap<i32,(PathBuf,Option<OsString>)>}
+struct Watches{fd:File,dirs:BTreeMap<i32,Vec<Option<OsString>>>}
 impl Watches{
     fn new()->io::Result<Self>{Ok(Self{fd:raw_file(unsafe{libc::inotify_init1(libc::IN_CLOEXEC|libc::IN_NONBLOCK)})?,dirs:BTreeMap::new()})}
-    fn add(&mut self,dir:&File,relative:PathBuf,name:Option<OsString>)->io::Result<()>{
+    fn add(&mut self,dir:&File,_relative:PathBuf,name:Option<OsString>)->io::Result<()>{
         let p=CString::new(fd_path(dir).as_os_str().as_bytes())?;
         let wd=unsafe{libc::inotify_add_watch(self.fd.as_raw_fd(),p.as_ptr(),libc::IN_ONLYDIR|libc::IN_CLOSE_WRITE|libc::IN_CREATE|libc::IN_DELETE|libc::IN_MOVED_FROM|libc::IN_MOVED_TO|libc::IN_ATTRIB|libc::IN_DELETE_SELF|libc::IN_MOVE_SELF)};
         if wd<0{return Err(io::Error::last_os_error())}
-        self.dirs.insert(wd,(relative,name));Ok(())
+        let filters=self.dirs.entry(wd).or_default();if !filters.contains(&name){filters.push(name);}Ok(())
     }
     fn dirty(&mut self)->bool{
         let mut dirty=false;let mut buf=[0u8;16384];let h=std::mem::size_of::<libc::inotify_event>();
@@ -47,7 +47,7 @@ impl Watches{
                         let name=OsStr::from_bytes(buf[pos+h..end].split(|b|*b==0).next().unwrap_or_default());
                         pos=end;
                         if ev.mask&(libc::IN_Q_OVERFLOW|libc::IN_IGNORED|libc::IN_UNMOUNT|libc::IN_MOVE_SELF|libc::IN_DELETE_SELF)!=0{dirty=true;continue}
-                        dirty|=self.dirs.get(&ev.wd).is_none_or(|(_,filter)|filter.as_ref().is_none_or(|v|v.as_os_str()==name));
+                        dirty|=self.dirs.get(&ev.wd).is_none_or(|filters|filters.iter().any(|filter|filter.as_ref().is_none_or(|v|v.as_os_str()==name)));
                     }
                     if pos!=n{return true}
                 }
@@ -60,6 +60,80 @@ impl Watches{
     }
 }
 struct Budget{entries:usize,dirs:usize,paths:usize,bytes:u64,files:BTreeMap<PathBuf,Stamp>}
+fn copy_file(src:&File,name:&OsStr,input:&File,md:&fs::Metadata,target:&Path,rel:&Path,gid:u32,b:&mut Budget)->io::Result<()>{
+            b.bytes=b.bytes.checked_add(md.len()).ok_or_else(||err("source size overflow"))?;
+            if md.len()>MAX_FILE||b.bytes>MAX_BYTES{return Err(err("source byte limit"))}
+            let mut from=File::open(fd_path(input))?.take(md.len()+1);
+            let mut to=OpenOptions::new().write(true).create_new(true).mode(0o600).open(target)?;
+            if io::copy(&mut from,&mut to)?!=md.len()||stamp(&input.metadata()?)!=stamp(&md)||
+                stamp(&pin(src,name)?.metadata()?)!=stamp(&md){
+                return Err(io::ErrorKind::Interrupted.into())
+            }
+            seal(&to,gid,0o640|if md.mode()&0o111!=0{0o110}else{0})?;
+            to.sync_all()?;
+            b.files.insert(rel.to_owned(),stamp(&md));
+    Ok(())
+}
+fn stage_dir(root:&Path,relative:&Path,gid:u32)->io::Result<PathBuf>{
+    let mut path=root.to_owned();
+    for part in relative.components(){
+        if !matches!(part,std::path::Component::Normal(_)){return Err(err("invalid stage directory"))}
+        path.push(part.as_os_str());
+        match fs::create_dir(&path){
+            Ok(())=>{seal(&File::open(&path)?,gid,0o750)?;File::open(path.parent().ok_or_else(||err("missing stage parent"))?)?.sync_all()?;},
+            Err(e) if e.kind()==io::ErrorKind::AlreadyExists=>crate::observer::check_dir(&path)?,
+            Err(e)=>return Err(e),
+        }
+    }
+    Ok(path)
+}
+// Only read a Madosho pinned to a permitted file belonging to the source owner
+// or to the administrator and already readable by the site group.
+fn declaration(dir:&File,uid:u32,gid:u32,dev:u64)->io::Result<Option<bool>>{
+    let file=match pin(dir,OsStr::new("Madosho")){
+        Ok(f)=>f,
+        Err(e) if e.kind()==io::ErrorKind::NotFound=>return Ok(None),
+        Err(e)=>return Err(e),
+    };
+    let md=file.metadata()?;
+    if !md.is_file()||!(md.uid()==uid||md.uid()==0)||!allowed(&md,md.uid(),dev,gid)||md.len()>64*1024{return Err(err("invalid extra ancestor Madosho"))}
+    let mut text=String::new();File::open(fd_path(&file))?.take(64*1024+1).read_to_string(&mut text)?;
+    if stamp(&pin(dir,OsStr::new("Madosho"))?.metadata()?)!=stamp(&md)||text.len()>64*1024{return Err(io::ErrorKind::Interrupted.into())}
+    Ok(crate::observer_scope::parse(&text)?.isekai)
+}
+fn copy_extra(scope:&File,app:&Path,extra:&Path,target:&Path,uid:u32,gid:u32,w:&mut Watches,b:&mut Budget)->io::Result<()>{
+    if app.as_os_str().is_empty()||extra.starts_with(app){return Err(err("extra file must be outside the application"))}
+    let dev=scope.metadata()?.dev();
+    let mut directory=scope.try_clone()?;let mut relative=PathBuf::new();
+    let mut parts=extra.components().peekable();
+    while let Some(part)=parts.next(){
+        let name=part.as_os_str();
+        w.add(&directory,relative.clone(),Some(name.to_owned()))?;
+        let file=match pin(&directory,name){
+            Ok(f)=>f,
+            Err(e) if e.kind()==io::ErrorKind::NotFound=>return Ok(()),
+            Err(e)=>return Err(e),
+        };
+        let md=file.metadata()?;
+        if !(md.uid()==uid||md.uid()==0)||!allowed(&md,md.uid(),dev,gid){return Err(err("unsafe extra file or ancestor"))}
+        if parts.peek().is_none(){
+            if !md.is_file(){return Err(err("extra observer target must be regular file"))}
+            b.entries+=1;if b.entries>MAX_ENTRIES{return Err(err("source entry limit"))}
+            let out=stage_dir(target,&relative,gid)?.join(name);
+            copy_file(&directory,name,&file,&md,&out,extra,gid,b)?;
+            File::open(out.parent().ok_or_else(||err("missing extra destination parent"))?)?.sync_all()?;
+            return Ok(())
+        }
+        if !md.is_dir(){return Err(err("extra ancestor must be a directory"))}
+        relative.push(name);
+        w.add(&file,relative.clone(),Some("Madosho".into()))?;
+        if !app.starts_with(&relative)&&declaration(&file,uid,gid,dev)?.is_some(){
+            return Err(err("extra file crosses independent application boundary"))
+        }
+        directory=file;
+    }
+    Err(err("empty extra path"))
+}
 fn copy_tree(src:&File,dst:&Path,relative:&Path,depth:usize,owner:u32,dev:u64,gid:u32,w:&mut Watches,b:&mut Budget)->io::Result<()>{
     b.dirs+=1;
     if depth>64||b.dirs>8192{return Err(err("source directory limit"))}
@@ -83,17 +157,7 @@ fn copy_tree(src:&File,dst:&Path,relative:&Path,depth:usize,owner:u32,dev:u64,gi
             seal(&File::open(&target)?,gid,0o750)?;
             copy_tree(&input,&target,&rel,depth+1,owner,dev,gid,w,b)?;
         }else{
-            b.bytes=b.bytes.checked_add(md.len()).ok_or_else(||err("source size overflow"))?;
-            if md.len()>MAX_FILE||b.bytes>MAX_BYTES{return Err(err("source byte limit"))}
-            let mut from=File::open(fd_path(&input))?.take(md.len()+1);
-            let mut to=OpenOptions::new().write(true).create_new(true).mode(0o600).open(&target)?;
-            if io::copy(&mut from,&mut to)?!=md.len()||stamp(&input.metadata()?)!=stamp(&md)||
-                stamp(&pin(src,&name)?.metadata()?)!=stamp(&md){
-                return Err(io::ErrorKind::Interrupted.into())
-            }
-            seal(&to,gid,0o640|if md.mode()&0o111!=0{0o110}else{0})?;
-            to.sync_all()?;
-            b.files.insert(rel,stamp(&md));
+            copy_file(src,&name,&input,&md,&target,&rel,gid,b)?;
         }
     }
     if stamp(&src.metadata()?)!=stamp(&before){return Err(io::ErrorKind::Interrupted.into())}
@@ -106,22 +170,28 @@ impl Drop for Candidate{
 }
 impl Candidate{pub fn retain(&mut self){self.keep=true;}}
 pub struct Source{
-    path:PathBuf,parent:File,name:OsString,uid:u32,gid:u32,dir:PathBuf,prefix:String,
+    path:PathBuf,parent:File,name:OsString,scope:Option<File>,app_relative:PathBuf,uid:u32,gid:u32,dir:PathBuf,prefix:String,
     watches:Watches,pending:Option<Instant>,accepted:BTreeMap<PathBuf,Stamp>,last:Option<PathBuf>,previous:Option<PathBuf>
 }
 impl Source{
-    pub fn new(path:PathBuf,marker:&Path,uid:u32,gid:u32)->io::Result<Self>{
+    pub fn new(path:PathBuf,scope_path:Option<&Path>,marker:&Path,uid:u32,gid:u32)->io::Result<Self>{
         if !path.is_absolute()||fs::canonicalize(&path)?!=path{return Err(err("source root must be canonical absolute directory"))}
         let parent_path=path.parent().ok_or_else(||err("missing source parent"))?;
         crate::observer::check_dir(parent_path)?;
         let dir=marker.parent().ok_or_else(||err("missing marker parent"))?.to_owned();
         if path.starts_with(&dir)||dir.starts_with(&path){return Err(err("source root and protected release store must be separate"))}
+        let (scope,app_relative)=if let Some(scope)=scope_path{
+            if !scope.is_absolute()||fs::canonicalize(scope)?!=scope||scope==path.as_path()||scope.starts_with(&dir)||dir.starts_with(scope){return Err(err("invalid source observer root"))}
+            crate::observer::check_dir(scope)?;
+            let relative=path.strip_prefix(scope).map_err(|_|err("source must be inside observer root"))?.to_owned();
+            (Some(File::open(scope)?),relative)
+        }else{(None,PathBuf::new())};
         let parent=File::open(parent_path)?;
         let name=path.file_name().ok_or_else(||err("missing source name"))?.to_owned();
         let hash=format!("{:x}",Sha256::digest(marker.as_os_str().as_bytes()));
         let prefix=format!("tensekai-auto-{uid}-{}-",&hash[..16]);
         let mut watches=Watches::new()?;watches.add(&parent,PathBuf::new(),Some(name.clone()))?;
-        Ok(Self{path,parent,name,uid,gid,dir,prefix,watches,pending:Some(Instant::now()),accepted:BTreeMap::new(),last:None,previous:None})
+        Ok(Self{path,parent,name,scope,app_relative,uid,gid,dir,prefix,watches,pending:Some(Instant::now()),accepted:BTreeMap::new(),last:None,previous:None})
     }
     // Called by the existing supervisor monitor. No periodic source metadata
     // scans: only a nonblocking inotify read and a debounce after an event.
@@ -144,13 +214,20 @@ impl Source{
             let md=source.metadata()?;
             if !md.is_dir()||!(md.uid()==self.uid||md.uid()==0){return Err(err("source root owner rejected"))}
             let mut budget=Budget{entries:0,dirs:0,paths:0,bytes:0,files:BTreeMap::new()};
-            copy_tree(&source,&candidate.root,Path::new(""),0,md.uid(),md.dev(),self.gid,&mut fresh,&mut budget)?;
+            let app_target=stage_dir(&candidate.root,&self.app_relative,self.gid)?;
+            copy_tree(&source,&app_target,&self.app_relative,0,md.uid(),md.dev(),self.gid,&mut fresh,&mut budget)?;
+            let config=crate::observer_scope::settings(&File::open(&app_target)?)?;
+            if config.isekai!=Some(true){return Err(err("source Madosho must declare isekai=true"))}
+            if !config.extra.is_empty(){
+                let scope=self.scope.as_ref().ok_or_else(||err("extra files require source_observer_root"))?;
+                for extra in &config.extra{copy_extra(scope,&self.app_relative,extra,&candidate.root,self.uid,self.gid,&mut fresh,&mut budget)?;}
+            }
             if stamp(&pin(&self.parent,&self.name)?.metadata()?)!=stamp(&md){return Err(io::ErrorKind::Interrupted.into())}
             candidate.files=budget.files;
             let mut worker:toml::Value=toml::from_str(&fs::read_to_string(current)?).map_err(io::Error::other)?;
             let app=worker.get_mut("application").and_then(toml::Value::as_table_mut).ok_or_else(||err("missing application"))?;
-            app.insert("root".into(),toml::Value::String(candidate.root.to_str().ok_or_else(||err("non-UTF8 release root"))?.to_owned()));
-            app.remove("observer_root");
+            app.insert("root".into(),toml::Value::String(app_target.to_str().ok_or_else(||err("non-UTF8 release root"))?.to_owned()));
+            if self.scope.is_some(){app.insert("observer_root".into(),toml::Value::String(candidate.root.to_str().ok_or_else(||err("non-UTF8 release scope"))?.to_owned()));}else{app.remove("observer_root");}
             let bytes=toml::to_string(&worker).map_err(io::Error::other)?;
             let mut f=OpenOptions::new().write(true).create_new(true).mode(0o600).open(&candidate.config)?;
             candidate.created_config=true;
@@ -206,7 +283,9 @@ impl Source{
             if !cfg.is_file()||cfg.uid()!=0||cfg.mode()&0o022!=0||cfg.len()>1024*1024{continue}
             let bytes=fs::read_to_string(p)?;
             let value:toml::Value=toml::from_str(&bytes).map_err(io::Error::other)?;
-            if value.get("application").and_then(|v|v.get("root")).and_then(toml::Value::as_str)!=root.to_str(){continue}
+            let Some(app)=value.get("application")else{continue};
+            let Some(app_root)=app.get("root").and_then(toml::Value::as_str).map(Path::new)else{continue};
+            if app_root!=root.as_path()&&(app.get("observer_root").and_then(toml::Value::as_str)!=root.to_str()||!app_root.starts_with(&root)){continue}
             crate::observer::check_dir(&root)?;
             fs::remove_file(p)?;fs::remove_dir_all(root)?;
         }

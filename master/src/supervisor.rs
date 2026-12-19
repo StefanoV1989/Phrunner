@@ -621,6 +621,7 @@ fn serve_inner(path:&Path,notify:bool)->Result<()>{
         if site.env.keys().any(|k|!k.starts_with("PHRUNNER_")||matches!(k.as_str(),"PHRUNNER_REQUIRE_K128_DEPLOY"|"PHRUNNER_HANDOFF_READY_ACK"|"PHRUNNER_PUBLIC_TLS_HANDOFF"|"PHRUNNER_PUBLIC_HTTP_HANDOFF"|"PHRUNNER_DUAL_HTTP_HANDOFF"|"PHRUNNER_DUAL_ACME_WEBROOT"|"PHRUNNER_INITIAL_TLS_PENDING"|"PHRUNNER_SAKERFILE_STATE_FD"|"PHRUNNER_EXPECTED_PHP_VERSION"|"PHRUNNER_MANAGED_EXTENSIONS"|"PHRUNNER_VERIFY_LOCKED_INI"|"PHRUNNER_DOWNLOAD_BROKER_FD"|"PHRUNNER_QUIC_RELAY_FD")){return Err("invalid worker env key".into())}
         site.hosts.sort();
         let watch=if let Some(d)=site.deploy.as_mut(){
+            if d.source_observer_root.is_some()&&d.source_root.is_none(){return Err("source observer root requires automatic source deployment".into())}
             if d.source_root.is_some()&&!d.require_k128{return Err("automatic source deployment requires the protected K128 profile".into())}
             let lim=site.limits.as_ref().ok_or("hot deploy requires cgroup limits")?;
             if d.generation_memory_mib<64||d.generation_memory_mib>lim.memory_mib/2||
@@ -663,8 +664,8 @@ fn serve_inner(path:&Path,notify:bool)->Result<()>{
     let mut http_routes=HashMap::new();
     let mut managed=Vec::new();
     for (site,watch) in sites{
-        let source=if let Some((root,marker))=site.deploy.as_ref().and_then(|d|d.source_root.as_ref().map(|r|(r,d.marker.as_path()))){
-            Some(crate::source_deploy::Source::new(root.clone(),marker,site.uid.ok_or("source site uid required")?,site.gid.ok_or("source site gid required")?)?)
+        let source=if let Some((root,marker,scope))=site.deploy.as_ref().and_then(|d|d.source_root.as_ref().map(|r|(r,d.marker.as_path(),d.source_observer_root.as_deref()))){
+            Some(crate::source_deploy::Source::new(root.clone(),scope,marker,site.uid.ok_or("source site uid required")?,site.gid.ok_or("source site gid required")?)?)
         }else{None};
         let slot=Arc::new(RwLock::new(None));
         let group=match (&cgroup_parent,&site.limits){

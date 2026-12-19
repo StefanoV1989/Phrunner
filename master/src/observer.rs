@@ -12,6 +12,8 @@ pub struct DeployConfig{
     pub require_k128:bool,
     #[serde(default)]
     pub source_root:Option<PathBuf>,
+    #[serde(default)]
+    pub source_observer_root:Option<PathBuf>,
 }
 fn invalid(s:&str)->io::Error{io::Error::new(io::ErrorKind::InvalidInput,s)}
 pub fn check_dir(dir:&Path)->io::Result<()>{

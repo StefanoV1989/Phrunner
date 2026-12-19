@@ -42,7 +42,7 @@ pub(crate) struct Settings {
     pub extra: Vec<PathBuf>,
 }
 
-fn parse(source: &str) -> io::Result<Settings> {
+pub(crate) fn parse(source: &str) -> io::Result<Settings> {
     let value = match source.parse::<toml::Table>() {
         Ok(value) => value,
         Err(_) => {
