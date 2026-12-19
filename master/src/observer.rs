@@ -14,6 +14,8 @@ pub struct DeployConfig{
     pub source_root:Option<PathBuf>,
     #[serde(default)]
     pub source_observer_root:Option<PathBuf>,
+    #[serde(default)]
+    pub source_owner_uid:Option<u32>,
 }
 fn invalid(s:&str)->io::Error{io::Error::new(io::ErrorKind::InvalidInput,s)}
 pub fn check_dir(dir:&Path)->io::Result<()>{

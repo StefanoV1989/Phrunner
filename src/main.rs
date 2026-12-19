@@ -16,6 +16,7 @@ mod config;
 mod sapi_profile;
 mod persistent_watch;
 mod observer_scope;
+mod reset;
 mod deploy_control;
 mod admission_watch;
 mod admission_shadow;
@@ -843,6 +844,9 @@ impl Persistent{
 }
 fn main()->Result<(),Box<dyn std::error::Error>>{
     let mut args:Vec<String>=std::env::args().collect();
+    if args.get(1).map(String::as_str)==Some("reset"){
+        return Ok(reset::run(&args[2..])?)
+    }
     if args.get(1).map(String::as_str)==Some("deploy"){
         return Ok(deploy_control::cli(&args[2..])?)
     }

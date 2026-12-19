@@ -536,7 +536,7 @@ fn serve_inner(path:&Path,notify:bool)->Result<()>{
     let mut challenge_dirs=std::collections::HashSet::new();
     let mut known=std::collections::HashSet::new();
     let mut sites=Vec::new();
-    let mut markers=std::collections::HashSet::new();
+    let mut source_roots=std::collections::HashSet::new();let mut markers=std::collections::HashSet::new();
     let mut uids=std::collections::HashSet::new();let mut gids=std::collections::HashSet::new();
     let base_catalog=validate_catalog(cfg.runtimes,base,cfg.isolate_users)?;
     for entry in base_catalog.values(){validate_dependencies(entry)?;}
@@ -621,6 +621,8 @@ fn serve_inner(path:&Path,notify:bool)->Result<()>{
         if site.env.keys().any(|k|!k.starts_with("PHRUNNER_")||matches!(k.as_str(),"PHRUNNER_REQUIRE_K128_DEPLOY"|"PHRUNNER_HANDOFF_READY_ACK"|"PHRUNNER_PUBLIC_TLS_HANDOFF"|"PHRUNNER_PUBLIC_HTTP_HANDOFF"|"PHRUNNER_DUAL_HTTP_HANDOFF"|"PHRUNNER_DUAL_ACME_WEBROOT"|"PHRUNNER_INITIAL_TLS_PENDING"|"PHRUNNER_SAKERFILE_STATE_FD"|"PHRUNNER_EXPECTED_PHP_VERSION"|"PHRUNNER_MANAGED_EXTENSIONS"|"PHRUNNER_VERIFY_LOCKED_INI"|"PHRUNNER_DOWNLOAD_BROKER_FD"|"PHRUNNER_QUIC_RELAY_FD")){return Err("invalid worker env key".into())}
         site.hosts.sort();
         let watch=if let Some(d)=site.deploy.as_mut(){
+            if d.source_owner_uid.is_some_and(|u|u<1000||u==65534||u==u32::MAX)||d.source_owner_uid.is_some()&&d.source_root.is_none(){return Err("invalid authorized source owner".into())}
+            if let Some(root)=d.source_root.as_ref(){if !source_roots.insert(std::fs::canonicalize(root)?){return Err("duplicate automatic source root".into())}}
             if d.source_observer_root.is_some()&&d.source_root.is_none(){return Err("source observer root requires automatic source deployment".into())}
             if d.source_root.is_some()&&!d.require_k128{return Err("automatic source deployment requires the protected K128 profile".into())}
             let lim=site.limits.as_ref().ok_or("hot deploy requires cgroup limits")?;
@@ -664,8 +666,8 @@ fn serve_inner(path:&Path,notify:bool)->Result<()>{
     let mut http_routes=HashMap::new();
     let mut managed=Vec::new();
     for (site,watch) in sites{
-        let source=if let Some((root,marker,scope))=site.deploy.as_ref().and_then(|d|d.source_root.as_ref().map(|r|(r,d.marker.as_path(),d.source_observer_root.as_deref()))){
-            Some(crate::source_deploy::Source::new(root.clone(),scope,marker,site.uid.ok_or("source site uid required")?,site.gid.ok_or("source site gid required")?)?)
+        let source=if let Some((root,marker,scope,owner))=site.deploy.as_ref().and_then(|d|d.source_root.as_ref().map(|r|(r,d.marker.as_path(),d.source_observer_root.as_deref(),d.source_owner_uid))){
+            Some(crate::source_deploy::Source::new(root.clone(),scope,marker,owner.or(site.uid).ok_or("source site uid required")?,site.gid.ok_or("source site gid required")?)?)
         }else{None};
         let slot=Arc::new(RwLock::new(None));
         let group=match (&cgroup_parent,&site.limits){
@@ -758,7 +760,8 @@ fn serve_inner(path:&Path,notify:bool)->Result<()>{
                                     let address=m.site.active_listener.unwrap_or(listen);
                                     let uses_tls=if m.site.public_http{false}else{tls};
                                     match deploy_source(m,&runtimes,&stop_worker,address,uses_tls){
-                                        Ok(())=>{if let Some(a)=&monitor_audit{a.emit("deploy_activated",Some(&m.site.hosts[0]),m.child.as_ref().map(|c|c.id()),Some(m.sequence),Some(true));}},
+                                        Ok(true)=>{if let Some(a)=&monitor_audit{a.emit("deploy_activated",Some(&m.site.hosts[0]),m.child.as_ref().map(|c|c.id()),Some(m.sequence),Some(true));}},
+                                        Ok(false)=>{},
                                         Err(e)=>{if e.downcast_ref::<io::Error>().is_none_or(|e|e.kind()!=io::ErrorKind::Interrupted){
                                             if let Some(a)=&monitor_audit{a.emit("deploy_rejected",Some(&m.site.hosts[0]),None,Some(m.sequence),Some(false));}
                                             eprintln!("TENSEKAI_SOURCE_DEPLOY_REJECTED host={} error={e}",m.site.hosts[0]);
@@ -2321,9 +2324,9 @@ fn validate_worker(site:&Site,config:&Path,master_listen:SocketAddr,tls:bool)->R
 
     Ok(())
 }
-fn deploy_source(m:&mut Managed,catalog:&Catalog,stop:&AtomicBool,listen:SocketAddr,tls:bool)->Result<()>{
+fn deploy_source(m:&mut Managed,catalog:&Catalog,stop:&AtomicBool,listen:SocketAddr,tls:bool)->Result<bool>{
     let old=m.site.config.clone();
-    let mut candidate=m.source.as_mut().ok_or("missing source observer")?.prepare(&old)?;
+    let Some(mut candidate)=m.source.as_mut().ok_or("missing source observer")?.prepare(&old)? else{return Ok(false)};
     if stop.load(Ordering::Acquire){return Err("shutdown requested".into())}
     validate_worker(&m.site,&candidate.config,listen,tls)?;
     let lock=match m.watch.as_ref().ok_or("missing deploy observer")?.source_lock(){
@@ -2338,7 +2341,7 @@ fn deploy_source(m:&mut Managed,catalog:&Catalog,stop:&AtomicBool,listen:SocketA
     match deploy(m,candidate.config.clone(),catalog,stop,listen,tls){
         Ok(())=>{
             m.source.as_mut().expect("source observer").activated(candidate);
-            Ok(())
+            Ok(true)
         }
         Err(e)=>{
             // Keep last-good routing. Restore only our own desired marker;

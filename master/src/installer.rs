@@ -8,7 +8,7 @@ const MANIFEST:&str="release-manifest.json";
 const MAX_MANIFEST:u64=65536;
 const MAX_FILE:u64=512*1024*1024;
 const PAYLOAD:[(&str,u32);5]=[("phrunner",0o555),("phrunner-master",0o555),("php-cli",0o555),("sakerserver",0o555),("php.ini",0o644)];
-const DESTINATIONS:[&str;5]=["/opt/saker","/etc/saker","/var/lib/saker","/usr/local/bin/sakerserver","/etc/systemd/system/sakerserver.service"];
+const DESTINATIONS:[&str;6]=["/opt/saker","/etc/saker","/var/lib/saker","/usr/local/bin/sakerserver","/usr/local/bin/tensekai","/etc/systemd/system/sakerserver.service"];
 fn invalid(s:&str)->io::Error{io::Error::new(io::ErrorKind::InvalidInput,s)}
 fn digest_valid(s:&str)->bool{s.len()==64&&s.bytes().all(|b|b.is_ascii_digit()||matches!(b,b'a'..=b'f'))}
 fn safe_id(s:&str)->bool{!s.is_empty()&&s.len()<=80&&s.as_bytes()[0].is_ascii_alphanumeric()&&s.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'.'|b'-'|b'_'))}
@@ -69,9 +69,9 @@ fn presence(path:&Path)->io::Result<serde_json::Value>{
 fn cli_candidates()->BTreeSet<PathBuf>{
     let mut paths=BTreeSet::new();
     if let Some(path)=std::env::var_os("PATH"){
-        for p in std::env::split_paths(&path){paths.insert(if p.as_os_str().is_empty(){PathBuf::from(".")}else{p}.join("sakerserver"));}
+        for p in std::env::split_paths(&path){let p=if p.as_os_str().is_empty(){PathBuf::from(".")}else{p};for name in ["sakerserver","tensekai"]{paths.insert(p.join(name));}}
     }
-    for dir in ["/usr/local/bin","/usr/local/sbin","/usr/bin","/usr/sbin","/bin","/sbin","/opt/saker/bin"]{paths.insert(Path::new(dir).join("sakerserver"));}
+    for dir in ["/usr/local/bin","/usr/local/sbin","/usr/bin","/usr/sbin","/bin","/sbin","/opt/saker/bin"]{for name in ["sakerserver","tensekai"]{paths.insert(Path::new(dir).join(name));}}
     paths
 }
 fn inventory()->io::Result<serde_json::Value>{
@@ -233,6 +233,7 @@ const CONFIG_DIR:&str="/etc/saker";
 const STATE_DIR:&str="/var/lib/saker";
 const UNIT_PATH:&str="/etc/systemd/system/sakerserver.service";
 const CLI_PATH:&str="/usr/local/bin/sakerserver";
+const TENSEKAI_CLI_PATH:&str="/usr/local/bin/tensekai";
 const UNIT:&str=include_str!("../../deployment/sakerserver.service.example");
 #[derive(Serialize,Deserialize,PartialEq,Eq)]
 #[serde(deny_unknown_fields)]
@@ -334,6 +335,7 @@ fn publish_host()->Result<(),Box<dyn std::error::Error>>{
     // fails, retain the first for manual inspection, never unlink unknown files.
     publish_file(Path::new(UNIT_PATH),UNIT.as_bytes(),0o644)?;
     symlink(prefix.join("current/sakerserver"),cli)?;
+    symlink(prefix.join("current/sakerserver"),TENSEKAI_CLI_PATH)?;
     File::open(cli.parent().unwrap())?.sync_all()?;
     println!("{}",serde_json::json!({"published":true,"release":sha,"unit":UNIT_PATH,"cli":CLI_PATH,"service_started":false,"boot_enabled":false}));
     Ok(())
@@ -511,8 +513,15 @@ fn host_update(sha:Option<&str>)->Result<(),Box<dyn std::error::Error>>{
     let cli=Path::new(CLI_PATH);protected_dir(cli.parent().unwrap())?;
     let m=fs::symlink_metadata(cli)?;
     if m.uid()!=0||!m.file_type().is_symlink()||fs::read_link(cli)?!=prefix.join("current/sakerserver"){return Err(invalid("unowned standalone public CLI").into())}
+    let alias=Path::new(TENSEKAI_CLI_PATH);
+    let missing_alias=match fs::symlink_metadata(alias){
+        Ok(m) if m.uid()==0&&m.file_type().is_symlink()&&fs::read_link(alias)?==prefix.join("current/sakerserver")=>false,
+        Err(e) if e.kind()==io::ErrorKind::NotFound=>true,
+        _=>return Err(invalid("unowned Tensekai CLI path").into()),
+    };
     let mut service=Systemd;
     match sha{Some(sha)=>update(prefix,sha,&mut service)?,None=>recover(prefix,&mut service)?}
+    if missing_alias{std::os::unix::fs::symlink(prefix.join("current/sakerserver"),alias)?;File::open(alias.parent().unwrap())?.sync_all()?;}
     println!("{}",serde_json::json!({"selected":selected(prefix)?,"service_ready":true,"application_health_checked":false}));
     Ok(())
 }

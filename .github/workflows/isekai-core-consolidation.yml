@@ -240,9 +240,10 @@ jobs:
           export TENSEKAI_TEST_MASTER="$PWD/release/phrunner-linux-x86_64/phrunner-master"
           set -euo pipefail
           if [[ "$TENSEKAI_TEST_TRANSPORT" == k128-hot-deploy ]]; then
-            sudo timeout 650s python3 -u tests/k128_hot_deploy.py release/phrunner-linux-x86_64/phrunner "$TENSEKAI_TEST_MASTER" | tee deployment.log
+            sudo timeout 720s python3 -u tests/k128_hot_deploy.py release/phrunner-linux-x86_64/phrunner "$TENSEKAI_TEST_MASTER" | tee deployment.log
             grep -q TENSEKAI_K128_HOT_DEPLOY_OK deployment.log
             grep -q TENSEKAI_K128_SOURCE_HOT_DEPLOY_OK deployment.log
+            grep -q TENSEKAI_K128_NESTED_RESET_OK deployment.log
           else
             timeout 300s python3 -u experiments/isekai-tsrm/accelerator-client.py release/phrunner-linux-x86_64/phrunner 1 tracing | tee deployment.log
             grep -q TENSEKAI_HTTP_K128_GATE_OK deployment.log

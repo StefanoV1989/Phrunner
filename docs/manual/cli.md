@@ -96,3 +96,7 @@ sakerserver process [--state-dir PATH] watch|events --site HOST --name NAME [--a
 ```
 
 Root-only. See [Process Manager](process-manager.md) for complete options, persistence semantics, managed PHP CLI, resource limits and event protocol. No internal cron command.
+
+### `tensekai reset`
+
+Run as the non-root application source owner from the exact directory containing a writable regular `Madosho` with explicit `isekai=true`. The command requests normal observer staging and validation by updating only the declaration timestamp; it does not edit file contents or prove activation succeeded. See the deployment logs for confirmation, failure and rollback. A Classic or rewrite-only declaration, symlink, missing Madosho or wrong owner fails. The legacy `sakerserver reset` alias has the same behavior.

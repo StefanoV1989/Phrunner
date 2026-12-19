@@ -33,7 +33,7 @@ try:
         with socket.socket() as sock:
             sock.bind(("127.0.0.1", 0))
             port = sock.getsockname()[1]
-        def revision(name, version, fail=False, mutable=False):
+        def revision(name, version, fail=False, mutable=False, host="a.test", release_gid=gid):
             app = base / name
             (app / "public").mkdir(parents=True)
             (app / "Madosho").write_text("isekai=true\n")
@@ -64,17 +64,17 @@ saker_on_request(static function() use ($boot) {
 """ % ("throw new LogicException('broken bootstrap');" if fail else "",
        json.dumps(str(signals)), json.dumps(str(signals)), json.dumps(str(signals))))
             for p in [app, *app.rglob("*")]:
-                os.chown(p, 0, gid)
+                os.chown(p, 0, release_gid)
                 p.chmod(0o750 if p.is_dir() else 0o640)
             if mutable:
                 os.chown(app / "version.php", uid, gid)
             cfg = base / (name + ".toml")
             cfg.write_text(f'[server]\nlisten="127.0.0.1:{port}"\nphp_threads=1\n'
-                           'max_inflight=32\nhosts=["a.test"]\n'
+                           f'max_inflight=32\nhosts=["{host}"]\n'
                            f'[application]\nroot={json.dumps(str(app))}\n'
                            f'[php]\nini={json.dumps(str(ini))}\npersistent=true\n'
                            '[php.isekai]\ncount=32\nprewarm=32\nadaptive=false\n')
-            os.chown(cfg, 0, gid)
+            os.chown(cfg, 0, release_gid)
             cfg.chmod(0o640)
             return cfg
         a = revision("v1", "one")
@@ -98,10 +98,10 @@ saker_on_request(static function() use ($boot) {
                           'generation_memory_mib=2048\ngeneration_pids_max=64\nrequire_k128=true\n')
         config.chmod(0o600)
         log = base / "master.log"
-        def get(path="/"):
+        def get(path="/",host="a.test"):
             conn = http.client.HTTPConnection("127.0.0.1", port, timeout=65)
             try:
-                conn.request("GET", path, headers={"Host":"a.test", "Connection":"close"})
+                conn.request("GET", path, headers={"Host":host, "Connection":"close"})
                 r = conn.getresponse()
                 body = r.read()
                 assert r.status == 200, (r.status, body)
@@ -181,6 +181,14 @@ saker_on_request(static function() use ($boot) {
             scope.chmod(0o755)
             source = scope / "project"
             shutil.copytree(base / "v1", source)
+            child_uid=child_gid=23362
+            child_seed=revision("child-v1","nested-one",host="b.test",release_gid=child_gid)
+            classic=source/"v2"
+            classic.mkdir()
+            (classic/"Madosho").write_text("isekai=false\n")
+            child_source=classic/"deep/api"
+            child_source.parent.mkdir()
+            shutil.copytree(base/"child-v1",child_source)
             (source/"Madosho").write_text('isekai=true\n[observer]\nextra_files=["www/api/index.php"]\n')
             extra = scope / "www/api/index.php"
             extra.parent.mkdir(parents=True)
@@ -191,20 +199,66 @@ saker_on_request(static function() use ($boot) {
             for item in [source, *source.rglob("*")]:
                 os.chown(item, uid, gid)
                 item.chmod(0o750 if item.is_dir() else 0o640)
-            config.write_text(config.read_text()+f'source_root={json.dumps(str(source))}\nsource_observer_root={json.dumps(str(scope))}\n')
+            child_marker=base/"child.marker"
+            child_marker.write_text(child_seed.name+"\n");child_marker.chmod(0o600)
+            config.write_text(config.read_text()+f'source_root={json.dumps(str(source))}\nsource_observer_root={json.dumps(str(scope))}\n'
+                '[[sites]]\nhosts=["b.test"]\n'
+                f'runtime={json.dumps(str(binary))}\nconfig={json.dumps(str(child_seed))}\nuid={child_uid}\ngid={child_gid}\n'
+                '[sites.limits]\ncpu_millis=2000\nmemory_mib=4096\npids_max=128\n'
+                f'[sites.deploy]\nmarker={json.dumps(str(child_marker))}\n'
+                'generation_memory_mib=2048\ngeneration_pids_max=64\nrequire_k128=true\n'
+                f'source_root={json.dumps(str(child_source))}\nsource_observer_root={json.dumps(str(scope))}\nsource_owner_uid={uid}\n')
+            launcher=base/"tensekai"
+            shutil.copy2(runtime.parent/"tensekai",launcher)
+            launcher.chmod(0o755)
+            def activations(path):
+                lines=log.read_text().splitlines()
+                prefix="TENSEKAI_SOURCE_DEPLOY_ACTIVATED "
+                return sum(json.loads(line.split(prefix,1)[1])["source"]==str(path) for line in lines if prefix in line)
+            def reset(path):
+                return subprocess.run([str(launcher),"reset"],cwd=path,user=uid,group=gid,extra_groups=[],capture_output=True,text=True,timeout=10)
             config.chmod(0o600)
             with log.open("wb") as output:
                 p=subprocess.Popen([str(master_binary),"--config",str(config)],
                                    stdout=output,stderr=subprocess.STDOUT,cwd="/")
                 try:
-                    wait_for(lambda: log.read_text().count("TENSEKAI_SOURCE_DEPLOY_ACTIVATED ") == 1)
-                    first=get()
-                    assert first["version"]=="one"
+                    wait_for(lambda: activations(source) == 1)
+                    wait_for(lambda:activations(child_source)==1)
+                    first=get();child_first=get(host="b.test")
+                    assert first["version"]=="one" and child_first["version"]=="nested-one"
+                    assert first["pid"]!=child_first["pid"]
+                    assert "TENSEKAI_SOURCE_NESTED_DISCOVERED" in log.read_text()
+                    # Parent owns neither this Classic subtree nor the deeper ISEKAI.
+                    (classic/"classic.php").write_text("classic update")
+                    os.chown(classic/"classic.php",uid,gid)
+                    time.sleep(1)
+                    assert get()["pid"]==first["pid"] and get(host="b.test")["pid"]==child_first["pid"]
+                    (child_source/"version.php").write_text('<?php return "nested-two";')
+                    wait_for(lambda:activations(child_source)==2)
+                    child_second=get(host="b.test")
+                    assert child_second["version"]=="nested-two" and child_second["pid"]!=child_first["pid"]
+                    assert get()["pid"]==first["pid"] and activations(source)==1
+                    before=(child_source/"Madosho").read_bytes()
+                    requested=reset(child_source)
+                    assert requested.returncode==0 and "TENSEKAI_RESET_REQUESTED" in requested.stdout,requested.stderr
+                    assert (child_source/"Madosho").read_bytes()==before
+                    wait_for(lambda:activations(child_source)==3)
+                    child_third=get(host="b.test")
+                    assert child_third["pid"]!=child_second["pid"] and get()["pid"]==first["pid"]
+                    assert reset(classic).returncode!=0
+                    dynamic=classic/"new/deeper"
+                    dynamic.mkdir(parents=True)
+                    (dynamic/"Madosho").write_text("isekai=true\n")
+                    for item in [classic/"new",dynamic,dynamic/"Madosho"]:
+                        os.chown(item,uid,gid)
+                    wait_for(lambda:"project/v2/new/deeper" in log.read_text())
+                    time.sleep(1)
+                    assert activations(source)==1 and activations(child_source)==3
                     temp=source/"version.next"
                     temp.write_text('<?php return "three";')
                     os.chown(temp,uid,gid);temp.chmod(0o640)
                     temp.replace(source/"version.php")
-                    wait_for(lambda: log.read_text().count("TENSEKAI_SOURCE_DEPLOY_ACTIVATED ") == 2)
+                    wait_for(lambda: activations(source) == 2)
                     third=get()
                     assert third["version"]=="three" and third["pid"]!=first["pid"]
                     assert "version.php" in log.read_text()
@@ -217,7 +271,7 @@ saker_on_request(static function() use ($boot) {
                     replacement.write_text("<?php // changed wrapper")
                     os.chown(replacement,uid,gid);replacement.chmod(0o640)
                     replacement.replace(extra)
-                    wait_for(lambda:log.read_text().count("TENSEKAI_SOURCE_DEPLOY_ACTIVATED ")==3)
+                    wait_for(lambda:activations(source)==3)
                     wrapper=get()
                     assert wrapper["version"]=="three" and wrapper["pid"]!=third["pid"]
                     assert "www/api/index.php" in log.read_text()
@@ -227,11 +281,17 @@ saker_on_request(static function() use ($boot) {
                     wait_for(lambda:"TENSEKAI_SOURCE_DEPLOY_REJECTED" in log.read_text())
                     assert get()["pid"]==wrapper["pid"]
                     (source/"escape").unlink()
-                    wait_for(lambda:log.read_text().count("TENSEKAI_SOURCE_DEPLOY_ACTIVATED ")==4)
-                    assert get()["version"]=="three"
+                    time.sleep(1)
+                    assert get()["pid"]==wrapper["pid"]
+                    requested=reset(source)
+                    assert requested.returncode==0,requested.stderr
+                    wait_for(lambda:activations(source)==4)
+                    assert get()["version"]=="three" and get()["pid"]!=wrapper["pid"]
+                    assert get(host="b.test")["pid"]==child_third["pid"]
                     assert (base/".deploy.marker.last-good").read_text().startswith("tensekai-auto-")
                     assert a.is_file() and b.is_file(), "manual revisions must not be pruned"
                     print("TENSEKAI_K128_SOURCE_HOT_DEPLOY_OK event snapshot immutable rejection recovery",flush=True)
+                    print("TENSEKAI_K128_NESTED_RESET_OK independent sites Classic boundary discovery exact reset",flush=True)
                 finally:
                     if p.poll() is None:p.send_signal(signal.SIGTERM)
                     try:p.wait(timeout=30)

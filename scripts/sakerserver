@@ -5,7 +5,8 @@ self=$(/usr/bin/readlink -f -- "$0")
 dir=${self%/*}
 usage() {
     /bin/cat <<'HELP'
-Saker Server — public CLI
+Tensekai — public CLI (sakerserver remains a compatibility name)
+  tensekai reset  # run from the writable application Madosho root
   sakerserver run [APP PORT THREADS INFLIGHT | --config PATH]
   sakerserver serve --config PATH
   sakerserver host --config MASTER_TOML
@@ -64,6 +65,7 @@ if [ "$#" -eq 0 ] || [ "$1" = "--help" ] || [ "$1" = "-h" ]; then usage; exit 0;
 command=$1; shift
 case "$command" in
     run) native "$@" ;;
+    reset) native reset "$@" ;;
     serve) native serve "$@" ;;
     host) master "$@" ;;
     process) master process "$@" ;;

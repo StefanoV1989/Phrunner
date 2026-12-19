@@ -11,7 +11,7 @@ conflict=0
 check_dir() {
     local dir="$1" name path
     [[ -n "$dir" ]] || dir=.
-    for name in sakerserver; do
+    for name in sakerserver tensekai; do
         path="$dir/$name"
         if [[ -n "${seen[$path]+x}" ]]; then continue; fi
         seen["$path"]=1

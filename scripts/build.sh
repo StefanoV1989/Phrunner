@@ -38,6 +38,7 @@ rm -f dist/phrunner-linux-x86_64/saker dist/phrunner-linux-x86_64/sakerphp
 rm -f dist/phrunner-linux-x86_64/saker-server dist/phrunner-linux-x86_64/saker-master
 rm -f dist/phrunner-linux-x86_64/sakerserver
 install -m 0755 scripts/sakerserver dist/phrunner-linux-x86_64/sakerserver
+ln -sfn sakerserver dist/phrunner-linux-x86_64/tensekai
 
 
 cp -r applications extensions docs deployment compat examples dist/phrunner-linux-x86_64/

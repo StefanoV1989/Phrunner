@@ -24,6 +24,7 @@ for f in php.ini release-manifest.json; do
     install -m 0644 "$source/$f" "$pkg/usr/lib/sakerserver/$f"
 done
 ln -s ../lib/sakerserver/sakerserver "$pkg/usr/bin/sakerserver"
+ln -s ../lib/sakerserver/sakerserver "$pkg/usr/bin/tensekai"
 sed 's|/opt/saker/current/phrunner-master|/usr/lib/sakerserver/phrunner-master|; /^# Standalone layout/d' \
     deployment/sakerserver.service.example > "$pkg/usr/lib/systemd/system/sakerserver.service"
 for f in preinst postinst prerm postrm; do
