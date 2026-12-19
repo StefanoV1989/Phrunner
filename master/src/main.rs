@@ -33,6 +33,7 @@ mod process_owner;
 mod process_health;
 mod process_alerts;
 mod installer;
+mod vhost;
 mod audit;
 mod acme_http01;
 mod acme_client;
@@ -88,6 +89,9 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
     let args:Vec<String>=std::env::args().collect();
     if args.len()==4&&args[1]=="systemd-host"&&args[2]=="--config"{
         return supervisor::serve_systemd(std::path::Path::new(&args[3]))
+    }
+    if args.get(1).map(String::as_str)==Some("vhost"){
+        return vhost::cli(&args[2..])
     }
     if args.get(1).map(String::as_str)==Some("installer"){
         return installer::cli(&args[2..])

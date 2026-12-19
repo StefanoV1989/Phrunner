@@ -15,7 +15,9 @@ sudo apt install ./dist/sakerserver_0.0.1_amd64.deb
 
 The package includes the embedded PHP 8.5.13 runtime, PHP CLI, PHP-free master, launcher, default INI and systemd unit. ELF dependencies are derived from the actual binaries using dpkg-shlibdeps. No external PHP-FPM. Development maintainer metadata must be replaced before publication. Do not mix standalone engineering helpers with an APT installation.
 
-The installation does not start a server or generate a public site. Configure a root-owned, mode 0600 /etc/saker/master.toml with isolated sites, cgroup_parent="/sys/fs/cgroup/system.slice/sakerserver.service/sites" and process_state_dir="/var/lib/saker/processes"; see [configuration](configuration.md). Site UIDs, public roots, runtime catalog and permissions must be provisioned by the administrator. Use the concrete protected runtime path printed by postinst, not a mutable path or a tenant-writable binary. Then explicitly activate:
+The installation does not start a server or generate a public site. Configure a root-owned, mode 0600 /etc/saker/master.toml with isolated sites, cgroup_parent="/sys/fs/cgroup/system.slice/sakerserver.service/sites" and process_state_dir="/var/lib/saker/processes"; see [configuration](configuration.md). Site UIDs, public roots, runtime catalog and permissions must be provisioned by the administrator. Use the concrete protected runtime path printed by postinst, not a mutable path or a tenant-writable binary. For Apache/Nginx-style explicit site registration, see [production virtual host inventory](configuration.md#production-virtual-host-inventory-candidate). It supports protected site fragments, atomic configuration publication, backup and restore. The actual systemd activation remains an explicit administrator action.
+
+Then explicitly activate:
 
 ```sh
 sudo systemctl enable --now sakerserver.service

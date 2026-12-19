@@ -20,6 +20,8 @@ rmdir /etc/saker
 DEBIAN_FRONTEND=noninteractive apt-get install -y sakerserver=0.0.1
 test "$(dpkg-query -W -f='${Version}' sakerserver)" = 0.0.1
 test "$(sakerserver version)" = 8.5.13
+test "$(tensekai version)" = 8.5.13
+
 test ! -e /etc/saker/master.toml
 test "$(stat -c '%u:%a' /var/lib/saker/processes)" = 0:700
 test "$(readlink -f /usr/bin/sakerserver)" = /usr/lib/sakerserver/sakerserver
@@ -42,6 +44,7 @@ DEBIAN_FRONTEND=noninteractive apt-get install -y --allow-downgrades sakerserver
 test "$(dpkg-query -W -f='${Version}' sakerserver)" = 0.0.1
 DEBIAN_FRONTEND=noninteractive apt-get remove -y sakerserver
 test ! -e /usr/bin/sakerserver
+test ! -L /usr/bin/tensekai
 test "$(cat /etc/saker/operator.conf)" = keep-config
 test "$(cat /var/lib/saker/processes/operator.state)" = keep-state
 test -x "$runtime/php-cli"

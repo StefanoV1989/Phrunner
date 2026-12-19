@@ -100,3 +100,7 @@ Root-only. See [Process Manager](process-manager.md) for complete options, persi
 ### `tensekai reset`
 
 Run as the non-root application source owner from the exact directory containing a writable regular `Madosho` with explicit `isekai=true`. The command requests normal observer staging and validation by updating only the declaration timestamp; it does not edit file contents or prove activation succeeded. See the deployment logs for confirmation, failure and rollback. A Classic or rewrite-only declaration, symlink, missing Madosho or wrong owner fails. The legacy `sakerserver reset` alias has the same behavior.
+
+## Production virtual hosts
+
+`tensekai vhost init|enable|disable|list|check|publish|restore CONFIG_DIR [ARG...]` performs root-only explicit site administration. See [configuration](configuration.md#production-virtual-host-inventory-candidate) for accepted layout and digest-based publication. The generated master configuration is not live until explicitly restarted; ordinary ISEKAI source deploy remains independent.

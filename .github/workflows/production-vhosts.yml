@@ -1,0 +1,23 @@
+name: Production virtual host preflight
+on:
+  pull_request:
+    paths:
+      - 'master/**'
+      - 'tests/vhost_inventory.py'
+      - 'scripts/sakerserver'
+      - '.github/workflows/production-vhosts.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  inventory:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: cargo test --manifest-path master/Cargo.toml --target-dir target/master
+      - run: cargo build --manifest-path master/Cargo.toml --target-dir target/master
+      - run: sudo python3 -u tests/vhost_inventory.py target/master/debug/phrunner-master
+      - run: bash tests/public_php_cli.sh && bash tests/cli_conflict_preflight.sh

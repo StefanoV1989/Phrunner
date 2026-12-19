@@ -34,6 +34,38 @@ Extension and locked lists require PHP entrypoints. Classic default supports nor
 
 ## Master / supervisor TOML
 
+### Production virtual host inventory (candidate)
+
+The administrator owns the master configuration and explicitly enables each site. Madosho controls application mode and observation only; an FTP upload cannot create a host route. One independent application uses its own site, hostname, worker configuration, UID/GID and cgroup limits. A nested ISEKAI source needs its separate authorized site even when it shares the FTP source owner with the parent.
+
+The native command uses a layout familiar to Apache/Nginx administrators. It deliberately renders one protected master snapshot rather than resolving includes independently during TLS renewal or deployment; those control paths bind the exact active master bytes.
+
+    sudo tensekai vhost init /etc/saker
+
+Create root-owned private (0600) /etc/saker/master.template.toml containing the global master options, including isolate_users=true and cgroup_parent, and optional runtime catalog, **without** inline sites. Create /etc/saker/sites-available/example.toml as a single site table (not [[sites]]):
+
+    hosts=["example.test"]
+    runtime_id="php85"
+    config="/etc/saker/example-worker.toml"
+    uid=24101
+    gid=24101
+    [limits]
+    cpu_millis=1000
+    memory_mib=1024
+    pids_max=128
+
+Use the normal site deploy/TLS keys as appropriate. Worker configuration still requires matching hosts and the site's private group. Relative paths preserve their meaning relative to the master directory, not the fragment directory. The commands are root-only:
+
+    sudo tensekai vhost enable /etc/saker example.toml
+    sudo tensekai vhost check /etc/saker
+    sudo tensekai vhost publish /etc/saker absent
+    sudo systemctl enable --now sakerserver.service
+
+For existing configurations, replace absent with the active SHA-256 displayed by check. Only exact enabled links to the matching file in sites-available are accepted; symlinks in source configuration paths, hard links, unprotected files, duplicate hosts/UIDs/GIDs and stale digests fail closed. Publish atomically saves the prior configuration to master.backup-SHA.toml and does not start, reload or restart the service. Use disable, check, publish and an explicit administrator-controlled systemctl restart for topology changes. To recover, use tensekai vhost restore /etc/saker CURRENT_SHA BACKUP_SHA and restart. Do not edit master.toml or fragments concurrently with publication. Back up operator state separately.
+
+Check is a side-effect-free configuration preflight apart from the management lock; it does not start workers or certify live readiness. Startup repeats the full supervisor checks. Existing inline master.toml installations remain supported and are never adopted or overwritten implicitly. Site topology changes currently require a master restart (brief interruption), unlike ordinary qualified application hot deploy which drains old requests. The managed K128 source hot-deploy profile still requires isolated acknowledged loopback handoff; direct public TLS/HTTP K128 generation replacement is not yet qualified. Do not remove the admission fence or claim public K128 hot deploy until a dedicated real deployment gate passes.
+
+
 | Key | Type / default | Meaning |
 |---|---|---|
 | listen | required socket | Primary endpoint |
