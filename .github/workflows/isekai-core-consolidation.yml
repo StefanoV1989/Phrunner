@@ -211,11 +211,11 @@ jobs:
     if: inputs.qualify_k128
     needs: package
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 35
     strategy:
       fail-fast: false
       matrix:
-        transport: [tls, handoff-tls, k128-hot-deploy]
+        transport: [tls, handoff-tls, k128-hot-deploy, apt-systemd, apt-signed]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -239,7 +239,27 @@ jobs:
           tar -C release -xzf release/phrunner-linux-x86_64.tar.gz
           export TENSEKAI_TEST_MASTER="$PWD/release/phrunner-linux-x86_64/phrunner-master"
           set -euo pipefail
-          if [[ "$TENSEKAI_TEST_TRANSPORT" == k128-hot-deploy ]]; then
+          if [[ "$TENSEKAI_TEST_TRANSPORT" == apt-systemd || "$TENSEKAI_TEST_TRANSPORT" == apt-signed ]]; then
+            sudo apt-get install -y dpkg-dev apt-utils gnupg
+            mkdir -p dist
+            mv release/phrunner-linux-x86_64 dist/
+            release_sha="$(sha256sum dist/phrunner-linux-x86_64/release-manifest.json | cut -d' ' -f1)"
+            bash scripts/package-deb.sh 0.0.1 "$release_sha"
+            bash scripts/package-deb.sh 0.0.2 "$release_sha"
+            if [[ "$TENSEKAI_TEST_TRANSPORT" == apt-systemd ]]; then
+              sudo env SAKER_DISPOSABLE_CI=1 python3 -u tests/apt_systemd.py | tee deployment.log
+              grep -q TENSEKAI_VHOST_PRODUCTION_OK deployment.log
+              grep -q SAKER_APT_SYSTEMD_OK deployment.log
+            else
+              export GNUPGHOME="$(mktemp -d)"
+              chmod 700 "$GNUPGHOME"
+              gpg --batch --passphrase '' --quick-generate-key 'Tensekai CI fixture <fixture@invalid.example>' rsa2048 sign 1d
+              fingerprint="$(gpg --batch --with-colons --list-secret-keys | awk -F: '$1=="fpr"{print $10; exit}')"
+              bash scripts/package-apt-repository.sh "$PWD/dist/apt-ci" noble "$fingerprint" "$PWD/dist/sakerserver_0.0.1_amd64.deb" "$PWD/dist/sakerserver_0.0.2_amd64.deb"
+              docker run --rm -v "$PWD/dist/apt-ci:/test-repo:ro" -v "$PWD/tests/apt_lifecycle.sh:/test.sh:ro" ubuntu:24.04 /bin/bash /test.sh | tee deployment.log
+              grep -q SAKER_SIGNED_APT_LIFECYCLE_OK deployment.log
+            fi
+          elif [[ "$TENSEKAI_TEST_TRANSPORT" == k128-hot-deploy ]]; then
             sudo timeout 720s python3 -u tests/k128_hot_deploy.py release/phrunner-linux-x86_64/phrunner "$TENSEKAI_TEST_MASTER" | tee deployment.log
             grep -q TENSEKAI_K128_HOT_DEPLOY_OK deployment.log
             grep -q TENSEKAI_K128_SOURCE_HOT_DEPLOY_OK deployment.log

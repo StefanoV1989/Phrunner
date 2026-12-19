@@ -451,6 +451,68 @@ pub fn audit_enabled(path:&Path)->bool{
     })();
     result.unwrap_or(false)
 }
+// Side-effect-free admin preflight. Actual supervisor startup independently
+// validates all ingress, resource and runtime readiness constraints.
+pub(crate) fn validate_vhost_candidate(text:&str,base:&Path)->Result<()>{
+    use std::collections::HashSet;
+    let cfg:Config=toml::from_str(text)?;
+    if !cfg.isolate_users||cfg.cgroup_parent.is_none()||cfg.listen.port()==0||cfg.sites.is_empty()||cfg.sites.len()>64{return Err("production inventory requires isolated cgroups and 1..64 sites".into())}
+    if (!cfg.public_tls&&!cfg.public_http&&!cfg.listen.ip().is_loopback())||
+       (cfg.public_tls&&(!cfg.tls||cfg.public_http||(cfg.listen.port()<1024&&cfg.listen.port()!=443)))||
+       (cfg.public_http&&(cfg.tls||(cfg.listen.port()<1024&&cfg.listen.port()!=80))){return Err("invalid public ingress policy".into())}
+    if let Some(http)=cfg.http_listen{
+        if !cfg.public_tls||!cfg.tls||http.port()==0||http.port()==cfg.listen.port()||(http.port()<1024&&http.port()!=80){return Err("invalid dual ingress".into())}
+    }
+    let mut catalog=validate_catalog(cfg.runtimes,base,true)?;
+    let mut markers=HashSet::new();
+    if let Some(marker)=cfg.catalog_marker.as_ref(){
+        let path=base.join(marker);protected(&path,true)?;
+        markers.insert(path.clone());
+        catalog=load_catalog_revision(&observer::revision(&path)?,&catalog)?;
+    }
+    for entry in catalog.values(){validate_dependencies(entry)?;}
+    let mut hosts=HashSet::new();let mut uids=HashSet::new();let mut gids=HashSet::new();let mut sources=HashSet::new();
+    for mut site in cfg.sites{
+        if site.hosts.is_empty()||site.hosts.len()>128{return Err("invalid site hosts".into())}
+        for host in &mut site.hosts{
+            if !handoff::valid_host(host){return Err("invalid site host".into())}
+            *host=host.to_ascii_lowercase();
+            if !hosts.insert(host.clone())||hosts.len()>256{return Err("duplicate or excessive site hosts".into())}
+        }
+        site.hosts.sort();
+        let uid=site.uid.ok_or("site uid required")?;let gid=site.gid.ok_or("site gid required")?;
+        if uid<1000||gid<1000||uid==65534||gid==65534||uid==u32::MAX||gid==u32::MAX||!uids.insert(uid)||!gids.insert(gid){return Err("distinct nonprivileged site uid/gid required".into())}
+        let limits=site.limits.as_ref().ok_or("site limits required")?;limits.validate()?;
+        let (address,tls)=site_endpoint(&site,cfg.listen,cfg.tls,cfg.http_listen)?;
+        site.public_tls=cfg.public_tls&&tls;site.public_http=cfg.public_http||(cfg.http_listen.is_some()&&!tls);
+        if (cfg.public_tls||cfg.public_http)&&(site.runtime_id.is_none()||site.deploy.is_none()){return Err("public handoff requires catalog runtime and deployment reserve".into())}
+        cfg.acme_renewal.effective(site.acme_renewal)?;
+        validate_fallback_site(&site,true,cfg.public_tls,cfg.listen,cfg.http_listen,tls)?;
+        if let Some(id)=site.runtime_id.as_ref(){
+            if !site.runtime.as_os_str().is_empty(){return Err("choose runtime or runtime_id".into())}
+            let runtime=catalog.get(id).ok_or("unknown runtime id")?;site.runtime=runtime.binary.clone();site.expected_php=Some(runtime.php_version.clone());
+        }else{
+            if site.runtime.as_os_str().is_empty(){return Err("site runtime required".into())}
+            site.runtime=std::fs::canonicalize(base.join(&site.runtime))?;
+        }
+        protected(&site.runtime,false)?;
+        if std::fs::metadata(&site.runtime)?.mode()&0o111==0{return Err("runtime not executable".into())}
+        site.config=std::fs::canonicalize(base.join(&site.config))?;
+        protected(&site.config,false)?;
+        if let Some(d)=site.deploy.as_ref(){
+            if d.generation_memory_mib<64||d.generation_memory_mib>limits.memory_mib/2||d.generation_pids_max<16||d.generation_pids_max>limits.pids_max/2{return Err("reserve capacity for two generations".into())}
+            if d.source_owner_uid.is_some_and(|u|u<1000||u==65534||u==u32::MAX)||d.source_owner_uid.is_some()&&d.source_root.is_none()||d.source_observer_root.is_some()&&d.source_root.is_none()||d.source_root.is_some()&&!d.require_k128{return Err("invalid source deployment configuration".into())}
+            if let Some(root)=d.source_root.as_ref(){if !sources.insert(std::fs::canonicalize(root)?){return Err("duplicate automatic source root".into())}}
+            let marker=base.join(&d.marker);protected(&marker,true)?;
+            if !markers.insert(marker.clone()){return Err("duplicate deployment marker".into())}
+            let revision=observer::revision(&marker)?;
+            validate_worker(&site,&revision,address,tls)?;
+            resolve_runtime(&site,&revision,&catalog)?;
+        }else{validate_worker(&site,&site.config,address,tls)?;resolve_runtime(&site,&site.config,&catalog)?;}
+    }
+    Ok(())
+}
+
 pub fn check_systemd_config(path:&Path)->Result<()>{
     // Basic schema and managed layout check, not full live validation.
     // Actual serve() still validates all site/runtime/transport constraints.

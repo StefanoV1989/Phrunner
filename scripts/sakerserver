@@ -10,6 +10,7 @@ Tensekai — public CLI (sakerserver remains a compatibility name)
   sakerserver run [APP PORT THREADS INFLIGHT | --config PATH]
   sakerserver serve --config PATH
   sakerserver host --config MASTER_TOML
+  tensekai vhost init|enable|disable|list|check|publish|restore CONFIG_DIR [ARG...]
   sakerserver process [--state-dir PATH] list|save
   sakerserver process [--state-dir PATH] start --site HOST --name NAME --cwd PATH [OPTIONS] -- EXECUTABLE [ARGS ...]
   sakerserver process [--state-dir PATH] start|stop|restart|status|delete --site HOST --name NAME
@@ -68,6 +69,7 @@ case "$command" in
     reset) native reset "$@" ;;
     serve) native serve "$@" ;;
     host) master "$@" ;;
+    vhost) master vhost "$@" ;;
     process) master process "$@" ;;
     installer)
         [ "$#" -gt 0 ] || exit 2
