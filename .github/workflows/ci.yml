@@ -134,7 +134,16 @@ jobs:
         run: |
           set -o pipefail
           mkdir -p benchmark-results/db-matched
-          python3 -u benchmarks/db_matched.py | tee benchmark-results/db-matched/run.log
+          # Direct PDO opens a new TCP connection per request. Give the
+          # disposable runner enough source ports for both engines and passes.
+          old_port_range=$(cat /proc/sys/net/ipv4/ip_local_port_range)
+          trap 'sudo sysctl -q -w "net.ipv4.ip_local_port_range=$old_port_range"' EXIT
+          sudo sysctl -q -w 'net.ipv4.ip_local_port_range=16000 65535'
+          { cat /proc/sys/net/ipv4/ip_local_port_range; ss -s; } | tee benchmark-results/db-matched/network-before.txt
+          if ! python3 -u benchmarks/db_matched.py | tee benchmark-results/db-matched/run.log; then
+            ss -s | tee benchmark-results/db-matched/network-failed.txt
+            exit 1
+          fi
           grep -q '^POSTGRES_MYSQL_MATCHED_BENCH_OK samples=336' benchmark-results/db-matched/run.log
           cat benchmark-results/db-matched/report.md >> "$GITHUB_STEP_SUMMARY"
       - name: Stop disposable PostgreSQL
