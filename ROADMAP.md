@@ -21,6 +21,8 @@ Status: experimental, not production ready. Updated 2026-12-16. This is the dura
 
 ## Queued: automatic per-application hot deploy (2026-12-18)
 
+**Observer contract (2026-12-19):** [Madosho extra files and nested application boundaries](docs/MADOSHO-OBSERVER.md). Watch-only extra files are not HTTP entrypoints; explicit nested Classic opts out of the parent watch.
+
 After the current framework benchmark checkpoint, add a deployment path that does not require an operator to edit a marker. This is planned work, not behavior available today. Keep the existing explicit immutable-revision mechanism until the replacement is qualified; do not change current defaults or the verified runtime as part of this roadmap entry.
 
 - Discover configured application roots independently. Keep an existing Madosho authoritative and never overwrite it. For an app without one, identify the configured entrypoint and a qualified adapter without executing a discovery request; record the effective mode in a newly created Madosho where installation policy permits. Native reuse must still pass normal admission; an explicit false remains Classic, and read-only releases must not fail merely because a file cannot be written.
