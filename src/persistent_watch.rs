@@ -1,13 +1,13 @@
 //! Bounded tenant-local deployment watcher. Reads only bounded Madosho files;
-//! all other files are observed through background metadata reconciliation. The HTTP path
+//! all other files are observed through event-triggered metadata reconciliation. The HTTP path
 //! reads an atomic generation and never accesses the filesystem.
-use std::{collections::BTreeMap,ffi::CString,fs::{self,File},io::{self,Read},os::{fd::{AsRawFd,FromRawFd},unix::{ffi::OsStrExt,fs::MetadataExt}},path::{Path,PathBuf},sync::{Arc,Mutex,atomic::{AtomicBool,AtomicU64,Ordering}},thread::{self,JoinHandle},time::{Duration,Instant}};
+use std::{collections::BTreeMap,ffi::{CString,OsStr,OsString},fs::{self,File},io::{self,Read},os::{fd::{AsRawFd,FromRawFd},unix::{ffi::OsStrExt,fs::MetadataExt}},path::{Path,PathBuf},sync::{Arc,Mutex,atomic::{AtomicBool,AtomicU64,Ordering}},thread::{self,JoinHandle},time::Duration};
 const MAX_ENTRIES:usize=100_000;
 const MAX_DIRS:usize=8192;
 const MAX_DEPTH:usize=64;
 const MAX_PATH_BYTES:usize=32*1024*1024;
-const RECONCILE:Duration=Duration::from_secs(30);
-const TICK:Duration=Duration::from_millis(200);
+const DEBOUNCE_MS:i32=200;
+const RECOVERY_MS:i32=1000;
 const MARKER:&str=".phrunner-generation";
 type Fingerprint=(u64,u64,u32,u64,i64,i64,i64,i64);
 #[derive(Default, PartialEq, Eq)]
@@ -46,20 +46,117 @@ fn inotify()->io::Result<File>{
     if raw<0{return Err(io::Error::last_os_error())}
     Ok(unsafe{File::from_raw_fd(raw)})
 }
-fn watch(fd:&File,path:&Path)->io::Result<()>{
-    let path=CString::new(path.as_os_str().as_bytes()).map_err(|_|error("invalid watch path"))?;
-    let mask=libc::IN_CLOSE_WRITE|libc::IN_MOVED_TO|libc::IN_MOVED_FROM|libc::IN_DELETE|
-        libc::IN_ATTRIB|libc::IN_CREATE|libc::IN_MOVE_SELF|libc::IN_DELETE_SELF|libc::IN_ONLYDIR;
-    if unsafe{libc::inotify_add_watch(fd.as_raw_fd(),path.as_ptr(),mask)}<0{return Err(io::Error::last_os_error())}
-    Ok(())
+#[derive(Clone)]
+enum Filter { Owned(PathBuf), Discovery(PathBuf), Name(OsString) }
+struct Watches { fd:File, filters:BTreeMap<i32,Vec<Filter>> }
+impl Watches {
+    fn new()->io::Result<Self>{Ok(Self{fd:inotify()?,filters:BTreeMap::new()})}
+    fn add(&mut self,dir:&File,filter:Filter)->io::Result<()>{
+        let path=CString::new(format!("/proc/self/fd/{}",dir.as_raw_fd()))?;
+        let mask=libc::IN_CLOSE_WRITE|libc::IN_MOVED_TO|libc::IN_MOVED_FROM|libc::IN_DELETE|
+            libc::IN_ATTRIB|libc::IN_CREATE|libc::IN_MOVE_SELF|libc::IN_DELETE_SELF|libc::IN_ONLYDIR;
+        let wd=unsafe{libc::inotify_add_watch(self.fd.as_raw_fd(),path.as_ptr(),mask)};
+        if wd<0{return Err(io::Error::last_os_error())}
+        self.filters.entry(wd).or_default().push(filter);
+        Ok(())
+    }
+    // Watch each ancestor by the exact next component. This catches atomic
+    // replacement and missing-parent creation without following symlinks.
+    fn path(&mut self,scope:&File,path:&Path,extra:bool)->io::Result<()>{
+        let mut parent=scope.try_clone()?;
+        let mut parts=path.components().peekable();
+        while let Some(part)=parts.next(){
+            let name=part.as_os_str();
+            self.add(&parent,Filter::Name(name.to_owned()))?;
+            if parts.peek().is_none(){break}
+            match crate::observer_scope::subdir(&parent,Path::new(name)){
+                Ok(dir)=>parent=dir,
+                Err(e) if e.kind()==io::ErrorKind::NotFound=>break,
+                Err(e)=>return Err(e),
+            }
+            if extra {self.add(&parent,Filter::Name("Madosho".into()))?;}
+        }
+        Ok(())
+    }
+    fn drain(&mut self,excludes:&[PathBuf])->bool{
+        let mut dirty=false;let mut buf=[0u8;16384];
+        let header=std::mem::size_of::<libc::inotify_event>();
+        for _ in 0..16{
+            match self.fd.read(&mut buf){
+                Ok(n) if n>0=>{
+                    let mut offset=0;
+                    while offset+header<=n{
+                        let ev=unsafe{std::ptr::read_unaligned(buf.as_ptr().add(offset).cast::<libc::inotify_event>())};
+                        let end=offset+header+ev.len as usize;
+                        if end>n{return true}
+                        let raw=&buf[offset+header..end];
+                        let name=OsStr::from_bytes(raw.split(|b|*b==0).next().unwrap_or_default());
+                        offset=end;
+                        if ev.mask&(libc::IN_Q_OVERFLOW|libc::IN_IGNORED|libc::IN_UNMOUNT|libc::IN_MOVE_SELF|libc::IN_DELETE_SELF)!=0{
+                            dirty=true;continue
+                        }
+                        let Some(filters)=self.filters.get(&ev.wd)else{dirty=true;continue};
+                        dirty|=filters.iter().any(|filter|match filter{
+                            Filter::Name(wanted)=>wanted.as_os_str()==name,
+                            Filter::Owned(relative)=>!ignored(&relative.join(name),excludes),
+                            Filter::Discovery(relative)=>name==OsStr::new("Madosho")||
+                                (ev.mask&libc::IN_ISDIR!=0&&!ignored(&relative.join(name),excludes)),
+                        });
+                    }
+                    if offset!=n{return true}
+                },
+                Ok(_)=>return true,
+                Err(e) if e.kind()==io::ErrorKind::WouldBlock=>return dirty,
+                Err(e) if e.kind()==io::ErrorKind::Interrupted=>continue,
+                Err(_)=>return true,
+            }
+        }
+        true // bounded drain exhausted: conservatively reconcile
+    }
+}
+fn eventfd()->io::Result<File>{
+    let raw=unsafe{libc::eventfd(0,libc::EFD_CLOEXEC|libc::EFD_NONBLOCK)};
+    if raw<0{return Err(io::Error::last_os_error())}
+    Ok(unsafe{File::from_raw_fd(raw)})
+}
+fn wake(fd:&File){
+    let one=1u64.to_ne_bytes();
+    loop{
+        let n=unsafe{libc::write(fd.as_raw_fd(),one.as_ptr().cast(),one.len())};
+        if n>=0||io::Error::last_os_error().kind()!=io::ErrorKind::Interrupted{return}
+    }
+}
+fn wait_for_event(watches:&Watches,signal:&File,timeout:i32)->io::Result<()>{
+    let mut fds=[
+        libc::pollfd{fd:watches.fd.as_raw_fd(),events:libc::POLLIN,revents:0},
+        libc::pollfd{fd:signal.as_raw_fd(),events:libc::POLLIN,revents:0},
+    ];
+    loop{
+        let n=unsafe{libc::poll(fds.as_mut_ptr(),fds.len() as libc::nfds_t,timeout)};
+        if n>=0{
+            let mut counter=0u64;
+            if fds[1].revents&libc::POLLIN!=0{
+                unsafe{libc::read(signal.as_raw_fd(),(&mut counter as *mut u64).cast(),8);}
+            }
+            if fds.iter().any(|p|p.revents&(libc::POLLERR|libc::POLLHUP|libc::POLLNVAL)!=0){
+                return Err(error("observer poll failed"))
+            }
+            return Ok(())
+        }
+        let e=io::Error::last_os_error();
+        if e.kind()!=io::ErrorKind::Interrupted{return Err(e)}
+    }
 }
 // Build a fresh watch set while scanning: changes to already visited
 // directories are queued in the new FD. Every scan is bounded. The root
 // belongs to this unprivileged satellite, not to the privileged master.
-fn scan(scope:&File,app_relative:&Path,excludes:&[PathBuf],require_marker:bool,stale:impl Fn()->bool)->io::Result<(Snapshot,Option<File>)>{
-    let mut fd=inotify().ok();
+fn scan(scope:&File,app_relative:&Path,excludes:&[PathBuf],require_marker:bool,stale:impl Fn()->bool)->io::Result<(Snapshot,Watches,std::collections::BTreeSet<PathBuf>)>{
+    let mut fd=Watches::new()?;
+    fd.path(scope,app_relative,false)?;
     let project=crate::observer_scope::subdir(scope,app_relative)?;
+    fd.add(&project,Filter::Owned(PathBuf::new()))?;
     let config=crate::observer_scope::settings(&project)?;
+    for path in &config.extra {fd.path(scope,path,true)?;}
     let mut snapshot=Snapshot {
         extra:crate::observer_scope::extras(scope,app_relative,&config.extra,true)?,
         ..Default::default()
@@ -72,14 +169,13 @@ fn scan(scope:&File,app_relative:&Path,excludes:&[PathBuf],require_marker:bool,s
         if depth>MAX_DEPTH||dirs>MAX_DIRS{return Err(error("persistent watch directory limit exceeded"))}
         let directory=crate::observer_scope::subdir(&project,&relative)?;
         let path=PathBuf::from(format!("/proc/self/fd/{}",directory.as_raw_fd()));
+        fd.add(&directory,Filter::Discovery(relative.clone()))?;
         if depth>0 && config.isekai==Some(true)
             && crate::observer_scope::settings(&directory)?.isekai.is_some() {
-            // The parent's directory is watched for changes to membership.
-            // Watch the boundary directory only for changes to its Madosho
-            // via periodic reconciliation, never descend into its files.
+            // Boundary contents belong to the child, not to the parent.
             continue;
         }
-        if fd.as_ref().is_some_and(|f|watch(f,&path).is_err()){fd=None;}
+        fd.add(&directory,Filter::Owned(relative.clone()))?;
         for entry in fs::read_dir(&path)?{
             if stale(){return Err(io::ErrorKind::Interrupted.into())}
             let entry=entry?;
@@ -104,13 +200,18 @@ fn scan(scope:&File,app_relative:&Path,excludes:&[PathBuf],require_marker:bool,s
     if crate::observer_scope::settings(&project)?!=config {
         return Err(io::Error::new(io::ErrorKind::InvalidData,"observer config changed during scan"));
     }
-    Ok((snapshot,fd))
+    let discovered=discover_apps_watched(scope,app_relative,excludes,&stale,Some(&mut fd))?;
+    Ok((snapshot,fd,discovered))
 }
 // Boundary discovery is deliberately separate from the parent file snapshot.
 // Scan only directory entries and exact Madosho declarations, including below
 // explicit false boundaries. An error in a child discovery does not invalidate
 // the parent's published generation or give the child routing authority.
+#[cfg(test)]
 fn discover_apps(scope:&File,app_relative:&Path,excludes:&[PathBuf],stale:impl Fn()->bool)->io::Result<std::collections::BTreeSet<PathBuf>>{
+    discover_apps_watched(scope,app_relative,excludes,stale,None)
+}
+fn discover_apps_watched(scope:&File,app_relative:&Path,excludes:&[PathBuf],stale:impl Fn()->bool,mut watches:Option<&mut Watches>)->io::Result<std::collections::BTreeSet<PathBuf>>{
     let project=crate::observer_scope::subdir(scope,app_relative)?;
     let mut found=std::collections::BTreeSet::new();
     let mut pending=vec![(PathBuf::new(),0usize)];
@@ -120,6 +221,7 @@ fn discover_apps(scope:&File,app_relative:&Path,excludes:&[PathBuf],stale:impl F
         dirs+=1;
         if dirs>MAX_DIRS||depth>MAX_DEPTH{return Err(error("observer discovery directory limit"))}
         let directory=crate::observer_scope::subdir(&project,&relative)?;
+        if let Some(f)=watches.as_deref_mut(){f.add(&directory,Filter::Discovery(relative.clone()))?;}
         if depth>0&&crate::observer_scope::settings(&directory)?.isekai==Some(true){
             found.insert(relative.clone());
         }
@@ -139,19 +241,19 @@ fn discover_apps(scope:&File,app_relative:&Path,excludes:&[PathBuf],stale:impl F
     }
     Ok(found)
 }
-fn drain(fd:&mut File)->bool{
-    let mut dirty=false;let mut buf=[0u8;16384];
-    // Bounded drain; a flood cannot monopolize the observer.
-    for _ in 0..16{
-        match fd.read(&mut buf){
-            Ok(n) if n>0=>dirty=true,
-            Ok(_)=>return true,
-            Err(e) if e.kind()==io::ErrorKind::WouldBlock=>return dirty,
-            Err(e) if e.kind()==io::ErrorKind::Interrupted=>continue,
-            Err(_)=>return true,
-        }
+// Log metadata only, never file contents. Bound detail output under bulk deploy.
+fn log_files<V:Eq>(app:&Path,epoch:u64,scope:&str,old:&BTreeMap<PathBuf,V>,new:&BTreeMap<PathBuf,V>,remaining:&mut usize){
+    for (path,stamp) in old{
+        let change=match new.get(path){Some(next) if next==stamp=>continue,Some(_)=>"modified",None=>"deleted"};
+        if *remaining==0{return}
+        eprintln!("TENSEKAI_OBSERVER_FILE {}",serde_json::json!({"app":app.to_string_lossy(),"generation":epoch,"scope":scope,"path":path.to_string_lossy(),"change":change}));
+        *remaining-=1;
     }
-    dirty
+    for path in new.keys().filter(|path|!old.contains_key(*path)){
+        if *remaining==0{return}
+        eprintln!("TENSEKAI_OBSERVER_FILE {}",serde_json::json!({"app":app.to_string_lossy(),"generation":epoch,"scope":scope,"path":path.to_string_lossy(),"change":"created"}));
+        *remaining-=1;
+    }
 }
 // Serializes generation publication against an explicit fence; filesystem
 // operations are never performed under this lock.
@@ -193,6 +295,7 @@ impl RefreshFence {
 pub struct Watcher{
     stop:Arc<AtomicBool>,
     thread:Option<JoinHandle<()>>,
+    wakeup:File,
     #[allow(dead_code)]
     refresh:Arc<RefreshFence>,
 }
@@ -201,81 +304,84 @@ impl Watcher{
         validate_excludes(&excludes)?;
         let app_relative=root.strip_prefix(&scope_root).map_err(|_|error("invalid tenant observer root"))?.to_owned();
         let scope=File::open(scope_root)?;
-        let (mut current,mut fd)=scan(&scope,&app_relative,&excludes,require_marker,||false)?;
-        if fd.is_none(){eprintln!("SAKER_PERSISTENT_WATCH_POLL_FALLBACK");}
+        let (mut current,mut fd,mut discovered)=scan(&scope,&app_relative,&excludes,require_marker,||false)?;
+        let wakeup=eventfd()?;
+        let wake_reader=wakeup.try_clone()?;
         generation.store(1,Ordering::Release);
         let refresh=Arc::new(RefreshFence{wanted:AtomicU64::new(0),publish:Mutex::new(()),generation,cache});
         let fence=refresh.clone();
         let stop=Arc::new(AtomicBool::new(false));let signal=stop.clone();
         let thread=thread::Builder::new().name("saker-bootstrap-watch".into()).spawn(move||{
-            let mut epoch=1u64;let mut valid=true;let mut last=Instant::now();let mut handled=0u64;let mut last_extra=Instant::now();let mut config_error=false;
-            let mut last_discovery:Option<Instant>=None;let mut discovered=std::collections::BTreeSet::new();let mut discovery_error=false;
-            while !signal.load(Ordering::Acquire){
-                if fence.version()==handled{thread::park_timeout(TICK);}
+            let mut epoch=1u64;let mut valid=true;let mut handled=0u64;let mut retry=false;
+            if !discovered.is_empty(){eprintln!("TENSEKAI_OBSERVER_NESTED_APPLICATIONS count={}",discovered.len());}
+            loop{
                 if signal.load(Ordering::Acquire){break}
                 let ticket=fence.version();
-                if last_discovery.is_none_or(|last|last.elapsed()>=RECONCILE){
-                    last_discovery=Some(Instant::now());
-                    match discover_apps(&scope,&app_relative,&excludes,||signal.load(Ordering::Relaxed)||fence.version()!=ticket){
-                        Ok(next)=>{
-                            if next!=discovered {
-                                eprintln!("TENSEKAI_OBSERVER_NESTED_APPLICATIONS count={}",next.len());
-                                discovered=next;
-                            }
-                            discovery_error=false;
-                        },
-                        Err(e) if e.kind()==io::ErrorKind::Interrupted=>{},
-                        Err(_)=>{
-                            if !discovery_error{eprintln!("TENSEKAI_OBSERVER_DISCOVERY_RETAINED");}
-                            discovery_error=true;
-                        }
+                let forced=ticket!=handled;
+                if !forced&&!retry{
+                    if wait_for_event(&fd,&wake_reader,-1).is_err(){
+                        let _=fence.failed(ticket,true);
+                        eprintln!("SAKER_PERSISTENT_WATCH_UNAVAILABLE");
+                        break
                     }
+                    if signal.load(Ordering::Acquire){break}
+                    if fence.version()!=ticket{continue}
+                    if !fd.drain(&excludes){continue}
+                }
+                // Debounce only after a filesystem event; idle wait above has
+                // no timer. Error recovery retries are explicitly bounded.
+                if !forced{
+                    thread::sleep(Duration::from_millis(if retry{RECOVERY_MS}else{DEBOUNCE_MS} as u64));
+                    let _=fd.drain(&excludes);
                 }
                 if signal.load(Ordering::Acquire){break}
                 if fence.version()!=ticket{continue}
-                let forced=ticket!=handled;
-                let dirty=fd.as_mut().is_some_and(drain);
-                let interval=if fd.is_some()&&valid{RECONCILE}else{Duration::from_secs(1)};
-                let extra_changed=if !current.extra.is_empty() && last_extra.elapsed()>=Duration::from_secs(1) {
-                    last_extra=Instant::now();
-                    !crate::observer_scope::extras(&scope,&app_relative,current.extra.keys(),false)
-                        .is_ok_and(|next| next==current.extra)
-                }else{false};
-                if !forced&&!dirty&&!extra_changed&&last.elapsed()<interval{continue}
-                last=Instant::now();
                 let result=scan(&scope,&app_relative,&excludes,require_marker,||signal.load(Ordering::Relaxed)||fence.version()!=ticket);
                 if signal.load(Ordering::Acquire){break}
                 if fence.version()!=ticket{continue}
                 match result{
-                    Ok((next,newfd))=>{
-                        config_error=false;
+                    Ok((next,mut newfd,next_discovered))=>{
+                        // A change during traversal invalidates this candidate.
+                        // Reconcile again instead of publishing a mixed snapshot.
+                        if newfd.drain(&excludes){fd=newfd;retry=true;continue}
+                        retry=false;
+                        if next_discovered!=discovered{
+                            eprintln!("TENSEKAI_OBSERVER_NESTED_APPLICATIONS count={}",next_discovered.len());
+                            discovered=next_discovered;
+                        }
                         if forced||!valid||next!=current{
                             let Some(next_epoch)=epoch.checked_add(1)else{return};
-                            if !fence.complete(ticket,next_epoch){valid=false;handled=ticket;continue}
+                            if !fence.complete(ticket,next_epoch){valid=false;retry=true;continue}
                             epoch=next_epoch;
                             let reason=if forced{"manual"}else{"filesystem"};
-                            let changes=changed_entries(&current.local,&next.local)
-                                +changed_entries(&current.extra,&next.extra);
-                            current=next;valid=true;
+                            let old_extra:BTreeMap<_,_>=current.extra.iter().filter_map(|(p,v)|v.map(|stamp|(p.clone(),stamp))).collect();
+                            let new_extra:BTreeMap<_,_>=next.extra.iter().filter_map(|(p,v)|v.map(|stamp|(p.clone(),stamp))).collect();
+                            let changes=changed_entries(&current.local,&next.local)+changed_entries(&old_extra,&new_extra);
                             eprintln!("SAKER_PERSISTENT_GENERATION epoch={epoch} reason={reason} changed_entries={changes}");
+                            let mut remaining=128usize;
+                            eprintln!("TENSEKAI_OBSERVER_CHANGE {}",serde_json::json!({"app":app_relative.to_string_lossy(),"generation":epoch,"reason":reason,"changed_files":changes,"state":"reload_requested","omitted_file_details":changes.saturating_sub(remaining)}));
+                            log_files(&app_relative,epoch,"local",&current.local,&next.local,&mut remaining);
+                            log_files(&app_relative,epoch,"extra",&old_extra,&new_extra,&mut remaining);
+                            current=next;valid=true;
                         }
                         fd=newfd;
                     }
-                    Err(e) if e.kind()==io::ErrorKind::InvalidData && !forced=>{
-                        // Partial or invalid declarations must not drop an
-                        // existing subtree boundary or publish a new epoch.
-                        if !config_error {eprintln!("TENSEKAI_OBSERVER_CONFIG_RETAINED");}
-                        config_error=true;
+                    Err(e) if e.kind()==io::ErrorKind::InvalidData && !forced && valid=>{
+                        if !retry{eprintln!("TENSEKAI_OBSERVER_CONFIG_RETAINED");}
+                        retry=true;
                     }
-                    Err(_)=>{
-                        if fence.failed(ticket,valid)&&valid{eprintln!("SAKER_PERSISTENT_WATCH_UNAVAILABLE");}
-                        valid=false;
+                    Err(e)=>{
+                        if !retry{eprintln!("TENSEKAI_OBSERVER_WATCH_RECOVERY error={:?}",e.kind());}
+                        // Keep the old watch set until a complete replacement
+                        // is ready. Fail closed; never revert to idle polling.
+                        if valid{let _=fence.failed(ticket,true);}
+                        valid=false;retry=true;
                     }
                 }
                 handled=ticket;
             }
         })?;
-        Ok(Self{stop,thread:Some(thread),refresh})
+        Ok(Self{stop,thread:Some(thread),refresh,wakeup})
     }
 
     pub(crate) fn refresh_ticket(&self)->u64{self.refresh.version()}
@@ -285,16 +391,17 @@ impl Watcher{
     #[allow(dead_code)]
     pub(crate) fn request_refresh(&self)->io::Result<u64>{
         let ticket=self.refresh.request()?;
-        if let Some(t)=&self.thread{t.thread().unpark();}
+        wake(&self.wakeup);
         Ok(ticket)
     }
 }
 impl Drop for Watcher{
-    fn drop(&mut self){self.stop.store(true,Ordering::Release);if let Some(t)=self.thread.take(){t.thread().unpark();let _=t.join();}}
+    fn drop(&mut self){self.stop.store(true,Ordering::Release);if let Some(t)=self.thread.take(){wake(&self.wakeup);let _=t.join();}}
 }
 #[cfg(test)]
 mod tests{
     use super::*;
+    use std::time::Instant;
     #[test]
     fn explicit_fence_rejects_stale_completion() {
         let generation=Arc::new(AtomicU64::new(1));
@@ -414,6 +521,25 @@ mod tests{
         assert!(before==snapshot(),"independent child writes must not change parent generation");
         put("app/rewrite/child/code.php","parent code");
         assert!(before!=snapshot(),"rewrite-only declaration remains part of parent");
+    }
+    #[test]
+    fn exact_extra_watch_ignores_siblings_and_wakes_for_atomic_replacement(){
+        let root=std::env::temp_dir().join(format!("tensekai-extra-events-{}",std::process::id()));
+        fs::create_dir(&root).unwrap();
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup{fn drop(&mut self){let _=fs::remove_dir_all(&self.0);}}
+        let _cleanup=Cleanup(root.clone());
+        fs::create_dir(root.join("www")).unwrap();
+        let scope=File::open(&root).unwrap();
+        let mut watches=Watches::new().unwrap();
+        watches.path(&scope,Path::new("www/index.php"),true).unwrap();
+        fs::write(root.join("www/other.php"),"other").unwrap();
+        assert!(!watches.drain(&[]));
+        fs::rename(root.join("www/other.php"),root.join("www/index.php")).unwrap();
+        assert!(watches.drain(&[]));
+        let signal=eventfd().unwrap();
+        wake(&signal);
+        wait_for_event(&watches,&signal,-1).unwrap();
     }
     #[test]
     fn madosho_not_public(){

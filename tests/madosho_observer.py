@@ -82,10 +82,18 @@ phrunner_on_request(static fn(array $request): array => [
                 assert time.monotonic() < until, "nested ISEKAI declaration was not discovered through Classic boundary"
                 time.sleep(0.05)
             (other_public / "unrelated.html").write_text("unrelated")
-            # Allow more than two extra-file polling intervals.
+            # Ordinary writes must not request a parent generation.
             for _ in range(24):
                 time.sleep(0.1)
                 assert boot() == first, "unrelated edit restarted the parent"
+            dynamic = nested / "new/subapp"
+            dynamic.mkdir(parents=True)
+            (dynamic / "Madosho").write_text("isekai=true\n")
+            until = time.monotonic() + 5
+            while "TENSEKAI_OBSERVER_NESTED_APPLICATIONS count=2" not in (OUT / "madosho-observer.log").read_text():
+                assert time.monotonic() < until, "new nested declaration not observed"
+                time.sleep(0.05)
+            assert boot() == first
             new = other_public / ".upload.tmp"
             new.write_text("<?php // replacement wrapper\n")
             new.replace(extra)
@@ -94,6 +102,15 @@ phrunner_on_request(static fn(array $request): array => [
                 now = boot()
                 if now != first:
                     assert boot() == now, "generation is not stable"
+                    until_logs = time.monotonic() + 3
+                    while "TENSEKAI_OBSERVER_FILE " not in (OUT / "madosho-observer.log").read_text():
+                        assert time.monotonic() < until_logs, "missing change detail"
+                        time.sleep(0.02)
+                    logs = (OUT / "madosho-observer.log").read_text().splitlines()
+                    summary = [json.loads(line.split("TENSEKAI_OBSERVER_CHANGE ", 1)[1]) for line in logs if "TENSEKAI_OBSERVER_CHANGE " in line]
+                    details = [json.loads(line.split("TENSEKAI_OBSERVER_FILE ", 1)[1]) for line in logs if "TENSEKAI_OBSERVER_FILE " in line]
+                    assert summary[-1]["changed_files"] == 1, summary
+                    assert any(d["path"] == "www/api/index.php" and d["scope"] == "extra" and d["generation"] == summary[-1]["generation"] for d in details), details
                     break
                 assert time.monotonic() < until, "extra-file replacement was not observed"
                 time.sleep(0.05)

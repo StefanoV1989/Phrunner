@@ -3228,6 +3228,7 @@ bootstrap_done:;
     zend_unset_timeout();
     persistent_generation=generation;
     persistent_count=0;
+    if(generation>1) fprintf(stderr,"TENSEKAI_OBSERVER_BOOTSTRAP_READY generation=%llu\n",(unsigned long long)generation);
     return 1;
 }
 // New native path: regular SAPI variables and I/O, no framework adapter.
