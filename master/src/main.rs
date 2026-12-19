@@ -45,6 +45,9 @@ mod php_ini_migration;
 mod ini_portable;
 mod cgroup;
 mod observer;
+#[path="../../src/observer_scope.rs"]
+mod observer_scope;
+mod immutable_release;
 #[allow(dead_code)]
 #[path="../../src/routing.rs"]
 mod routing;

@@ -1182,6 +1182,15 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
         &&!pending_tls&&http3.is_none()
         &&(handoff_sock.is_none()||std::env::var("PHRUNNER_HANDOFF_READY_ACK").as_deref()==Ok("1"));
     let core_default=cfg!(feature="core-default")&&inline_persistent&&core_transport;
+    let require_k128_deploy=match std::env::var_os("PHRUNNER_REQUIRE_K128_DEPLOY"){
+        None=>false,
+        Some(v) if v=="1"&&handoff_sock.is_some()&&std::env::var("PHRUNNER_HANDOFF_READY_ACK").as_deref()==Ok("1")=>true,
+        Some(_)=>return Err("K128 deployment requires authenticated managed startup".into())
+    };
+    std::env::remove_var("PHRUNNER_REQUIRE_K128_DEPLOY");
+    if require_k128_deploy&&(!core_default||!isekai.is_some_and(|v|v.count==32&&v.prewarm_count()==32)){
+        return Err("K128 deployment requires the official core and all 32 contexts prewarmed per owner".into())
+    }
     if core_default{
         for (key,value) in [("TENSEKAI_CORE_PROFILE","isekai-v1"),("TENSEKAI_HTTP_K128","1")]{
             if std::env::var_os(key).is_some_and(|v|v!=value){
@@ -1497,6 +1506,7 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
         if experimental_fixed32 {fixed_ready_rx.recv()?;}
     }
     drop(rx);
+    if require_k128_deploy{println!("TENSEKAI_K128_DEPLOY_BOOTSTRAP_READY owners={threads} contexts={}",threads*32);}
     let (logging,log_writer,metrics_endpoint)=match logging{Some(settings)=>{let (log,writer,endpoint)=telemetry::start(settings)?;(Some(log),writer,endpoint)},None=>(None,None,None)};
     if private_delivery.as_ref().is_some_and(|p|p.ghosts_enabled()){if let Some(log)=&logging{ghost_delivery::install_audit(log.clone());}}
     let shutdown_log=logging.clone();

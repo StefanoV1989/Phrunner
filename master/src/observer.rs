@@ -8,6 +8,8 @@ pub struct DeployConfig{
     pub marker:PathBuf,
     pub generation_memory_mib:u64,
     pub generation_pids_max:u64,
+    #[serde(default)]
+    pub require_k128:bool,
 }
 fn invalid(s:&str)->io::Error{io::Error::new(io::ErrorKind::InvalidInput,s)}
 pub fn check_dir(dir:&Path)->io::Result<()>{

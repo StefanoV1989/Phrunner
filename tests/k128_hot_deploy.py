@@ -1,0 +1,185 @@
+#!/usr/bin/env python3
+"""Protected full-generation K128 hot deploy, using the exact packaged artifact.
+The old and new release trees are independent, not edited in place."""
+import http.client, json, os, pathlib, resource, shutil, signal, socket, subprocess, sys, tempfile, threading, time
+
+assert os.geteuid() == 0
+resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+runtime, master = map(lambda p: pathlib.Path(p).resolve(strict=True), sys.argv[1:3])
+uid = gid = 23361
+parent = pathlib.Path("/sys/fs/cgroup") / f"tensekai-k128-deploy-{os.getpid()}"
+parent.mkdir()
+try:
+    (parent / "cgroup.subtree_control").write_text("+cpu +memory +pids")
+    with tempfile.TemporaryDirectory(prefix="tensekai-k128-", dir="/var/lib") as td:
+        base = pathlib.Path(td)
+        base.chmod(0o755)
+        binary = base / "phrunner"
+        master_binary = base / "phrunner-master"
+        for src, dst in ((runtime, binary), (master, master_binary)):
+            shutil.copy2(src, dst)
+            dst.chmod(0o755)
+        signals = base / "signals"
+        signals.mkdir()
+        os.chown(signals, uid, gid)
+        signals.chmod(0o700)
+        ini = base / "php.ini"
+        ini.write_text("max_execution_time=0\nmax_input_time=-1\nvariables_order=GPCS\n"
+                       "display_errors=0\nlog_errors=1\nopcache.enable=1\nopcache.enable_cli=1\n"
+                       "opcache.validate_timestamps=0\nopcache.file_update_protection=0\n"
+                       "opcache.force_restart_timeout=0\nopcache.memory_consumption=128\n"
+                       "opcache.protect_memory=0\nopcache.jit=tracing\nopcache.jit_buffer_size=64M\n")
+        ini.chmod(0o644)
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+        def revision(name, version, fail=False, mutable=False):
+            app = base / name
+            (app / "public").mkdir(parents=True)
+            (app / "Madosho").write_text("isekai=true\n")
+            (app / ".phrunner-generation").write_text("1\n")
+            (app / "version.php").write_text("<?php return " + json.dumps(version) + ";")
+            (app / "public/index.php").write_text("""<?php
+final class DeployState { public static int $n = 0; }
+$boot = saker_run_once(static function() {
+    %s
+    return ['version' => require dirname(__DIR__).'/version.php', 'id' => bin2hex(random_bytes(12))];
+});
+saker_on_request(static function() use ($boot) {
+    if (DeployState::$n !== 0) throw new LogicException('dirty state');
+    DeployState::$n = 1;
+    if (isset($_GET['slow'])) {
+        file_put_contents(%s.'/started', '1');
+        for ($i = 0; $i < 450; ++$i) {
+            clearstatcache();
+            if (is_file(%s.'/finish')) break;
+            if (Fiber::suspend(100) !== true) throw new LogicException('resume');
+        }
+        if (!is_file(%s.'/finish')) throw new LogicException('drain timeout');
+        if (DeployState::$n !== 1) throw new LogicException('suspended state lost');
+    }
+    header('Content-Type: application/json');
+    echo json_encode(['version'=>$boot['version'], 'boot'=>$boot['id'], 'pid'=>getmypid()], JSON_THROW_ON_ERROR);
+}, true);
+""" % ("throw new LogicException('broken bootstrap');" if fail else "",
+       json.dumps(str(signals)), json.dumps(str(signals)), json.dumps(str(signals))))
+            for p in [app, *app.rglob("*")]:
+                os.chown(p, 0, gid)
+                p.chmod(0o750 if p.is_dir() else 0o640)
+            if mutable:
+                os.chown(app / "version.php", uid, gid)
+            cfg = base / (name + ".toml")
+            cfg.write_text(f'[server]\nlisten="127.0.0.1:{port}"\nphp_threads=1\n'
+                           'max_inflight=32\nhosts=["a.test"]\n'
+                           f'[application]\nroot={json.dumps(str(app))}\n'
+                           f'[php]\nini={json.dumps(str(ini))}\npersistent=true\n'
+                           '[php.isekai]\ncount=32\nprewarm=32\n')
+            os.chown(cfg, 0, gid)
+            cfg.chmod(0o640)
+            return cfg
+        a = revision("v1", "one")
+        b = revision("v2", "two")
+        invalid = revision("fail", "bad", fail=True)
+        mutable = revision("mutable", "bad", mutable=True)
+        marker = base / "deploy.marker"
+        def publish(cfg):
+            tmp = base / "marker.tmp"
+            tmp.write_text(cfg.name + "\n")
+            tmp.chmod(0o600)
+            tmp.replace(marker)
+        publish(a)
+        config = base / "master.toml"
+        config.write_text(f'listen="127.0.0.1:{port}"\nisolate_users=true\nrestart_workers=true\n'
+                          f'cgroup_parent={json.dumps(str(parent))}\n'
+                          '[[sites]]\nhosts=["a.test"]\n'
+                          f'runtime={json.dumps(str(binary))}\nconfig={json.dumps(str(a))}\nuid={uid}\ngid={gid}\n'
+                          '[sites.limits]\ncpu_millis=2000\nmemory_mib=4096\npids_max=128\n'
+                          f'[sites.deploy]\nmarker={json.dumps(str(marker))}\n'
+                          'generation_memory_mib=2048\ngeneration_pids_max=64\nrequire_k128=true\n')
+        config.chmod(0o600)
+        log = base / "master.log"
+        def get(path="/"):
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=65)
+            try:
+                conn.request("GET", path, headers={"Host":"a.test", "Connection":"close"})
+                r = conn.getresponse()
+                body = r.read()
+                assert r.status == 200, (r.status, body)
+                return json.loads(body)
+            finally:
+                conn.close()
+        with log.open("wb") as output:
+            p = subprocess.Popen([str(master_binary), "--config", str(config)],
+                                 stdout=output, stderr=subprocess.STDOUT, cwd="/")
+            def wait_for(fn, seconds=35):
+                end = time.monotonic() + seconds
+                while time.monotonic() < end:
+                    assert p.poll() is None, log.read_text()
+                    if fn(): return
+                    time.sleep(.05)
+                raise AssertionError(log.read_text())
+            slow_result, errors = [], []
+            def slow():
+                try: slow_result.append(get("/?slow=1"))
+                except Exception as e: errors.append(str(e))
+            t = None
+            try:
+                wait_for(lambda: "PHRUNNER_HANDOFF_READY" in log.read_text())
+                old = get()
+                assert old["version"] == "one"
+                assert "TENSEKAI_K128_DEPLOY_BOOTSTRAP_READY owners=1 contexts=32" in log.read_text()
+                t = threading.Thread(target=slow)
+                t.start()
+                wait_for(lambda: (signals / "started").exists())
+                publish(b)
+                wait_for(lambda: log.read_text().count("PHRUNNER_DEPLOY_ACTIVATED") == 1)
+                new = get()
+                assert new["version"] == "two" and new["pid"] != old["pid"]
+                assert new["boot"] != old["boot"]
+                # More than the old supervisor's 10s kill deadline, after
+                # activation. The old suspended request must still finish.
+                time.sleep(12)
+                assert t.is_alive() and get()["version"] == "two"
+                (signals / "finish").touch()
+                os.chown(signals / "finish", uid, gid)
+                t.join(12)
+                assert not errors and len(slow_result) == 1 and slow_result[0]["version"] == "one" and slow_result[0]["pid"] == old["pid"], (errors, slow_result)
+                group = parent / f"saker-site-{uid}"
+                wait_for(lambda: not (group / "generation-0").exists())
+                assert "TENSEKAI_DEPLOY_DRAIN_TIMEOUT" not in log.read_text()
+                for i, bad in enumerate((mutable, invalid), 1):
+                    publish(bad)
+                    wait_for(lambda: log.read_text().count("PHRUNNER_DEPLOY_REJECTED") >= i)
+                    assert get()["pid"] == new["pid"] and get()["version"] == "two"
+                state = base / ".deploy.marker.last-good"
+                assert state.read_text().strip() == b.name
+                # Round-robin dispatch crosses the real K128 boundary in every
+                # world of the new generation, with normal Zend cleanup.
+                for _ in range(129 * 32):
+                    assert get()["version"] == "two"
+                assert log.read_text().count("TENSEKAI_HTTP_EPOCH_REARM") >= 32
+                publish(a)
+                wait_for(lambda: log.read_text().count("PHRUNNER_DEPLOY_ACTIVATED") == 2)
+                restored = get()
+                assert restored["version"] == "one" and restored["pid"] != new["pid"]
+                assert state.read_text().strip() == a.name
+                print("TENSEKAI_K128_HOT_DEPLOY_OK prewarm drain immutable candidate rejection rollback epoch", flush=True)
+            finally:
+                if p.poll() is None: p.send_signal(signal.SIGTERM)
+                try: p.wait(timeout=30)
+                except subprocess.TimeoutExpired: p.kill(); p.wait()
+                if t is not None: t.join(5)
+                print(log.read_text(), end="")
+            assert p.returncode == 0, p.returncode
+            assert not list(parent.glob("saker-site-*"))
+finally:
+    for group in parent.glob("saker-site-*"):
+        (group / "cgroup.kill").write_text("1")
+        for leaf in group.glob("generation-*"):
+            for _ in range(100):
+                try: leaf.rmdir(); break
+                except OSError: time.sleep(.05)
+        for _ in range(100):
+            try: group.rmdir(); break
+            except OSError: time.sleep(.05)
+    parent.rmdir()

@@ -618,7 +618,7 @@ fn serve_inner(path:&Path,notify:bool)->Result<()>{
         }
         if site.shared_downloads&&(!cfg.isolate_users||cgroup_parent.is_none()){return Err("shared downloads require isolated cgroups".into())}
         if site.persist_sakerfile&&(!cfg.isolate_users||cgroup_parent.is_none()){return Err("protected SakerFile persistence requires isolated cgroups".into())}
-        if site.env.keys().any(|k|!k.starts_with("PHRUNNER_")||matches!(k.as_str(),"PHRUNNER_HANDOFF_READY_ACK"|"PHRUNNER_PUBLIC_TLS_HANDOFF"|"PHRUNNER_PUBLIC_HTTP_HANDOFF"|"PHRUNNER_DUAL_HTTP_HANDOFF"|"PHRUNNER_DUAL_ACME_WEBROOT"|"PHRUNNER_INITIAL_TLS_PENDING"|"PHRUNNER_SAKERFILE_STATE_FD"|"PHRUNNER_EXPECTED_PHP_VERSION"|"PHRUNNER_MANAGED_EXTENSIONS"|"PHRUNNER_VERIFY_LOCKED_INI"|"PHRUNNER_DOWNLOAD_BROKER_FD"|"PHRUNNER_QUIC_RELAY_FD")){return Err("invalid worker env key".into())}
+        if site.env.keys().any(|k|!k.starts_with("PHRUNNER_")||matches!(k.as_str(),"PHRUNNER_REQUIRE_K128_DEPLOY"|"PHRUNNER_HANDOFF_READY_ACK"|"PHRUNNER_PUBLIC_TLS_HANDOFF"|"PHRUNNER_PUBLIC_HTTP_HANDOFF"|"PHRUNNER_DUAL_HTTP_HANDOFF"|"PHRUNNER_DUAL_ACME_WEBROOT"|"PHRUNNER_INITIAL_TLS_PENDING"|"PHRUNNER_SAKERFILE_STATE_FD"|"PHRUNNER_EXPECTED_PHP_VERSION"|"PHRUNNER_MANAGED_EXTENSIONS"|"PHRUNNER_VERIFY_LOCKED_INI"|"PHRUNNER_DOWNLOAD_BROKER_FD"|"PHRUNNER_QUIC_RELAY_FD")){return Err("invalid worker env key".into())}
         site.hosts.sort();
         let watch=if let Some(d)=site.deploy.as_mut(){
             let lim=site.limits.as_ref().ok_or("hot deploy requires cgroup limits")?;
@@ -723,8 +723,8 @@ fn serve_inner(path:&Path,notify:bool)->Result<()>{
                 }
                 if let Some(r)=m.retired.as_mut(){
                     let done=matches!(r.child.try_wait(),Ok(Some(_)));
-                    if !done&&Instant::now()>=r.deadline{let _=r.child.kill();let _=r.child.wait();}
-                    if done||Instant::now()>=r.deadline{m.retired.take();}
+                    if !done&&Instant::now()>=r.deadline{eprintln!("TENSEKAI_DEPLOY_DRAIN_TIMEOUT host={} pid={}",m.site.hosts[0],r.child.id());let _=r.child.kill();let _=r.child.wait();}
+                    if done||Instant::now()>=r.deadline{if done{println!("TENSEKAI_DEPLOY_DRAINED host={} pid={}",m.site.hosts[0],r.child.id());}m.retired.take();}
                 }
                 if let Some(child)=m.child.as_mut(){
                     match child.try_wait(){
@@ -1018,6 +1018,7 @@ fn launch(site:&Site,config:&Path,catalog:&Catalog,stop:&AtomicBool,group:Option
     let pending_tls=site.initial_tls&&!worker_has_tls(config)?;
     if pending_tls&&(!site.public_tls||site.secondary_http.is_none()||site.acme_webroot.is_none()){return Err("invalid initial TLS worker mode".into())}
     let worker:toml::Value=toml::from_str(&read_toml(config)?)?;
+    if site.deploy.as_ref().is_some_and(|d|d.require_k128){crate::immutable_release::validate(config,&worker)?;}
     let h3_enabled=worker.get("server").and_then(|v|v.get("http3")).is_some();
     if h3_enabled&&(!site.public_tls||pending_tls||site.uid.is_none()||group.is_none()||site.quic_relay.is_none()){return Err("HTTP/3 requires enabled master UDP relay and isolated TLS worker".into())}
     let quic=if h3_enabled{Some(site.quic_relay.as_ref().unwrap().prepare(site.quic_site,&site.hosts)?)}else{None};
@@ -1068,6 +1069,7 @@ fn launch(site:&Site,config:&Path,catalog:&Catalog,stop:&AtomicBool,group:Option
         let mut cmd=Command::new(&runtime);
         cmd.arg("--handoff-fd").arg(fd.to_string()).arg("--config").arg(config)
             .env_clear().envs(&site.env).env("PHRUNNER_HANDOFF_READY_ACK","1");
+        if site.deploy.as_ref().is_some_and(|d|d.require_k128){cmd.env("PHRUNNER_REQUIRE_K128_DEPLOY","1");}
         if site.public_tls{cmd.env("PHRUNNER_PUBLIC_TLS_HANDOFF","1");}
         if pending_tls{cmd.env("PHRUNNER_INITIAL_TLS_PENDING","1");}
         if site.public_http{cmd.env("PHRUNNER_PUBLIC_HTTP_HANDOFF","1");}
@@ -2243,6 +2245,10 @@ fn validate_worker(site:&Site,config:&Path,master_listen:SocketAddr,tls:bool)->R
         if Some(m.gid())!=site.gid||m.mode()&0o007!=0{return Err("worker config must be private to site group".into())}
     }
         let worker:toml::Value=toml::from_str(&read_toml(config)?)?;
+        if site.deploy.as_ref().is_some_and(|d|d.require_k128){
+            if site.uid.is_none()||site.gid.is_none()||!master_listen.ip().is_loopback()||site.public_tls||site.public_http{return Err("K128 managed deployment requires isolated acknowledged loopback handoff".into())}
+            crate::immutable_release::validate(config,&worker)?;
+        }
         if site.uid.is_some(){
             let ini=worker.get("php").and_then(|p|p.get("ini")).and_then(|v|v.as_str()).unwrap_or("php.ini");
             let ini=config.parent().ok_or("missing worker config directory")?.join(ini);
@@ -2301,13 +2307,14 @@ fn deploy(m:&mut Managed,next:PathBuf,catalog:&Catalog,stop:&AtomicBool,listen:S
     let (mut child,channel,quic,owner_input)=launch(&m.site,&next,catalog,stop,Some(&leaf),m.downloads.as_ref())?;
     if stop.load(Ordering::Acquire)||!matches!(child.try_wait(),Ok(None)){terminate(&mut child);return Err("candidate exited or shutdown".into())}
     let pid=child.id();
-    if let Some(w)=m.watch.as_ref(){
-        if let Err(e)=w.commit(&next){terminate(&mut child);return Err(e.into())}
-    }
-    // Old channel remains usable until candidate is ready. All aliases share
-    // the same slot, so publication is atomic for every hostname of this site.
+    // Acquire the route write lock before committing durable state. If the
+    // lock is poisoned, the last-good record must not name an unroutable candidate.
     {
         let mut slot=match m.slot.write(){Ok(s)=>s,Err(_)=>{terminate(&mut child);return Err("route lock poisoned".into())}};
+        if m.child.is_none()||slot.is_none(){terminate(&mut child);return Err("previous worker unavailable".into())}
+        if let Some(w)=m.watch.as_ref(){
+            if let Err(e)=w.commit(&next){terminate(&mut child);return Err(e.into())}
+        }
         *slot=Some(channel);
     }
     if let Some(q)=&quic{q.publish();}else if let Some(relay)=&m.site.quic_relay{relay.deactivate(m.site.quic_site);}
@@ -2318,7 +2325,8 @@ fn deploy(m:&mut Managed,next:PathBuf,catalog:&Catalog,stop:&AtomicBool,listen:S
     m.site.config=next;
     m.started=Instant::now();m.attempts=0;
     unsafe{libc::kill(old.id() as i32,libc::SIGTERM);}
-    m.retired=Some(Retired{child:old,group:old_group,deadline:Instant::now()+Duration::from_secs(10),_quic:old_quic});
+    let drain_seconds=if d.require_k128{60}else{10};
+    m.retired=Some(Retired{child:old,group:old_group,deadline:Instant::now()+Duration::from_secs(drain_seconds),_quic:old_quic});
     println!("PHRUNNER_DEPLOY_ACTIVATED host={} pid={pid} generation={} php={}",m.site.hosts[0],m.sequence,version.as_deref().unwrap_or("unregistered"));
     Ok(())
 }
