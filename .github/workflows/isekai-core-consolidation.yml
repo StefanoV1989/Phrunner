@@ -198,6 +198,7 @@ jobs:
           dist/phrunner-linux-x86_64/php-cli -n adapters/runtime/tests/entrypoint-inspector.php
           TENSEKAI_TEST_CORE_DEFAULT=1 timeout 120s python3 experiments/isekai-tsrm/accelerator-client.py dist/phrunner-linux-x86_64/phrunner 1 tracing
           python3 tests/classic_pgo_gate.py dist/phrunner-linux-x86_64/phrunner holdout /tmp/packaged-classic.log
+          timeout 180s python3 tests/classic_native_response.py dist/phrunner-linux-x86_64/phrunner /tmp/packaged-classic-ownership.log
           timeout 120s python3 tests/core_adapter_registration.py dist/phrunner-linux-x86_64/phrunner
       - uses: actions/upload-artifact@v4
         with:

@@ -47,15 +47,16 @@ typedef struct {
     pr_response *response;
     size_t offset;
     int allow_stream, streaming;
+    int classic;
 } pr_context;
 extern int pr_stream_start(void *, int, const uint8_t *, size_t);
 extern int pr_stream_write(void *, const uint8_t *, size_t);
 
 static pr_context *ctx(void) { return (pr_context *) SG(server_context); }
-static int append(uint8_t **data, size_t *len, size_t *cap, const void *src, size_t n, size_t limit) {
+static int append_sized(uint8_t **data, size_t *len, size_t *cap, const void *src, size_t n, size_t limit,size_t initial) {
     if (n > limit - *len) return 0;
     if (*len + n > *cap) {
-        size_t next = *cap ? *cap : 4096;
+        size_t next = *cap ? *cap : initial;
         while (next < *len+n) next *= 2;
         uint8_t *p = realloc(*data, next);
         if (!p) return 0;
@@ -65,6 +66,9 @@ static int append(uint8_t **data, size_t *len, size_t *cap, const void *src, siz
     *len += n;
     return 1;
 }
+static int append(uint8_t **data,size_t *len,size_t *cap,const void *src,size_t n,size_t limit){
+    return append_sized(data,len,cap,src,n,limit,4096);
+}
 static size_t pr_write(const char *buf, size_t len) {
     pr_context *c=ctx();
     if (!c) return len;
@@ -72,7 +76,7 @@ static size_t pr_write(const char *buf, size_t len) {
     if (r->failed) return len;
     if (c->streaming) {
         if (!pr_stream_write(c->request->stream,(const uint8_t *)buf,len)) r->failed=1;
-    } else if (!append(&r->body,&r->body_len,&r->body_cap,buf,len,MAX_BODY)) r->failed=1;
+    } else if (!append_sized(&r->body,&r->body_len,&r->body_cap,buf,len,MAX_BODY,c->classic?256:4096)) r->failed=1;
     return len;
 }
 static void pr_flush(void *unused) {
@@ -112,6 +116,18 @@ static void pr_variables(zval *arr) {
     zend_hash_str_del(Z_ARRVAL_P(arr),"PHP_AUTH_PW",sizeof("PHP_AUTH_PW")-1);
     zend_hash_str_del(Z_ARRVAL_P(arr),"PHP_AUTH_DIGEST",sizeof("PHP_AUTH_DIGEST")-1);
     if (!c) return;
+    /* Classic owns a fresh request-local Zend array. Reserve a bounded
+     * number of buckets before inserting CGI variables, rather than growing
+     * ZendMM allocations repeatedly. Keep PHP's normal variable importer,
+     * input validation, filtering and overwrite semantics. */
+    if (c->classic) {
+        HashTable *ht=Z_ARRVAL_P(arr);
+        size_t count=c->request->vars_len;
+        if (count<=256 && HT_IS_INITIALIZED(ht) && !HT_IS_PACKED(ht) &&
+            ht->nNumUsed<=256 && ht->nNumUsed+count>ht->nTableSize) {
+            zend_hash_extend(ht,(uint32_t)(ht->nNumUsed+count),0);
+        }
+    }
     for (size_t i=0; i<c->request->vars_len; i++) {
         const pr_var *v=&c->request->vars[i];
         php_register_variable_safe(v->name,v->value,strlen(v->value),arr);
@@ -128,6 +144,26 @@ static int pr_headers(sapi_headers_struct *headers) {
     r->status=headers->http_response_code;
     zend_llist_position pos;
     sapi_header_struct *h;
+    if (c->classic) {
+        size_t total=0;
+        for (h=zend_llist_get_first_ex(&headers->headers,&pos); h; h=zend_llist_get_next_ex(&headers->headers,&pos)) {
+            if (h->header_len>=MAX_HEADERS-total) {r->failed=1;return SAPI_HEADER_SENT_SUCCESSFULLY;}
+            total+=h->header_len+1;
+        }
+        if (total>MAX_HEADERS-r->headers_len) {r->failed=1;return SAPI_HEADER_SENT_SUCCESSFULLY;}
+        size_t end=r->headers_len+total;
+        if (end>r->headers_cap) {
+            uint8_t *p=realloc(r->headers,end);
+            if (!p) {r->failed=1;return SAPI_HEADER_SENT_SUCCESSFULLY;}
+            r->headers=p;r->headers_cap=end;
+        }
+        for (h=zend_llist_get_first_ex(&headers->headers,&pos); h; h=zend_llist_get_next_ex(&headers->headers,&pos)) {
+            if(h->header_len)memcpy(r->headers+r->headers_len,h->header,h->header_len);
+            r->headers_len+=h->header_len;
+            r->headers[r->headers_len++]='\n';
+        }
+        return SAPI_HEADER_SENT_SUCCESSFULLY;
+    }
     for (h=zend_llist_get_first_ex(&headers->headers,&pos); h; h=zend_llist_get_next_ex(&headers->headers,&pos)) {
         if (!append(&r->headers,&r->headers_len,&r->headers_cap,h->header,h->header_len,MAX_HEADERS) ||
             !append(&r->headers,&r->headers_len,&r->headers_cap,"\n",1,MAX_HEADERS)) r->failed=1;
@@ -964,7 +1000,7 @@ static void pr_phase_dump(void){
 static int pr_execute_classic(const pr_request *req,pr_response *res,int *lifecycle_observed,int deploy_action,int *deploy_ready) {
     if(lifecycle_observed)*lifecycle_observed=0;
     if(deploy_ready)*deploy_ready=0;
-    pr_context context={req,res,0,0,0};
+    pr_context context={req,res,0,0,0,1};
     pr_auto_once_completed=0;pr_auto_dispatched=0;
     volatile int started=0, failed=0;
     memset(res,0,sizeof(*res)); res->status=200;

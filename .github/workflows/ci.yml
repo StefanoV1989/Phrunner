@@ -89,6 +89,7 @@ jobs:
           set -o pipefail
           mkdir -p benchmark-results/sapi-compat
           python3 -u tests/sapi_compat.py | tee benchmark-results/sapi-compat/result.log
+          python3 -u tests/classic_native_response.py target/release/phrunner benchmark-results/sapi-compat/classic-ownership.log
           grep -q '^PHRUNNER_SAPI_COMPAT_OK' benchmark-results/sapi-compat/result.log
           grep -q '^PHRUNNER_SAPI_PATH_LIMITS_OK' benchmark-results/sapi-compat/result.log
           python3 -u tests/unified_dispatch.py | tee benchmark-results/sapi-compat/unified.log

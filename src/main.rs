@@ -69,6 +69,23 @@ fn admitted_body(data:Vec<u8>,permit:Arc<OwnedSemaphorePermit>)->Body{
     if data.is_empty(){return Body::empty()}
     Body::from(Bytes::from_owner(AdmittedBytes{data,_permit:permit}))
 }
+// Classic's completed response uses malloc/realloc in the bridge, not
+// ZendMM. Transfer only the immutable body, and retain admission for every
+// Bytes slice until the actual last consumer (including a slow client) drops it.
+struct ClassicNativeBody {
+    ptr: std::ptr::NonNull<u8>,
+    len: usize,
+    _permit: Arc<OwnedSemaphorePermit>,
+}
+// SAFETY: exclusive malloc allocation transferred after complete PHP shutdown;
+// no writer or Zend-owned pointer survives, libc free is thread-safe.
+unsafe impl Send for ClassicNativeBody {}
+impl AsRef<[u8]> for ClassicNativeBody {
+    fn as_ref(&self)->&[u8]{unsafe{std::slice::from_raw_parts(self.ptr.as_ptr(),self.len)}}
+}
+impl Drop for ClassicNativeBody {
+    fn drop(&mut self){unsafe{libc::free(self.ptr.as_ptr().cast())}}
+}
 #[repr(C)]
 struct Var { name: *const c_char, value: *const c_char }
 #[repr(C)]
@@ -107,7 +124,7 @@ struct Job {
     cache:Option<http_cache::Ticket>,
     telemetry:Option<(Arc<telemetry::Log>,Arc<str>)>,
     method: String, uri: String, query: String, content_type: String, cookie: String,
-    authorization: String, body: Bytes, vars: Vec<(String, String)>, proto_num:c_int, script:Arc<Script>,
+    authorization: String, body: Bytes, vars: Vec<(std::borrow::Cow<'static,str>, String)>, proto_num:c_int, script:Arc<Script>,
     queued_at:Option<Instant>,
     reply: Option<oneshot::Sender<Reply>>,
     // Hold admission until the job completes or is discarded, even if HTTP times out.
@@ -216,21 +233,31 @@ fn execute(job:&Job, stream:&mut streaming::State, profile:Option<&mut sapi_prof
         if out.execution_failed!=0&&rc==0{log.runtime("php_execution_failed",Some(id));}
     }
     let status=StatusCode::from_u16(out.status as u16).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-    let body=copy_bytes(out.body,out.body_len);
-    let headers=copy_bytes(out.headers,out.headers_len);
-    unsafe {pr_free(&mut out)};
     if stream.committed(){stream.finish(rc!=0);}
-    if rc!=0 {if let Some((log,id))=&job.telemetry{log.runtime("php_execution_failed",Some(id));}if let Some(p)=profile{p.failed+=1;}return plain(StatusCode::INTERNAL_SERVER_ERROR,"PHP response exceeded limit");}
-    let body_len=body.len();
-    let mut res=response_headers(status,&headers,Body::empty());
+    if rc!=0 {
+        unsafe {pr_free(&mut out)};
+        if let Some((log,id))=&job.telemetry{log.runtime("php_execution_failed",Some(id));}
+        if let Some(p)=profile{p.failed+=1;}
+        return plain(StatusCode::INTERNAL_SERVER_ERROR,"PHP response exceeded limit");
+    }
+    let body_len=out.body_len;
+    // Borrow the native header bytes until parsed into owned HTTP headers.
+    let headers=if out.headers_len==0{&[][..]}else{unsafe{std::slice::from_raw_parts(out.headers,out.headers_len)}};
+    let mut res=response_headers(status,headers,Body::empty());
+    let body=if body_len==0{&[][..]}else{unsafe{std::slice::from_raw_parts(out.body,body_len)}};
     if let Some(t)=&job.cache{
-        if !stream.committed()&&body_len<=1024*1024&&!t.response_denied(res.headers())&&cache_response_safe(&headers){
+        if !stream.committed()&&body_len<=1024*1024&&!t.response_denied(res.headers())&&cache_response_safe(headers){
             if let Some(ttl)=http_cache::response_ttl(t.eligibility,status,res.headers()){
-                let _=t.cache.insert(t.key.clone(),t.epoch,res.headers().clone(),Arc::from(body.as_slice()),ttl,Instant::now());
+                let _=t.cache.insert(t.key.clone(),t.epoch,res.headers().clone(),Arc::from(body),ttl,Instant::now());
             }
         }
     }
-    *res.body_mut()=admitted_body(body,job._admission.clone());
+    *res.body_mut()=if persistent.is_none() && body_len!=0 {
+        let ptr=std::ptr::NonNull::new(out.body).expect("native nonempty body");
+        out.body=std::ptr::null_mut();out.body_len=0;out.body_cap=0;
+        Body::from(Bytes::from_owner(ClassicNativeBody{ptr,len:body_len,_permit:job._admission.clone()}))
+    }else{admitted_body(body.to_vec(),job._admission.clone())};
+    unsafe {pr_free(&mut out)};
     if job.method=="HEAD" && !status.is_informational() && status!=StatusCode::NO_CONTENT && status!=StatusCode::NOT_MODIFIED {
         if let Ok(v)=HeaderValue::from_bytes(body_len.to_string().as_bytes()){res.headers_mut().insert(header::CONTENT_LENGTH,v);}
     }
@@ -710,7 +737,8 @@ async fn handle_routed(app:Arc<App>,peer:SocketAddr,local:SocketAddr,tls:bool,ef
             }
         }
     }
-    let mut vars=vec![
+    let mut vars=Vec::with_capacity(24+req.headers().len().min(64));
+    vars.extend([
         ("REQUEST_METHOD".into(),method.clone()),("REQUEST_URI".into(),uri.clone()),("QUERY_STRING".into(),query.clone()),
         ("SCRIPT_FILENAME".into(),script.filename.clone()),("SCRIPT_NAME".into(),script.name.clone()),
         ("PHP_SELF".into(),script.name.clone()),("DOCUMENT_ROOT".into(),app.public.to_string_lossy().into_owned()),
@@ -719,7 +747,7 @@ async fn handle_routed(app:Arc<App>,peer:SocketAddr,local:SocketAddr,tls:bool,ef
         ("REMOTE_ADDR".into(),identity.ip.to_string()),("REMOTE_PORT".into(),if identity.forwarded{"0".into()}else{peer.port().to_string()}),
         ("REQUEST_SCHEME".into(),if effective_tls{"https"}else{"http"}.into()),("HTTP_HOST".into(),authority.as_ref().map(|a|a.as_str().to_owned()).unwrap_or_default()),("CONTENT_TYPE".into(),content_type.clone()),
         ("HTTP_COOKIE".into(),cookie.clone()),
-    ];
+    ]);
     // These CGI values are generated locally, never taken from client headers.
     if let Some(root)=&script.application_root{vars.push(("TENSEKAI_APPLICATION_ROOT".into(),root.clone()));}
     vars.push(("SERVER_PRIVATE_DELIVERY".into(), String::from(if app.private_delivery.as_ref().is_some_and(|p|p.allow_php) {"1"}else{"0"})));
@@ -738,7 +766,10 @@ async fn handle_routed(app:Arc<App>,peer:SocketAddr,local:SocketAddr,tls:bool,ef
         if let Some(first)=values.next(){
             let mut combined=first.to_owned();
             for v in values{combined.push_str(", ");combined.push_str(v);}
-            vars.push((format!("HTTP_{}",n.to_ascii_uppercase().replace('-',"_")),combined));
+            let mut cgi=String::with_capacity(5+n.len());
+            cgi.push_str("HTTP_");
+            cgi.extend(n.bytes().map(|b|if b==b'-'{'_'}else{b.to_ascii_uppercase() as char}));
+            vars.push((cgi.into(),combined));
         }
     }
     // Bound queued and executing requests before buffering their bodies.
