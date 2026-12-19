@@ -138,7 +138,10 @@ jobs:
           # disposable runner enough source ports for both engines and passes.
           old_port_range=$(cat /proc/sys/net/ipv4/ip_local_port_range)
           trap 'sudo sysctl -q -w "net.ipv4.ip_local_port_range=$old_port_range"' EXIT
-          sudo sysctl -q -w 'net.ipv4.ip_local_port_range=16000 65535'
+          # Keep the 18xxx fixture listeners (including mysql_native.py's
+          # 18084) out of the ephemeral range. Restoring the sysctl does not
+          # clear sockets already in TIME_WAIT on those ports.
+          sudo sysctl -q -w 'net.ipv4.ip_local_port_range=20000 65535'
           { cat /proc/sys/net/ipv4/ip_local_port_range; ss -s; } | tee benchmark-results/db-matched/network-before.txt
           if ! python3 -u benchmarks/db_matched.py | tee benchmark-results/db-matched/run.log; then
             ss -s | tee benchmark-results/db-matched/network-failed.txt
