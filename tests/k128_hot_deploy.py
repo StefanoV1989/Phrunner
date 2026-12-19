@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Protected full-generation K128 hot deploy, using the exact packaged artifact.
 The old and new release trees are independent, not edited in place."""
-import http.client, json, os, pathlib, resource, shutil, signal, socket, subprocess, sys, tempfile, threading, time
+import http.client, json, os, pathlib, re, resource, shutil, signal, socket, subprocess, sys, tempfile, threading, time
 
 assert os.geteuid() == 0
 resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
@@ -73,7 +73,7 @@ saker_on_request(static function() use ($boot) {
                            'max_inflight=32\nhosts=["a.test"]\n'
                            f'[application]\nroot={json.dumps(str(app))}\n'
                            f'[php]\nini={json.dumps(str(ini))}\npersistent=true\n'
-                           '[php.isekai]\ncount=32\nprewarm=32\n')
+                           '[php.isekai]\ncount=32\nprewarm=32\nadaptive=false\n')
             os.chown(cfg, 0, gid)
             cfg.chmod(0o640)
             return cfg
@@ -147,6 +147,7 @@ saker_on_request(static function() use ($boot) {
                 group = parent / f"saker-site-{uid}"
                 wait_for(lambda: not (group / "generation-0").exists())
                 assert "TENSEKAI_DEPLOY_DRAIN_TIMEOUT" not in log.read_text()
+                assert "TENSEKAI_DEPLOY_DRAIN_FAILED" not in log.read_text()
                 for i, bad in enumerate((mutable, invalid), 1):
                     publish(bad)
                     wait_for(lambda: log.read_text().count("PHRUNNER_DEPLOY_REJECTED") >= i)
@@ -157,7 +158,8 @@ saker_on_request(static function() use ($boot) {
                 # world of the new generation, with normal Zend cleanup.
                 for _ in range(129 * 32):
                     assert get()["version"] == "two"
-                assert log.read_text().count("TENSEKAI_HTTP_EPOCH_REARM") >= 32
+                epochs = re.findall(r"TENSEKAI_HTTP_EPOCH_REARM slot=(\d+) restores=(\d+) rearms=(\d+)", log.read_text())
+                assert {int(slot) for slot, restores, rearms in epochs if int(restores)>=128 and int(rearms)>=1}==set(range(32)), epochs
                 publish(a)
                 wait_for(lambda: log.read_text().count("PHRUNNER_DEPLOY_ACTIVATED") == 2)
                 restored = get()
@@ -206,6 +208,7 @@ saker_on_request(static function() use ($boot) {
                     wait_for(lambda:log.read_text().count("TENSEKAI_SOURCE_DEPLOY_ACTIVATED ")==3)
                     assert get()["version"]=="three"
                     assert (base/".deploy.marker.last-good").read_text().startswith("tensekai-auto-")
+                    assert a.is_file() and b.is_file(), "manual revisions must not be pruned"
                     print("TENSEKAI_K128_SOURCE_HOT_DEPLOY_OK event snapshot immutable rejection recovery",flush=True)
                 finally:
                     if p.poll() is None:p.send_signal(signal.SIGTERM)

@@ -726,14 +726,16 @@ fn serve_inner(path:&Path,notify:bool)->Result<()>{
                     m.download_cleanup=Instant::now();
                 }
                 if let Some(r)=m.retired.as_mut(){
-                    let done=matches!(r.child.try_wait(),Ok(Some(_)));
+                    let status=r.child.try_wait().ok().flatten();let done=status.is_some();
                     if !done&&Instant::now()>=r.deadline{eprintln!("TENSEKAI_DEPLOY_DRAIN_TIMEOUT host={} pid={}",m.site.hosts[0],r.child.id());let _=r.child.kill();let _=r.child.wait();}
                     if done||Instant::now()>=r.deadline{
-                        if done{println!("TENSEKAI_DEPLOY_DRAINED host={} pid={}",m.site.hosts[0],r.child.id());}
+                        if let Some(status)=status{if status.success(){println!("TENSEKAI_DEPLOY_DRAINED host={} pid={}",m.site.hosts[0],r.child.id());}else{eprintln!("TENSEKAI_DEPLOY_DRAIN_FAILED host={} pid={} status={status}",m.site.hosts[0],r.child.id());}}
                         m.retired.take();
                         if let Some(source)=m.source.as_ref(){
-                            let desired=m.watch.as_ref().and_then(|w|w.desired().ok());
-                            if let Err(e)=source.prune(&m.site.config,desired.as_deref()){eprintln!("TENSEKAI_SOURCE_PRUNE_FAILED: {e}");}
+                            if let Some(w)=m.watch.as_ref(){if let Ok(_lock)=w.source_lock(){
+                                let desired=w.desired().ok();
+                                if let Err(e)=source.prune(&m.site.config,desired.as_deref()){eprintln!("TENSEKAI_SOURCE_PRUNE_FAILED: {e}");}
+                            }}
                         }
                     }
                 }
@@ -2323,7 +2325,15 @@ fn deploy_source(m:&mut Managed,catalog:&Catalog,stop:&AtomicBool,listen:SocketA
     let mut candidate=m.source.as_mut().ok_or("missing source observer")?.prepare(&old)?;
     if stop.load(Ordering::Acquire){return Err("shutdown requested".into())}
     validate_worker(&m.site,&candidate.config,listen,tls)?;
-    m.watch.as_mut().ok_or("missing deploy observer")?.publish_source(&old,&candidate.config)?;
+    let lock=match m.watch.as_ref().ok_or("missing deploy observer")?.source_lock(){
+        Ok(lock)=>lock,
+        Err(e) if e.kind()==io::ErrorKind::WouldBlock=>{
+            m.source.as_mut().expect("source observer").retry();
+            return Err(io::Error::from(io::ErrorKind::Interrupted).into())
+        },
+        Err(e)=>return Err(e.into()),
+    };
+    m.watch.as_mut().expect("deployment observer").publish_source(&lock,&old,&candidate.config)?;
     match deploy(m,candidate.config.clone(),catalog,stop,listen,tls){
         Ok(())=>{
             m.source.as_mut().expect("source observer").activated(candidate);
@@ -2332,7 +2342,7 @@ fn deploy_source(m:&mut Managed,catalog:&Catalog,stop:&AtomicBool,listen:SocketA
         Err(e)=>{
             // Keep last-good routing. Restore only our own desired marker;
             // never overwrite an intervening administrative publication.
-            if let Err(restore)=m.watch.as_mut().expect("deploy observer").publish_source(&candidate.config,&old){
+            if let Err(restore)=m.watch.as_mut().expect("deploy observer").publish_source(&lock,&candidate.config,&old){
                 candidate.retain();
                 eprintln!("TENSEKAI_SOURCE_MARKER_RESTORE_FAILED: {restore}");
             }

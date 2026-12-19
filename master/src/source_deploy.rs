@@ -59,9 +59,10 @@ impl Watches{
         true
     }
 }
-struct Budget{entries:usize,bytes:u64,files:BTreeMap<PathBuf,Stamp>}
+struct Budget{entries:usize,dirs:usize,paths:usize,bytes:u64,files:BTreeMap<PathBuf,Stamp>}
 fn copy_tree(src:&File,dst:&Path,relative:&Path,depth:usize,owner:u32,dev:u64,gid:u32,w:&mut Watches,b:&mut Budget)->io::Result<()>{
-    if depth>64{return Err(err("source depth limit"))}
+    b.dirs+=1;
+    if depth>64||b.dirs>8192{return Err(err("source directory limit"))}
     let before=src.metadata()?;
     if !before.is_dir()||!allowed(&before,owner,dev,gid){return Err(err("invalid source directory"))}
     w.add(src,relative.to_owned(),None)?;
@@ -75,6 +76,8 @@ fn copy_tree(src:&File,dst:&Path,relative:&Path,depth:usize,owner:u32,dev:u64,gi
         let md=input.metadata()?;
         if !allowed(&md,owner,dev,gid){return Err(err("source ownership, links or filesystem boundary rejected"))}
         let target=dst.join(&name);let rel=relative.join(&name);
+        b.paths=b.paths.saturating_add(rel.as_os_str().as_bytes().len());
+        if b.paths>32*1024*1024{return Err(err("source path budget exceeded"))}
         if md.is_dir(){
             fs::create_dir(&target)?;
             seal(&File::open(&target)?,gid,0o750)?;
@@ -122,6 +125,7 @@ impl Source{
     }
     // Called by the existing supervisor monitor. No periodic source metadata
     // scans: only a nonblocking inotify read and a debounce after an event.
+    pub fn retry(&mut self){self.pending=Some(Instant::now());}
     pub fn ready(&mut self)->bool{
         if self.watches.dirty(){self.pending=Some(Instant::now());}
         if self.pending.is_some_and(|t|t.elapsed()>=Duration::from_millis(300)){self.pending=None;true}else{false}
@@ -139,7 +143,7 @@ impl Source{
             let source=pin(&self.parent,&self.name)?;
             let md=source.metadata()?;
             if !md.is_dir()||!(md.uid()==self.uid||md.uid()==0){return Err(err("source root owner rejected"))}
-            let mut budget=Budget{entries:0,bytes:0,files:BTreeMap::new()};
+            let mut budget=Budget{entries:0,dirs:0,paths:0,bytes:0,files:BTreeMap::new()};
             copy_tree(&source,&candidate.root,Path::new(""),0,md.uid(),md.dev(),self.gid,&mut fresh,&mut budget)?;
             if stamp(&pin(&self.parent,&self.name)?.metadata()?)!=stamp(&md){return Err(io::ErrorKind::Interrupted.into())}
             candidate.files=budget.files;
@@ -199,7 +203,7 @@ impl Source{
             if p==current||desired==Some(p.as_path())||self.previous.as_ref()==Some(p){continue}
             let root=p.with_extension("");
             let cfg=fs::symlink_metadata(p)?;
-            if !cfg.is_file()||cfg.uid()!=0||cfg.mode()&0o022!=0{continue}
+            if !cfg.is_file()||cfg.uid()!=0||cfg.mode()&0o022!=0||cfg.len()>1024*1024{continue}
             let bytes=fs::read_to_string(p)?;
             let value:toml::Value=toml::from_str(&bytes).map_err(io::Error::other)?;
             if value.get("application").and_then(|v|v.get("root")).and_then(toml::Value::as_str)!=root.to_str(){continue}

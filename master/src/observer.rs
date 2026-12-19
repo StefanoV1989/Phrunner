@@ -79,7 +79,17 @@ impl Observer{
         Ok(())
     }
     pub(crate) fn desired(&self)->io::Result<PathBuf>{revision(&self.marker)}
-    pub(crate) fn publish_source(&mut self,expected:&Path,next:&Path)->io::Result<()>{
+    pub(crate) fn source_lock(&self)->io::Result<File>{
+        let dir=self.marker.parent().ok_or_else(||invalid("missing marker directory"))?;
+        check_dir(dir)?;
+        let marker_name=self.marker.file_name().and_then(|p|p.to_str()).ok_or_else(||invalid("invalid source marker"))?;
+        let lock=OpenOptions::new().read(true).write(true).create(true).mode(0o600).custom_flags(libc::O_NOFOLLOW|libc::O_NONBLOCK).open(dir.join(format!(".{marker_name}.publish-lock")))?;
+        let md=lock.metadata()?;
+        if !md.is_file()||md.uid()!=0||md.mode()&0o077!=0||md.nlink()!=1{return Err(invalid("invalid source publication lock"))}
+        if unsafe{libc::flock(lock.as_raw_fd(),libc::LOCK_EX|libc::LOCK_NB)}!=0{return Err(io::Error::last_os_error())}
+        Ok(lock)
+    }
+    pub(crate) fn publish_source(&mut self,_held_lock:&File,expected:&Path,next:&Path)->io::Result<()>{
         let dir=self.marker.parent().ok_or_else(||invalid("missing marker directory"))?;
         check_dir(dir)?;
         if next.parent()!=Some(dir)||revision(&self.marker)?!=expected{return Err(invalid("desired revision changed during source staging"))}
