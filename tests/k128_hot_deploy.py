@@ -172,6 +172,48 @@ saker_on_request(static function() use ($boot) {
                 print(log.read_text(), end="")
             assert p.returncode == 0, p.returncode
             assert not list(parent.glob("saker-site-*"))
+        # Automatic source publication uses a separate tenant-writable tree;
+        # the active generation is always the protected copy, never this tree.
+        with tempfile.TemporaryDirectory(prefix="tensekai-source-", dir="/var/lib") as incoming:
+            source = pathlib.Path(incoming)
+            shutil.copytree(base / "v1", source, dirs_exist_ok=True)
+            for item in [source, *source.rglob("*")]:
+                os.chown(item, uid, gid)
+                item.chmod(0o750 if item.is_dir() else 0o640)
+            config.write_text(config.read_text()+f'source_root={json.dumps(str(source))}\n')
+            config.chmod(0o600)
+            with log.open("wb") as output:
+                p=subprocess.Popen([str(master_binary),"--config",str(config)],
+                                   stdout=output,stderr=subprocess.STDOUT,cwd="/")
+                try:
+                    wait_for(lambda: log.read_text().count("TENSEKAI_SOURCE_DEPLOY_ACTIVATED ") == 1)
+                    first=get()
+                    assert first["version"]=="one"
+                    temp=source/"version.next"
+                    temp.write_text('<?php return "three";')
+                    os.chown(temp,uid,gid);temp.chmod(0o640)
+                    temp.replace(source/"version.php")
+                    wait_for(lambda: log.read_text().count("TENSEKAI_SOURCE_DEPLOY_ACTIVATED ") == 2)
+                    third=get()
+                    assert third["version"]=="three" and third["pid"]!=first["pid"]
+                    assert "version.php" in log.read_text()
+                    # An unsafe source entry must not be followed/copied. The
+                    # current protected generation continues to serve traffic.
+                    (source/"escape").symlink_to("/etc/shadow")
+                    wait_for(lambda:"TENSEKAI_SOURCE_DEPLOY_REJECTED" in log.read_text())
+                    assert get()["pid"]==third["pid"]
+                    (source/"escape").unlink()
+                    wait_for(lambda:log.read_text().count("TENSEKAI_SOURCE_DEPLOY_ACTIVATED ")==3)
+                    assert get()["version"]=="three"
+                    assert (base/".deploy.marker.last-good").read_text().startswith("tensekai-auto-")
+                    print("TENSEKAI_K128_SOURCE_HOT_DEPLOY_OK event snapshot immutable rejection recovery",flush=True)
+                finally:
+                    if p.poll() is None:p.send_signal(signal.SIGTERM)
+                    try:p.wait(timeout=30)
+                    except subprocess.TimeoutExpired:p.kill();p.wait()
+                    print(log.read_text(),end="")
+                assert p.returncode==0, p.returncode
+                assert not list(parent.glob("saker-site-*"))
 finally:
     for group in parent.glob("saker-site-*"):
         (group / "cgroup.kill").write_text("1")

@@ -48,6 +48,7 @@ mod observer;
 #[path="../../src/observer_scope.rs"]
 mod observer_scope;
 mod immutable_release;
+mod source_deploy;
 #[allow(dead_code)]
 #[path="../../src/routing.rs"]
 mod routing;

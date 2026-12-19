@@ -10,6 +10,8 @@ pub struct DeployConfig{
     pub generation_pids_max:u64,
     #[serde(default)]
     pub require_k128:bool,
+    #[serde(default)]
+    pub source_root:Option<PathBuf>,
 }
 fn invalid(s:&str)->io::Error{io::Error::new(io::ErrorKind::InvalidInput,s)}
 pub fn check_dir(dir:&Path)->io::Result<()>{
@@ -74,6 +76,26 @@ impl Observer{
         if let Err(e)=File::open(dir).and_then(|d|d.sync_all()){
             eprintln!("PHRUNNER_DEPLOY_STATE_DURABILITY_WARNING: {e}");
         }
+        Ok(())
+    }
+    pub(crate) fn desired(&self)->io::Result<PathBuf>{revision(&self.marker)}
+    pub(crate) fn publish_source(&mut self,expected:&Path,next:&Path)->io::Result<()>{
+        let dir=self.marker.parent().ok_or_else(||invalid("missing marker directory"))?;
+        check_dir(dir)?;
+        if next.parent()!=Some(dir)||revision(&self.marker)?!=expected{return Err(invalid("desired revision changed during source staging"))}
+        let name=next.file_name().and_then(|p|p.to_str()).ok_or_else(||invalid("invalid revision name"))?;
+        if name.len()>128||!name.ends_with(".toml")||name.starts_with('.')||!name.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'-'|b'_'|b'.')){return Err(invalid("invalid source revision name"))}
+        let tmp=dir.join(format!(".{}.source-{}",self.marker.file_name().unwrap_or_default().to_string_lossy(),std::process::id()));
+        let mut out=OpenOptions::new().create_new(true).write(true).mode(0o600).custom_flags(libc::O_NOFOLLOW).open(&tmp)?;
+        let result=(||{
+            writeln!(out,"{name}")?;out.sync_all()?;
+            if revision(&self.marker)?!=expected{return Err(invalid("desired revision changed during source staging"))}
+            fs::rename(&tmp,&self.marker)?;
+            Ok(())
+        })();
+        if result.is_err(){let _=fs::remove_file(&tmp);return result}
+        self.last=Some(next.to_owned());
+        if let Err(e)=File::open(dir).and_then(|d|d.sync_all()){eprintln!("TENSEKAI_SOURCE_MARKER_DURABILITY_WARNING: {e}");}
         Ok(())
     }
     pub fn changed(&mut self)->Option<PathBuf>{

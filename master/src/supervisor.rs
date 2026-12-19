@@ -324,7 +324,7 @@ fn buffer_owner_offer(
         .map_err(|_|io::Error::other("owner mailbox not available"))
 }
 struct Managed {
-    site:Site, slot:handoff::RouteSlot, child:Option<Child>,generation:Option<cgroup::Group>,retired:Option<Retired>,group:Option<cgroup::Group>,watch:Option<observer::Observer>,sequence:u64,
+    site:Site, slot:handoff::RouteSlot, child:Option<Child>,generation:Option<cgroup::Group>,retired:Option<Retired>,group:Option<cgroup::Group>,watch:Option<observer::Observer>,source:Option<crate::source_deploy::Source>,sequence:u64,
     owner_input:Option<PendingOwnerInput>,quic:Option<GenerationHandle>,started:Instant, retry_at:Instant, attempts:u32, downloads:Option<Arc<SiteBroker>>, download_cleanup:Instant,
 }
 struct Retired{child:Child,group:Option<cgroup::Group>,deadline:Instant,_quic:Option<GenerationHandle>}
@@ -621,6 +621,7 @@ fn serve_inner(path:&Path,notify:bool)->Result<()>{
         if site.env.keys().any(|k|!k.starts_with("PHRUNNER_")||matches!(k.as_str(),"PHRUNNER_REQUIRE_K128_DEPLOY"|"PHRUNNER_HANDOFF_READY_ACK"|"PHRUNNER_PUBLIC_TLS_HANDOFF"|"PHRUNNER_PUBLIC_HTTP_HANDOFF"|"PHRUNNER_DUAL_HTTP_HANDOFF"|"PHRUNNER_DUAL_ACME_WEBROOT"|"PHRUNNER_INITIAL_TLS_PENDING"|"PHRUNNER_SAKERFILE_STATE_FD"|"PHRUNNER_EXPECTED_PHP_VERSION"|"PHRUNNER_MANAGED_EXTENSIONS"|"PHRUNNER_VERIFY_LOCKED_INI"|"PHRUNNER_DOWNLOAD_BROKER_FD"|"PHRUNNER_QUIC_RELAY_FD")){return Err("invalid worker env key".into())}
         site.hosts.sort();
         let watch=if let Some(d)=site.deploy.as_mut(){
+            if d.source_root.is_some()&&!d.require_k128{return Err("automatic source deployment requires the protected K128 profile".into())}
             let lim=site.limits.as_ref().ok_or("hot deploy requires cgroup limits")?;
             if d.generation_memory_mib<64||d.generation_memory_mib>lim.memory_mib/2||
                 d.generation_pids_max<16||d.generation_pids_max>lim.pids_max/2{
@@ -662,6 +663,9 @@ fn serve_inner(path:&Path,notify:bool)->Result<()>{
     let mut http_routes=HashMap::new();
     let mut managed=Vec::new();
     for (site,watch) in sites{
+        let source=if let Some((root,marker))=site.deploy.as_ref().and_then(|d|d.source_root.as_ref().map(|r|(r,d.marker.as_path()))){
+            Some(crate::source_deploy::Source::new(root.clone(),marker,site.uid.ok_or("source site uid required")?,site.gid.ok_or("source site gid required")?)?)
+        }else{None};
         let slot=Arc::new(RwLock::new(None));
         let group=match (&cgroup_parent,&site.limits){
             (Some(parent),Some(limits))=>{
@@ -689,7 +693,7 @@ fn serve_inner(path:&Path,notify:bool)->Result<()>{
         for h in &site.hosts{table.insert(h.clone(),slot.clone());}
         if site.secondary_http.is_some(){for h in &site.hosts{http_routes.insert(h.clone(),slot.clone());}}
         if let Some(a)=&audit_sink{a.emit("worker_started",Some(&site.hosts[0]),Some(child.id()),Some(0),Some(true));}
-        managed.push(Managed{site,slot,child:Some(child),generation,retired:None,group,watch,sequence:0,owner_input,quic,started:Instant::now(),retry_at:Instant::now(),attempts:0,downloads,download_cleanup:Instant::now()});
+        managed.push(Managed{site,slot,child:Some(child),generation,retired:None,group,watch,source,sequence:0,owner_input,quic,started:Instant::now(),retry_at:Instant::now(),attempts:0,downloads,download_cleanup:Instant::now()});
     }
     println!("PHRUNNER_MASTER_WORKERS_READY count={}",managed.len());
     let rt=tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
@@ -724,7 +728,14 @@ fn serve_inner(path:&Path,notify:bool)->Result<()>{
                 if let Some(r)=m.retired.as_mut(){
                     let done=matches!(r.child.try_wait(),Ok(Some(_)));
                     if !done&&Instant::now()>=r.deadline{eprintln!("TENSEKAI_DEPLOY_DRAIN_TIMEOUT host={} pid={}",m.site.hosts[0],r.child.id());let _=r.child.kill();let _=r.child.wait();}
-                    if done||Instant::now()>=r.deadline{if done{println!("TENSEKAI_DEPLOY_DRAINED host={} pid={}",m.site.hosts[0],r.child.id());}m.retired.take();}
+                    if done||Instant::now()>=r.deadline{
+                        if done{println!("TENSEKAI_DEPLOY_DRAINED host={} pid={}",m.site.hosts[0],r.child.id());}
+                        m.retired.take();
+                        if let Some(source)=m.source.as_ref(){
+                            let desired=m.watch.as_ref().and_then(|w|w.desired().ok());
+                            if let Err(e)=source.prune(&m.site.config,desired.as_deref()){eprintln!("TENSEKAI_SOURCE_PRUNE_FAILED: {e}");}
+                        }
+                    }
                 }
                 if let Some(child)=m.child.as_mut(){
                     match child.try_wait(){
@@ -738,6 +749,17 @@ fn serve_inner(path:&Path,notify:bool)->Result<()>{
                                             if let Some(a)=&monitor_audit{a.emit("deploy_rejected",Some(&m.site.hosts[0]),None,Some(m.sequence),Some(false));}
                                             eprintln!("PHRUNNER_DEPLOY_REJECTED host={} error={e}",m.site.hosts[0]);
                                         }else if let Some(a)=&monitor_audit{a.emit("deploy_activated",Some(&m.site.hosts[0]),m.child.as_ref().map(|c|c.id()),Some(m.sequence),Some(true));}
+                                    }
+                                }else if m.watch.as_ref().and_then(|w|w.desired().ok()).as_ref()==Some(&m.site.config)
+                                    &&m.source.as_mut().is_some_and(|s|s.ready()){
+                                    let address=m.site.active_listener.unwrap_or(listen);
+                                    let uses_tls=if m.site.public_http{false}else{tls};
+                                    match deploy_source(m,&runtimes,&stop_worker,address,uses_tls){
+                                        Ok(())=>{if let Some(a)=&monitor_audit{a.emit("deploy_activated",Some(&m.site.hosts[0]),m.child.as_ref().map(|c|c.id()),Some(m.sequence),Some(true));}},
+                                        Err(e)=>{if e.downcast_ref::<io::Error>().is_none_or(|e|e.kind()!=io::ErrorKind::Interrupted){
+                                            if let Some(a)=&monitor_audit{a.emit("deploy_rejected",Some(&m.site.hosts[0]),None,Some(m.sequence),Some(false));}
+                                            eprintln!("TENSEKAI_SOURCE_DEPLOY_REJECTED host={} error={e}",m.site.hosts[0]);
+                                        }},
                                     }
                                 }
                             }
@@ -2295,6 +2317,28 @@ fn validate_worker(site:&Site,config:&Path,master_listen:SocketAddr,tls:bool)->R
         if hosts!=site.hosts{return Err("worker/master host allowlist mismatch".into())}
 
     Ok(())
+}
+fn deploy_source(m:&mut Managed,catalog:&Catalog,stop:&AtomicBool,listen:SocketAddr,tls:bool)->Result<()>{
+    let old=m.site.config.clone();
+    let mut candidate=m.source.as_mut().ok_or("missing source observer")?.prepare(&old)?;
+    if stop.load(Ordering::Acquire){return Err("shutdown requested".into())}
+    validate_worker(&m.site,&candidate.config,listen,tls)?;
+    m.watch.as_mut().ok_or("missing deploy observer")?.publish_source(&old,&candidate.config)?;
+    match deploy(m,candidate.config.clone(),catalog,stop,listen,tls){
+        Ok(())=>{
+            m.source.as_mut().expect("source observer").activated(candidate);
+            Ok(())
+        }
+        Err(e)=>{
+            // Keep last-good routing. Restore only our own desired marker;
+            // never overwrite an intervening administrative publication.
+            if let Err(restore)=m.watch.as_mut().expect("deploy observer").publish_source(&candidate.config,&old){
+                candidate.retain();
+                eprintln!("TENSEKAI_SOURCE_MARKER_RESTORE_FAILED: {restore}");
+            }
+            Err(e)
+        }
+    }
 }
 fn deploy(m:&mut Managed,next:PathBuf,catalog:&Catalog,stop:&AtomicBool,listen:SocketAddr,tls:bool)->Result<()>{
     validate_worker(&m.site,&next,listen,tls)?;
