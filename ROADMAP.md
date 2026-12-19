@@ -1,5 +1,15 @@
 # Tensekai — roadmap and architectural decisions
 
+## Current release checkpoint — 2026-12-19
+
+The separate Classic acceleration candidate [b6d1023](https://github.com/Tensekai/Tensekai/commit/b6d1023d7d1337543f434ed9b0710dab8d58ea66) passed [paired Classic qualification](https://github.com/Tensekai/Tensekai/actions/runs/50422165493), [general regression](https://github.com/Tensekai/Tensekai/actions/runs/50422186815), and [consolidated core qualification](https://github.com/Tensekai/Tensekai/actions/runs/50422165429). The paired uninstrumented screen found RPS ratios 0.9954, 1.0037 and 1.0066; all gates passed, but these small differences do not establish a material throughput improvement. Further invasive ZendMM/startup/shutdown/lock optimization requires measured bottleneck evidence; preserve the full Classic lifecycle.
+
+The separate PostgreSQL cooperative wait candidate [edcf678](https://github.com/Tensekai/Tensekai/commit/edcf678a301fb04c06849395fe18a143b4020a0d) passed [the consolidated core qualification](https://github.com/Tensekai/Tensekai/actions/runs/50423195781), including same-owner fast-request-first proof with a delayed prepared PostgreSQL query, exclusive leases, rollback/reset, saturation and cancellation. This applies to eligible pooled synchronous libpq calls in native ISEKAI, not arbitrary PostgreSQL, Redis or MongoDB I/O. Classic retains its normal synchronous semantics.
+
+Combine the two exact verified histories in the existing integration PR. Qualify the combined revision before main promotion: the separate green results do not certify a new combined executable. Preserve main history and existing safety gates; remove only fully absorbed branch refs after verified promotion.
+
+**Next macroarea: production deployment and operating lifecycle.** Complete automatic per-application hot deploy (startup/discovery, scoped observer, stable staged generation, manual refresh, drain and rollback), clean installation/upgrade/uninstall, and managed multi-site/TLS/recovery acceptance on the consolidated core. Then repository and public naming cleanup, final security hardening/independent review, complete regression and fair release benchmarks, and stable Tensekai publication. Adapter work remains separate and in progress; publish adapter packages only after the core is released. Keep optional native bridges and additional transport/driver integrations outside this release checkpoint unless explicitly prioritized.
+
 ## Decision 2026-12-18: WordPress Classic only; next framework candidate
 
 The WordPress ISEKAI adapter is retired from the supported adapter directory and its dedicated ISEKAI CI workflows are archived. Stock WordPress continues via Classic, without a plugin or adapter. Classic hosting checks remain. Archived source and the typed CI-only profile are historical research, not a supported installation or production qualification. Do not include WordPress ISEKAI in the final framework comparison. Historical logs and measured results below are retained for reproducibility.

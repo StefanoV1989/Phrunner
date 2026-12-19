@@ -9,3 +9,6 @@ Qualification before default activation:
 4. Promote only a tested, safe candidate. Preserve main's history and branding, then delete fully absorbed experimental branches only after checking their tip ancestry and unique work. Divergent branches require review, not blind deletion. Maintain the security acceptance gate in [the preserved owner decision](FINAL-SECURITY-GATE.md).
 
 Evidence: [previous consolidated artifact](https://github.com/Tensekai/Tensekai/actions/runs/50317208815), [MySQL readiness proof](https://github.com/Tensekai/Tensekai/actions/runs/50318796524), [K128 candidate](https://github.com/Tensekai/Tensekai/actions/runs/50321050327). These refer to distinct revisions, not a combined production-ready artifact. The combined pipeline is gated on the actual HTTP K128 test.
+
+
+See the [current release checkpoint](../ROADMAP.md#current-release-checkpoint--2026-12-19) for the Classic and PostgreSQL candidates, independent test evidence, combined-revision promotion gate and next deployment macroarea.

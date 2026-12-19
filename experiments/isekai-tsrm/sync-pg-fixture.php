@@ -31,6 +31,24 @@ saker_on_request(static function()use($boot):void{
             $row=$p->query("SELECT current_setting('application_name') = '' AS clean, to_regclass('pg_temp.isekai_private') IS NULL AS temp_clean, NOT EXISTS(SELECT 1 FROM pg_prepared_statements WHERE name='isekai_private') AS prepared_clean, NOT EXISTS(SELECT 1 FROM pg_locks WHERE locktype='advisory' AND pid=pg_backend_pid()) AS locks_clean, (SELECT count(*) FROM isekai_fixed32_rollback) AS rows")->fetch(PDO::FETCH_ASSOC);
             isekai_pg_check($row['clean']===true&&$row['temp_clean']===true&&$row['prepared_clean']===true&&$row['locks_clean']===true&&(int)$row['rows']===0,'dirty reused PostgreSQL session');
         }
+        if($action==='wire_wait'){
+            $query=$p->prepare('SELECT CAST(? AS integer) AS token FROM pg_sleep(CAST(? AS double precision))');
+            $query->execute([$token, '0']);
+            isekai_pg_check((int)$query->fetchColumn()===$token,'initial prepared result');
+            $query->closeCursor();
+            $signals=dirname(__DIR__,2).'/signals';
+            file_put_contents($signals.'/'.$token.'.wire',(string)$id);
+            $query->execute([$token, '1.2']);
+            isekai_pg_check((int)$query->fetchColumn()===$token,'prepared result after I/O wait');
+            $query->closeCursor();
+            unset($query);
+            try {
+                $p->query('SELECT isekai_missing_test_column');
+                throw new LogicException('expected SQL error');
+            } catch (PDOException $e) {
+                isekai_pg_check($e->getCode()==='42703' && str_contains($e->getMessage(), 'isekai_missing_test_column'), 'SQLSTATE or diagnostic changed');
+            }
+        }
         if($action==='hold'){
             $p->exec("SET application_name='private_".$token."'; CREATE TEMP TABLE isekai_private (v int); PREPARE isekai_private AS SELECT 1");
             $p->query('SELECT pg_advisory_lock('.$token.')')->closeCursor();

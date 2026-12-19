@@ -5,6 +5,7 @@
 /* Internal, trusted driver ABI. Never exposes an FD to PHP userland. */
 enum { PR_WAIT_READ=1, PR_WAIT_WRITE=2 };
 void pr_isekai_wait_scope(zend_fiber *owner);
+int pr_isekai_wait_active(void);
 int pr_isekai_wait_fd(int fd, uint64_t timeout_ms, int interest);
 int pr_isekai_wait_take(int *fd, uint64_t *timeout_ms, int *interest);
 #endif
