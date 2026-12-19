@@ -1,4 +1,5 @@
 <?php
+enum AccelDirection { case Ascending; case Descending; }
 final class AccelWorldState { public int $value=7; public static int $counter=11; }
 function accel_check(bool $ok,string $reason):void {
     if(!$ok)throw new LogicException($reason);
@@ -10,7 +11,7 @@ $state=saker_run_once(static function():array {
     require_once dirname(__DIR__).'/work.php';
     $id=bin2hex(random_bytes(12));
     file_put_contents(dirname(__DIR__,2).'/boots/'.$id,'1');
-    return ['id'=>$id,'object'=>new AccelWorldState(),'before'=>$before['jit']['buffer_free']??0];
+    return ['id'=>$id,'object'=>new AccelWorldState(),'directions'=>AccelDirection::cases(),'before'=>$before['jit']['buffer_free']??0];
 });
 saker_on_request(static function() use($state):void {
     $token=(int)($_GET['token']??0);
@@ -18,6 +19,8 @@ saker_on_request(static function() use($state):void {
     $root=dirname(__DIR__,2);
     accel_check($token>0&&$state['object']->value===7&&AccelWorldState::$counter===11,'clean resident state');
     accel_check($_COOKIE===['probe'=>'c'.$token]&&$_POST===['value'=>'b'.$token]&&file_get_contents('php://input')==='value=b'.$token,'input ownership');
+    accel_check($state['directions']===[AccelDirection::Ascending,AccelDirection::Descending]
+        &&($token%2?AccelDirection::Ascending:AccelDirection::Descending)->name===($token%2?'Ascending':'Descending'),'canonical neutral enum');
     $state['object']->value=$token;AccelWorldState::$counter=$token;
     ini_set('precision','9');
     $sum=0;
